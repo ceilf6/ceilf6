@@ -3,7 +3,7 @@ const CARD_SCOPE_CLASS = "rc-card";
 const CARD_SCOPE_SELECTOR = `.${CARD_SCOPE_CLASS}`;
 
 // 与 stats/scripts/fetch-github-stats-card.py 的 ALLOWED_CHILD_ELEMENTS / ALLOWED_SVG_ATTRS / ALLOWED_CSS_PROPS 1:1 对齐
-const ALLOWED_CHILD_SVG_ELEMENTS = new Set([
+export const ALLOWED_CHILD_SVG_ELEMENTS = new Set([
   "style",
   "g",
   "rect",
@@ -13,7 +13,7 @@ const ALLOWED_CHILD_SVG_ELEMENTS = new Set([
   "tspan",
 ]);
 
-const ALLOWED_SVG_ATTRS = new Set([
+export const ALLOWED_SVG_ATTRS = new Set([
   "width",
   "height",
   "viewBox",
@@ -53,7 +53,7 @@ const ALLOWED_SVG_ATTRS = new Set([
   "data-hugging-face-mark",
 ]);
 
-const ALLOWED_CSS_PROPS = new Set([
+export const ALLOWED_CSS_PROPS = new Set([
   "--gpsc-i",
   "fill",
   "stroke",
@@ -66,11 +66,11 @@ const ALLOWED_CSS_PROPS = new Set([
   "stroke-width",
 ]);
 
-const SAFE_CHILD_CLASS_RE = /^(?:rc|gpsc)-[A-Za-z0-9_-]+$/;
-const SAFE_SELECTOR_CHAR_RE = /^[A-Za-z0-9_.*#:\-\s>+~]+$/;
-const UNSAFE_CSS_OR_ATTR_VALUE_RE =
+export const SAFE_CHILD_CLASS_RE = /^(?:rc|gpsc)-[A-Za-z0-9_-]+$/;
+export const SAFE_SELECTOR_CHAR_RE = /^[A-Za-z0-9_.*#:\-\s>+~]+$/;
+export const UNSAFE_CSS_OR_ATTR_VALUE_RE =
   /(?:\\|(?:url|image-set|-webkit-image-set|src|expression)\s*\(|javascript:|data:|@import|[<>{}])/i;
-const SAFE_PAINT_VALUE_RE =
+export const SAFE_PAINT_VALUE_RE =
   /^(?:none|transparent|currentcolor|#[0-9a-f]{3,8}|(?:rgba?|hsla?)\(\s*[0-9.,\s%/+-]+\)|var\(\s*--rc-[a-z0-9-]+(?:\s*,\s*#[0-9a-f]{3,8})?\s*\)|[a-z]{3,20})$/i;
 
 function splitSelectorList(selectorText: string): string[] {

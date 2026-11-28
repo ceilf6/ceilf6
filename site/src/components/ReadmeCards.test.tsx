@@ -7,12 +7,26 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { readmeCards } from "../data/site";
 import { ReadmeCards } from "./ReadmeCards";
-import { parseAndSanitizeCardSvg } from "./readmeCardSvg";
+import {
+  ALLOWED_CHILD_SVG_ELEMENTS,
+  ALLOWED_CSS_PROPS,
+  ALLOWED_SVG_ATTRS,
+  SAFE_CHILD_CLASS_RE,
+  SAFE_PAINT_VALUE_RE,
+  SAFE_SELECTOR_CHAR_RE,
+  UNSAFE_CSS_OR_ATTR_VALUE_RE,
+  parseAndSanitizeCardSvg,
+  scopeSvgStyleText,
+} from "./readmeCardSvg";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const GLOBAL_CSS = readFileSync(resolve(REPO_ROOT, "site/src/styles/global.css"), "utf8");
 const TOKENS_CSS = readFileSync(resolve(REPO_ROOT, "site/src/styles/tokens.css"), "utf8");
 const PYTHON_CARD_SCRIPT = resolve(REPO_ROOT, "stats/scripts/fetch-github-stats-card.py");
+const RAW_UPSTREAM_FIXTURE = readFileSync(
+  resolve(REPO_ROOT, "stats/tests/fixtures/raw-upstream-github-stats.svg"),
+  "utf8",
+);
 
 function readRealCardSvg(imgUrl: string): string {
   const rel = imgUrl.replace(/^\//, "");
@@ -194,6 +208,17 @@ describe("ReadmeCards", () => {
         expect(screen.getByRole("link", { name: card.alt })).toHaveClass("is-loaded");
       }
     });
+
+    // 直接核对 scopeSvgStyleText 与实际挂载进 DOM 的 SVG <style> 文本，不依赖 jsdom 对 SVG <style> 级联的实现细节
+    expect(scopeSvgStyleText("* { font-family: 'Segoe UI', Ubuntu, sans-serif }")).toBe(
+      ".rc-card text, .rc-card tspan { font-family: 'Segoe UI', Ubuntu, sans-serif; }",
+    );
+    const blogSvgStyle = screen
+      .getByRole("link", { name: "Blog" })
+      .querySelector("svg style")?.textContent;
+    expect(blogSvgStyle).toBeDefined();
+    expect(blogSvgStyle).toContain(".rc-card text, .rc-card tspan");
+    expect(blogSvgStyle).not.toMatch(/(?:^|[},])\s*\*\s*\{/);
 
     const outsideParagraph = screen.getByTestId("outside-paragraph");
     expect(outsideParagraph.getAttribute("style")).toBeNull();
@@ -413,31 +438,68 @@ describe("ReadmeCards", () => {
     expect(serialized).not.toMatch(/\b(?:STYLE|CLASS|Style|Class)=/);
   });
 
-  it("防回归 4（Python 与 TypeScript 双端清洗策略一致性）：共享混合语料在双端产出一致的元素、属性、样式与颜色保留结果", () => {
+  it("防回归 4（Python 与 TypeScript 双端清洗白名单及全语料一致性）：双端集合/正则逐项 1:1 对齐，且合成语料、原始上游 fixture 与 4 张真实卡片清洗结果一致", () => {
     const sharedFixture = `<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://evil.example/" class="splash" width="340" height="200" viewBox="0 0 340 200"><style style="fill: url(#bad); opacity: 1;">* { font-family: Ubuntu } .rc-card#foo { opacity: 0.9 } @keyframes loaderSpin { to { opacity: 0; } } @media screen { .rc-card + * { opacity: 0 } .gpsc-item { opacity: 1 } }</style><defs><clipPath id="c" /></defs><ellipse cx="5" cy="5" rx="2" ry="3" /><g class="gpsc-item splash"><rect id="r1" CLASS="splash" STYLE="fill: url(#bad)" x="1" y="1" width="10" height="10" fill="NONE" style="stroke: red; stroke: rgb(255, 0, 0); background: url(https://evil.example/a.png);" /><text x="10" y="20" fill="white" style="--gpsc-i: 2; fill: u\\72l(https://evil.example/b.svg);">Hi</text></g></svg>`;
-
-    const tsRoot = parseAndSanitizeCardSvg(sharedFixture)!;
-    expect(tsRoot).not.toBeNull();
+    const corpus: Array<[string, string]> = [
+      ["sharedFixture", sharedFixture],
+      ["rawUpstreamFixture", RAW_UPSTREAM_FIXTURE],
+      ...readmeCards.map((c): [string, string] => [c.img, readRealCardSvg(c.img)]),
+    ];
 
     const pyRun = spawnSync(
       "python3",
       [
         "-c",
         [
-          "import importlib.util, sys",
+          "import importlib.util, json, sys, xml.etree.ElementTree as ET",
           "spec = importlib.util.spec_from_file_location('f', sys.argv[1])",
           "mod = importlib.util.module_from_spec(spec)",
           "spec.loader.exec_module(mod)",
-          "print(mod.sanitize_runtime_equivalent(sys.argv[2]))",
-        ].join("; "),
+          "ET.register_namespace('', mod.SVG_NS)",
+          "corpus = json.loads(sys.stdin.read())",
+          "outputs = {}",
+          "for name, raw in corpus:",
+          "    root = ET.fromstring(raw)",
+          "    ok = mod._sanitize_subtree(root, is_root=True, rewrite_colors=False, allow_style_fallback=False)",
+          "    assert ok",
+          "    root.set('class', 'rc-card')",
+          "    root.set('aria-hidden', 'true')",
+          "    root.set('focusable', 'false')",
+          "    outputs[name] = ET.tostring(root, encoding='unicode')",
+          "print(json.dumps({",
+          "  'elements': sorted(mod.ALLOWED_CHILD_ELEMENTS),",
+          "  'attrs': sorted(mod.ALLOWED_SVG_ATTRS),",
+          "  'cssProps': sorted(mod.ALLOWED_CSS_PROPS),",
+          "  'safeChildClassRe': mod.SAFE_CHILD_CLASS_RE.pattern,",
+          "  'safeSelectorCharRe': mod.SAFE_SELECTOR_CHAR_RE.pattern,",
+          "  'unsafeValueRe': mod.FORBIDDEN_CSS_VALUE_RE.pattern,",
+          "  'safePaintRe': mod.SAFE_PAINT_VALUE_RE.pattern,",
+          "  'outputs': outputs,",
+          "}))",
+        ].join("\n"),
         PYTHON_CARD_SCRIPT,
-        sharedFixture,
       ],
-      { cwd: REPO_ROOT, encoding: "utf8" },
+      { cwd: REPO_ROOT, encoding: "utf8", input: JSON.stringify(corpus) },
     );
-    expect(pyRun.status).toBe(0);
-    const pyDoc = new DOMParser().parseFromString(pyRun.stdout.trim(), "image/svg+xml");
-    const pyRoot = pyDoc.documentElement;
+    expect(pyRun.status, pyRun.stderr).toBe(0);
+    const pyData = JSON.parse(pyRun.stdout) as {
+      elements: string[];
+      attrs: string[];
+      cssProps: string[];
+      safeChildClassRe: string;
+      safeSelectorCharRe: string;
+      unsafeValueRe: string;
+      safePaintRe: string;
+      outputs: Record<string, string>;
+    };
+
+    expect([...ALLOWED_CHILD_SVG_ELEMENTS].sort()).toEqual(pyData.elements);
+    expect([...ALLOWED_SVG_ATTRS].sort()).toEqual(pyData.attrs);
+    expect([...ALLOWED_CSS_PROPS].sort()).toEqual(pyData.cssProps);
+    expect(SAFE_CHILD_CLASS_RE.source).toBe(pyData.safeChildClassRe);
+    expect(SAFE_SELECTOR_CHAR_RE.source).toBe(pyData.safeSelectorCharRe);
+    expect(UNSAFE_CSS_OR_ATTR_VALUE_RE.source).toBe(pyData.unsafeValueRe);
+    expect(SAFE_PAINT_VALUE_RE.source).toBe(pyData.safePaintRe);
 
     const snapshotDom = (el: Element): unknown => ({
       tag: el.localName,
@@ -449,6 +511,13 @@ describe("ReadmeCards", () => {
       children: Array.from(el.children).map(snapshotDom),
     });
 
-    expect(snapshotDom(tsRoot)).toEqual(snapshotDom(pyRoot));
+    for (const [name, raw] of corpus) {
+      const tsRoot = parseAndSanitizeCardSvg(raw)!;
+      expect(tsRoot, name).not.toBeNull();
+      const pyDoc = new DOMParser().parseFromString(pyData.outputs[name], "image/svg+xml");
+      expect(snapshotDom(tsRoot), `parity mismatch on ${name}`).toEqual(
+        snapshotDom(pyDoc.documentElement),
+      );
+    }
   });
 });

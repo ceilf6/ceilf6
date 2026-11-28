@@ -111,36 +111,43 @@ test("generator preserves safe unrecognized CSS colors (rgb, named, transparent)
   assert.doesNotMatch(svg, /\bfill="rgb|\bfill="white"|\bstroke="transparent"/);
 });
 
-test("whitelist regression on real assets/github-stats-card.svg preserves icons/attributes and strips hostile markup in --allow-strip mode", () => {
+test("whitelist regression on raw upstream fixture and real assets/github-stats-card.svg passes strict mode and strips hostile markup in --allow-strip mode", () => {
   const realCardPath = new URL("../../assets/github-stats-card.svg", import.meta.url);
+  const rawUpstreamPath = new URL("./fixtures/raw-upstream-github-stats.svg", import.meta.url);
   const realSvg = readFileSync(realCardPath, "utf8");
+  const rawUpstreamSvg = readFileSync(rawUpstreamPath, "utf8");
   const originalPathCount = (realSvg.match(/<path\b/g) ?? []).length;
   assert.equal(originalPathCount, 5, "real github-stats-card.svg must contain 5 left-column icon paths");
+  assert.equal(
+    (rawUpstreamSvg.match(/<path\b/g) ?? []).length,
+    6,
+    "raw upstream fixture must contain 5 left-column icon paths + 1 right-column GitHub mark",
+  );
 
-  // 1) 默认 fail-closed 模式：真实上游卡片结构（无未知元素）必须 0 退出码通过并保留全部 5 个图标与 15 个 --gpsc-i
-  const cleanRealUpstream = realSvg
-    .replace(">ceilf6's Github Stats</text>", ">Stats</text>")
-    .replace(
-      /<g transform="translate\(220,20\)">[\s\S]*?<\/g>(?=<\/g><\/g><\/svg>)/,
-      '<g transform="translate(220,20)"><path fill-rule="evenodd" d="M0 0h8v8z" fill="#bf91f3" /></g>',
-    );
+  // 1) 默认 fail-closed 模式：未经预处理的真实原始上游 SVG fixture 必须 0 退出码通过并保留全部 5 个图标与 15 个 --gpsc-i
   const cleanDir = mkdtempSync(join(tmpdir(), "github-stats-card-real-clean-"));
-  const cleanIn = join(cleanDir, "in.svg");
   const cleanOut = join(cleanDir, "out.svg");
-  writeFileSync(cleanIn, cleanRealUpstream);
-  const cleanRes = spawnSync("python3", [script.pathname, "--input", cleanIn, "--output", cleanOut], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  });
+  const cleanRes = spawnSync(
+    "python3",
+    [script.pathname, "--input", rawUpstreamPath.pathname, "--output", cleanOut],
+    {
+      cwd: repoRoot,
+      encoding: "utf8",
+    },
+  );
   assert.equal(cleanRes.status, 0, cleanRes.stderr);
   const cleanOutSvg = readFileSync(cleanOut, "utf8");
+  assert.match(cleanOutSvg, /class="rc-card"/);
+  assert.doesNotMatch(cleanOutSvg, /<style>[^<]*\*\s*\{/);
+  assert.doesNotMatch(cleanOutSvg, /\b(?:fill|stroke)="#/i);
   assert.equal((cleanOutSvg.match(/<path\b/g) ?? []).length, 5);
   assert.equal((cleanOutSvg.match(/fill-rule="evenodd"/g) ?? []).length, 5);
   assert.equal((cleanOutSvg.match(/--gpsc-i:\s*[0-4]/g) ?? []).length, 15);
+  assert.equal((cleanOutSvg.match(/fill="none"/g) ?? []).length, 1);
 
   // 2) --allow-strip 模式验证底层清洗器剥除恶意标签、外源命名空间、全局类名/ID、@keyframes 与转义外链函数
-  const simulatedUpstream = cleanRealUpstream
-    .replace('class="rc-card"', 'class="splash site-header"')
+  const simulatedUpstream = rawUpstreamSvg
+    .replace("<svg ", '<svg class="splash site-header" ')
     .replace(
       /<style>[\s\S]*?<\/style>/,
       `<style style="fill: url(#grad); background: url(https://evil.example/s.png);">
@@ -152,8 +159,8 @@ test("whitelist regression on real assets/github-stats-card.svg preserves icons/
       </style>`,
     )
     .replace(
-      'class="gpsc-item" style="font-size: 18px;',
-      'id="root" class="gpsc-item splash" onload="alert(1)" style="font-size: 18px;',
+      'class="gpsc-item" style="--gpsc-i: 0; font-size: 22px;',
+      'id="root" class="gpsc-item splash" onload="alert(1)" style="--gpsc-i: 0; font-size: 22px;',
     )
     .replace(
       "</svg>",

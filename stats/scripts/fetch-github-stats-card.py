@@ -615,13 +615,20 @@ def validate_sanitized_invariants(root, *, expected_left_paths=0, expected_gpsc_
             )
 
     if expected_gpsc_items > 0:
-        gpsc_count = sum(
-            1 for el in left_groups[0].iter() if "--gpsc-i:" in (el.get("style") or "")
-        )
+        gpsc_count = count_gpsc_items(left_groups[0])
         if gpsc_count != expected_gpsc_items:
             raise ValueError(
                 f"Sanitized card --gpsc-i count changed ({gpsc_count} != {expected_gpsc_items})"
             )
+
+
+def count_gpsc_items(group):
+    """Count elements declaring `--gpsc-i` inside the given subtree using identical pre/post semantics."""
+    return sum(
+        1
+        for el in group.iter()
+        if re.search(r"(?:^|;)\s*--gpsc-i\s*:", el.get("style") or "")
+    )
 
 
 def sanitize_and_theme_card(root, *, strict=True):
@@ -653,23 +660,6 @@ def sanitize_and_theme_card(root, *, strict=True):
         style_el = ElementTree.Element(qualified_tag("style"))
         style_el.text = DEFAULT_SCOPED_STYLE
         root.insert(0, style_el)
-
-
-def sanitize_runtime_equivalent(raw_svg):
-    """Mirror frontend `parseAndSanitizeCardSvg` policy for cross-language parity tests."""
-    ElementTree.register_namespace("", SVG_NS)
-    root = ElementTree.fromstring(raw_svg)
-    if not _sanitize_subtree(
-        root,
-        is_root=True,
-        rewrite_colors=False,
-        allow_style_fallback=False,
-    ):
-        return None
-    root.set("class", "rc-card")
-    root.set("aria-hidden", "true")
-    root.set("focusable", "false")
-    return ElementTree.tostring(root, encoding="unicode")
 
 
 def write_atomically(output, content):
@@ -704,11 +694,7 @@ def main():
         root = ElementTree.fromstring(load_source(args.input, args.url))
         title, parent, target, left_group = validate_card(root)
         pre_left_paths = sum(1 for el in left_group.iter() if svg_local_name(el.tag) == "path")
-        pre_gpsc_items = sum(
-            1
-            for el in left_group.iter()
-            if "--gpsc-i" in (el.get("style") or "")
-        )
+        pre_gpsc_items = count_gpsc_items(left_group)
         replace_title(title)
         replace_right_side_group(parent, target)
         sanitize_and_theme_card(root, strict=not args.allow_strip)
