@@ -192,6 +192,9 @@ npm run build
 # 3. 札记 slug 同步、本地同源代理与后端发布/纯代码回退沙箱全量回归
 node --test scripts/*.test.mjs
 python3 -m unittest discover -s deploy/tests -t .
+
+# 4. 极光生产着色器真实浏览器 WebGL 时间扫描与 Hero 实测样式对比度回归检查（需先 npm run build 且本机装有 Chrome/Chromium）
+node scripts/verify-aurora-contrast.mjs
 ```
 
 ---
