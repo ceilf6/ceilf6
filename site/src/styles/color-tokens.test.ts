@@ -1,6 +1,23 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  ALL_COLOR_FN_RE,
+  NAMED_COLOR_RE,
+  VALID_TOKEN_RGB_CALL_RE,
+  buildLineStarts,
+  collectFiles,
+  extractFunctionCalls,
+  findColorLiteralsInValue,
+  isNeutralWhiteLiteral,
+  isNeutralWhiteOrBlackLiteral,
+  parseCssRules,
+  stripCssCommentsPreservingLines,
+  stripQuotedStrings,
+  type CssRule,
+} from "../../scripts/css-rules.mjs";
+
+export { findColorLiteralsInValue };
 
 function resolveSiteDir(): string {
   const cwd = process.cwd();
@@ -50,18 +67,6 @@ const RUNTIME_WRITTEN: Readonly<Record<string, string>> = {
   "--r": "scripts/markdown.mjs",
 };
 
-/** 合法的通道颜色函数调用：仅允许 rgb(var(--x-rgb)) 或 rgba(var(--x-rgb), alpha)，禁止在 var() 内塞字面量回退 */
-const VALID_TOKEN_RGB_CALL_RE =
-  /^rgba?\(\s*var\(--[a-z0-9-]+-rgb\)\s*(?:,\s*(?:0|1|0?\.\d+|1\.0+)\s*)?\)$/i;
-
-/** 所有 CSS 颜色函数名（含 Color 4 的 hwb / lab / lch / oklch / oklab / color / color-mix） */
-const ALL_COLOR_FN_RE =
-  /\b(?:rgba?|hsla?|hwb|lab|lch|oklch|oklab|color|color-mix)\s*\(/gi;
-
-/** 常见 CSS 命名色关键字（不含 transparent / currentColor / inherit / none 等非具体色值关键字） */
-const NAMED_COLOR_RE =
-  /(?:^|[\s,(/:])(white|black|red|green|blue|yellow|orange|purple|pink|cyan|magenta|gold|gray|grey|silver|maroon|olive|lime|aqua|teal|navy|fuchsia|crimson|coral|salmon|khaki|violet|indigo|ivory|beige|wheat|tan|peru|chocolate|firebrick|darkred|darkblue|darkgreen|darkslategray|slategray|lightgray|dimgray|rebeccapurple|hotpink|tomato|dodgerblue|skyblue|steelblue|royalblue|midnightblue|forestgreen|seagreen|turquoise|aquamarine|lavender|plum|orchid|sienna|brown)(?=$|[\s,!);\n])/gi;
-
 /** 全局无宿主限定的伪元素选择器（含 :hover 等伪类后缀，会直接作用到灯箱内部节点及其滚动条/选区） */
 const GLOBAL_PSEUDO_ELEMENT_RE =
   /^::(?:selection|-webkit-scrollbar(?:-[a-z-]+)?)(?::[a-z-]+(?:\([^)]*\))?)*$/i;
@@ -75,361 +80,8 @@ const REQUIRED_ROOT_COMPOSITES = [
   "--card-index-fg",
 ] as const;
 
-interface CssDeclaration {
-  file: string;
-  line: number;
-  selector: string;
-  atRule: string | null;
-  prop: string;
-  value: string;
-}
-
-interface CssRule {
-  file: string;
-  line: number;
-  selector: string;
-  atRule: string | null;
-  declarations: CssDeclaration[];
-}
-
-function collectFiles(dir: string, predicate: (name: string) => boolean): string[] {
-  const out: string[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = resolve(dir, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...collectFiles(full, predicate));
-    } else if (entry.isFile() && predicate(entry.name)) {
-      out.push(full);
-    }
-  }
-  return out.sort();
-}
-
 function toPosixRel(fullPath: string): string {
   return relative(SITE_DIR, fullPath).replace(/\\/g, "/");
-}
-
-/** 剥离 CSS 注释并保留原换行符，确保报错行号与源文件完全一致 */
-function stripCssCommentsPreservingLines(css: string): string {
-  let out = "";
-  let i = 0;
-  let inQuote: string | null = null;
-  while (i < css.length) {
-    const ch = css[i];
-    if (inQuote) {
-      out += ch;
-      if (ch === "\\" && i + 1 < css.length) {
-        out += css[i + 1];
-        i += 2;
-        continue;
-      }
-      if (ch === inQuote) inQuote = null;
-      i += 1;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && css[i + 1] === "*") {
-      const end = css.indexOf("*/", i + 2);
-      const sliceEnd = end === -1 ? css.length : end + 2;
-      const comment = css.slice(i, sliceEnd);
-      out += comment.replace(/[^\n]/g, " ");
-      i = sliceEnd;
-      continue;
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
-}
-
-function buildLineStarts(text: string): number[] {
-  const starts = [0];
-  for (let i = 0; i < text.length; i += 1) {
-    if (text[i] === "\n") starts.push(i + 1);
-  }
-  return starts;
-}
-
-function lineNumberAt(lineStarts: number[], offset: number): number {
-  let lo = 0;
-  let hi = lineStarts.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (lineStarts[mid] <= offset) {
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return hi + 1;
-}
-
-function parseDeclarations(
-  body: string,
-  bodyOffset: number,
-  file: string,
-  selector: string,
-  atRule: string | null,
-  lineStarts: number[],
-): CssDeclaration[] {
-  const decls: CssDeclaration[] = [];
-  let start = 0;
-  let inQuote: string | null = null;
-  let parenDepth = 0;
-
-  const pushSegment = (segStart: number, segEnd: number) => {
-    const raw = body.slice(segStart, segEnd);
-    const trimmed = raw.trim();
-    if (!trimmed) return;
-    const unquoted = stripQuotedStrings(raw);
-    if (unquoted.includes("{") || unquoted.includes("}")) {
-      const line = lineNumberAt(lineStarts, bodyOffset + segStart);
-      throw new Error(
-        `${file}:${line} (${selector}) 出现未预期的嵌套块，请改为扁平选择器规则以保证颜色门禁完整扫描`,
-      );
-    }
-    const colonIdx = raw.indexOf(":");
-    if (colonIdx === -1) return;
-    const prop = raw.slice(0, colonIdx).trim();
-    const valueSlice = raw.slice(colonIdx + 1);
-    const leadingWs = valueSlice.length - valueSlice.trimStart().length;
-    const valueOffset = bodyOffset + segStart + colonIdx + 1 + leadingWs;
-    const value = valueSlice.trim();
-    decls.push({
-      file,
-      line: lineNumberAt(lineStarts, valueOffset),
-      selector,
-      atRule,
-      prop,
-      value,
-    });
-  };
-
-  for (let i = 0; i < body.length; i += 1) {
-    const ch = body[i];
-    if (inQuote) {
-      if (ch === "\\" && i + 1 < body.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === inQuote) inQuote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch;
-    } else if (ch === "(") {
-      parenDepth += 1;
-    } else if (ch === ")" && parenDepth > 0) {
-      parenDepth -= 1;
-    } else if (ch === ";" && parenDepth === 0) {
-      pushSegment(start, i);
-      start = i + 1;
-    }
-  }
-  pushSegment(start, body.length);
-  return decls;
-}
-
-/** 引号与括号感知地查找下一个顶层 `{` 或语句型 at-rule 的 `;` */
-function findNextRuleBoundary(
-  css: string,
-  fromIdx: number,
-): { kind: "block" | "statement"; index: number } | null {
-  let inQuote: string | null = null;
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  for (let i = fromIdx; i < css.length; i += 1) {
-    const ch = css[i];
-    if (inQuote) {
-      if (ch === "\\" && i + 1 < css.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === inQuote) inQuote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch;
-    } else if (ch === "(") {
-      parenDepth += 1;
-    } else if (ch === ")" && parenDepth > 0) {
-      parenDepth -= 1;
-    } else if (ch === "[") {
-      bracketDepth += 1;
-    } else if (ch === "]" && bracketDepth > 0) {
-      bracketDepth -= 1;
-    } else if (parenDepth === 0 && bracketDepth === 0) {
-      if (ch === "{") return { kind: "block", index: i };
-      if (ch === ";") return { kind: "statement", index: i };
-    }
-  }
-  return null;
-}
-
-function parseCssRules(
-  css: string,
-  baseOffset: number,
-  file: string,
-  atRule: string | null,
-  lineStarts: number[],
-): CssRule[] {
-  const rules: CssRule[] = [];
-  let i = 0;
-  while (i < css.length) {
-    const boundary = findNextRuleBoundary(css, i);
-    if (!boundary) break;
-    if (boundary.kind === "statement") {
-      // 跳过 @import / @charset / @layer base; 等以分号结尾的语句型 at-rule
-      i = boundary.index + 1;
-      continue;
-    }
-    const openIdx = boundary.index;
-    const rawPrelude = css.slice(i, openIdx);
-    const leadWs = rawPrelude.length - rawPrelude.trimStart().length;
-    const preludeOffset = baseOffset + i + leadWs;
-    const prelude = rawPrelude.trim().replace(/\s+/g, " ");
-
-    let depth = 1;
-    let j = openIdx + 1;
-    let inQuote: string | null = null;
-    while (j < css.length && depth > 0) {
-      const ch = css[j];
-      if (inQuote) {
-        if (ch === "\\" && j + 1 < css.length) {
-          j += 2;
-          continue;
-        }
-        if (ch === inQuote) inQuote = null;
-      } else if (ch === '"' || ch === "'") {
-        inQuote = ch;
-      } else if (ch === "{") {
-        depth += 1;
-      } else if (ch === "}") {
-        depth -= 1;
-      }
-      j += 1;
-    }
-
-    const inner = css.slice(openIdx + 1, j - 1);
-    const innerOffset = baseOffset + openIdx + 1;
-
-    if (/^@(?:media|supports|layer|container|scope|starting-style)\b/i.test(prelude)) {
-      const nextAt = atRule ? `${atRule} > ${prelude}` : prelude;
-      rules.push(...parseCssRules(inner, innerOffset, file, nextAt, lineStarts));
-    } else if (/^@keyframes\b/i.test(prelude)) {
-      rules.push(...parseCssRules(inner, innerOffset, file, prelude, lineStarts));
-    } else {
-      rules.push({
-        file,
-        line: lineNumberAt(lineStarts, preludeOffset),
-        selector: prelude,
-        atRule,
-        declarations: parseDeclarations(
-          inner,
-          innerOffset,
-          file,
-          prelude,
-          atRule,
-          lineStarts,
-        ),
-      });
-    }
-    i = j;
-  }
-  return rules;
-}
-
-/** 提取括号匹配的完整函数调用（如 `rgba(255, 255, 255, 0.2)` 或 `rgb(var(--x-rgb))`） */
-function extractFunctionCalls(value: string, fnRegex: RegExp): string[] {
-  const matches: string[] = [];
-  const re = new RegExp(
-    fnRegex.source,
-    fnRegex.flags.includes("g") ? fnRegex.flags : `${fnRegex.flags}g`,
-  );
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(value)) !== null) {
-    const start = m.index;
-    const openParen = value.indexOf("(", start);
-    if (openParen === -1) continue;
-    let depth = 1;
-    let k = openParen + 1;
-    while (k < value.length && depth > 0) {
-      if (value[k] === "(") depth += 1;
-      else if (value[k] === ")") depth -= 1;
-      k += 1;
-    }
-    matches.push(value.slice(start, k));
-  }
-  return matches;
-}
-
-/** 剥离字符串字面量（如 font-family: "Segoe UI" 或 url("data:...")），避免干扰颜色字面量扫描 */
-function stripQuotedStrings(value: string): string {
-  let out = "";
-  let i = 0;
-  let inQuote: string | null = null;
-  while (i < value.length) {
-    const ch = value[i];
-    if (inQuote) {
-      if (ch === "\\" && i + 1 < value.length) {
-        i += 2;
-        continue;
-      }
-      if (ch === inQuote) inQuote = null;
-      i += 1;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch;
-      out += '""';
-      i += 1;
-      continue;
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
-}
-
-export function findColorLiteralsInValue(rawValue: string): string[] {
-  const unquoted = stripQuotedStrings(rawValue);
-  const literals: string[] = [];
-
-  for (const m of unquoted.matchAll(/#[0-9a-fA-F]{3,8}(?![0-9a-zA-Z_-])/g)) {
-    literals.push(m[0]);
-  }
-
-  for (const call of extractFunctionCalls(unquoted, ALL_COLOR_FN_RE)) {
-    if (!VALID_TOKEN_RGB_CALL_RE.test(call)) {
-      literals.push(call);
-    }
-  }
-
-  for (const m of unquoted.matchAll(NAMED_COLOR_RE)) {
-    literals.push(m[1]);
-  }
-
-  return literals;
-}
-
-function isNeutralWhiteLiteral(literal: string): boolean {
-  const norm = literal.trim().toLowerCase().replace(/\s+/g, "");
-  if (norm === "#fff" || norm === "#ffffff" || norm === "white") return true;
-  if (norm === "rgb(255,255,255)") return true;
-  return /^rgba\(255,255,255,(?:0|1|0?\.\d+|1\.0+)\)$/.test(norm);
-}
-
-function isNeutralWhiteOrBlackLiteral(literal: string): boolean {
-  if (isNeutralWhiteLiteral(literal)) return true;
-  const norm = literal.trim().toLowerCase().replace(/\s+/g, "");
-  if (norm === "#000" || norm === "#000000" || norm === "black") return true;
-  if (norm === "rgb(0,0,0)") return true;
-  return /^rgba\(0,0,0,(?:0|1|0?\.\d+|1\.0+)\)$/.test(norm);
 }
 
 function splitSelectorList(selector: string): string[] {
@@ -480,11 +132,6 @@ function hasTopLevelSiblingCombinator(branch: string): boolean {
   return false;
 }
 
-/**
- * 判断单条选择器分支是否严格命中灯箱子树内部：
- * - 拒绝任何含顶层 `+` / `~` 兄弟组合器的分支（如 `.viewer-screen + .other` 在灯箱外部）；
- * - 允许 `.viewer-screen`、`.note-zoom` 及其后代/伪类/属性组合，以及 Note.css 中挂载在 `.note-zoom` 内的三个扁平子类名。
- */
 export function isBranchInLockedScope(branch: string): boolean {
   if (hasTopLevelSiblingCombinator(branch)) return false;
   return LOCKED_CHILD_CLASS_PREFIXES.some((prefix) => {
@@ -494,13 +141,11 @@ export function isBranchInLockedScope(branch: string): boolean {
   });
 }
 
-/** 测试 1 使用：逗号选择器的全部分支都落在灯箱内时才允许豁免中性白/黑字面量 */
 export function allBranchesInLockedScope(selector: string): boolean {
   const branches = splitSelectorList(selector);
   return branches.length > 0 && branches.every(isBranchInLockedScope);
 }
 
-/** 测试 6 使用：只要任一分支命中灯箱内部（或为无宿主限定的全局伪元素），引用的 tokens 变量就必须在锁定块重建 */
 export function anyBranchAffectsLockedScope(selector: string): boolean {
   const branches = splitSelectorList(selector);
   return (
@@ -697,16 +342,14 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       .map(({ file, line, name }) => `${file}:${line} 引用了未定义的变量 ${name}`);
     expect(missingRefs).toEqual([]);
 
-    // 扫描三处非测试源码写入源反向校验 RUNTIME_WRITTEN 白名单，防止死项残留
     const discoveredRuntimeWrites = new Map<string, Set<string>>();
     const recordWrite = (varName: string, relFile: string) => {
       if (!discoveredRuntimeWrites.has(varName)) {
         discoveredRuntimeWrites.set(varName, new Set());
       }
-      discoveredRuntimeWrites.get(varName)!.add(relFile);
+      discoveredRuntimeWrites.get(varName)!.add(varName ? relFile : relFile);
     };
 
-    // (a) src/**/*.tsx（排除测试文件）行内样式键 "--x": 或 style.setProperty("--x", ...)
     for (const fullPath of collectFiles(
       SRC_DIR,
       (n) => n.endsWith(".tsx") && !n.endsWith(".test.tsx") && !n.endsWith(".spec.tsx"),
@@ -721,7 +364,6 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       }
     }
 
-    // (b) src/**/*.ts（排除测试文件）style.setProperty("--x", ...)
     for (const fullPath of collectFiles(
       SRC_DIR,
       (n) => n.endsWith(".ts") && !n.endsWith(".test.ts") && !n.endsWith(".spec.ts"),
@@ -733,7 +375,6 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       }
     }
 
-    // (c) scripts/*.mjs（排除测试文件）构建期拼入 style="--x:..."
     for (const fullPath of collectFiles(
       SCRIPTS_DIR,
       (n) => n.endsWith(".mjs") && !n.endsWith(".test.mjs"),
@@ -800,7 +441,6 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
 
     const lockErrors: string[] = [];
 
-    // 锁定块内声明的每个变量都必须与 :root 午夜蓝定义一致，且派生变量依赖的 --*-rgb 也必须在同块锁定
     for (const [prop, val] of lockMap.entries()) {
       if (!rootMap.has(prop)) {
         lockErrors.push(`锁定块声明了 :root 中不存在的变量 ${prop}`);
@@ -822,7 +462,6 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       }
     }
 
-    // 锁定作用域（含 .note-zoom-* 扁平子类名）及全局伪元素（::selection / ::-webkit-scrollbar*）使用的每个 tokens 变量都必须在锁定块重建
     let matchedNoteZoomClose = false;
     for (const [, { rules }] of parsedByFile.entries()) {
       for (const rule of rules) {
@@ -848,11 +487,12 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
     expect(lockErrors).toEqual([]);
   });
 
-  it("7) 守卫自检：防止 var() 字面量回退、非 rgb 颜色函数、兄弟组合器与多分支选择器绕过", () => {
+  it("7) 守卫自检：防止 var() 字面量回退、完整 148 命名色（含 darkorange）、非 rgb 颜色函数、兄弟组合器与多分支选择器绕过", () => {
     expect(findColorLiteralsInValue("rgba(var(--accent-gold-rgb, 255, 192, 105), 0.5)")).toHaveLength(1);
     expect(findColorLiteralsInValue("hsl(var(--h), 100%, 50%)")).toHaveLength(1);
     expect(findColorLiteralsInValue("color-mix(in srgb, var(--accent-gold) 50%, transparent)")).toHaveLength(1);
     expect(findColorLiteralsInValue("1px solid crimson")).toEqual(["crimson"]);
+    expect(findColorLiteralsInValue("color: darkorange")).toEqual(["darkorange"]);
     expect(findColorLiteralsInValue("rgba(var(--accent-gold-rgb), 0.5)")).toEqual([]);
     expect(findColorLiteralsInValue("rgb(var(--accent-gold-rgb))")).toEqual([]);
 
