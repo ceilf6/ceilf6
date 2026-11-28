@@ -1,21 +1,71 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "@testing-library/react";
-import { AuroraCanvas } from "./AuroraCanvas";
+import { AURORA_FRAG, AuroraCanvas } from "./AuroraCanvas";
 import { useFxQuality } from "./quality";
+import { initQuadProgram } from "./webgl";
+import type { QuadProgram } from "./webgl";
 
-// 默认透传真实实现，仅 lite 用例内改返回值
+// 默认透传真实实现，仅特定用例内改返回值
 vi.mock(import("./quality"), async (importOriginal) => {
   const actual = await importOriginal();
   return { ...actual, useFxQuality: vi.fn(actual.useFxQuality) };
 });
 
+vi.mock(import("./webgl"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, initQuadProgram: vi.fn(actual.initQuadProgram) };
+});
+
 afterEach(() => {
   // restoreAllMocks 只管 spyOn；vi.fn 需 mockReset 才会还原为传入的真实实现
   vi.mocked(useFxQuality).mockReset();
+  vi.mocked(initQuadProgram).mockReset();
   vi.restoreAllMocks();
+  document.documentElement.removeAttribute("style");
 });
 
 describe("AuroraCanvas", () => {
+  it("着色器源码不含颜色 vec3 字面量（仅保留 vec3(0.0) 累加器初值）", () => {
+    const vec3Calls = AURORA_FRAG.match(/\bvec3\s*\([^)]*\)/g) ?? [];
+    const nonZeroVec3 = vec3Calls.filter((c) => c.replace(/\s+/g, "") !== "vec3(0.0)");
+    expect(nonZeroVec3).toEqual([]);
+  });
+
+  it("挂载时从 5 个独立设计变量读取颜色并逐一写入对应 uniform3f，同时传入 uSign = +1", () => {
+    document.documentElement.style.setProperty("--aurora-base-rgb", "10, 20, 30");
+    document.documentElement.style.setProperty("--aurora-1-rgb", "40, 50, 60");
+    document.documentElement.style.setProperty("--aurora-2-rgb", "70, 80, 90");
+    document.documentElement.style.setProperty("--aurora-3-rgb", "100, 110, 120");
+    document.documentElement.style.setProperty("--aurora-4-rgb", "130, 140, 150");
+    vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+
+    const uniform3f = vi.fn();
+    const uniform1f = vi.fn();
+    const gl = {
+      viewport() {},
+      uniform1f,
+      uniform2f() {},
+      uniform3f,
+    } as unknown as WebGLRenderingContext;
+    const prog: QuadProgram = {
+      gl,
+      uniform: (name) => ({ name }) as unknown as WebGLUniformLocation,
+      draw() {},
+      destroy() {},
+    };
+    vi.mocked(initQuadProgram).mockReturnValue(prog);
+
+    const { container } = render(<AuroraCanvas className="hero-aurora" />);
+    expect(container.querySelector("canvas")).not.toBeNull();
+    expect(uniform3f).toHaveBeenCalledTimes(5);
+    expect(uniform3f).toHaveBeenCalledWith({ name: "uBase" }, 10 / 255, 20 / 255, 30 / 255);
+    expect(uniform3f).toHaveBeenCalledWith({ name: "uA1" }, 40 / 255, 50 / 255, 60 / 255);
+    expect(uniform3f).toHaveBeenCalledWith({ name: "uA2" }, 70 / 255, 80 / 255, 90 / 255);
+    expect(uniform3f).toHaveBeenCalledWith({ name: "uA3" }, 100 / 255, 110 / 255, 120 / 255);
+    expect(uniform3f).toHaveBeenCalledWith({ name: "uA4" }, 130 / 255, 140 / 255, 150 / 255);
+    expect(uniform1f).toHaveBeenCalledWith({ name: "uSign" }, 1);
+  });
+
   it("无 WebGL(jsdom)渲染静态渐变兜底 div", () => {
     const { container } = render(<AuroraCanvas className="hero-aurora" />);
     // effect 里同步判定失败并切换

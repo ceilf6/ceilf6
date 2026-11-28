@@ -1,4 +1,10 @@
 import { useEffect, useRef } from "react";
+import {
+  getParticleSpeedScale,
+  readParticlePalette,
+  rgba,
+  scaleParticleSpeeds,
+} from "./palette";
 import { createField, linkPairs, rescaleField, stepField } from "./particles";
 import { useFxQuality } from "./quality";
 import "./ParticleField.css";
@@ -42,6 +48,15 @@ export function ParticleField({ count = 130 }: { count?: number }) {
     };
     resize();
     const ps = createField(n, w, h, Math.random);
+    let currentSpeedScale = 1;
+    const loadParticleTheme = (theme = "midnight") => {
+      const nextPalette = readParticlePalette();
+      const nextScale = getParticleSpeedScale(theme);
+      scaleParticleSpeeds(ps, nextScale / currentSpeedScale);
+      currentSpeedScale = nextScale;
+      return nextPalette;
+    };
+    const palette = loadParticleTheme("midnight");
     const mouse = { x: -1e4, y: -1e4 };
     // rect 用缓存,省逐 mousemove 的 getBoundingClientRect 强制回流;滚动会让 rect 相对
     // 视口漂移,故缓存连同 scrollX/Y 一起记——每 move 只付一次数值比较,滚动后的首个
@@ -58,15 +73,17 @@ export function ParticleField({ count = 130 }: { count?: number }) {
     const draw = () => {
       ctx.clearRect(0, 0, w, h);
       for (const [i, j, a] of linkPairs(ps, 110)) {
-        ctx.strokeStyle = `rgba(255,192,105,${(a * 0.45).toFixed(3)})`;
+        ctx.strokeStyle = rgba(palette.link, (a * palette.linkAlpha).toFixed(3));
         ctx.lineWidth = 0.8;
         ctx.beginPath();
         ctx.moveTo(ps[i].x, ps[i].y);
         ctx.lineTo(ps[j].x, ps[j].y);
         ctx.stroke();
       }
+      const dotFill = rgba(palette.dot, 0.95);
+      const dot2Fill = rgba(palette.dot2, 0.9);
       for (const p of ps) {
-        ctx.fillStyle = p.gold ? "rgba(255,192,105,.95)" : "rgba(245,248,255,.9)";
+        ctx.fillStyle = p.gold ? dotFill : dot2Fill;
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
         ctx.fill();

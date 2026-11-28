@@ -1,13 +1,16 @@
 import { useEffect, useRef } from "react";
 import type { RefObject } from "react";
+import { readRippleGoldVec3 } from "./palette";
 import { initQuadProgram } from "./webgl";
 import { useFxQuality } from "./quality";
 
 /** 乙·画廊波纹:全画廊共享一块 WebGL canvas(浏览器上下文数量有限,禁止每卡一个),
     hover 哪张卡就把它的缩略图(已下载资源,零新增请求)上传为纹理、canvas 移过去。
+    高光金色通过 uGold 读取 tokens.css 的 --accent-gold-rgb。
     DOM <img> 始终在场:触屏/无 WebGL/lite/reduced-motion 下覆盖层完全不激活。 */
-const RIPPLE_FRAG = `precision mediump float; varying vec2 uv;
+export const RIPPLE_FRAG = `precision mediump float; varying vec2 uv;
 uniform sampler2D tex; uniform vec2 mouse; uniform highp float time; uniform vec2 res;
+uniform vec3 uGold;
 void main(){
   vec2 tuv = vec2(uv.x, 1.0 - uv.y);
   vec2 auv = tuv * res / min(res.x, res.y);
@@ -16,7 +19,7 @@ void main(){
   float ripple = sin(d * 42.0 - time * 5.0) * 0.012 * exp(-d * 4.5);
   vec2 dir = d > 0.0001 ? normalize(auv - am) : vec2(0.0);
   vec4 c = texture2D(tex, tuv + dir * ripple);
-  c.rgb += vec3(1.0, 0.75, 0.41) * exp(-d * 6.0) * 0.14;
+  c.rgb += uGold * exp(-d * 6.0) * 0.14;
   gl_FragColor = c;
 }`;
 
@@ -49,6 +52,12 @@ export function RippleOverlay({ containerRef }: { containerRef: RefObject<HTMLDi
     const uMouse = prog.uniform("mouse");
     const uTime = prog.uniform("time");
     const uRes = prog.uniform("res");
+    const uGold = prog.uniform("uGold");
+    const applyRippleUniforms = () => {
+      const gold = readRippleGoldVec3();
+      gl.uniform3f(uGold, ...gold);
+    };
+    applyRippleUniforms();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     let raf = 0;
     let active: HTMLElement | null = null;
