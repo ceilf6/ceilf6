@@ -27,7 +27,7 @@ void main(){
   glow += blob(p, vec2((0.95 + 0.15*cos(time*0.13))*a, 0.45 + 0.12*sin(time*0.19)), uA2*0.45, 0.40*ra);
   glow += blob(p, vec2((0.65 + 0.18*sin(time*0.11))*a, 0.85 + 0.10*cos(time*0.23)), uA3*0.40, 0.30*ra);
   glow += blob(p, vec2((1.25 + 0.10*sin(time*0.16))*a, 0.75), uA4*0.35, 0.42*ra);
-  gl_FragColor = vec4(uBase + uSign * (1.0 - exp(-glow)), 1.0);
+  gl_FragColor = vec4(clamp(uBase + uSign * (1.0 - exp(-glow)), 0.0, 1.0), 1.0);
 }`;
 
 export function AuroraCanvas({ className = "" }: { className?: string }) {

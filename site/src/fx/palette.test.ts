@@ -99,12 +99,32 @@ describe("fx/palette", () => {
 
       document.documentElement.style.setProperty("--particle-link-alpha", ".35");
       expect(readAlphaToken("--particle-link-alpha", 0.45)).toBe(0.35);
+
+      document.documentElement.style.setProperty("--particle-link-alpha", "5e-1");
+      expect(readAlphaToken("--particle-link-alpha", 0.45)).toBe(0.5);
+
+      document.documentElement.style.setProperty("--particle-link-alpha", "2.5E-1");
+      expect(readAlphaToken("--particle-link-alpha", 0.45)).toBe(0.25);
     });
 
-    it("缺失、空串、非数字、<0 或 >1 时回落 0.45", () => {
+    it("缺失、空串、非法 CSS 数值（含尾随小数点 0.）、<0 或 >1 时回落 0.45", () => {
       expect(readAlphaToken("--particle-link-alpha", 0.45)).toBe(0.45);
 
-      for (const bad of ["", "   ", "abc", "NaN", "0.5px", "0x1", "-0.01", "1.01"]) {
+      for (const bad of [
+        "",
+        "   ",
+        "abc",
+        "NaN",
+        "0.",
+        "1.",
+        "+.",
+        "1e",
+        "1e2",
+        "0.5px",
+        "0x1",
+        "-0.01",
+        "1.01",
+      ]) {
         document.documentElement.style.setProperty("--test-bad-alpha", bad);
         expect(readAlphaToken("--test-bad-alpha", 0.45), `case: "${bad}"`).toBe(0.45);
       }
