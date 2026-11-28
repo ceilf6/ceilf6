@@ -38,6 +38,11 @@
   --danger-bg-rgb: 239, 68, 68;
   --danger-border-rgb: 248, 113, 113;
   --danger-text-rgb: 254, 202, 202;
+  --rc-bg-rgb: 26, 27, 39;
+  --rc-title-rgb: 112, 165, 253;
+  --rc-icon-rgb: 191, 145, 243;
+  --rc-text-rgb: 56, 189, 174;
+  --rc-badge-fg-rgb: 255, 255, 255;
 
   /* 派生不透明色 */
   --bg-void: rgb(var(--bg-void-rgb));
@@ -54,6 +59,11 @@
   --accent-cyan: rgb(var(--accent-cyan-rgb));
   --accent-amber: rgb(var(--accent-amber-rgb));
   --on-accent: rgb(var(--on-accent-rgb));
+  --rc-bg: rgb(var(--rc-bg-rgb));
+  --rc-title: rgb(var(--rc-title-rgb));
+  --rc-icon: rgb(var(--rc-icon-rgb));
+  --rc-text: rgb(var(--rc-text-rgb));
+  --rc-badge-fg: rgb(var(--rc-badge-fg-rgb));
 
   /* 复合变量 */
   --panel-bg: rgba(var(--panel-rgb), 0.56);

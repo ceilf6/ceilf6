@@ -58,7 +58,7 @@ test("fetcher rejects malformed, incomplete, and invalid totals without replacin
   assert.equal(existsSync(output), false);
 });
 
-test("renderer creates the 340×200 card with five totals and an embedded mark", () => {
+test("renderer creates the 340×200 card with five totals, embedded mark, and zero ns0 prefixes", () => {
   const result = spawnSync(
     "python3",
     [
@@ -77,6 +77,10 @@ test("renderer creates the 340×200 card with five totals and an embedded mark",
   );
 
   assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, /ns0:/);
+  assert.doesNotMatch(result.stdout, /\b(?:fill|stroke)="#[0-9a-fA-F]+"/);
+  assert.match(result.stdout, /class="rc-card"/);
+  assert.doesNotMatch(result.stdout, /<style>[^<]*\*\s*\{/);
   for (const value of [
     'width="340"',
     'height="200"',
@@ -102,7 +106,7 @@ test("renderer creates the 340×200 card with five totals and an embedded mark",
   );
 });
 
-test("all profile card renderers use 18px titles", () => {
+test("all profile card renderers use 18px themed titles, scoped styles, and no presentation hex colors", () => {
   const result = spawnSync(
     "python3",
     [
@@ -122,24 +126,35 @@ test("all profile card renderers use 18px titles", () => {
   );
 
   assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, /ns0:/);
+  assert.doesNotMatch(result.stdout, /\b(?:fill|stroke)="#[0-9a-fA-F]+"/);
+  assert.doesNotMatch(result.stdout, /<style>[\s\S]*?\*\s*\{/);
   for (const title of ["Blog", "Vlog", "Hugging Face"]) {
     assert.match(
       result.stdout,
-      new RegExp(`<text x="30" y="40" style="font-size: 18px; fill: #70a5fd;">${title}<`),
+      new RegExp(`<text x="30" y="40" style="font-size: 18px; fill: var\\(--rc-title, #70a5fd\\);">${title}<`),
     );
   }
 });
 
-test("generated profile card assets use 18px titles", () => {
+test("generated profile card assets use 18px themed titles, scoped styles, and no ns0 prefixes", () => {
   for (const [file, title] of [
     ["../../assets/blog-card.svg", "Blog"],
     ["../../assets/vlog-card.svg", "Vlog"],
     ["../../assets/huggingface-card.svg", "Hugging Face"],
   ]) {
     const svg = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.match(svg, /class="rc-card"/);
+    assert.doesNotMatch(svg, /ns0:/);
+    assert.doesNotMatch(svg, /\b(?:fill|stroke)="#[0-9a-fA-F]+"/);
+    assert.doesNotMatch(svg, /<style>[\s\S]*?\*\s*\{/);
     assert.match(
       svg,
-      new RegExp(`<text x="30" y="40" style="font-size: 18px; fill: #70a5fd;">${title}<`),
+      /style="fill: var\(--rc-bg, #1a1b27\); stroke: var\(--rc-bg, #1a1b27\);"/,
+    );
+    assert.match(
+      svg,
+      new RegExp(`<text x="30" y="40" style="font-size: 18px; fill: var\\(--rc-title, #70a5fd\\);">${title}<`),
     );
   }
 });

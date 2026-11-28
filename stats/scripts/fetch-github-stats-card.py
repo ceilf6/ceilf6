@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Fetch the upstream GitHub stats SVG and replace its GitHub mark with an S badge."""
+"""Fetch the upstream GitHub stats SVG, sanitize it, rewrite theme variables, and add the S badge."""
 
 import argparse
 import os
+import re
 import sys
 import xml.etree.ElementTree as ElementTree
 from datetime import datetime, timezone
@@ -10,6 +11,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.request import Request, urlopen
 
+
+SVG_NS = "http://www.w3.org/2000/svg"
+ElementTree.register_namespace("", SVG_NS)
 
 DEFAULT_URL = (
     "https://github-profile-summary-cards.vercel.app/api/cards/stats?"
@@ -30,7 +34,73 @@ COMMITS_LABELS = (
     "Total Commits:",
 )
 OUTPUT_TITLE = "ceilf6's Github Stats"
-OUTPUT_TITLE_STYLE = "font-size: 18px; fill: #70a5fd;"
+OUTPUT_TITLE_STYLE = "font-size: 18px; fill: var(--rc-title, #70a5fd);"
+DEFAULT_SCOPED_STYLE = (
+    '.rc-card text, .rc-card tspan { font-family: \'Segoe UI\', Ubuntu, "Helvetica Neue", Sans-Serif; }'
+)
+
+COLOR_TOKEN_MAP = {
+    "#1a1b27": "var(--rc-bg, #1a1b27)",
+    "#70a5fd": "var(--rc-title, #70a5fd)",
+    "#bf91f3": "var(--rc-icon, #bf91f3)",
+    "#38bdae": "var(--rc-text, #38bdae)",
+    "#ffffff": "var(--rc-badge-fg, #ffffff)",
+    "#fff": "var(--rc-badge-fg, #ffffff)",
+}
+
+ALLOWED_ELEMENTS_AND_ATTRS = {
+    "svg": frozenset({"width", "height", "viewBox", "class"}),
+    "style": frozenset(),
+    "g": frozenset({"class", "transform", "width", "height", "style", "fill", "stroke", "fill-rule", "opacity"}),
+    "rect": frozenset({
+        "x", "y", "rx", "ry", "width", "height", "class", "transform",
+        "style", "fill", "stroke", "stroke-width", "stroke-opacity", "fill-opacity", "opacity",
+    }),
+    "path": frozenset({
+        "d", "fill-rule", "clip-rule", "class", "transform",
+        "style", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
+        "stroke-opacity", "fill-opacity", "opacity",
+    }),
+    "circle": frozenset({
+        "cx", "cy", "r", "class", "transform",
+        "style", "fill", "stroke", "stroke-width", "stroke-opacity", "fill-opacity", "opacity",
+    }),
+    "text": frozenset({
+        "x", "y", "dx", "dy", "text-anchor", "alignment-baseline", "dominant-baseline",
+        "class", "transform", "style", "fill", "stroke", "font-size", "font-weight", "font-family", "opacity",
+    }),
+    "tspan": frozenset({
+        "x", "y", "dx", "dy", "text-anchor", "alignment-baseline", "dominant-baseline",
+        "class", "style", "fill", "stroke", "font-size", "font-weight", "font-family", "opacity",
+    }),
+}
+
+ALLOWED_INLINE_STYLE_PROPS = frozenset({
+    "--gpsc-i",
+    "font-size",
+    "font-family",
+    "font-weight",
+    "fill",
+    "stroke",
+    "opacity",
+    "fill-opacity",
+    "stroke-opacity",
+    "stroke-width",
+})
+
+ALLOWED_SHEET_STYLE_PROPS = frozenset({
+    "font-family",
+    "font-size",
+    "font-weight",
+    "opacity",
+})
+
+FORBIDDEN_VALUE_RE = re.compile(r"(?:url\s*\(|expression\s*\(|javascript:|data:|@import|[<>])", re.IGNORECASE)
+ALREADY_THEMED_COLOR_RE = re.compile(
+    r"^var\(--rc-(?:bg|title|icon|text|badge-fg),\s*#[0-9a-fA-F]{3,6}\)$"
+)
+SAFE_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3,6}$")
+SAFE_SELECTOR_CHAR_RE = re.compile(r"^[A-Za-z0-9_.*#:\-\s>+~]+$")
 
 
 def local_name(tag):
@@ -46,6 +116,8 @@ def qualified_tag(root, name):
 def register_default_namespace(root):
     if root.tag.startswith("{"):
         ElementTree.register_namespace("", root.tag[1:].split("}", 1)[0])
+    else:
+        ElementTree.register_namespace("", SVG_NS)
 
 
 def load_source(input_path, url):
@@ -124,8 +196,8 @@ def replace_right_side_group(root, parent, target):
             "cy": "48",
             "r": "40",
             "fill": "none",
-            "stroke": "#bf91f3",
             "stroke-width": "6",
+            "style": "stroke: var(--rc-icon, #bf91f3);",
         },
     )
     badge_text = ElementTree.SubElement(
@@ -145,13 +217,172 @@ def replace_right_side_group(root, parent, target):
             "text-anchor": "middle",
             "alignment-baseline": "central",
             "dominant-baseline": "central",
-            "style": "font-family: 'Segoe UI', Ubuntu, Sans-Serif; font-size: 24px; font-weight: 800; fill: #ffffff;",
+            "style": "font-family: 'Segoe UI', Ubuntu, Sans-Serif; font-size: 24px; font-weight: 800; fill: var(--rc-badge-fg, #ffffff);",
         },
     )
     badge_text.text = "S"
 
     parent.insert(list(parent).index(target), replacement)
     parent.remove(target)
+
+
+def rewrite_color_value(raw_val):
+    val = raw_val.strip()
+    lower = val.lower()
+    if lower == "none":
+        return "none"
+    if lower in COLOR_TOKEN_MAP:
+        return COLOR_TOKEN_MAP[lower]
+    if ALREADY_THEMED_COLOR_RE.match(val):
+        return val
+    if SAFE_HEX_COLOR_RE.match(val):
+        return lower
+    return None
+
+
+def sanitize_style_sheet(css_text):
+    cleaned = re.sub(r"/\*[\s\S]*?\*/", "", css_text or "")
+    rules_out = []
+    for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", cleaned):
+        raw_selectors, raw_body = match.group(1).strip(), match.group(2).strip()
+        if not raw_selectors or raw_selectors.startswith("@") or FORBIDDEN_VALUE_RE.search(raw_selectors):
+            continue
+        scoped_branches = []
+        for branch in raw_selectors.split(","):
+            sel = branch.strip()
+            if not sel or not SAFE_SELECTOR_CHAR_RE.match(sel):
+                continue
+            if sel == "*":
+                scoped_branches.append(".rc-card text, .rc-card tspan")
+            elif sel in ("svg", ":root"):
+                scoped_branches.append(".rc-card")
+            elif sel == ".rc-card" or sel.startswith(".rc-card ") or sel.startswith(".rc-card>"):
+                scoped_branches.append(sel)
+            else:
+                scoped_branches.append(f".rc-card {sel}")
+        if not scoped_branches:
+            continue
+
+        safe_decls = []
+        for part in raw_body.split(";"):
+            if ":" not in part:
+                continue
+            prop, val = part.split(":", 1)
+            prop_name = prop.strip().lower()
+            val_clean = " ".join(val.strip().split())
+            if (
+                prop_name not in ALLOWED_SHEET_STYLE_PROPS
+                or not val_clean
+                or FORBIDDEN_VALUE_RE.search(val_clean)
+            ):
+                continue
+            safe_decls.append(f"{prop_name}: {val_clean}")
+        if safe_decls:
+            rules_out.append(f"{', '.join(scoped_branches)} {{ {'; '.join(safe_decls)}; }}")
+
+    return " ".join(rules_out) if rules_out else DEFAULT_SCOPED_STYLE
+
+
+def sanitize_inline_style_and_colors(elem):
+    raw_style = elem.get("style") or ""
+    style_pairs = []
+    seen_props = {}
+
+    def set_style_prop(prop_name, val_str):
+        if prop_name in seen_props:
+            style_pairs[seen_props[prop_name]] = (prop_name, val_str)
+        else:
+            seen_props[prop_name] = len(style_pairs)
+            style_pairs.append((prop_name, val_str))
+
+    for part in raw_style.split(";"):
+        if ":" not in part:
+            continue
+        prop, val = part.split(":", 1)
+        prop_name = prop.strip()
+        prop_key = prop_name if prop_name.startswith("--") else prop_name.lower()
+        val_clean = val.strip()
+        if (
+            prop_key not in ALLOWED_INLINE_STYLE_PROPS
+            or not val_clean
+            or FORBIDDEN_VALUE_RE.search(val_clean)
+        ):
+            continue
+        if prop_key == "--gpsc-i":
+            if not re.match(r"^-?\d+(?:\.\d+)?$", val_clean):
+                continue
+            set_style_prop(prop_key, val_clean)
+        elif prop_key in ("fill", "stroke"):
+            rewritten = rewrite_color_value(val_clean)
+            if rewritten is not None:
+                set_style_prop(prop_key, rewritten)
+        else:
+            set_style_prop(prop_key, val_clean)
+
+    for paint_attr in ("fill", "stroke"):
+        if paint_attr not in elem.attrib:
+            continue
+        raw_paint = elem.attrib[paint_attr].strip()
+        if raw_paint.lower() == "none":
+            # Rule #3: 严禁把 fill="none" / stroke="none" 当成颜色改写或挪走
+            elem.set(paint_attr, "none")
+            continue
+        del elem.attrib[paint_attr]
+        if paint_attr not in seen_props:
+            rewritten = rewrite_color_value(raw_paint)
+            if rewritten is not None:
+                set_style_prop(paint_attr, rewritten)
+
+    if style_pairs:
+        elem.set("style", "; ".join(f"{k}: {v}" for k, v in style_pairs) + ";")
+    elif "style" in elem.attrib:
+        del elem.attrib["style"]
+
+
+def _sanitize_subtree(elem):
+    tag = local_name(elem.tag)
+    allowed_attrs = ALLOWED_ELEMENTS_AND_ATTRS.get(tag)
+    if allowed_attrs is None:
+        return False
+
+    for child in list(elem):
+        if not _sanitize_subtree(child):
+            elem.remove(child)
+
+    for attr_key in list(elem.attrib.keys()):
+        attr_local = local_name(attr_key)
+        attr_val = elem.attrib[attr_key]
+        if (
+            attr_key.startswith("{")
+            or attr_local not in allowed_attrs
+            or FORBIDDEN_VALUE_RE.search(attr_val)
+        ):
+            del elem.attrib[attr_key]
+
+    if tag == "style":
+        elem.text = sanitize_style_sheet(elem.text or "")
+        for child in list(elem):
+            elem.remove(child)
+    else:
+        sanitize_inline_style_and_colors(elem)
+
+    return True
+
+
+def sanitize_and_theme_card(root):
+    if not _sanitize_subtree(root):
+        raise ValueError("Root SVG failed whitelist sanitization")
+
+    existing_classes = (root.get("class") or "").split()
+    if "rc-card" not in existing_classes:
+        existing_classes.insert(0, "rc-card")
+    root.set("class", " ".join(existing_classes))
+
+    has_style = any(local_name(child.tag) == "style" for child in root)
+    if not has_style:
+        style_el = ElementTree.Element(qualified_tag(root, "style"))
+        style_el.text = DEFAULT_SCOPED_STYLE
+        root.insert(0, style_el)
 
 
 def write_atomically(output, content):
@@ -181,6 +412,7 @@ def main():
         title, parent, target = validate_card(root)
         replace_title(title)
         replace_right_side_group(root, parent, target)
+        sanitize_and_theme_card(root)
         register_default_namespace(root)
         write_atomically(args.output, ElementTree.tostring(root, encoding="unicode"))
         print(f"GitHub stats card written to {args.output}")

@@ -88,18 +88,23 @@
     border-color 0.35s ease;
 }
 
-.readme-card img {
+.readme-card-graphic {
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: contain;
+}
+
+.readme-card svg {
+  display: block;
+  width: 100%;
+  height: 100%;
   opacity: 0;
   transition:
     opacity 0.36s ease,
     filter 0.45s ease;
 }
 
-.readme-card.is-loaded img {
+.readme-card.is-loaded svg {
   opacity: 1;
 }
 
@@ -111,7 +116,7 @@
     0 0 0 1px rgba(var(--accent-gold-rgb), 0.38);
 }
 
-.readme-card:hover img {
+.readme-card:hover svg {
   filter: saturate(1.08) contrast(1.04) brightness(1.04);
 }
 

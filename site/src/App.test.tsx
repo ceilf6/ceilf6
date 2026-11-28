@@ -43,6 +43,9 @@ beforeEach(() => {
         }),
       );
     }
+    if (url.startsWith("/assets/") && url.endsWith(".svg")) {
+      return new Promise<Response>(() => {});
+    }
     return Promise.reject(new Error(`Unexpected test fetch: ${url}`));
   });
 });
