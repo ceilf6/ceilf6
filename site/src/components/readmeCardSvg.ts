@@ -262,11 +262,23 @@ export function scopeSvgStyleText(cssText: string, scopeSelector = CARD_SCOPE_SE
 
 function sanitizeInlineStyle(styleValue: string): string {
   const clean = styleValue.replace(/\/\*[\s\S]*?\*\//g, "");
-  const kept = clean
-    .split(";")
-    .map(sanitizeCssDeclaration)
-    .filter((part): part is string => part !== null);
-  return kept.length > 0 ? `${kept.join("; ")};` : "";
+  const pairs: Array<[string, string]> = [];
+  const seen = new Map<string, number>();
+  for (const part of clean.split(";")) {
+    const safeDecl = sanitizeCssDeclaration(part);
+    if (!safeDecl) continue;
+    const colonIdx = safeDecl.indexOf(":");
+    const key = safeDecl.slice(0, colonIdx);
+    const val = safeDecl.slice(colonIdx + 2);
+    const existingIdx = seen.get(key);
+    if (existingIdx !== undefined) {
+      pairs[existingIdx] = [key, val];
+    } else {
+      seen.set(key, pairs.length);
+      pairs.push([key, val]);
+    }
+  }
+  return pairs.length > 0 ? `${pairs.map(([k, v]) => `${k}: ${v}`).join("; ")};` : "";
 }
 
 function sanitizeSvgTree(el: Element, isRoot: boolean): boolean {
@@ -316,6 +328,13 @@ function sanitizeSvgTree(el: Element, isRoot: boolean): boolean {
         !SAFE_PAINT_VALUE_RE.test(rawValue.trim()))
     ) {
       el.removeAttributeNode(attr);
+      continue;
+    }
+    if (
+      (exactLocalAttr === "fill" || exactLocalAttr === "stroke") &&
+      rawValue.trim().toLowerCase() === "none"
+    ) {
+      el.setAttribute(exactLocalAttr, "none");
     }
   }
 

@@ -143,7 +143,7 @@ test("whitelist regression on real assets/github-stats-card.svg preserves icons/
     .replace('class="rc-card"', 'class="splash site-header"')
     .replace(
       /<style>[\s\S]*?<\/style>/,
-      `<style>
+      `<style style="fill: url(#grad); background: url(https://evil.example/s.png);">
         * { font-family: 'Segoe UI', Ubuntu, "Helvetica Neue", Sans-Serif }
         svg > text { font-weight: 600 }
         .rc-card:hover { opacity: 0.98 }
@@ -236,8 +236,19 @@ test("generator fails closed without overwriting output on malformed, incompatib
       ),
     ],
     [
-      "unsupported url() paint reference (fail-closed)",
+      "unsupported url() paint reference on attribute (fail-closed)",
       validUpstreamCard.replace('fill="#1a1b27"', 'fill="url(#grad)"'),
+    ],
+    [
+      "unsupported url() paint on <style> element style attribute (fail-closed)",
+      validUpstreamCard.replace("<style>", '<style style="fill: url(#grad);">'),
+    ],
+    [
+      "unsupported url() paint inside <style> stylesheet rule (fail-closed)",
+      validUpstreamCard.replace(
+        "* { font-family: Ubuntu; }",
+        "* { font-family: Ubuntu; } .gpsc-item { fill: url(#grad); }",
+      ),
     ],
     ["malformed XML", "<svg>"],
   ];

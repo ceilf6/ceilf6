@@ -283,7 +283,9 @@ def _scope_single_selector(raw_branch):
         return [".rc-card"]
     if sel.startswith("svg") and sel[3:4] in (" ", ">", ".", ":", "+", "~"):
         candidate = f".rc-card{sel[3:]}"
-    elif sel == ".rc-card" or (sel.startswith(".rc-card") and sel[8:9] in (" ", ">", ".", ":", "+", "~")):
+    elif sel == ".rc-card" or (
+        sel.startswith(".rc-card") and sel[8:9] in (" ", ">", ".", ":", "#", "+", "~")
+    ):
         candidate = sel
     else:
         candidate = f".rc-card {sel}"
@@ -313,7 +315,7 @@ def _sanitize_css_declaration(raw_decl, rewrite_colors=True):
     return (prop_key, val_clean)
 
 
-def _sanitize_css_rules(cleaned, allow_fallback, rewrite_colors=True):
+def _sanitize_css_rules(cleaned, allow_fallback, rewrite_colors=True, dropped_paint_attrs=None):
     rules_out = []
     n = len(cleaned)
     i = 0
@@ -377,7 +379,10 @@ def _sanitize_css_rules(cleaned, allow_fallback, rewrite_colors=True):
                 and re.match(r"^@(?:media|supports)\b", at_header, re.IGNORECASE)
             ):
                 scoped_inner = _sanitize_css_rules(
-                    inner, allow_fallback=False, rewrite_colors=rewrite_colors
+                    inner,
+                    allow_fallback=False,
+                    rewrite_colors=rewrite_colors,
+                    dropped_paint_attrs=dropped_paint_attrs,
                 )
                 if scoped_inner:
                     rules_out.append(f"{at_header} {{ {scoped_inner} }}")
@@ -408,6 +413,10 @@ def _sanitize_css_rules(cleaned, allow_fallback, rewrite_colors=True):
             parsed = _sanitize_css_declaration(part, rewrite_colors=rewrite_colors)
             if parsed is not None:
                 safe_decls.append(f"{parsed[0]}: {parsed[1]}")
+            elif ":" in part and dropped_paint_attrs is not None:
+                prop_candidate = part.split(":", 1)[0].strip().lower()
+                if prop_candidate in ("fill", "stroke"):
+                    dropped_paint_attrs.append(f"stylesheet.{prop_candidate}")
         if safe_decls:
             rules_out.append(f"{', '.join(scoped_branches)} {{ {'; '.join(safe_decls)}; }}")
 
@@ -416,9 +425,14 @@ def _sanitize_css_rules(cleaned, allow_fallback, rewrite_colors=True):
     return DEFAULT_SCOPED_STYLE if allow_fallback else ""
 
 
-def sanitize_style_sheet(css_text, *, allow_fallback=True, rewrite_colors=True):
+def sanitize_style_sheet(css_text, *, allow_fallback=True, rewrite_colors=True, dropped_paint_attrs=None):
     cleaned = re.sub(r"/\*[\s\S]*?\*/", "", css_text or "")
-    return _sanitize_css_rules(cleaned, allow_fallback=allow_fallback, rewrite_colors=rewrite_colors)
+    return _sanitize_css_rules(
+        cleaned,
+        allow_fallback=allow_fallback,
+        rewrite_colors=rewrite_colors,
+        dropped_paint_attrs=dropped_paint_attrs,
+    )
 
 
 def sanitize_inline_style_and_colors(elem, *, rewrite_colors=True, dropped_paint_attrs=None):
@@ -532,20 +546,21 @@ def _sanitize_subtree(
             else:
                 del elem.attrib["class"]
 
+    sanitize_inline_style_and_colors(
+        elem,
+        rewrite_colors=rewrite_colors,
+        dropped_paint_attrs=dropped_paint_attrs,
+    )
+
     if tag == "style":
         elem.text = sanitize_style_sheet(
             elem.text or "",
             allow_fallback=allow_style_fallback,
             rewrite_colors=rewrite_colors,
+            dropped_paint_attrs=dropped_paint_attrs,
         )
         for child in list(elem):
             elem.remove(child)
-    else:
-        sanitize_inline_style_and_colors(
-            elem,
-            rewrite_colors=rewrite_colors,
-            dropped_paint_attrs=dropped_paint_attrs,
-        )
 
     return True
 
@@ -601,7 +616,7 @@ def validate_sanitized_invariants(root, *, expected_left_paths=0, expected_gpsc_
 
     if expected_gpsc_items > 0:
         gpsc_count = sum(
-            1 for el in root.iter() if "--gpsc-i:" in (el.get("style") or "")
+            1 for el in left_groups[0].iter() if "--gpsc-i:" in (el.get("style") or "")
         )
         if gpsc_count != expected_gpsc_items:
             raise ValueError(

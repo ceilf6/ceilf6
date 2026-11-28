@@ -133,8 +133,8 @@ describe("ReadmeCards", () => {
       return new Promise<Response>(() => {});
     });
 
-    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const { unmount } = render(
+    const importSpy = vi.spyOn(document, "importNode");
+    const { container, unmount } = render(
       <MemoryRouter>
         <ReadmeCards />
       </MemoryRouter>,
@@ -153,7 +153,8 @@ describe("ReadmeCards", () => {
     await act(async () => {
       resolveText(MINIMAL_CARD_SVG);
     });
-    expect(errSpy).not.toHaveBeenCalled();
+    expect(importSpy).not.toHaveBeenCalled();
+    expect(container.querySelector("svg")).toBeNull();
   });
 
   it("防回归 1（字体污染）：内联全部 4 张真实卡片及未限定 * 选择器 SVG 后，卡片外普通 <p> 计算字体仍为 Azeret Mono 开头", async () => {
@@ -413,7 +414,7 @@ describe("ReadmeCards", () => {
   });
 
   it("防回归 4（Python 与 TypeScript 双端清洗策略一致性）：共享混合语料在双端产出一致的元素、属性、样式与颜色保留结果", () => {
-    const sharedFixture = `<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://evil.example/" class="splash" width="340" height="200" viewBox="0 0 340 200"><style>* { font-family: Ubuntu } @keyframes loaderSpin { to { opacity: 0; } } @media screen { .rc-card + * { opacity: 0 } .gpsc-item { opacity: 1 } }</style><defs><clipPath id="c" /></defs><ellipse cx="5" cy="5" rx="2" ry="3" /><g class="gpsc-item splash"><rect id="r1" CLASS="splash" STYLE="fill: url(#bad)" x="1" y="1" width="10" height="10" fill="transparent" style="stroke: rgb(255, 0, 0); background: url(https://evil.example/a.png);" /><text x="10" y="20" fill="white" style="--gpsc-i: 2; fill: u\\72l(https://evil.example/b.svg);">Hi</text></g></svg>`;
+    const sharedFixture = `<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://evil.example/" class="splash" width="340" height="200" viewBox="0 0 340 200"><style style="fill: url(#bad); opacity: 1;">* { font-family: Ubuntu } .rc-card#foo { opacity: 0.9 } @keyframes loaderSpin { to { opacity: 0; } } @media screen { .rc-card + * { opacity: 0 } .gpsc-item { opacity: 1 } }</style><defs><clipPath id="c" /></defs><ellipse cx="5" cy="5" rx="2" ry="3" /><g class="gpsc-item splash"><rect id="r1" CLASS="splash" STYLE="fill: url(#bad)" x="1" y="1" width="10" height="10" fill="NONE" style="stroke: red; stroke: rgb(255, 0, 0); background: url(https://evil.example/a.png);" /><text x="10" y="20" fill="white" style="--gpsc-i: 2; fill: u\\72l(https://evil.example/b.svg);">Hi</text></g></svg>`;
 
     const tsRoot = parseAndSanitizeCardSvg(sharedFixture)!;
     expect(tsRoot).not.toBeNull();
