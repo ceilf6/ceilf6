@@ -145,6 +145,39 @@ test("whitelist regression on raw upstream fixture and real assets/github-stats-
   assert.equal((cleanOutSvg.match(/--gpsc-i:\s*[0-4]/g) ?? []).length, 15);
   assert.equal((cleanOutSvg.match(/fill="none"/g) ?? []).length, 1);
 
+  // 1b) 合法 CSS 注释包裹的 --gpsc-i 以及左列外的合法 --gpsc-i 在默认 strict 模式下均不得误报失败
+  const commentedAndOuterGpsc = rawUpstreamSvg
+    .replace('<g class="gpsc-root">', '<g class="gpsc-root" style="--gpsc-i: 9;">')
+    .replace('style="--gpsc-i: 0; fill: #38bdae;', 'style="/*theme*/ --gpsc-i: 0; fill: #38bdae;');
+  const commentIn = join(cleanDir, "commented-in.svg");
+  const commentOut = join(cleanDir, "commented-out.svg");
+  writeFileSync(commentIn, commentedAndOuterGpsc);
+  const commentRes = spawnSync(
+    "python3",
+    [script.pathname, "--input", commentIn, "--output", commentOut],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  assert.equal(commentRes.status, 0, commentRes.stderr);
+  assert.equal((readFileSync(commentOut, "utf8").match(/--gpsc-i:\s*[0-4]/g) ?? []).length, 15);
+
+  // 1c) 负向门禁：左列单个 --gpsc-i 含非法值被剥除时，count_gpsc_items 不变量必须 fail-closed 拦截
+  const droppedGpscIn = join(cleanDir, "dropped-gpsc-in.svg");
+  const droppedGpscOut = join(cleanDir, "dropped-gpsc-out.svg");
+  writeFileSync(
+    droppedGpscIn,
+    rawUpstreamSvg.replace(
+      'style="--gpsc-i: 0; fill: #38bdae;',
+      'style="--gpsc-i: url(#bad); fill: #38bdae;',
+    ),
+  );
+  const droppedGpscRes = spawnSync(
+    "python3",
+    [script.pathname, "--input", droppedGpscIn, "--output", droppedGpscOut],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  assert.notEqual(droppedGpscRes.status, 0);
+  assert.match(droppedGpscRes.stderr, /--gpsc-i count changed/);
+
   // 2) --allow-strip 模式验证底层清洗器剥除恶意标签、外源命名空间、全局类名/ID、@keyframes 与转义外链函数
   const simulatedUpstream = rawUpstreamSvg
     .replace("<svg ", '<svg class="splash site-header" ')

@@ -623,12 +623,17 @@ def validate_sanitized_invariants(root, *, expected_left_paths=0, expected_gpsc_
 
 
 def count_gpsc_items(group):
-    """Count elements declaring `--gpsc-i` inside the given subtree using identical pre/post semantics."""
-    return sum(
-        1
-        for el in group.iter()
-        if re.search(r"(?:^|;)\s*--gpsc-i\s*:", el.get("style") or "")
-    )
+    """Count elements declaring `--gpsc-i` inside `group` after stripping CSS comments."""
+    count = 0
+    for el in group.iter():
+        cleaned = re.sub(r"/\*[\s\S]*?\*/", "", el.get("style") or "")
+        if any(
+            part.split(":", 1)[0].strip() == "--gpsc-i"
+            for part in cleaned.split(";")
+            if ":" in part
+        ):
+            count += 1
+    return count
 
 
 def sanitize_and_theme_card(root, *, strict=True):

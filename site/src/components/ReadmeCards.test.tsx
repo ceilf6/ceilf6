@@ -451,7 +451,7 @@ describe("ReadmeCards", () => {
       [
         "-c",
         [
-          "import importlib.util, json, sys, xml.etree.ElementTree as ET",
+          "import importlib.util, json, re, sys, xml.etree.ElementTree as ET",
           "spec = importlib.util.spec_from_file_location('f', sys.argv[1])",
           "mod = importlib.util.module_from_spec(spec)",
           "spec.loader.exec_module(mod)",
@@ -470,10 +470,10 @@ describe("ReadmeCards", () => {
           "  'elements': sorted(mod.ALLOWED_CHILD_ELEMENTS),",
           "  'attrs': sorted(mod.ALLOWED_SVG_ATTRS),",
           "  'cssProps': sorted(mod.ALLOWED_CSS_PROPS),",
-          "  'safeChildClassRe': mod.SAFE_CHILD_CLASS_RE.pattern,",
-          "  'safeSelectorCharRe': mod.SAFE_SELECTOR_CHAR_RE.pattern,",
-          "  'unsafeValueRe': mod.FORBIDDEN_CSS_VALUE_RE.pattern,",
-          "  'safePaintRe': mod.SAFE_PAINT_VALUE_RE.pattern,",
+          "  'safeChildClassRe': [mod.SAFE_CHILD_CLASS_RE.pattern, bool(mod.SAFE_CHILD_CLASS_RE.flags & re.IGNORECASE)],",
+          "  'safeSelectorCharRe': [mod.SAFE_SELECTOR_CHAR_RE.pattern, bool(mod.SAFE_SELECTOR_CHAR_RE.flags & re.IGNORECASE)],",
+          "  'unsafeValueRe': [mod.FORBIDDEN_CSS_VALUE_RE.pattern, bool(mod.FORBIDDEN_CSS_VALUE_RE.flags & re.IGNORECASE)],",
+          "  'safePaintRe': [mod.SAFE_PAINT_VALUE_RE.pattern, bool(mod.SAFE_PAINT_VALUE_RE.flags & re.IGNORECASE)],",
           "  'outputs': outputs,",
           "}))",
         ].join("\n"),
@@ -486,20 +486,28 @@ describe("ReadmeCards", () => {
       elements: string[];
       attrs: string[];
       cssProps: string[];
-      safeChildClassRe: string;
-      safeSelectorCharRe: string;
-      unsafeValueRe: string;
-      safePaintRe: string;
+      safeChildClassRe: [string, boolean];
+      safeSelectorCharRe: [string, boolean];
+      unsafeValueRe: [string, boolean];
+      safePaintRe: [string, boolean];
       outputs: Record<string, string>;
     };
 
     expect([...ALLOWED_CHILD_SVG_ELEMENTS].sort()).toEqual(pyData.elements);
     expect([...ALLOWED_SVG_ATTRS].sort()).toEqual(pyData.attrs);
     expect([...ALLOWED_CSS_PROPS].sort()).toEqual(pyData.cssProps);
-    expect(SAFE_CHILD_CLASS_RE.source).toBe(pyData.safeChildClassRe);
-    expect(SAFE_SELECTOR_CHAR_RE.source).toBe(pyData.safeSelectorCharRe);
-    expect(UNSAFE_CSS_OR_ATTR_VALUE_RE.source).toBe(pyData.unsafeValueRe);
-    expect(SAFE_PAINT_VALUE_RE.source).toBe(pyData.safePaintRe);
+    expect([SAFE_CHILD_CLASS_RE.source, SAFE_CHILD_CLASS_RE.ignoreCase]).toEqual(
+      pyData.safeChildClassRe,
+    );
+    expect([SAFE_SELECTOR_CHAR_RE.source, SAFE_SELECTOR_CHAR_RE.ignoreCase]).toEqual(
+      pyData.safeSelectorCharRe,
+    );
+    expect([UNSAFE_CSS_OR_ATTR_VALUE_RE.source, UNSAFE_CSS_OR_ATTR_VALUE_RE.ignoreCase]).toEqual(
+      pyData.unsafeValueRe,
+    );
+    expect([SAFE_PAINT_VALUE_RE.source, SAFE_PAINT_VALUE_RE.ignoreCase]).toEqual(
+      pyData.safePaintRe,
+    );
 
     const snapshotDom = (el: Element): unknown => ({
       tag: el.localName,
