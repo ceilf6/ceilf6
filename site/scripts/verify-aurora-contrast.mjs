@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 /**
- * 极光生产着色器（AURORA_FRAG）真实浏览器 WebGL 时间扫描与 Hero 实测样式对比度门禁。
+ * 极光生产画布（dist 中挂载的 canvas.hero-aurora）真实浏览器 WebGL 时间扫描与 Hero 实测样式对比度门禁。
  *
  * 零新增 npm 依赖：仅使用 Node >= 22 标准库（http / child_process / fs / WebSocket）驱动本机 Chrome CDP：
- * 1. 挂载真实构建产物 `site/dist` 的首页 `/`（桌面 1280×800 与窄屏 375×812），强制验证生产 `canvas.hero-aurora`
- *    已挂载且未回退到 `.aurora-fallback`；
- * 2. 读取挂载后 DOM 的真实计算样式（含前景 alpha 与祖先链 opacity）：`body` 正文基准色、`.hero-eyebrow`/`.hero-bio`
- *    次要文字色、`.hero-mention` 链接色、`.hero-name` 标题渐变色停点及字号、`.hero-content` 面板底色与 alpha、`tokens.css` 极光令牌；
- * 3. 在浏览器真 WebGL 上编译生产 `AURORA_FRAG`，执行 `t = 0…120s`（步长 `0.5s`，241 帧）扫描与最坏帧全画幅 `gl.readPixels`；
- * 4. 在未舍入原始浮点数上对照 `a24f7626` 固定回归基线（容差 <= 0.03）并校验 WCAG AA（正文/次要文字/链接 >= 4.5，大字号标题 >= 3.0）；
- * 5. 执行反向突变自检（静态兜底退化、面板遮罩变浅、半透明前景文字、暗化文字令牌、着色器过曝与温和增益），仅在输出报告时做小数格式化。
+ * 1. 在文档加载前挂钩 WebGL 上下文，直接捕获构建产物 `site/dist` 中生产 `<AuroraCanvas className="hero-aurora" />`
+ *    实际编译的片元着色器与实际上传的 `uBase` / `uA1..uA4` / `uSign` uniform（拒绝旧构建产物或错误 uniform 接线蒙混过关）；
+ * 2. 直接驱动生产 `canvas.hero-aurora` 的 WebGL 上下文执行 `t = 0…120s`（步长 `0.5s`，241 帧）扫描与最坏帧全分辨率 `gl.readPixels`；
+ * 3. 读取挂载后 DOM 的真实计算样式（含前景 alpha 与祖先链 opacity）：`body` 正文基准色、`.hero-eyebrow`/`.hero-bio`
+ *    次要文字色、`.hero-mention` 链接色、`.hero-name` 标题线性渐变停点及字号、`.hero-content` 面板遮罩；
+ * 4. 浏览器与 Node 单测共用同一份 `contrastWithAlphaFg` 实现，在未舍入原始浮点数上校验 `a24f7626` 固定回归基线与 WCAG AA；
+ * 5. 子进程启动即绑定唯一 `exitPromise` 并同时检查 `exitCode` 与 `signalCode`，确保信号终止或断连时立即退出并释放临时目录与端口。
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -22,7 +22,6 @@ import { fileURLToPath } from "node:url";
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = resolve(SCRIPTS_DIR, "..");
 const DIST_DIR = resolve(SITE_DIR, "dist");
-const AURORA_TSX_PATH = resolve(SITE_DIR, "src/fx/AuroraCanvas.tsx");
 
 /**
  * 修改前基线提交（origin/main a24f7626，两位小数常量版 AURORA_FRAG）在同一 Chrome WebGL 采样配置下的固定实测结果：
@@ -66,7 +65,7 @@ export function relativeLuminance([r, g, b]) {
   return 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
 }
 
-/** 将可能带透明度的前景色（rgba）合成到背景色上后再计算 WCAG 对比度，避免半透明文字被误判为不透明高对比度。 */
+/** 将可能带透明度的前景色（rgba）合成到背景色上后再计算 WCAG 对比度（同时注入浏览器探针执行，保证单一实现源）。 */
 export function contrastWithAlphaFg(fg, bgRgb) {
   const a = Math.max(0, Math.min(1, fg.alpha ?? 1));
   const compositedFg =
@@ -82,18 +81,34 @@ export function contrastWithAlphaFg(fg, bgRgb) {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-export function extractAuroraFrag(tsxSource) {
-  const match = /export const AURORA_FRAG = `([\s\S]*?)`;/.exec(tsxSource);
-  if (!match) {
-    throw new Error(`无法从 ${AURORA_TSX_PATH} 提取 AURORA_FRAG`);
-  }
-  return match[1];
+/**
+ * 统一管理子进程生命周期：启动时立即注册唯一 `exitPromise`，清理时同时检查 `exitCode` 与 `signalCode`，
+ * 避免进程已被 SIGKILL 等信号终止（exitCode 仍为 null、signalCode 非空）时二次等待永不到来的 `exit` 事件。
+ */
+export function trackChildProcessLifecycle(proc, onUnexpectedExit) {
+  let cleanedUp = false;
+  const exitPromise = new Promise((resolveExit) => {
+    proc.once("exit", (code, signal) => {
+      resolveExit({ code, signal });
+      if (!cleanedUp && typeof onUnexpectedExit === "function") {
+        onUnexpectedExit(new Error(`子进程已退出 (code=${code}, signal=${signal})`));
+      }
+    });
+  });
+
+  return {
+    exitPromise,
+    async terminate() {
+      cleanedUp = true;
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill("SIGTERM");
+      }
+      await exitPromise;
+    },
+  };
 }
 
-/**
- * 封装带断连拒绝与超时的 CDP WebSocket RPC，防止 Chrome 意外退出或断线时挂起进程。
- * 导出供 `verify-aurora-contrast.test.mjs` 直接用本地 WebSocket 做断连与超时回归测试。
- */
+/** 封装带断连拒绝与超时的 CDP WebSocket RPC。 */
 export function createCdpRpc(ws, { defaultTimeoutMs = 20000 } = {}) {
   let nextId = 1;
   let closedReason = null;
@@ -200,12 +215,46 @@ export function createCdpRpc(ws, { defaultTimeoutMs = 20000 } = {}) {
   };
 }
 
-/** 在未舍入原始数值上执行全部基线与 WCAG AA 门禁断言（避免 4.4996 四舍五入为 4.500 误放行）。 */
+/** 校验生产画布实际捕获到的 uniform 与页面计算出的 CSS 令牌严格一致（拦截旧 dist 或错误 uniform 映射）。 */
+export function assertProductionUniformWiring(capturedUniforms, expectedAurora) {
+  assert.ok(capturedUniforms && typeof capturedUniforms === "object", "未捕获到生产极光 uniform");
+  for (const [uName, expectedVec] of [
+    ["uBase", expectedAurora.base],
+    ["uA1", expectedAurora.a1],
+    ["uA2", expectedAurora.a2],
+    ["uA3", expectedAurora.a3],
+    ["uA4", expectedAurora.a4],
+  ]) {
+    const actualVec = capturedUniforms[uName];
+    assert.ok(
+      Array.isArray(actualVec) && actualVec.length === 3,
+      `构建产物未向生产画布上传 3 分量 ${uName}（可能为过期 dist）: ${JSON.stringify(actualVec)}`,
+    );
+    for (let i = 0; i < 3; i += 1) {
+      assert.ok(
+        Math.abs(actualVec[i] - expectedVec[i]) <= 1e-5,
+        `生产画布 ${uName}[${i}] (${actualVec[i]}) 与 CSS 令牌期望值 (${expectedVec[i]}) 不一致`,
+      );
+    }
+  }
+  const actualSign = capturedUniforms.uSign;
+  assert.ok(
+    Array.isArray(actualSign) && actualSign.length === 1 && actualSign[0] === expectedAurora.sign,
+    `生产画布 uSign (${JSON.stringify(actualSign)}) 与期望值 (${expectedAurora.sign}) 不一致`,
+  );
+}
+
+/** 在未舍入原始数值上执行全部生产接线、基线与 WCAG AA 门禁断言。 */
 export function assertContrastReport(results, baselines = PRE_REFACTOR_WEBGL_BASELINE) {
   for (const [key, baseline] of Object.entries(baselines)) {
     const actual = results[key];
     assert.ok(actual, `缺少视口结果: ${key}`);
-    assert.equal(actual.liveHeroAuroraMounted, true, `${key} 首页 canvas.hero-aurora 未挂载或触发了静态兜底`);
+    assert.equal(
+      actual.liveHeroAuroraMounted,
+      true,
+      `${key} 首页 canvas.hero-aurora 未挂载或触发了静态兜底`,
+    );
+    assertProductionUniformWiring(actual.productionUniforms, actual.expectedAuroraFromCss);
 
     assert.ok(
       Math.abs(actual.grid.rawBodyText - baseline.gridRawBodyText) <= 0.03,
@@ -261,13 +310,8 @@ export function assertContrastReport(results, baselines = PRE_REFACTOR_WEBGL_BAS
       `${key} 文字令牌突变自检未触发失败: ${actual.mutations.darkMutedTokenSecondary}`,
     );
     assert.ok(
-      actual.mutations.overexposedShaderSecondary < 4.5 &&
-        Math.abs(actual.mutations.overexposedShaderRawBodyText - baseline.gridRawBodyText) > 0.5,
-      `${key} 着色器过曝突变自检未触发失败: ${JSON.stringify(actual.mutations)}`,
-    );
-    assert.ok(
-      Math.abs(actual.mutations.glowScale125RawBodyText - baseline.gridRawBodyText) > 0.03,
-      `${key} 着色器温和增益 (glow*=1.25) 突变自检未偏离固定基线: ${JSON.stringify(actual.mutations)}`,
+      actual.mutations.wrongUniformWiringRawBodyText < 2.0,
+      `${key} 生产画布 uniform 误写突变自检未改变采样结果: ${actual.mutations.wrongUniformWiringRawBodyText}`,
     );
   }
 }
@@ -358,15 +402,20 @@ function launchChromeWithCdp({ headless }) {
     "about:blank",
   ];
   const proc = spawn(chromeBin, args, { stdio: ["ignore", "ignore", "pipe"] });
+  const exitSubscribers = new Set();
+  const lifecycle = trackChildProcessLifecycle(proc, (err) => {
+    for (const fn of [...exitSubscribers]) fn(err);
+  });
 
   return new Promise((resolvePromise, rejectPromise) => {
     let stderrBuf = "";
     let settled = false;
-    const onExitCallbacks = new Set();
-    const timer = setTimeout(() => {
+    const timer = setTimeout(async () => {
       if (!settled) {
         settled = true;
-        proc.kill("SIGKILL");
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+        await lifecycle.exitPromise;
+        rmSync(userDataDir, { recursive: true, force: true });
         rejectPromise(new Error(`等待 Chrome DevTools WebSocket 超时:\n${stderrBuf}`));
       }
     }, 15000);
@@ -379,27 +428,22 @@ function launchChromeWithCdp({ headless }) {
         clearTimeout(timer);
         resolvePromise({
           wsUrl: match[1],
-          onExit: (fn) => onExitCallbacks.add(fn),
+          onExit: (fn) => exitSubscribers.add(fn),
           cleanup: async () => {
-            onExitCallbacks.clear();
-            if (proc.exitCode === null) {
-              proc.kill("SIGTERM");
-              await new Promise((r) => proc.once("exit", r));
-            }
+            exitSubscribers.clear();
+            await lifecycle.terminate();
             rmSync(userDataDir, { recursive: true, force: true });
           },
         });
       }
     });
-    proc.on("exit", (code, signal) => {
+
+    lifecycle.exitPromise.then(({ code, signal }) => {
       clearTimeout(timer);
       if (!settled) {
         settled = true;
+        rmSync(userDataDir, { recursive: true, force: true });
         rejectPromise(new Error(`Chrome 提前退出 (code=${code}, signal=${signal}):\n${stderrBuf}`));
-      } else {
-        for (const fn of [...onExitCallbacks]) {
-          fn(new Error(`Chrome 进程在采样期间退出 (code=${code}, signal=${signal})`));
-        }
       }
     });
   });
@@ -432,24 +476,61 @@ async function connectCdp(browserWsUrl, onProcessExit) {
   };
 }
 
-function buildBrowserProbeExpression(fragSrc) {
-  return `(() => {
-    const fragSource = ${JSON.stringify(fragSrc)};
-    const VERT = "attribute vec2 p; varying vec2 uv; void main(){ uv = p*0.5+0.5; gl_Position = vec4(p,0.,1.); }";
+/** 在文档脚本执行前挂钩 HTMLCanvasElement.prototype.getContext，记录生产画布实际编译的程序和上传的 uniform。 */
+const PRELOAD_WEBGL_HOOK_SCRIPT = `(() => {
+  sessionStorage.setItem("wjh-splash-seen", "1");
+  const records = new WeakMap();
+  window.__auroraGlRecords = records;
+  const origGetContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+    if (type === "webgl" || type === "experimental-webgl") {
+      const gl = origGetContext.call(this, type, Object.assign({}, attrs || {}, {
+        preserveDrawingBuffer: true,
+        antialias: false,
+      }));
+      if (!gl || records.has(this)) return gl;
+      const rec = {
+        gl,
+        fragSource: null,
+        locToName: new Map(),
+        nameToLoc: new Map(),
+        uniformValues: {},
+      };
+      const origShaderSource = gl.shaderSource.bind(gl);
+      gl.shaderSource = (shader, src) => {
+        if (typeof src === "string" && src.includes("gl_FragColor")) rec.fragSource = src;
+        return origShaderSource(shader, src);
+      };
+      const origGetUniformLocation = gl.getUniformLocation.bind(gl);
+      gl.getUniformLocation = (prog, name) => {
+        const loc = origGetUniformLocation(prog, name);
+        if (loc) {
+          rec.locToName.set(loc, name);
+          rec.nameToLoc.set(name, loc);
+        }
+        return loc;
+      };
+      for (const fn of ["uniform1f", "uniform2f", "uniform3f"]) {
+        const orig = gl[fn].bind(gl);
+        gl[fn] = (loc, ...vals) => {
+          const name = rec.locToName.get(loc);
+          if (name) rec.uniformValues[name] = vals;
+          return orig(loc, ...vals);
+        };
+      }
+      records.set(this, rec);
+      return gl;
+    }
+    return origGetContext.call(this, type, attrs);
+  };
+})();`;
 
-    const srgbToLinear = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
-    const relLum = ([r, g, b]) => 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
-    const contrastFgOverBg = (fg, bg) => {
-      const a = Math.max(0, Math.min(1, fg.alpha));
-      const eff = a >= 1 ? fg.rgb : [
-        fg.rgb[0] * a + bg[0] * (1 - a),
-        fg.rgb[1] * a + bg[1] * (1 - a),
-        fg.rgb[2] * a + bg[2] * (1 - a),
-      ];
-      const l1 = relLum(eff);
-      const l2 = relLum(bg);
-      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-    };
+/** 直接把 Node 模块已测试的 3 个色彩数学函数注入页面执行，杜绝双份实现漂移。 */
+function buildBrowserProbeExpression() {
+  return `(() => {
+    const srgbToLinear = ${srgbToLinear.toString()};
+    const relativeLuminance = ${relativeLuminance.toString()};
+    const contrastWithAlphaFg = ${contrastWithAlphaFg.toString()};
 
     const parseCssColor = (raw, label) => {
       const m = /^rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([0-9.]+))?\\s*\\)$/i.exec(raw.trim());
@@ -505,7 +586,7 @@ function buildBrowserProbeExpression(fragSrc) {
       return [parts[0] / 255, parts[1] / 255, parts[2] / 255];
     };
 
-    const assertLiveHeroAurora = () => {
+    const getLiveHeroCanvasAndRecord = () => {
       const fallback = document.querySelector(".hero .aurora-fallback, .aurora-fallback.hero-aurora");
       if (fallback) {
         throw new Error("首页极光触发了静态兜底 (.aurora-fallback)");
@@ -514,18 +595,22 @@ function buildBrowserProbeExpression(fragSrc) {
       if (!liveCanvas || liveCanvas.width <= 0 || liveCanvas.height <= 0) {
         throw new Error("首页生产 canvas.hero-aurora 未挂载或尺寸为 0");
       }
-      return true;
+      const rec = window.__auroraGlRecords?.get(liveCanvas);
+      if (!rec || !rec.gl || !rec.fragSource) {
+        throw new Error("未捕获到生产 canvas.hero-aurora 的 WebGL 上下文与着色器");
+      }
+      return { liveCanvas, rec };
     };
 
     const readDomStyles = () => {
-      assertLiveHeroAurora();
+      getLiveHeroCanvasAndRecord();
       const heroContent = document.querySelector(".hero-content");
       const heroEyebrow = document.querySelector(".hero-eyebrow");
       const heroName = document.querySelector(".hero-name");
       const heroBio = document.querySelector(".hero-bio");
       const heroMention = document.querySelector(".hero-mention");
       if (!heroContent || !heroEyebrow || !heroName || !heroBio || !heroMention) {
-        throw new Error("首页 Hero 关键节点 (.hero-content/.hero-eyebrow/.hero-name/.hero-bio/.hero-mention) 缺失");
+        throw new Error("首页 Hero 关键节点缺失");
       }
       const panelBg = parseCssColor(getComputedStyle(heroContent).backgroundColor, ".hero-content.backgroundColor");
       const panelOp = effectiveOpacity(heroContent);
@@ -537,83 +622,13 @@ function buildBrowserProbeExpression(fragSrc) {
         titleStops: extractGradientStops(heroName, ".hero-name.backgroundImage"),
         titleFontSizePx: parseFloat(getComputedStyle(heroName).fontSize),
         panelScrim: { rgb: panelBg.rgb, alpha: panelBg.alpha * panelOp },
-        aurora: {
+        expectedAuroraFromCss: {
           base: parseTriplet("--aurora-base-rgb"),
           a1: parseTriplet("--aurora-1-rgb"),
           a2: parseTriplet("--aurora-2-rgb"),
           a3: parseTriplet("--aurora-3-rgb"),
           a4: parseTriplet("--aurora-4-rgb"),
           sign: 1.0,
-        },
-      };
-    };
-
-    const createWebglSampler = (shaderSrc) => {
-      const cv = document.createElement("canvas");
-      const gl = cv.getContext("webgl", { preserveDrawingBuffer: true, antialias: false, depth: false });
-      if (!gl) throw new Error("浏览器 WebGL 上下文不可用");
-      const compile = (type, src) => {
-        const s = gl.createShader(type);
-        gl.shaderSource(s, src);
-        gl.compileShader(s);
-        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-          const info = gl.getShaderInfoLog(s);
-          gl.deleteShader(s);
-          throw new Error("WebGL shader 编译失败: " + info);
-        }
-        return s;
-      };
-      const vs = compile(gl.VERTEX_SHADER, VERT);
-      const fs = compile(gl.FRAGMENT_SHADER, shaderSrc);
-      const prog = gl.createProgram();
-      gl.attachShader(prog, vs);
-      gl.attachShader(prog, fs);
-      gl.linkProgram(prog);
-      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-        throw new Error("WebGL program 链接失败: " + gl.getProgramInfoLog(prog));
-      }
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
-      gl.useProgram(prog);
-      const buf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-      const loc = gl.getAttribLocation(prog, "p");
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-
-      const uTime = gl.getUniformLocation(prog, "time");
-      const uRes = gl.getUniformLocation(prog, "res");
-      const uBase = gl.getUniformLocation(prog, "uBase");
-      const uA1 = gl.getUniformLocation(prog, "uA1");
-      const uA2 = gl.getUniformLocation(prog, "uA2");
-      const uA3 = gl.getUniformLocation(prog, "uA3");
-      const uA4 = gl.getUniformLocation(prog, "uA4");
-      const uSign = gl.getUniformLocation(prog, "uSign");
-
-      return {
-        setPalette(pal) {
-          gl.uniform3f(uBase, ...pal.base);
-          gl.uniform3f(uA1, ...pal.a1);
-          gl.uniform3f(uA2, ...pal.a2);
-          gl.uniform3f(uA3, ...pal.a3);
-          gl.uniform3f(uA4, ...pal.a4);
-          gl.uniform1f(uSign, pal.sign);
-        },
-        renderFrame(w, h, tSec, outBuf) {
-          if (cv.width !== w || cv.height !== h) {
-            cv.width = w;
-            cv.height = h;
-          }
-          gl.viewport(0, 0, w, h);
-          gl.uniform1f(uTime, tSec);
-          gl.uniform2f(uRes, w, h);
-          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-          gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, outBuf);
-        },
-        destroy() {
-          gl.deleteProgram(prog);
-          gl.deleteBuffer(buf);
         },
       };
     };
@@ -635,21 +650,21 @@ function buildBrowserProbeExpression(fragSrc) {
           sRgb[1] * sa + bg[1] * (1 - sa),
           sRgb[2] * sa + bg[2] * (1 - sa),
         ];
-        rawBodyText = Math.min(rawBodyText, contrastFgOverBg(styles.bodyText, bg));
+        rawBodyText = Math.min(rawBodyText, contrastWithAlphaFg(styles.bodyText, bg));
         rawSecondary = Math.min(
           rawSecondary,
-          contrastFgOverBg(styles.eyebrow, bg),
-          contrastFgOverBg(styles.bio, bg),
+          contrastWithAlphaFg(styles.eyebrow, bg),
+          contrastWithAlphaFg(styles.bio, bg),
         );
-        panelBodyText = Math.min(panelBodyText, contrastFgOverBg(styles.bodyText, hbg));
+        panelBodyText = Math.min(panelBodyText, contrastWithAlphaFg(styles.bodyText, hbg));
         panelSecondary = Math.min(
           panelSecondary,
-          contrastFgOverBg(styles.eyebrow, hbg),
-          contrastFgOverBg(styles.bio, hbg),
+          contrastWithAlphaFg(styles.eyebrow, hbg),
+          contrastWithAlphaFg(styles.bio, hbg),
         );
-        panelMention = Math.min(panelMention, contrastFgOverBg(styles.mention, hbg));
+        panelMention = Math.min(panelMention, contrastWithAlphaFg(styles.mention, hbg));
         for (const stop of styles.titleStops) {
-          panelHeroTitleGradient = Math.min(panelHeroTitleGradient, contrastFgOverBg(stop, hbg));
+          panelHeroTitleGradient = Math.min(panelHeroTitleGradient, contrastWithAlphaFg(stop, hbg));
         }
       }
       return {
@@ -662,14 +677,37 @@ function buildBrowserProbeExpression(fragSrc) {
       };
     };
 
+    const { liveCanvas, rec } = getLiveHeroCanvasAndRecord();
+    // 拷贝挂载时生产代码实际上传的初始颜色/符号 uniform 快照（避免扫描循环改动 time/res 冲掉其余校验）
+    const productionUniforms = JSON.parse(JSON.stringify(rec.uniformValues));
     const styles = readDomStyles();
+
+    const gl = rec.gl;
+    const uTime = rec.nameToLoc.get("time");
+    const uRes = rec.nameToLoc.get("res");
+    if (!uTime || !uRes) {
+      throw new Error("生产画布缺少 time / res uniform");
+    }
+
+    const origW = liveCanvas.width;
+    const origH = liveCanvas.height;
     const w = window.innerWidth;
     const h = window.innerHeight;
     const gridW = w >= h ? 160 : 94;
     const gridH = w >= h ? 100 : 203;
 
-    const sampler = createWebglSampler(fragSource);
-    sampler.setPalette(styles.aurora);
+    // 直接在生产 canvas.hero-aurora 自身的 WebGL 上下文与已绑定的生产着色器/颜色 uniform 上采样！
+    const renderProductionFrame = (fw, fh, tSec, outBuf) => {
+      if (liveCanvas.width !== fw || liveCanvas.height !== fh) {
+        liveCanvas.width = fw;
+        liveCanvas.height = fh;
+      }
+      gl.viewport(0, 0, fw, fh);
+      gl.uniform1f(uTime, tSec);
+      gl.uniform2f(uRes, fw, fh);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.readPixels(0, 0, fw, fh, gl.RGBA, gl.UNSIGNED_BYTE, outBuf);
+    };
 
     const gridBuf = new Uint8Array(gridW * gridH * 4);
     const worst = {
@@ -684,7 +722,7 @@ function buildBrowserProbeExpression(fragSrc) {
 
     for (let step = 0; step <= 240; step += 1) {
       const t = step * 0.5;
-      sampler.renderFrame(gridW, gridH, t, gridBuf);
+      renderProductionFrame(gridW, gridH, t, gridBuf);
       const cur = evalFrameContrasts(gridBuf, styles);
       if (cur.panelSecondary < worst.panelSecondary) worst.worstT = t;
       worst.rawBodyText = Math.min(worst.rawBodyText, cur.rawBodyText);
@@ -695,14 +733,13 @@ function buildBrowserProbeExpression(fragSrc) {
       worst.panelHeroTitleGradient = Math.min(worst.panelHeroTitleGradient, cur.panelHeroTitleGradient);
     }
 
-    // 固定最坏帧重新渲染进 gridBuf 供突变对照使用
-    sampler.renderFrame(gridW, gridH, worst.worstT, gridBuf);
+    renderProductionFrame(gridW, gridH, worst.worstT, gridBuf);
 
     const fullBuf = new Uint8Array(w * h * 4);
-    sampler.renderFrame(w, h, worst.worstT, fullBuf);
+    renderProductionFrame(w, h, worst.worstT, fullBuf);
     const full = evalFrameContrasts(fullBuf, styles);
 
-    // 反向突变自检 0：模拟首页极光降级为 .aurora-fallback，确认 assertLiveHeroAurora 立即拒绝
+    // 反向突变自检 0：模拟首页极光降级为 .aurora-fallback
     let fallbackDetectedAsFailure = false;
     const fakeFallback = document.createElement("div");
     fakeFallback.className = "hero-aurora aurora-fallback";
@@ -722,7 +759,7 @@ function buildBrowserProbeExpression(fragSrc) {
     heroEl.style.removeProperty("background-color");
     if (!heroEl.getAttribute("style")) heroEl.removeAttribute("style");
 
-    // 反向突变自检 2：保持 RGB 不变，仅把 .hero-bio 文字改为半透明 rgba(..., 0.2)
+    // 反向突变自检 2：保持 RGB 不变，仅把 .hero-bio 改为半透明
     const bioEl = document.querySelector(".hero-bio");
     bioEl.style.color = "rgba(194, 210, 234, 0.2)";
     const semiTransparentMutated = evalFrameContrasts(gridBuf, readDomStyles());
@@ -735,28 +772,22 @@ function buildBrowserProbeExpression(fragSrc) {
     document.documentElement.style.removeProperty("--text-muted-rgb");
     if (!document.documentElement.getAttribute("style")) document.documentElement.removeAttribute("style");
 
-    // 反向突变自检 4：着色器过曝突变
-    const mutatedSrc = fragSource.replace("exp(-glow)", "exp(-8.0 * glow)");
-    const badSampler = createWebglSampler(mutatedSrc);
-    badSampler.setPalette(styles.aurora);
-    const badBuf = new Uint8Array(gridW * gridH * 4);
-    badSampler.renderFrame(gridW, gridH, worst.worstT, badBuf);
-    const shaderMutated = evalFrameContrasts(badBuf, styles);
-    badSampler.destroy();
-
-    // 反向突变自检 5：着色器温和增益 (glow *= 1.25) 突变
-    const subtleSrc = fragSource.replace("gl_FragColor =", "glow *= 1.25; gl_FragColor =");
-    const subtleSampler = createWebglSampler(subtleSrc);
-    subtleSampler.setPalette(styles.aurora);
-    const subtleBuf = new Uint8Array(gridW * gridH * 4);
-    subtleSampler.renderFrame(gridW, gridH, worst.worstT, subtleBuf);
-    const subtleMutated = evalFrameContrasts(subtleBuf, styles);
-    subtleSampler.destroy();
-    sampler.destroy();
+    // 反向突变自检 4：直接在生产画布上覆写错误的 uBase uniform 并重绘，证明采样结果直接受生产 WebGL 状态支配
+    const uBaseLoc = rec.nameToLoc.get("uBase");
+    const badUniformBuf = new Uint8Array(gridW * gridH * 4);
+    gl.uniform3f(uBaseLoc, 0.92, 0.92, 0.92);
+    renderProductionFrame(gridW, gridH, worst.worstT, badUniformBuf);
+    const wrongUniformMutated = evalFrameContrasts(badUniformBuf, styles);
+    // 恢复生产画布原状态与尺寸
+    gl.uniform3f(uBaseLoc, ...productionUniforms.uBase);
+    liveCanvas.width = origW;
+    liveCanvas.height = origH;
 
     return {
       viewport: { w, h, gridW, gridH },
       liveHeroAuroraMounted: true,
+      productionUniforms,
+      expectedAuroraFromCss: styles.expectedAuroraFromCss,
       heroTitleFontSizePx: styles.titleFontSizePx,
       worstT: worst.worstT,
       grid: {
@@ -773,21 +804,21 @@ function buildBrowserProbeExpression(fragSrc) {
         panelAlpha005Secondary: panelMutated.panelSecondary,
         semiTransparentBioSecondary: semiTransparentMutated.panelSecondary,
         darkMutedTokenSecondary: tokenMutated.panelSecondary,
-        overexposedShaderSecondary: shaderMutated.panelSecondary,
-        overexposedShaderRawBodyText: shaderMutated.rawBodyText,
-        glowScale125RawBodyText: subtleMutated.rawBodyText,
+        wrongUniformWiringRawBodyText: wrongUniformMutated.rawBodyText,
       },
     };
   })()`;
 }
 
-export async function runAuroraContrastVerification({ headless = false } = {}) {
-  if (!existsSync(join(DIST_DIR, "index.html"))) {
-    throw new Error(`未找到构建产物 ${DIST_DIR}/index.html，请先运行 npm run build`);
+export async function runAuroraContrastVerification({
+  distDir = DIST_DIR,
+  headless = false,
+} = {}) {
+  if (!existsSync(join(distDir, "index.html"))) {
+    throw new Error(`未找到构建产物 ${distDir}/index.html，请先运行 npm run build`);
   }
-  const fragSrc = extractAuroraFrag(readFileSync(AURORA_TSX_PATH, "utf8"));
 
-  const server = await startStaticDistServer(DIST_DIR);
+  const server = await startStaticDistServer(distDir);
   let chrome;
   try {
     chrome = await launchChromeWithCdp({ headless });
@@ -796,7 +827,7 @@ export async function runAuroraContrastVerification({ headless = false } = {}) {
       features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
     });
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: 'sessionStorage.setItem("wjh-splash-seen", "1");',
+      source: PRELOAD_WEBGL_HOOK_SCRIPT,
     });
 
     const results = {};
@@ -825,7 +856,7 @@ export async function runAuroraContrastVerification({ headless = false } = {}) {
       const evalRes = await cdp.send(
         "Runtime.evaluate",
         {
-          expression: buildBrowserProbeExpression(fragSrc),
+          expression: buildBrowserProbeExpression(),
           returnByValue: true,
         },
         30000,
