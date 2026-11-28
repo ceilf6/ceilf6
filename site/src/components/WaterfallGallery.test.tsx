@@ -36,6 +36,7 @@ const progStub = (): QuadProgram => {
     viewport() {},
     uniform1f() {},
     uniform2f() {},
+    uniform3f() {},
     texImage2D() {},
   } as unknown as WebGLRenderingContext;
   return { gl, uniform: () => null, draw() {}, destroy() {} };

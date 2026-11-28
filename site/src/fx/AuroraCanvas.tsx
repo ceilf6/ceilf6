@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
+import { readAuroraPalette } from "./palette";
 import { initQuadProgram } from "./webgl";
 import { useFxQuality } from "./quality";
 
-/** 手写片元着色器极光：四团金/紫/暖橙/靛蓝高斯光斑在深蓝底上缓慢游移。
-    颜色与 tokens 同源（#0b1226 底、#ffc069 金、#ff9a62 暖橙）；
-    靛蓝 vec3(0.31,0.51,1.0)=#4f82ff 为极光补色，非 tokens 命名色。
+/** 手写片元着色器极光：四团高斯光斑在底色上缓慢游移。
+    底色与四团光斑色经 palette.ts 读取自 tokens.css（--aurora-base-rgb、
+    --aurora-1-rgb…--aurora-4-rgb），uSign 控制深色加色（+1.0）/浅色减色（-1.0）合成。
     time 单独 highp：移动 GPU mediump=fp16，几分钟后精度不足产生可见跳变。
     构图相似变换：中心 x 与漂移振幅乘 a（y 向不动）竖屏斑等比变散防丢；
     半径乘 min(a,1)——竖屏数值与相似变换一致，宽屏钳在设计基准防半径膨胀。
@@ -12,20 +13,21 @@ import { useFxQuality } from "./quality";
     亮度渐近封顶（评审时间扫描实测 text-muted CR 从 1.3 恢复到 ≈3.6）。
     验收口径：本 shader 的对比度验收必须做时间扫描（t=0…120s）取最坏帧，
     单帧 t=0 有误导性——实现/评审/协调三方共同踩坑的教训，写此防再犯。 */
-const AURORA_FRAG = `precision mediump float; varying vec2 uv;
+export const AURORA_FRAG = `precision mediump float; varying vec2 uv;
 uniform highp float time; uniform vec2 res;
+uniform vec3 uBase; uniform vec3 uA1; uniform vec3 uA2; uniform vec3 uA3; uniform vec3 uA4;
+uniform float uSign;
 vec3 blob(vec2 p, vec2 c, vec3 col, float r){ float d = distance(p, c); return col * exp(-d*d/(r*r)); }
 void main(){
   float a = res.x / res.y;
   float ra = min(a, 1.0);
   vec2 p = uv; p.x *= a;
-  vec3 col = vec3(0.043, 0.071, 0.149);
   vec3 glow = vec3(0.0);
-  glow += blob(p, vec2((0.35 + 0.12*sin(time*0.21))*a, 0.55 + 0.10*cos(time*0.17)), vec3(1.0, 0.75, 0.41)*0.50, 0.34*ra);
-  glow += blob(p, vec2((0.95 + 0.15*cos(time*0.13))*a, 0.45 + 0.12*sin(time*0.19)), vec3(0.75, 0.57, 0.95)*0.45, 0.40*ra);
-  glow += blob(p, vec2((0.65 + 0.18*sin(time*0.11))*a, 0.85 + 0.10*cos(time*0.23)), vec3(1.0, 0.60, 0.38)*0.40, 0.30*ra);
-  glow += blob(p, vec2((1.25 + 0.10*sin(time*0.16))*a, 0.75), vec3(0.31, 0.51, 1.0)*0.35, 0.42*ra);
-  gl_FragColor = vec4(col + (1.0 - exp(-glow)), 1.0);
+  glow += blob(p, vec2((0.35 + 0.12*sin(time*0.21))*a, 0.55 + 0.10*cos(time*0.17)), uA1*0.50, 0.34*ra);
+  glow += blob(p, vec2((0.95 + 0.15*cos(time*0.13))*a, 0.45 + 0.12*sin(time*0.19)), uA2*0.45, 0.40*ra);
+  glow += blob(p, vec2((0.65 + 0.18*sin(time*0.11))*a, 0.85 + 0.10*cos(time*0.23)), uA3*0.40, 0.30*ra);
+  glow += blob(p, vec2((1.25 + 0.10*sin(time*0.16))*a, 0.75), uA4*0.35, 0.42*ra);
+  gl_FragColor = vec4(uBase + uSign * (1.0 - exp(-glow)), 1.0);
 }`;
 
 export function AuroraCanvas({ className = "" }: { className?: string }) {
@@ -55,6 +57,22 @@ export function AuroraCanvas({ className = "" }: { className?: string }) {
     // uniform() 每次调用都查驱动，必须在 rAF 循环外 hoist
     const uTime = prog.uniform("time");
     const uRes = prog.uniform("res");
+    const uBase = prog.uniform("uBase");
+    const uA1 = prog.uniform("uA1");
+    const uA2 = prog.uniform("uA2");
+    const uA3 = prog.uniform("uA3");
+    const uA4 = prog.uniform("uA4");
+    const uSign = prog.uniform("uSign");
+    const applyAuroraUniforms = () => {
+      const palette = readAuroraPalette();
+      prog.gl.uniform3f(uBase, ...palette.base);
+      prog.gl.uniform3f(uA1, ...palette.a1);
+      prog.gl.uniform3f(uA2, ...palette.a2);
+      prog.gl.uniform3f(uA3, ...palette.a3);
+      prog.gl.uniform3f(uA4, ...palette.a4);
+      prog.gl.uniform1f(uSign, palette.sign);
+    };
+    applyAuroraUniforms();
     let raf = 0;
     const loop = (now: number) => {
       prog.gl.viewport(0, 0, cv.width, cv.height);

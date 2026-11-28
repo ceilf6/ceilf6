@@ -26,6 +26,15 @@
   --text-halo-rgb: 0, 0, 0;
   --header-halo-rgb: 4, 10, 24;
   --on-accent-rgb: 11, 18, 38;
+  --aurora-base-rgb: 11, 18, 38;
+  --aurora-1-rgb: 255, 192, 105;
+  --aurora-2-rgb: 191, 145, 243;
+  --aurora-3-rgb: 255, 154, 98;
+  --aurora-4-rgb: 79, 130, 255;
+  --particle-dot-rgb: 255, 192, 105;
+  --particle-dot2-rgb: 245, 248, 255;
+  --particle-link-rgb: 255, 192, 105;
+  --particle-link-alpha: 0.45;
 
   /* 派生不透明色 */
   --bg-void: rgb(var(--bg-void-rgb));

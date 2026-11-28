@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { samplePoints } from "./nameSampler";
+import { readNameParticlePalette, rgba } from "./palette";
 
 const ASSEMBLE = 1400;
 const HOLD = 900;
@@ -26,6 +27,7 @@ export function NameParticles({
       onUnsupported();
       return;
     }
+    const palette = readNameParticlePalette();
     let cancelled = false;
     let raf = 0;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -46,6 +48,7 @@ export function NameParticles({
         return;
       }
       const size = Math.min(130, W / 5);
+      // 离屏像素采样遮罩（仅读取 alpha 通道 > 128），非主题颜色，保持固定字面量
       octx.fillStyle = "#fff";
       octx.font = `700 ${size}px "ZCOOL XiaoWei", "KaiTi", serif`;
       octx.textAlign = "center";
@@ -99,8 +102,8 @@ export function NameParticles({
           }
           const alpha = phase === 2 ? Math.max(0, 0.9 * (1 - (t - ASSEMBLE - HOLD) / DISSOLVE)) : 0.9;
           ctx.fillStyle = p.gold
-            ? `rgba(255,192,105,${alpha.toFixed(3)})`
-            : `rgba(245,248,255,${(alpha * 0.85).toFixed(3)})`;
+            ? rgba(palette.dot, alpha.toFixed(3))
+            : rgba(palette.dot2, (alpha * 0.85).toFixed(3));
           ctx.fillRect(dx, dy, 1.7, 1.7);
         }
         if (t >= ASSEMBLE + HOLD + DISSOLVE) {
