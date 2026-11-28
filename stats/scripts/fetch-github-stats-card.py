@@ -100,7 +100,7 @@ ALLOWED_SHEET_STYLE_PROPS = frozenset({
 
 SAFE_CHILD_CLASS_RE = re.compile(r"^(?:rc|gpsc)-[A-Za-z0-9_-]+$")
 FORBIDDEN_CSS_VALUE_RE = re.compile(
-    r"(?:\\|(?:url|image-set|-webkit-image-set|src|expression)\s*\(|javascript:|data:|@import|[<>])",
+    r"(?:\\|(?:url|image-set|-webkit-image-set|src|expression)\s*\(|javascript:|data:|@import|[<>{}])",
     re.IGNORECASE,
 )
 ALREADY_THEMED_COLOR_RE = re.compile(
@@ -133,6 +133,8 @@ def load_source(input_path, url):
 def find_right_side_group(root):
     matches = []
     for parent in root.iter():
+        if svg_local_name(parent.tag) is None:
+            continue
         for child in parent:
             if svg_local_name(child.tag) == "g" and child.get("transform") == RIGHT_SIDE_TRANSFORM:
                 matches.append((parent, child))

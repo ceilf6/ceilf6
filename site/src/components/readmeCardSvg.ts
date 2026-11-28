@@ -21,8 +21,8 @@ const ALLOWED_CHILD_SVG_ELEMENTS = new Set([
 const ALLOWED_SVG_ATTRS = new Set([
   "width",
   "height",
-  "viewbox",
-  "preserveaspectratio",
+  "viewBox",
+  "preserveAspectRatio",
   "x",
   "y",
   "dx",
@@ -79,7 +79,7 @@ const ALLOWED_CSS_PROPS = new Set([
 const SAFE_CHILD_CLASS_RE = /^(?:rc|gpsc)-[A-Za-z0-9_-]+$/;
 const SAFE_SELECTOR_CHAR_RE = /^[A-Za-z0-9_.*#:\-\s>+~]+$/;
 const UNSAFE_CSS_OR_ATTR_VALUE_RE =
-  /(?:\\|(?:url|image-set|-webkit-image-set|src|expression)\s*\(|javascript:|data:|@import|[<>])/i;
+  /(?:\\|(?:url|image-set|-webkit-image-set|src|expression)\s*\(|javascript:|data:|@import|[<>{}])/i;
 const SAFE_PAINT_VALUE_RE =
   /^(?:none|currentcolor|#[0-9a-f]{3,8}|rgba?\(\s*[0-9.,\s%/+-]+\)|var\(\s*--rc-[a-z0-9-]+(?:\s*,\s*#[0-9a-f]{3,8})?\s*\))$/i;
 
@@ -289,33 +289,37 @@ function sanitizeSvgTree(el: Element, isRoot: boolean): boolean {
   }
 
   for (const attr of Array.from(el.attributes)) {
-    const localAttr = attr.localName.toLowerCase();
-    // 剥除所有带命名空间属性（如 xml:base、xlink:href）与白名单外属性（如 on*、id、href）
-    if (attr.namespaceURI !== null || !ALLOWED_SVG_ATTRS.has(localAttr)) {
+    const exactLocalAttr = attr.localName;
+    const rawValue = attr.value;
+    // SVG/XML 属性区分大小写：剥除所有带命名空间属性（xml:base、xlink:href）与非精确大小写白名单属性（含大写 STYLE/CLASS、on*、id、href）
+    if (
+      attr.namespaceURI !== null ||
+      attr.name !== exactLocalAttr ||
+      !ALLOWED_SVG_ATTRS.has(exactLocalAttr)
+    ) {
       el.removeAttributeNode(attr);
       continue;
     }
-    if (localAttr === "style") {
-      const safeStyle = sanitizeInlineStyle(attr.value);
+    if (exactLocalAttr === "style") {
+      el.removeAttributeNode(attr);
+      const safeStyle = sanitizeInlineStyle(rawValue);
       if (safeStyle) el.setAttribute("style", safeStyle);
-      else el.removeAttributeNode(attr);
       continue;
     }
-    if (localAttr === "class") {
-      if (isRoot) {
-        el.removeAttributeNode(attr);
-      } else {
-        const safeClasses = attr.value
+    if (exactLocalAttr === "class") {
+      el.removeAttributeNode(attr);
+      if (!isRoot) {
+        const safeClasses = rawValue
           .split(/\s+/)
           .filter((token) => SAFE_CHILD_CLASS_RE.test(token));
         if (safeClasses.length > 0) el.setAttribute("class", safeClasses.join(" "));
-        else el.removeAttributeNode(attr);
       }
       continue;
     }
     if (
-      UNSAFE_CSS_OR_ATTR_VALUE_RE.test(attr.value) ||
-      ((localAttr === "fill" || localAttr === "stroke") && !SAFE_PAINT_VALUE_RE.test(attr.value.trim()))
+      UNSAFE_CSS_OR_ATTR_VALUE_RE.test(rawValue) ||
+      ((exactLocalAttr === "fill" || exactLocalAttr === "stroke") &&
+        !SAFE_PAINT_VALUE_RE.test(rawValue.trim()))
     ) {
       el.removeAttributeNode(attr);
     }

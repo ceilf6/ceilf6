@@ -198,6 +198,9 @@ describe("ReadmeCards", () => {
     expect(statsSvg.querySelectorAll('path[fill-rule="evenodd"]')).toHaveLength(5);
     expect(statsSvg.querySelectorAll('[style*="--gpsc-i"]')).toHaveLength(15);
     const circle = statsSvg.querySelector("circle")!;
+    expect(circle).toHaveAttribute("cx", "48");
+    expect(circle).toHaveAttribute("cy", "48");
+    expect(circle).toHaveAttribute("r", "40");
     expect(circle).toHaveAttribute("fill", "none");
     expect(circle.getAttribute("style")).toContain("stroke: var(--rc-icon, #bf91f3)");
     const badgeText = statsSvg.querySelector('text[x="48"][y="48"]')!;
@@ -271,7 +274,8 @@ describe("ReadmeCards", () => {
             <foreignObject><iframe xmlns="http://www.w3.org/1999/xhtml" src="https://evil.example" /></foreignObject>
             <use href="https://evil.example/icon.svg#x" />
             <svg width="10" height="10"><path d="M0 0h5v5z" /></svg>
-            <rect id="dup-id" class="splash gpsc-item" x="0" y="0" width="10" height="10" fill="url(#x)" style="fill: u\\72l(https://evil.example/a.svg#p); background-image: image-set('https://evil.example/x.png' 1x); opacity: 0.9;" />
+            <rect id="dup-id" CLASS="splash gpsc-item" class="splash gpsc-item" x="0" y="0" width="10" height="10" fill="url(#x)" STYLE="opacity: 0.5; fill: url(https://evil.example/upper.svg#p);" style="fill: u\\72l(https://evil.example/a.svg#p); stroke: -webkit-image-set(url('https://evil.example/x.png') 1x); opacity: 0.9;" />
+            <circle cx="5" cy="5" r="4" style="fill: image-set('https://evil.example/b.png' 1x); stroke: src('https://evil.example/c.svg');" />
             <path d="M0 0h10v10z" onclick="alert(1)" style="fill: var(--rc-icon, #bf91f3); background: url(https://evil.example/p.png);" />
           </svg>`,
           { status: 200, headers: { "Content-Type": "image/svg+xml" } },
@@ -321,12 +325,24 @@ describe("ReadmeCards", () => {
 
     const hfRect = hfSvg.querySelector("rect")!;
     expect(hfRect.hasAttribute("id")).toBe(false);
+    expect(hfRect.hasAttribute("CLASS")).toBe(false);
+    expect(hfRect.hasAttribute("STYLE")).toBe(false);
     expect(hfRect.getAttribute("class")).toBe("gpsc-item");
     expect(hfRect.hasAttribute("fill")).toBe(false);
     expect(hfRect.getAttribute("style")).toBe("opacity: 0.9;");
 
+    const hfCircle = hfSvg.querySelector("circle")!;
+    expect(hfCircle.hasAttribute("style")).toBe(false);
+
     const hfPath = hfSvg.querySelector("path")!;
     expect(hfPath.hasAttribute("onclick")).toBe(false);
     expect(hfPath.getAttribute("style")).toBe("fill: var(--rc-icon, #bf91f3);");
+
+    const serialized = hfSvg.outerHTML;
+    expect(serialized).not.toMatch(/url\s*\(/i);
+    expect(serialized).not.toMatch(/image-set/i);
+    expect(serialized).not.toContain("splash");
+    expect(serialized).not.toContain("evil.example");
+    expect(serialized).not.toMatch(/\b(?:STYLE|CLASS)=/);
   });
 });

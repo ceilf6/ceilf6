@@ -118,7 +118,7 @@ test("whitelist regression on real assets/github-stats-card.svg preserves icons/
     )
     .replace(
       "</svg>",
-      '<x:path xmlns:x="urn:evil" d="M0 0h1v1z" fill="#bf91f3" /><rect xml:base="https://evil.example/" class="splash" style="fill: u\\72l(https://evil.example/a.svg#x);" /><script>alert(1)</script><foreignObject><div xmlns="http://www.w3.org/1999/xhtml">bad</div></foreignObject><use href="https://evil.example/x.svg#p" /></svg>',
+      '<x:path xmlns:x="urn:evil" d="M0 0h1v1z" fill="#bf91f3" /><rect xml:base="https://evil.example/" CLASS="splash" class="splash" STYLE="fill: url(https://evil.example/upper.svg#x);" style="fill: u\\72l(https://evil.example/a.svg#x); stroke: image-set(\'https://evil.example/i.png\' 1x);" /><circle cx="1" cy="1" r="1" style="fill: src(\'https://evil.example/s.svg\');" /><script>alert(1)</script><foreignObject><div xmlns="http://www.w3.org/1999/xhtml">bad</div></foreignObject><use href="https://evil.example/x.svg#p" /></svg>',
     );
 
   const dir = mkdtempSync(join(tmpdir(), "github-stats-card-whitelist-"));
