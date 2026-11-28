@@ -77,8 +77,8 @@ test("renderer creates the 340×200 card with five totals, embedded mark, and ze
   );
 
   assert.equal(result.status, 0, result.stderr);
-  assert.doesNotMatch(result.stdout, /ns0:/);
-  assert.doesNotMatch(result.stdout, /\b(?:fill|stroke)="#[0-9a-fA-F]+"/);
+  assert.doesNotMatch(result.stdout, /\bns\d+:/);
+  assert.doesNotMatch(result.stdout, /\b(?:fill|stroke)="#/i);
   assert.match(result.stdout, /class="rc-card"/);
   assert.doesNotMatch(result.stdout, /<style>[^<]*\*\s*\{/);
   for (const value of [

@@ -2,8 +2,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const CARD_SCOPE_CLASS = "rc-card";
 const CARD_SCOPE_SELECTOR = `.${CARD_SCOPE_CLASS}`;
 
-const ALLOWED_SVG_ELEMENTS = new Set([
-  "svg",
+const ALLOWED_CHILD_SVG_ELEMENTS = new Set([
   "style",
   "g",
   "rect",
@@ -19,8 +18,70 @@ const ALLOWED_SVG_ELEMENTS = new Set([
   "desc",
 ]);
 
-const FORBIDDEN_ATTR_NAMES = new Set(["href", "src", "formaction"]);
-const UNSAFE_CSS_VALUE_RE = /(?:url\s*\(|expression\s*\(|javascript:|data:|@import)/i;
+const ALLOWED_SVG_ATTRS = new Set([
+  "width",
+  "height",
+  "viewbox",
+  "preserveaspectratio",
+  "x",
+  "y",
+  "dx",
+  "dy",
+  "rx",
+  "ry",
+  "cx",
+  "cy",
+  "r",
+  "x1",
+  "y1",
+  "x2",
+  "y2",
+  "points",
+  "d",
+  "transform",
+  "fill",
+  "stroke",
+  "fill-rule",
+  "clip-rule",
+  "stroke-width",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-miterlimit",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "opacity",
+  "fill-opacity",
+  "stroke-opacity",
+  "text-anchor",
+  "alignment-baseline",
+  "dominant-baseline",
+  "font-size",
+  "font-weight",
+  "font-family",
+  "class",
+  "style",
+  "data-hugging-face-mark",
+]);
+
+const ALLOWED_CSS_PROPS = new Set([
+  "--gpsc-i",
+  "fill",
+  "stroke",
+  "font-family",
+  "font-size",
+  "font-weight",
+  "opacity",
+  "fill-opacity",
+  "stroke-opacity",
+  "stroke-width",
+]);
+
+const SAFE_CHILD_CLASS_RE = /^(?:rc|gpsc)-[A-Za-z0-9_-]+$/;
+const SAFE_SELECTOR_CHAR_RE = /^[A-Za-z0-9_.*#:\-\s>+~]+$/;
+const UNSAFE_CSS_OR_ATTR_VALUE_RE =
+  /(?:\\|(?:url|image-set|-webkit-image-set|src|expression)\s*\(|javascript:|data:|@import|[<>])/i;
+const SAFE_PAINT_VALUE_RE =
+  /^(?:none|currentcolor|#[0-9a-f]{3,8}|rgba?\(\s*[0-9.,\s%/+-]+\)|var\(\s*--rc-[a-z0-9-]+(?:\s*,\s*#[0-9a-f]{3,8})?\s*\))$/i;
 
 function splitSelectorList(selectorText: string): string[] {
   const parts: string[] = [];
@@ -49,9 +110,70 @@ function splitSelectorList(selectorText: string): string[] {
   return parts.filter(Boolean);
 }
 
+function isContainedInScope(scopedSel: string, scopeSelector: string): boolean {
+  if (!scopedSel.startsWith(scopeSelector)) return false;
+  const rest = scopedSel.slice(scopeSelector.length);
+  let idx = 0;
+  while (idx < rest.length && !/[\s>+~]/.test(rest[idx])) {
+    idx += 1;
+  }
+  if (idx >= rest.length) return true;
+  let hasSpace = false;
+  while (idx < rest.length && /\s/.test(rest[idx])) {
+    hasSpace = true;
+    idx += 1;
+  }
+  if (idx >= rest.length) return true;
+  if (rest[idx] === "+" || rest[idx] === "~") return false;
+  if (rest[idx] === ">") return rest.slice(idx + 1).trim().length > 0;
+  return hasSpace;
+}
+
+function scopeSingleSelector(rawSel: string, scopeSelector: string): string | null {
+  const sel = rawSel.trim().replace(/\s+/g, " ");
+  if (!sel || sel.includes("\\") || !SAFE_SELECTOR_CHAR_RE.test(sel)) return null;
+
+  let candidate: string;
+  if (sel === "*") {
+    candidate = `${scopeSelector} *`;
+  } else if (sel === "svg" || sel === ":root") {
+    candidate = scopeSelector;
+  } else if (sel.startsWith("svg") && /[\s>+~.:]/.test(sel[3] ?? "")) {
+    candidate = `${scopeSelector}${sel.slice(3)}`;
+  } else if (
+    sel === scopeSelector ||
+    (sel.startsWith(scopeSelector) && /[\s>+~.:#]/.test(sel[scopeSelector.length] ?? ""))
+  ) {
+    candidate = sel;
+  } else {
+    candidate = `${scopeSelector} ${sel}`;
+  }
+
+  return isContainedInScope(candidate, scopeSelector) ? candidate : null;
+}
+
+function sanitizeCssDeclaration(rawDecl: string): string | null {
+  const colonIdx = rawDecl.indexOf(":");
+  if (colonIdx === -1) return null;
+  const rawProp = rawDecl.slice(0, colonIdx).trim();
+  const prop = rawProp.startsWith("--") ? rawProp : rawProp.toLowerCase();
+  const val = rawDecl.slice(colonIdx + 1).trim().replace(/\s+/g, " ");
+  if (!ALLOWED_CSS_PROPS.has(prop) || !val || UNSAFE_CSS_OR_ATTR_VALUE_RE.test(val)) {
+    return null;
+  }
+  if (prop === "--gpsc-i") {
+    return /^-?\d+(?:\.\d+)?$/.test(val) ? `${prop}: ${val}` : null;
+  }
+  if (prop === "fill" || prop === "stroke") {
+    return SAFE_PAINT_VALUE_RE.test(val) ? `${prop}: ${val}` : null;
+  }
+  return `${prop}: ${val}`;
+}
+
 /**
- * 兜底收窄内联 SVG `<style>` 的选择器作用域，确保任何未限定选择器（如 `* { font-family: ... }`）
- * 都只作用在 `.rc-card` 内部，绝不污染整篇文档的继承样式。
+ * 兜底收窄内联 SVG `<style>` 的选择器作用域并执行属性/值白名单过滤：
+ * - 确保任何选择器都严格约束在 `.rc-card` 自身或后代内（阻断 `*` 与 `.rc-card + *` 逃逸）；
+ * - 剥除 `@import`、`@keyframes`（防全局动画名如 `loaderSpin` 污染）及转义 `url()`/`image-set()`。
  */
 export function scopeSvgStyleText(cssText: string, scopeSelector = CARD_SCOPE_SELECTOR): string {
   const stripped = cssText.replace(/\/\*[\s\S]*?\*\//g, "");
@@ -63,7 +185,6 @@ export function scopeSvgStyleText(cssText: string, scopeSelector = CARD_SCOPE_SE
     if (i >= stripped.length) break;
 
     if (stripped[i] === "@") {
-      // 丢弃 @import 等语句式规则；仅对安全的 @keyframes 原样保留，@media/@supports 递归限定内部规则
       let headerEnd = i;
       let quote: string | null = null;
       while (headerEnd < stripped.length) {
@@ -86,7 +207,7 @@ export function scopeSvgStyleText(cssText: string, scopeSelector = CARD_SCOPE_SE
         i = headerEnd + 1;
         continue;
       }
-      const atHeader = stripped.slice(i, headerEnd).trim();
+      const atHeader = stripped.slice(i, headerEnd).trim().replace(/\s+/g, " ");
       let depth = 1;
       let cursor = headerEnd + 1;
       quote = null;
@@ -109,10 +230,10 @@ export function scopeSvgStyleText(cssText: string, scopeSelector = CARD_SCOPE_SE
       if (depth !== 0) break;
       const inner = stripped.slice(headerEnd + 1, cursor - 1);
       i = cursor;
-      if (UNSAFE_CSS_VALUE_RE.test(atHeader) || UNSAFE_CSS_VALUE_RE.test(inner)) continue;
-      if (/^@(?:-[a-z]+-)?keyframes\b/i.test(atHeader)) {
-        out.push(`${atHeader} { ${inner.trim()} }`);
-      } else if (/^@(?:media|supports)\b/i.test(atHeader)) {
+      if (
+        !UNSAFE_CSS_OR_ATTR_VALUE_RE.test(atHeader) &&
+        /^@(?:media|supports)\b/i.test(atHeader)
+      ) {
         const scopedInner = scopeSvgStyleText(inner, scopeSelector);
         if (scopedInner) out.push(`${atHeader} { ${scopedInner} }`);
       }
@@ -127,24 +248,16 @@ export function scopeSvgStyleText(cssText: string, scopeSelector = CARD_SCOPE_SE
     const rawBody = stripped.slice(openIdx + 1, closeIdx).trim();
     i = closeIdx + 1;
 
-    if (!rawSelector || !rawBody || UNSAFE_CSS_VALUE_RE.test(rawSelector)) continue;
+    if (!rawSelector || !rawBody) continue;
     const safeDecls = rawBody
       .split(";")
-      .map((d) => d.trim())
-      .filter((d) => d.includes(":") && !UNSAFE_CSS_VALUE_RE.test(d));
+      .map(sanitizeCssDeclaration)
+      .filter((d): d is string => d !== null);
     if (safeDecls.length === 0) continue;
 
-    const scopedBranches = splitSelectorList(rawSelector).map((sel) => {
-      if (sel === "*") return `${scopeSelector} *`;
-      if (sel === "svg" || sel === ":root") return scopeSelector;
-      if (
-        sel === scopeSelector ||
-        (sel.startsWith(scopeSelector) && /[\s>+~.:[#]/.test(sel[scopeSelector.length] ?? ""))
-      ) {
-        return sel;
-      }
-      return `${scopeSelector} ${sel}`;
-    });
+    const scopedBranches = splitSelectorList(rawSelector)
+      .map((sel) => scopeSingleSelector(sel, scopeSelector))
+      .filter((s): s is string => s !== null);
     if (scopedBranches.length > 0) {
       out.push(`${scopedBranches.join(", ")} { ${safeDecls.join("; ")}; }`);
     }
@@ -157,32 +270,28 @@ function sanitizeInlineStyle(styleValue: string): string {
   const clean = styleValue.replace(/\/\*[\s\S]*?\*\//g, "");
   const kept = clean
     .split(";")
-    .map((part) => part.trim())
-    .filter((part) => part.includes(":") && !UNSAFE_CSS_VALUE_RE.test(part));
+    .map(sanitizeCssDeclaration)
+    .filter((part): part is string => part !== null);
   return kept.length > 0 ? `${kept.join("; ")};` : "";
 }
 
-function sanitizeSvgTree(el: Element): boolean {
+function sanitizeSvgTree(el: Element, isRoot: boolean): boolean {
   const local = el.localName.toLowerCase();
-  if (el.namespaceURI !== SVG_NS || !ALLOWED_SVG_ELEMENTS.has(local)) {
+  if (el.namespaceURI !== SVG_NS) return false;
+  if (isRoot ? local !== "svg" : !ALLOWED_CHILD_SVG_ELEMENTS.has(local)) {
     return false;
   }
 
   for (const child of Array.from(el.children)) {
-    if (!sanitizeSvgTree(child)) {
+    if (!sanitizeSvgTree(child, false)) {
       child.remove();
     }
   }
 
   for (const attr of Array.from(el.attributes)) {
-    const fullName = attr.name.toLowerCase();
     const localAttr = attr.localName.toLowerCase();
-    if (
-      fullName.startsWith("on") ||
-      localAttr.startsWith("on") ||
-      FORBIDDEN_ATTR_NAMES.has(fullName) ||
-      FORBIDDEN_ATTR_NAMES.has(localAttr)
-    ) {
+    // 剥除所有带命名空间属性（如 xml:base、xlink:href）与白名单外属性（如 on*、id、href）
+    if (attr.namespaceURI !== null || !ALLOWED_SVG_ATTRS.has(localAttr)) {
       el.removeAttributeNode(attr);
       continue;
     }
@@ -192,7 +301,22 @@ function sanitizeSvgTree(el: Element): boolean {
       else el.removeAttributeNode(attr);
       continue;
     }
-    if (UNSAFE_CSS_VALUE_RE.test(attr.value)) {
+    if (localAttr === "class") {
+      if (isRoot) {
+        el.removeAttributeNode(attr);
+      } else {
+        const safeClasses = attr.value
+          .split(/\s+/)
+          .filter((token) => SAFE_CHILD_CLASS_RE.test(token));
+        if (safeClasses.length > 0) el.setAttribute("class", safeClasses.join(" "));
+        else el.removeAttributeNode(attr);
+      }
+      continue;
+    }
+    if (
+      UNSAFE_CSS_OR_ATTR_VALUE_RE.test(attr.value) ||
+      ((localAttr === "fill" || localAttr === "stroke") && !SAFE_PAINT_VALUE_RE.test(attr.value.trim()))
+    ) {
       el.removeAttributeNode(attr);
     }
   }
@@ -207,8 +331,8 @@ function sanitizeSvgTree(el: Element): boolean {
 /**
  * 使用 XML 解析器解析并清洗统计卡片 SVG：
  * - 显式检查 `<parsererror>`（含嵌套或命名空间形式）与 SVG 根节点命名空间；
- * - 剥除 `<script>`、`<foreignObject>`、`on*` 事件属性与外部引用；
- * - 兜底给根节点补 `.rc-card` 并限定内部 `<style>` 作用域。
+ * - 剥除危险标签、事件属性、命名空间属性（`xml:base`/`xlink:href`）、CSS 转义 `url()`/`image-set()`、站点全局类名/ID 与全局 `@keyframes`；
+ * - 根节点固定设置 `class="rc-card"` 并限定内部 `<style>` 作用域。
  */
 export function parseAndSanitizeCardSvg(raw: string): SVGSVGElement | null {
   if (!raw || !raw.trim()) return null;
@@ -226,15 +350,11 @@ export function parseAndSanitizeCardSvg(raw: string): SVGSVGElement | null {
     return null;
   }
 
-  if (!sanitizeSvgTree(root)) {
+  if (!sanitizeSvgTree(root, true)) {
     return null;
   }
 
-  const classes = (root.getAttribute("class") ?? "").split(/\s+/).filter(Boolean);
-  if (!classes.includes(CARD_SCOPE_CLASS)) {
-    classes.unshift(CARD_SCOPE_CLASS);
-  }
-  root.setAttribute("class", classes.join(" "));
+  root.setAttribute("class", CARD_SCOPE_CLASS);
   root.setAttribute("aria-hidden", "true");
   root.setAttribute("focusable", "false");
 

@@ -94,7 +94,7 @@
   height: 100%;
 }
 
-.readme-card svg {
+.readme-card-graphic > svg {
   display: block;
   width: 100%;
   height: 100%;
@@ -104,7 +104,7 @@
     filter 0.45s ease;
 }
 
-.readme-card.is-loaded svg {
+.readme-card.is-loaded .readme-card-graphic > svg {
   opacity: 1;
 }
 
@@ -116,7 +116,7 @@
     0 0 0 1px rgba(var(--accent-gold-rgb), 0.38);
 }
 
-.readme-card:hover svg {
+.readme-card:hover .readme-card-graphic > svg {
   filter: saturate(1.08) contrast(1.04) brightness(1.04);
 }
 

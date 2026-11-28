@@ -47,10 +47,10 @@ test("generator preserves upstream stats while replacing the GitHub group with a
   assert.match(svg, /width="340"/);
   assert.match(svg, /height="200"/);
   assert.match(svg, /viewBox="0 0 340 200"/);
-  assert.doesNotMatch(svg, /ns0:/);
+  assert.doesNotMatch(svg, /\bns\d+:/);
   assert.doesNotMatch(svg, /<style>[^<]*\*\s*\{/);
   assert.match(svg, /<style>\.rc-card text, \.rc-card tspan \{ font-family: Ubuntu; \}<\/style>/);
-  assert.doesNotMatch(svg, /\b(?:fill|stroke)="#[0-9a-fA-F]+"/);
+  assert.doesNotMatch(svg, /\b(?:fill|stroke)="#/i);
   assert.match(
     svg,
     /<rect(?=[^>]*width="338")(?=[^>]*style="fill: var\(--rc-bg, #1a1b27\); stroke: var\(--rc-bg, #1a1b27\);")[^>]*\/>/,
@@ -88,22 +88,37 @@ test("generator preserves upstream stats while replacing the GitHub group with a
   assert.doesNotMatch(svg, /github-mark/);
 });
 
-test("whitelist regression on real assets/github-stats-card.svg preserves icons/attributes and strips hostile markup", () => {
+test("whitelist regression on real assets/github-stats-card.svg preserves icons/attributes and strips hostile markup, namespaces, classes, and stylesheet escapes", () => {
   const realCardPath = new URL("../../assets/github-stats-card.svg", import.meta.url);
   const realSvg = readFileSync(realCardPath, "utf8");
   const originalPathCount = (realSvg.match(/<path\b/g) ?? []).length;
   assert.equal(originalPathCount, 5, "real github-stats-card.svg must contain 5 left-column icon paths");
 
-  // 用真实卡片 XML 还原上游输入形态，并注入恶意节点/事件/外链，实测完整白名单清洗不误伤真实卡片绘制属性
+  // 用真实卡片 XML 还原上游输入形态，并注入非 SVG 命名空间节点、全局类名污染、相邻兄弟逃逸选择器、@keyframes 覆盖、CSS 转义 url() 与恶意标签
   const simulatedUpstream = realSvg
-    .replace(">ceilf6's Github Stats</text>", ' onload="alert(1)">Stats</text>')
+    .replace('class="rc-card"', 'class="splash site-header"')
+    .replace(
+      /<style>[\s\S]*?<\/style>/,
+      `<style>
+        * { font-family: 'Segoe UI', Ubuntu, "Helvetica Neue", Sans-Serif }
+        svg > text { font-weight: 600 }
+        .rc-card:hover { opacity: 0.98 }
+        @media screen { .rc-card + * { opacity: 0 } .gpsc-item { opacity: 1 } }
+        @keyframes loaderSpin { to { transform: scale(9); } }
+      </style>`,
+    )
+    .replace(
+      'class="gpsc-item" style="font-size: 18px;',
+      'id="root" class="gpsc-item splash" onload="alert(1)" style="font-size: 18px;',
+    )
+    .replace(">ceilf6's Github Stats</text>", ">Stats</text>")
     .replace(
       /<g transform="translate\(220,20\)">[\s\S]*?<\/g>(?=<\/g><\/g><\/svg>)/,
       '<g transform="translate(220,20)"><path fill-rule="evenodd" d="M0 0h8v8z" fill="#bf91f3" /></g>',
     )
     .replace(
       "</svg>",
-      '<script>alert(1)</script><foreignObject><div xmlns="http://www.w3.org/1999/xhtml">bad</div></foreignObject><use href="https://evil.example/x.svg#p" /></svg>',
+      '<x:path xmlns:x="urn:evil" d="M0 0h1v1z" fill="#bf91f3" /><rect xml:base="https://evil.example/" class="splash" style="fill: u\\72l(https://evil.example/a.svg#x);" /><script>alert(1)</script><foreignObject><div xmlns="http://www.w3.org/1999/xhtml">bad</div></foreignObject><use href="https://evil.example/x.svg#p" /></svg>',
     );
 
   const dir = mkdtempSync(join(tmpdir(), "github-stats-card-whitelist-"));
@@ -122,7 +137,19 @@ test("whitelist regression on real assets/github-stats-card.svg preserves icons/
   assert.doesNotMatch(outSvg, /foreignObject/i);
   assert.doesNotMatch(outSvg, /\bonload=/i);
   assert.doesNotMatch(outSvg, /evil\.example/i);
-  assert.doesNotMatch(outSvg, /ns0:/);
+  assert.doesNotMatch(outSvg, /xml:base/i);
+  assert.doesNotMatch(outSvg, /u\\72l/i);
+  assert.doesNotMatch(outSvg, /\bsplash\b/);
+  assert.doesNotMatch(outSvg, /\bsite-header\b/);
+  assert.doesNotMatch(outSvg, /\bid=/i);
+  assert.doesNotMatch(outSvg, /loaderSpin/);
+  assert.doesNotMatch(outSvg, /\.rc-card\s*\+/);
+  assert.doesNotMatch(outSvg, /\bns\d+:/);
+  assert.doesNotMatch(outSvg, /urn:evil/);
+  assert.match(outSvg, /<svg[^>]*\bclass="rc-card"/);
+  assert.match(outSvg, /\.rc-card (?:>|&gt;) text \{ font-weight: 600; \}/);
+  assert.match(outSvg, /\.rc-card:hover \{ opacity: 0\.98; \}/);
+  assert.match(outSvg, /@media screen \{ \.rc-card \.gpsc-item \{ opacity: 1; \} \}/);
   assert.equal((outSvg.match(/<path\b/g) ?? []).length, originalPathCount);
   assert.equal((outSvg.match(/fill-rule="evenodd"/g) ?? []).length, 5);
   assert.equal((outSvg.match(/--gpsc-i:\s*[0-4]/g) ?? []).length, 15);
@@ -135,6 +162,10 @@ test("whitelist regression on real assets/github-stats-card.svg preserves icons/
 test("generator rejects malformed or incompatible cards without publishing output", () => {
   const invalidCards = [
     ["non-SVG root", validUpstreamCard.replace("<svg", "<card").replace("</svg>", "</card>")],
+    [
+      "foreign root namespace",
+      validUpstreamCard.replace('xmlns="http://www.w3.org/2000/svg"', 'xmlns="urn:evil"'),
+    ],
     ["wrong width", validUpstreamCard.replace('width="340"', 'width="341"')],
     ["wrong height", validUpstreamCard.replace('height="200"', 'height="201"')],
     ["wrong viewBox", validUpstreamCard.replace('viewBox="0 0 340 200"', 'viewBox="0 0 341 200"')],
@@ -190,8 +221,8 @@ test("README and Update Stats workflow use the repository-owned stats card", () 
   assert.equal(existsSync(generatedCard), true);
   const svg = readFileSync(generatedCard, "utf8");
   assert.match(svg, /class="rc-card"/);
-  assert.doesNotMatch(svg, /ns0:/);
-  assert.doesNotMatch(svg, /\b(?:fill|stroke)="#[0-9a-fA-F]+"/);
+  assert.doesNotMatch(svg, /\bns\d+:/);
+  assert.doesNotMatch(svg, /\b(?:fill|stroke)="#/i);
   // gpsc 风格上游会在标题上带 class="gpsc-item" 等自有属性；仍钉死位置 (30,40)、
   // 18px 标题样式与替换后的标题文本。
   assert.match(

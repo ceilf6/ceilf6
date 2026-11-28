@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 
 SVG_NS = "http://www.w3.org/2000/svg"
+SVG_TAG_PREFIX = f"{{{SVG_NS}}}"
 ElementTree.register_namespace("", SVG_NS)
 
 DEFAULT_URL = (
@@ -49,7 +50,7 @@ COLOR_TOKEN_MAP = {
 }
 
 ALLOWED_ELEMENTS_AND_ATTRS = {
-    "svg": frozenset({"width", "height", "viewBox", "class"}),
+    "svg": frozenset({"width", "height", "viewBox"}),
     "style": frozenset(),
     "g": frozenset({"class", "transform", "width", "height", "style", "fill", "stroke", "fill-rule", "opacity"}),
     "rect": frozenset({
@@ -93,9 +94,15 @@ ALLOWED_SHEET_STYLE_PROPS = frozenset({
     "font-size",
     "font-weight",
     "opacity",
+    "fill",
+    "stroke",
 })
 
-FORBIDDEN_VALUE_RE = re.compile(r"(?:url\s*\(|expression\s*\(|javascript:|data:|@import|[<>])", re.IGNORECASE)
+SAFE_CHILD_CLASS_RE = re.compile(r"^(?:rc|gpsc)-[A-Za-z0-9_-]+$")
+FORBIDDEN_CSS_VALUE_RE = re.compile(
+    r"(?:\\|(?:url|image-set|-webkit-image-set|src|expression)\s*\(|javascript:|data:|@import|[<>])",
+    re.IGNORECASE,
+)
 ALREADY_THEMED_COLOR_RE = re.compile(
     r"^var\(--rc-(?:bg|title|icon|text|badge-fg),\s*#[0-9a-fA-F]{3,6}\)$"
 )
@@ -103,21 +110,15 @@ SAFE_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3,6}$")
 SAFE_SELECTOR_CHAR_RE = re.compile(r"^[A-Za-z0-9_.*#:\-\s>+~]+$")
 
 
-def local_name(tag):
-    return tag.rsplit("}", 1)[-1]
+def svg_local_name(tag):
+    """Return local element name only if `tag` belongs to the official SVG namespace."""
+    if tag.startswith(SVG_TAG_PREFIX):
+        return tag[len(SVG_TAG_PREFIX):]
+    return None
 
 
-def qualified_tag(root, name):
-    if root.tag.startswith("{"):
-        return f"{root.tag.split('}', 1)[0]}}}{name}"
-    return name
-
-
-def register_default_namespace(root):
-    if root.tag.startswith("{"):
-        ElementTree.register_namespace("", root.tag[1:].split("}", 1)[0])
-    else:
-        ElementTree.register_namespace("", SVG_NS)
+def qualified_tag(name):
+    return f"{SVG_TAG_PREFIX}{name}"
 
 
 def load_source(input_path, url):
@@ -133,7 +134,7 @@ def find_right_side_group(root):
     matches = []
     for parent in root.iter():
         for child in parent:
-            if local_name(child.tag) == "g" and child.get("transform") == RIGHT_SIDE_TRANSFORM:
+            if svg_local_name(child.tag) == "g" and child.get("transform") == RIGHT_SIDE_TRANSFORM:
                 matches.append((parent, child))
     if len(matches) != 1:
         raise ValueError("Could not find the expected right-side group")
@@ -144,13 +145,13 @@ def text_values(element):
     return {
         "".join(child.itertext()).strip()
         for child in element.iter()
-        if local_name(child.tag) == "text"
+        if svg_local_name(child.tag) == "text"
     }
 
 
 def validate_card(root):
-    if local_name(root.tag) != "svg":
-        raise ValueError("Upstream card root is not an SVG")
+    if svg_local_name(root.tag) != "svg":
+        raise ValueError("Upstream card root is not an SVG in http://www.w3.org/2000/svg")
 
     dimensions = (root.get("width"), root.get("height"), root.get("viewBox"))
     if dimensions != ("340", "200", "0 0 340 200"):
@@ -159,7 +160,7 @@ def validate_card(root):
     title_matches = [
         element
         for element in root.iter()
-        if local_name(element.tag) == "text" and "".join(element.itertext()).strip() == "Stats"
+        if svg_local_name(element.tag) == "text" and "".join(element.itertext()).strip() == "Stats"
     ]
     if len(title_matches) != 1:
         raise ValueError("Upstream card title does not match the expected Stats title")
@@ -167,7 +168,7 @@ def validate_card(root):
     label_groups = [
         element
         for element in root.iter()
-        if local_name(element.tag) == "g" and element.get("transform") == LEFT_SIDE_TRANSFORM
+        if svg_local_name(element.tag) == "g" and element.get("transform") == LEFT_SIDE_TRANSFORM
     ]
     labels = text_values(label_groups[0]) if len(label_groups) == 1 else set()
     if not set(EXPECTED_LABELS).issubset(labels) or labels.isdisjoint(COMMITS_LABELS):
@@ -184,13 +185,13 @@ def replace_title(title):
     title.set("style", OUTPUT_TITLE_STYLE)
 
 
-def replace_right_side_group(root, parent, target):
+def replace_right_side_group(parent, target):
     replacement = ElementTree.Element(
-        qualified_tag(root, "g"), {"transform": RIGHT_SIDE_TRANSFORM}
+        qualified_tag("g"), {"transform": RIGHT_SIDE_TRANSFORM}
     )
     ElementTree.SubElement(
         replacement,
-        qualified_tag(root, "circle"),
+        qualified_tag("circle"),
         {
             "cx": "48",
             "cy": "48",
@@ -202,7 +203,7 @@ def replace_right_side_group(root, parent, target):
     )
     badge_text = ElementTree.SubElement(
         replacement,
-        qualified_tag(root, "text"),
+        qualified_tag("text"),
         {
             # Center the badge glyph on the ring's exact geometric center (cx=48, cy=48).
             # We borrow github-readme-stats' rendering technique -- 800-weight Segoe UI,
@@ -228,6 +229,8 @@ def replace_right_side_group(root, parent, target):
 
 def rewrite_color_value(raw_val):
     val = raw_val.strip()
+    if "\\" in val:
+        return None
     lower = val.lower()
     if lower == "none":
         return "none"
@@ -240,26 +243,133 @@ def rewrite_color_value(raw_val):
     return None
 
 
-def sanitize_style_sheet(css_text):
-    cleaned = re.sub(r"/\*[\s\S]*?\*/", "", css_text or "")
+def _is_contained_in_rc_card(scoped_sel):
+    """Ensure the selector matches `.rc-card` itself or its descendants, never `.rc-card + *` / `~ *`."""
+    if not scoped_sel.startswith(".rc-card"):
+        return False
+    rest = scoped_sel[len(".rc-card"):]
+    # Consume optional compound suffixes attached directly to `.rc-card` (e.g. `:hover`, `.gpsc-root`)
+    idx = 0
+    while idx < len(rest) and rest[idx] not in (" ", "\t", "\n", "\r", ">", "+", "~"):
+        idx += 1
+    if idx >= len(rest):
+        return True
+    # Find the first combinator after the `.rc-card` compound
+    has_space = False
+    while idx < len(rest) and rest[idx] in (" ", "\t", "\n", "\r"):
+        has_space = True
+        idx += 1
+    if idx >= len(rest):
+        return True
+    if rest[idx] in ("+", "~"):
+        return False
+    if rest[idx] == ">":
+        return len(rest[idx + 1:].strip()) > 0
+    return has_space
+
+
+def _scope_single_selector(raw_branch):
+    sel = " ".join(raw_branch.strip().split())
+    if not sel or "\\" in sel or not SAFE_SELECTOR_CHAR_RE.match(sel):
+        return None
+    if sel == "*":
+        return [".rc-card text", ".rc-card tspan"]
+    if sel in ("svg", ":root"):
+        return [".rc-card"]
+    if sel.startswith("svg") and sel[3:4] in (" ", ">", ".", ":", "+", "~"):
+        candidate = f".rc-card{sel[3:]}"
+    elif sel == ".rc-card" or (sel.startswith(".rc-card") and sel[8:9] in (" ", ">", ".", ":", "+", "~")):
+        candidate = sel
+    else:
+        candidate = f".rc-card {sel}"
+    return [candidate] if _is_contained_in_rc_card(candidate) else None
+
+
+def _sanitize_css_rules(cleaned, allow_fallback):
     rules_out = []
-    for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", cleaned):
-        raw_selectors, raw_body = match.group(1).strip(), match.group(2).strip()
-        if not raw_selectors or raw_selectors.startswith("@") or FORBIDDEN_VALUE_RE.search(raw_selectors):
+    n = len(cleaned)
+    i = 0
+
+    while i < n:
+        while i < n and cleaned[i].isspace():
+            i += 1
+        if i >= n:
+            break
+
+        if cleaned[i] == "@":
+            header_end = i
+            quote = None
+            while header_end < n:
+                ch = cleaned[header_end]
+                if quote:
+                    if ch == "\\" and header_end + 1 < n:
+                        header_end += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                    header_end += 1
+                    continue
+                if ch in ('"', "'"):
+                    quote = ch
+                elif ch in (";", "{"):
+                    break
+                header_end += 1
+            if header_end >= n:
+                break
+            if cleaned[header_end] == ";":
+                i = header_end + 1
+                continue
+            at_header = " ".join(cleaned[i:header_end].strip().split())
+            depth = 1
+            cursor = header_end + 1
+            quote = None
+            while cursor < n and depth > 0:
+                ch = cleaned[cursor]
+                if quote:
+                    if ch == "\\" and cursor + 1 < n:
+                        cursor += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                    cursor += 1
+                    continue
+                if ch in ('"', "'"):
+                    quote = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                cursor += 1
+            if depth != 0:
+                break
+            inner = cleaned[header_end + 1:cursor - 1]
+            i = cursor
+            if (
+                not FORBIDDEN_CSS_VALUE_RE.search(at_header)
+                and re.match(r"^@(?:media|supports)\b", at_header, re.IGNORECASE)
+            ):
+                scoped_inner = _sanitize_css_rules(inner, allow_fallback=False)
+                if scoped_inner:
+                    rules_out.append(f"{at_header} {{ {scoped_inner} }}")
+            continue
+
+        open_idx = cleaned.find("{", i)
+        if open_idx == -1:
+            break
+        raw_selectors = cleaned[i:open_idx].strip()
+        close_idx = cleaned.find("}", open_idx + 1)
+        if close_idx == -1:
+            break
+        raw_body = cleaned[open_idx + 1:close_idx].strip()
+        i = close_idx + 1
+
+        if not raw_selectors or not raw_body:
             continue
         scoped_branches = []
         for branch in raw_selectors.split(","):
-            sel = branch.strip()
-            if not sel or not SAFE_SELECTOR_CHAR_RE.match(sel):
-                continue
-            if sel == "*":
-                scoped_branches.append(".rc-card text, .rc-card tspan")
-            elif sel in ("svg", ":root"):
-                scoped_branches.append(".rc-card")
-            elif sel == ".rc-card" or sel.startswith(".rc-card ") or sel.startswith(".rc-card>"):
-                scoped_branches.append(sel)
-            else:
-                scoped_branches.append(f".rc-card {sel}")
+            expanded = _scope_single_selector(branch)
+            if expanded:
+                scoped_branches.extend(expanded)
         if not scoped_branches:
             continue
 
@@ -273,18 +383,30 @@ def sanitize_style_sheet(css_text):
             if (
                 prop_name not in ALLOWED_SHEET_STYLE_PROPS
                 or not val_clean
-                or FORBIDDEN_VALUE_RE.search(val_clean)
+                or FORBIDDEN_CSS_VALUE_RE.search(val_clean)
             ):
                 continue
-            safe_decls.append(f"{prop_name}: {val_clean}")
+            if prop_name in ("fill", "stroke"):
+                rewritten = rewrite_color_value(val_clean)
+                if rewritten is not None:
+                    safe_decls.append(f"{prop_name}: {rewritten}")
+            else:
+                safe_decls.append(f"{prop_name}: {val_clean}")
         if safe_decls:
             rules_out.append(f"{', '.join(scoped_branches)} {{ {'; '.join(safe_decls)}; }}")
 
-    return " ".join(rules_out) if rules_out else DEFAULT_SCOPED_STYLE
+    if rules_out:
+        return " ".join(rules_out)
+    return DEFAULT_SCOPED_STYLE if allow_fallback else ""
+
+
+def sanitize_style_sheet(css_text):
+    cleaned = re.sub(r"/\*[\s\S]*?\*/", "", css_text or "")
+    return _sanitize_css_rules(cleaned, allow_fallback=True)
 
 
 def sanitize_inline_style_and_colors(elem):
-    raw_style = elem.get("style") or ""
+    raw_style = re.sub(r"/\*[\s\S]*?\*/", "", elem.get("style") or "")
     style_pairs = []
     seen_props = {}
 
@@ -305,7 +427,7 @@ def sanitize_inline_style_and_colors(elem):
         if (
             prop_key not in ALLOWED_INLINE_STYLE_PROPS
             or not val_clean
-            or FORBIDDEN_VALUE_RE.search(val_clean)
+            or FORBIDDEN_CSS_VALUE_RE.search(val_clean)
         ):
             continue
         if prop_key == "--gpsc-i":
@@ -339,25 +461,37 @@ def sanitize_inline_style_and_colors(elem):
         del elem.attrib["style"]
 
 
-def _sanitize_subtree(elem):
-    tag = local_name(elem.tag)
+def _sanitize_subtree(elem, is_root=False):
+    tag = svg_local_name(elem.tag)
+    if tag is None:
+        return False
+    if tag == "svg" and not is_root:
+        return False
     allowed_attrs = ALLOWED_ELEMENTS_AND_ATTRS.get(tag)
     if allowed_attrs is None:
         return False
 
     for child in list(elem):
-        if not _sanitize_subtree(child):
+        if not _sanitize_subtree(child, is_root=False):
             elem.remove(child)
 
     for attr_key in list(elem.attrib.keys()):
-        attr_local = local_name(attr_key)
         attr_val = elem.attrib[attr_key]
         if (
             attr_key.startswith("{")
-            or attr_local not in allowed_attrs
-            or FORBIDDEN_VALUE_RE.search(attr_val)
+            or attr_key not in allowed_attrs
+            or FORBIDDEN_CSS_VALUE_RE.search(attr_val)
         ):
             del elem.attrib[attr_key]
+
+    if not is_root and "class" in elem.attrib:
+        safe_classes = [
+            token for token in elem.attrib["class"].split() if SAFE_CHILD_CLASS_RE.match(token)
+        ]
+        if safe_classes:
+            elem.set("class", " ".join(safe_classes))
+        else:
+            del elem.attrib["class"]
 
     if tag == "style":
         elem.text = sanitize_style_sheet(elem.text or "")
@@ -370,17 +504,14 @@ def _sanitize_subtree(elem):
 
 
 def sanitize_and_theme_card(root):
-    if not _sanitize_subtree(root):
+    if not _sanitize_subtree(root, is_root=True):
         raise ValueError("Root SVG failed whitelist sanitization")
 
-    existing_classes = (root.get("class") or "").split()
-    if "rc-card" not in existing_classes:
-        existing_classes.insert(0, "rc-card")
-    root.set("class", " ".join(existing_classes))
+    root.set("class", "rc-card")
 
-    has_style = any(local_name(child.tag) == "style" for child in root)
+    has_style = any(svg_local_name(child.tag) == "style" for child in root)
     if not has_style:
-        style_el = ElementTree.Element(qualified_tag(root, "style"))
+        style_el = ElementTree.Element(qualified_tag("style"))
         style_el.text = DEFAULT_SCOPED_STYLE
         root.insert(0, style_el)
 
@@ -408,12 +539,12 @@ def build_parser():
 def main():
     args = build_parser().parse_args()
     try:
+        ElementTree.register_namespace("", SVG_NS)
         root = ElementTree.fromstring(load_source(args.input, args.url))
         title, parent, target = validate_card(root)
         replace_title(title)
-        replace_right_side_group(root, parent, target)
+        replace_right_side_group(parent, target)
         sanitize_and_theme_card(root)
-        register_default_namespace(root)
         write_atomically(args.output, ElementTree.tostring(root, encoding="unicode"))
         print(f"GitHub stats card written to {args.output}")
         return 0

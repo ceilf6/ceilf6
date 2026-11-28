@@ -1,19 +1,13 @@
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { readmeCards } from "../data/site";
 import { ReadmeCards } from "./ReadmeCards";
 
-function resolveRepoRoot(): string {
-  const cwd = process.cwd();
-  return existsSync(resolve(cwd, "assets/github-stats-card.svg"))
-    ? cwd
-    : resolve(cwd, "..");
-}
-
-const REPO_ROOT = resolveRepoRoot();
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const GLOBAL_CSS = readFileSync(resolve(REPO_ROOT, "site/src/styles/global.css"), "utf8");
 
 function readRealCardSvg(imgUrl: string): string {
@@ -116,14 +110,14 @@ describe("ReadmeCards", () => {
   });
 
   it("防回归 1（字体污染）：内联全部 4 张真实卡片及未限定 * 选择器 SVG 后，卡片外普通 <p> 计算字体仍为 Azeret Mono 开头", async () => {
+    const blogRaw = readRealCardSvg("/assets/blog-card.svg");
+    const legacyUnscoped = blogRaw.replace(/\.rc-card text,\s*\.rc-card tspan/, "*");
+    expect(legacyUnscoped).not.toBe(blogRaw);
+    expect(legacyUnscoped).toMatch(/<style>[\s\S]*?\*\s*\{/);
+
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = String(input);
-      // 专门给其中一张卡喂旧版未限定 `* { font-family: ... }`，其余三张喂真实产物，同时验证生成器与前端双防线
       if (url === "/assets/blog-card.svg") {
-        const legacyUnscoped = readRealCardSvg(url).replace(
-          /\.rc-card text,\s*\.rc-card tspan/,
-          "*",
-        );
         return Promise.resolve(
           new Response(legacyUnscoped, {
             status: 200,
@@ -168,7 +162,7 @@ describe("ReadmeCards", () => {
     }
   });
 
-  it("防回归 2（命名空间）：4 张真实卡片内联后 <path> 节点数与源文件完全一致，且带 ns0: 前缀的 XML SVG 也不会丢失路径", async () => {
+  it("防回归 2（命名空间与关键绘制属性保留）：4 张真实卡片内联后 <path> 数量与关键 SVG 属性完整保留，且兼容 ns0: 前缀", async () => {
     const expectedPathCounts = new Map<string, number>();
     for (const card of readmeCards) {
       const raw = readRealCardSvg(card.img);
@@ -199,6 +193,20 @@ describe("ReadmeCards", () => {
         expect(link.querySelectorAll("path")).toHaveLength(expectedPathCounts.get(card.alt)!);
       }
     });
+
+    const statsSvg = screen.getByRole("link", { name: "Stats" }).querySelector("svg.rc-card")!;
+    expect(statsSvg.querySelectorAll('path[fill-rule="evenodd"]')).toHaveLength(5);
+    expect(statsSvg.querySelectorAll('[style*="--gpsc-i"]')).toHaveLength(15);
+    const circle = statsSvg.querySelector("circle")!;
+    expect(circle).toHaveAttribute("fill", "none");
+    expect(circle.getAttribute("style")).toContain("stroke: var(--rc-icon, #bf91f3)");
+    const badgeText = statsSvg.querySelector('text[x="48"][y="48"]')!;
+    expect(badgeText).toHaveAttribute("text-anchor", "middle");
+    expect(badgeText).toHaveAttribute("alignment-baseline", "central");
+    expect(badgeText).toHaveAttribute("dominant-baseline", "central");
+
+    const hfSvg = screen.getByRole("link", { name: "Hugging Face" }).querySelector("svg.rc-card")!;
+    expect(hfSvg.querySelector('[data-hugging-face-mark="true"]')).not.toBeNull();
     unmount();
 
     // 第二道保障：即便输入含 <ns0:path xmlns:ns0="http://www.w3.org/2000/svg">，XML 解析器也能完整保留 SVGPathElement
@@ -220,7 +228,7 @@ describe("ReadmeCards", () => {
     });
   });
 
-  it("防回归 3（解析失败与安全清洗）：喂 HTML 或非法 XML 进入 is-error 不挂载半截文档，恶意节点与事件被剥除", async () => {
+  it("防回归 3（解析失败与深度安全清洗）：HTML/非法 XML 进 is-error，恶意标签、转义 url()、image-set()、xml:base、全局类名/ID 与 @keyframes 全部剥除", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = String(input);
       if (url === "/assets/github-stats-card.svg") {
@@ -250,13 +258,20 @@ describe("ReadmeCards", () => {
           }),
         );
       }
-      // 含恶意标签、事件与外部引用的 SVG
+      // 含恶意标签、事件、CSS 十六进制转义 url()、image-set()、xml:base、全局类名/ID、全局 @keyframes 与兄弟选择器逃逸的 SVG
       return Promise.resolve(
         new Response(
-          `<svg xmlns="http://www.w3.org/2000/svg" onload="window.__xss=1" width="340" height="200" viewBox="0 0 340 200">
+          `<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://evil.example/" id="root" class="splash site-header" onload="window.__xss=1" width="340" height="200" viewBox="0 0 340 200">
+            <style>
+              @keyframes loaderSpin { to { transform: scale(5); } }
+              .rc-card + * { opacity: 0; }
+              svg > text { font-size: 14px; }
+            </style>
             <script>window.__xss=2</script>
             <foreignObject><iframe xmlns="http://www.w3.org/1999/xhtml" src="https://evil.example" /></foreignObject>
             <use href="https://evil.example/icon.svg#x" />
+            <svg width="10" height="10"><path d="M0 0h5v5z" /></svg>
+            <rect id="dup-id" class="splash gpsc-item" x="0" y="0" width="10" height="10" fill="url(#x)" style="fill: u\\72l(https://evil.example/a.svg#p); background-image: image-set('https://evil.example/x.png' 1x); opacity: 0.9;" />
             <path d="M0 0h10v10z" onclick="alert(1)" style="fill: var(--rc-icon, #bf91f3); background: url(https://evil.example/p.png);" />
           </svg>`,
           { status: 200, headers: { "Content-Type": "image/svg+xml" } },
@@ -289,10 +304,27 @@ describe("ReadmeCards", () => {
 
     const hfSvg = hfLink.querySelector("svg.rc-card")!;
     expect(hfSvg).not.toBeNull();
+    expect(hfSvg.getAttribute("class")).toBe("rc-card");
+    expect(hfSvg.hasAttribute("id")).toBe(false);
+    expect(hfSvg.hasAttribute("xml:base")).toBe(false);
     expect(hfSvg.hasAttribute("onload")).toBe(false);
     expect(hfSvg.querySelector("script")).toBeNull();
     expect(hfSvg.querySelector("foreignObject")).toBeNull();
     expect(hfSvg.querySelector("use")).toBeNull();
+    // 嵌套 <svg> 被移除
+    expect(hfSvg.querySelectorAll("svg")).toHaveLength(0);
+
+    const styleText = hfSvg.querySelector("style")!.textContent ?? "";
+    expect(styleText).not.toContain("loaderSpin");
+    expect(styleText).not.toContain("+");
+    expect(styleText).toContain(".rc-card > text { font-size: 14px; }");
+
+    const hfRect = hfSvg.querySelector("rect")!;
+    expect(hfRect.hasAttribute("id")).toBe(false);
+    expect(hfRect.getAttribute("class")).toBe("gpsc-item");
+    expect(hfRect.hasAttribute("fill")).toBe(false);
+    expect(hfRect.getAttribute("style")).toBe("opacity: 0.9;");
+
     const hfPath = hfSvg.querySelector("path")!;
     expect(hfPath.hasAttribute("onclick")).toBe(false);
     expect(hfPath.getAttribute("style")).toBe("fill: var(--rc-icon, #bf91f3);");
