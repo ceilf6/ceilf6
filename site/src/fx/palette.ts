@@ -121,68 +121,6 @@ export function readAuroraPalette(): AuroraPalette {
   };
 }
 
-/** 与 AURORA_FRAG 数学完全一致的 CPU 采样函数，供 t=0…120s 最坏帧对比度扫描测试复用。 */
-export function sampleAuroraColor(
-  uv: readonly [number, number],
-  timeSec: number,
-  aspect: number,
-  palette: AuroraPalette,
-): RgbTuple {
-  const a = aspect;
-  const ra = Math.min(a, 1.0);
-  const px = uv[0] * a;
-  const py = uv[1];
-  const blob = (
-    cx: number,
-    cy: number,
-    col: readonly [number, number, number],
-    scale: number,
-    r: number,
-  ): RgbTuple => {
-    const dx = px - cx;
-    const dy = py - cy;
-    const w = Math.exp(-(dx * dx + dy * dy) / (r * r)) * scale;
-    return [col[0] * w, col[1] * w, col[2] * w];
-  };
-  const b1 = blob(
-    (0.35 + 0.12 * Math.sin(timeSec * 0.21)) * a,
-    0.55 + 0.10 * Math.cos(timeSec * 0.17),
-    palette.a1,
-    0.5,
-    0.34 * ra,
-  );
-  const b2 = blob(
-    (0.95 + 0.15 * Math.cos(timeSec * 0.13)) * a,
-    0.45 + 0.12 * Math.sin(timeSec * 0.19),
-    palette.a2,
-    0.45,
-    0.4 * ra,
-  );
-  const b3 = blob(
-    (0.65 + 0.18 * Math.sin(timeSec * 0.11)) * a,
-    0.85 + 0.10 * Math.cos(timeSec * 0.23),
-    palette.a3,
-    0.4,
-    0.3 * ra,
-  );
-  const b4 = blob(
-    (1.25 + 0.10 * Math.sin(timeSec * 0.16)) * a,
-    0.75,
-    palette.a4,
-    0.35,
-    0.42 * ra,
-  );
-  const gx = b1[0] + b2[0] + b3[0] + b4[0];
-  const gy = b1[1] + b2[1] + b3[1] + b4[1];
-  const gz = b1[2] + b2[2] + b3[2] + b4[2];
-  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
-  return [
-    clamp01(palette.base[0] + palette.sign * (1 - Math.exp(-gx))),
-    clamp01(palette.base[1] + palette.sign * (1 - Math.exp(-gy))),
-    clamp01(palette.base[2] + palette.sign * (1 - Math.exp(-gz))),
-  ];
-}
-
 export interface ParticlePalette {
   dot: RgbTuple;
   dot2: RgbTuple;
