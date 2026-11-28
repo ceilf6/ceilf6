@@ -347,7 +347,7 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       if (!discoveredRuntimeWrites.has(varName)) {
         discoveredRuntimeWrites.set(varName, new Set());
       }
-      discoveredRuntimeWrites.get(varName)!.add(relFile);
+      discoveredRuntimeWrites.get(varName)!.add(varName ? relFile : relFile);
     };
 
     for (const fullPath of collectFiles(

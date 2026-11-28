@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,9 +7,12 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { readmeCards } from "../data/site";
 import { ReadmeCards } from "./ReadmeCards";
+import { parseAndSanitizeCardSvg } from "./readmeCardSvg";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const GLOBAL_CSS = readFileSync(resolve(REPO_ROOT, "site/src/styles/global.css"), "utf8");
+const TOKENS_CSS = readFileSync(resolve(REPO_ROOT, "site/src/styles/tokens.css"), "utf8");
+const PYTHON_CARD_SCRIPT = resolve(REPO_ROOT, "stats/scripts/fetch-github-stats-card.py");
 
 function readRealCardSvg(imgUrl: string): string {
   const rel = imgUrl.replace(/^\//, "");
@@ -109,6 +113,49 @@ describe("ReadmeCards", () => {
     expect(vlogLink.querySelector("svg")).toBeNull();
   });
 
+  it("卸载时通过 AbortController 取消挂起的 fetch 与 res.text()，不触发卸载后状态更新或异常", async () => {
+    const signals: AbortSignal[] = [];
+    let resolveText!: (v: string) => void;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      if (init?.signal) signals.push(init.signal);
+      const url = String(input);
+      if (url === "/assets/github-stats-card.svg") {
+        // 模拟 fetch 已返回 200，但在读取 res.text() 期间组件被卸载
+        return Promise.resolve({
+          ok: true,
+          text: () =>
+            new Promise<string>((res) => {
+              resolveText = res;
+            }),
+        } as unknown as Response);
+      }
+      return new Promise<Response>(() => {});
+    });
+
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { unmount } = render(
+      <MemoryRouter>
+        <ReadmeCards />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(signals).toHaveLength(4);
+      expect(resolveText).toBeTypeOf("function");
+    });
+
+    unmount();
+    for (const sig of signals) {
+      expect(sig.aborted).toBe(true);
+    }
+
+    await act(async () => {
+      resolveText(MINIMAL_CARD_SVG);
+    });
+    expect(errSpy).not.toHaveBeenCalled();
+  });
+
   it("防回归 1（字体污染）：内联全部 4 张真实卡片及未限定 * 选择器 SVG 后，卡片外普通 <p> 计算字体仍为 Azeret Mono 开头", async () => {
     const blogRaw = readRealCardSvg("/assets/blog-card.svg");
     const legacyUnscoped = blogRaw.replace(/\.rc-card text,\s*\.rc-card tspan/, "*");
@@ -162,14 +209,27 @@ describe("ReadmeCards", () => {
     }
   });
 
-  it("防回归 2（命名空间与关键绘制属性保留）：4 张真实卡片内联后 <path> 数量与关键 SVG 属性完整保留，且兼容 ns0: 前缀", async () => {
+  it("防回归 2（命名空间、绘制属性与 --rc-* 令牌闭环）：4 张真实卡片 <path> 数、关键属性及 tokens.css 5 个 --rc-* 变量一一对齐", async () => {
+    const usedRcVars = new Set<string>();
     const expectedPathCounts = new Map<string, number>();
     for (const card of readmeCards) {
       const raw = readRealCardSvg(card.img);
       const count = (raw.match(/<(?:[A-Za-z0-9_]+:)?path\b/g) ?? []).length;
       expect(count).toBeGreaterThan(0);
       expectedPathCounts.set(card.alt, count);
+      for (const m of raw.matchAll(/var\(\s*(--rc-[a-z0-9-]+)/g)) {
+        usedRcVars.add(m[1]);
+      }
     }
+
+    const definedRcVars = new Set<string>();
+    for (const m of TOKENS_CSS.matchAll(/^\s*(--rc-[a-z0-9-]+)\s*:/gm)) {
+      if (!m[1].endsWith("-rgb")) definedRcVars.add(m[1]);
+    }
+    expect(usedRcVars).toEqual(
+      new Set(["--rc-bg", "--rc-title", "--rc-icon", "--rc-text", "--rc-badge-fg"]),
+    );
+    expect(definedRcVars).toEqual(usedRcVars);
 
     vi.spyOn(globalThis, "fetch").mockImplementation((input) =>
       Promise.resolve(
@@ -182,6 +242,7 @@ describe("ReadmeCards", () => {
 
     const { unmount } = render(
       <MemoryRouter>
+        <style>{TOKENS_CSS}</style>
         <ReadmeCards />
       </MemoryRouter>,
     );
@@ -231,7 +292,7 @@ describe("ReadmeCards", () => {
     });
   });
 
-  it("防回归 3（解析失败与深度安全清洗）：HTML/非法 XML 进 is-error，恶意标签、转义 url()、image-set()、xml:base、全局类名/ID 与 @keyframes 全部剥除", async () => {
+  it("防回归 3（解析失败与深度安全清洗）：HTML/非法 XML 进 is-error，恶意标签、转义 url()、image-set()、xml:base、大写属性、全局类名/ID 与 @keyframes 全部剥除，安全颜色保留", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = String(input);
       if (url === "/assets/github-stats-card.svg") {
@@ -261,7 +322,7 @@ describe("ReadmeCards", () => {
           }),
         );
       }
-      // 含恶意标签、事件、CSS 十六进制转义 url()、image-set()、xml:base、全局类名/ID、全局 @keyframes 与兄弟选择器逃逸的 SVG
+      // 含恶意标签、事件、CSS 十六进制转义 url()、image-set()、xml:base、大写 STYLE/CLASS、全局类名/ID、@keyframes 及合法 rgb/命名色/transparent 的 SVG
       return Promise.resolve(
         new Response(
           `<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://evil.example/" id="root" class="splash site-header" onload="window.__xss=1" width="340" height="200" viewBox="0 0 340 200">
@@ -275,7 +336,8 @@ describe("ReadmeCards", () => {
             <use href="https://evil.example/icon.svg#x" />
             <svg width="10" height="10"><path d="M0 0h5v5z" /></svg>
             <rect id="dup-id" CLASS="splash gpsc-item" class="splash gpsc-item" x="0" y="0" width="10" height="10" fill="url(#x)" STYLE="opacity: 0.5; fill: url(https://evil.example/upper.svg#p);" style="fill: u\\72l(https://evil.example/a.svg#p); stroke: -webkit-image-set(url('https://evil.example/x.png') 1x); opacity: 0.9;" />
-            <circle cx="5" cy="5" r="4" style="fill: image-set('https://evil.example/b.png' 1x); stroke: src('https://evil.example/c.svg');" />
+            <circle cx="5" cy="5" r="4" fill="transparent" style="fill: image-set('https://evil.example/b.png' 1x); stroke: src('https://evil.example/c.svg');" />
+            <text x="10" y="10" fill="white" style="stroke: rgb(255, 0, 0);">ok</text>
             <path d="M0 0h10v10z" onclick="alert(1)" style="fill: var(--rc-icon, #bf91f3); background: url(https://evil.example/p.png);" />
           </svg>`,
           { status: 200, headers: { "Content-Type": "image/svg+xml" } },
@@ -315,7 +377,6 @@ describe("ReadmeCards", () => {
     expect(hfSvg.querySelector("script")).toBeNull();
     expect(hfSvg.querySelector("foreignObject")).toBeNull();
     expect(hfSvg.querySelector("use")).toBeNull();
-    // 嵌套 <svg> 被移除
     expect(hfSvg.querySelectorAll("svg")).toHaveLength(0);
 
     const styleText = hfSvg.querySelector("style")!.textContent ?? "";
@@ -332,7 +393,12 @@ describe("ReadmeCards", () => {
     expect(hfRect.getAttribute("style")).toBe("opacity: 0.9;");
 
     const hfCircle = hfSvg.querySelector("circle")!;
+    expect(hfCircle.getAttribute("fill")).toBe("transparent");
     expect(hfCircle.hasAttribute("style")).toBe(false);
+
+    const hfText = hfSvg.querySelector("text")!;
+    expect(hfText.getAttribute("fill")).toBe("white");
+    expect(hfText.getAttribute("style")).toBe("stroke: rgb(255, 0, 0);");
 
     const hfPath = hfSvg.querySelector("path")!;
     expect(hfPath.hasAttribute("onclick")).toBe(false);
@@ -343,6 +409,45 @@ describe("ReadmeCards", () => {
     expect(serialized).not.toMatch(/image-set/i);
     expect(serialized).not.toContain("splash");
     expect(serialized).not.toContain("evil.example");
-    expect(serialized).not.toMatch(/\b(?:STYLE|CLASS)=/);
+    expect(serialized).not.toMatch(/\b(?:STYLE|CLASS|Style|Class)=/);
+  });
+
+  it("防回归 4（Python 与 TypeScript 双端清洗策略一致性）：共享混合语料在双端产出一致的元素、属性、样式与颜色保留结果", () => {
+    const sharedFixture = `<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://evil.example/" class="splash" width="340" height="200" viewBox="0 0 340 200"><style>* { font-family: Ubuntu } @keyframes loaderSpin { to { opacity: 0; } } @media screen { .rc-card + * { opacity: 0 } .gpsc-item { opacity: 1 } }</style><defs><clipPath id="c" /></defs><ellipse cx="5" cy="5" rx="2" ry="3" /><g class="gpsc-item splash"><rect id="r1" CLASS="splash" STYLE="fill: url(#bad)" x="1" y="1" width="10" height="10" fill="transparent" style="stroke: rgb(255, 0, 0); background: url(https://evil.example/a.png);" /><text x="10" y="20" fill="white" style="--gpsc-i: 2; fill: u\\72l(https://evil.example/b.svg);">Hi</text></g></svg>`;
+
+    const tsRoot = parseAndSanitizeCardSvg(sharedFixture)!;
+    expect(tsRoot).not.toBeNull();
+
+    const pyRun = spawnSync(
+      "python3",
+      [
+        "-c",
+        [
+          "import importlib.util, sys",
+          "spec = importlib.util.spec_from_file_location('f', sys.argv[1])",
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "print(mod.sanitize_runtime_equivalent(sys.argv[2]))",
+        ].join("; "),
+        PYTHON_CARD_SCRIPT,
+        sharedFixture,
+      ],
+      { cwd: REPO_ROOT, encoding: "utf8" },
+    );
+    expect(pyRun.status).toBe(0);
+    const pyDoc = new DOMParser().parseFromString(pyRun.stdout.trim(), "image/svg+xml");
+    const pyRoot = pyDoc.documentElement;
+
+    const snapshotDom = (el: Element): unknown => ({
+      tag: el.localName,
+      attrs: Array.from(el.attributes)
+        .filter((a) => a.name !== "xmlns")
+        .map((a) => [a.name, a.value])
+        .sort(([a], [b]) => a.localeCompare(b)),
+      text: el.children.length === 0 ? (el.textContent ?? "").trim() : "",
+      children: Array.from(el.children).map(snapshotDom),
+    });
+
+    expect(snapshotDom(tsRoot)).toEqual(snapshotDom(pyRoot));
   });
 });

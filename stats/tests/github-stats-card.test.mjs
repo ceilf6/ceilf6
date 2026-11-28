@@ -88,14 +88,58 @@ test("generator preserves upstream stats while replacing the GitHub group with a
   assert.doesNotMatch(svg, /github-mark/);
 });
 
-test("whitelist regression on real assets/github-stats-card.svg preserves icons/attributes and strips hostile markup, namespaces, classes, and stylesheet escapes", () => {
+test("generator preserves safe unrecognized CSS colors (rgb, named, transparent) instead of dropping them", () => {
+  const customColorCard = validUpstreamCard
+    .replace('stroke="#1a1b27" fill="#1a1b27"', 'stroke="transparent" fill="rgb(255, 0, 0)"')
+    .replace('style="fill: #38bdae;">42<', 'fill="white">42<');
+
+  const dir = mkdtempSync(join(tmpdir(), "github-stats-card-colors-"));
+  const input = join(dir, "upstream.svg");
+  const output = join(dir, "stats.svg");
+  writeFileSync(input, customColorCard);
+
+  const result = spawnSync("python3", [script.pathname, "--input", input, "--output", output], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const svg = readFileSync(output, "utf8");
+  assert.match(svg, /fill:\s*rgb\(255, 0, 0\)/);
+  assert.match(svg, /stroke:\s*transparent/);
+  assert.match(svg, /style="fill: white;">42</);
+  assert.doesNotMatch(svg, /\bfill="rgb|\bfill="white"|\bstroke="transparent"/);
+});
+
+test("whitelist regression on real assets/github-stats-card.svg preserves icons/attributes and strips hostile markup in --allow-strip mode", () => {
   const realCardPath = new URL("../../assets/github-stats-card.svg", import.meta.url);
   const realSvg = readFileSync(realCardPath, "utf8");
   const originalPathCount = (realSvg.match(/<path\b/g) ?? []).length;
   assert.equal(originalPathCount, 5, "real github-stats-card.svg must contain 5 left-column icon paths");
 
-  // 用真实卡片 XML 还原上游输入形态，并注入非 SVG 命名空间节点、全局类名污染、相邻兄弟逃逸选择器、@keyframes 覆盖、CSS 转义 url() 与恶意标签
-  const simulatedUpstream = realSvg
+  // 1) 默认 fail-closed 模式：真实上游卡片结构（无未知元素）必须 0 退出码通过并保留全部 5 个图标与 15 个 --gpsc-i
+  const cleanRealUpstream = realSvg
+    .replace(">ceilf6's Github Stats</text>", ">Stats</text>")
+    .replace(
+      /<g transform="translate\(220,20\)">[\s\S]*?<\/g>(?=<\/g><\/g><\/svg>)/,
+      '<g transform="translate(220,20)"><path fill-rule="evenodd" d="M0 0h8v8z" fill="#bf91f3" /></g>',
+    );
+  const cleanDir = mkdtempSync(join(tmpdir(), "github-stats-card-real-clean-"));
+  const cleanIn = join(cleanDir, "in.svg");
+  const cleanOut = join(cleanDir, "out.svg");
+  writeFileSync(cleanIn, cleanRealUpstream);
+  const cleanRes = spawnSync("python3", [script.pathname, "--input", cleanIn, "--output", cleanOut], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  assert.equal(cleanRes.status, 0, cleanRes.stderr);
+  const cleanOutSvg = readFileSync(cleanOut, "utf8");
+  assert.equal((cleanOutSvg.match(/<path\b/g) ?? []).length, 5);
+  assert.equal((cleanOutSvg.match(/fill-rule="evenodd"/g) ?? []).length, 5);
+  assert.equal((cleanOutSvg.match(/--gpsc-i:\s*[0-4]/g) ?? []).length, 15);
+
+  // 2) --allow-strip 模式验证底层清洗器剥除恶意标签、外源命名空间、全局类名/ID、@keyframes 与转义外链函数
+  const simulatedUpstream = cleanRealUpstream
     .replace('class="rc-card"', 'class="splash site-header"')
     .replace(
       /<style>[\s\S]*?<\/style>/,
@@ -111,11 +155,6 @@ test("whitelist regression on real assets/github-stats-card.svg preserves icons/
       'class="gpsc-item" style="font-size: 18px;',
       'id="root" class="gpsc-item splash" onload="alert(1)" style="font-size: 18px;',
     )
-    .replace(">ceilf6's Github Stats</text>", ">Stats</text>")
-    .replace(
-      /<g transform="translate\(220,20\)">[\s\S]*?<\/g>(?=<\/g><\/g><\/svg>)/,
-      '<g transform="translate(220,20)"><path fill-rule="evenodd" d="M0 0h8v8z" fill="#bf91f3" /></g>',
-    )
     .replace(
       "</svg>",
       '<x:path xmlns:x="urn:evil" d="M0 0h1v1z" fill="#bf91f3" /><rect xml:base="https://evil.example/" CLASS="splash" class="splash" STYLE="fill: url(https://evil.example/upper.svg#x);" style="fill: u\\72l(https://evil.example/a.svg#x); stroke: image-set(\'https://evil.example/i.png\' 1x);" /><circle cx="1" cy="1" r="1" style="fill: src(\'https://evil.example/s.svg\');" /><script>alert(1)</script><foreignObject><div xmlns="http://www.w3.org/1999/xhtml">bad</div></foreignObject><use href="https://evil.example/x.svg#p" /></svg>',
@@ -126,10 +165,14 @@ test("whitelist regression on real assets/github-stats-card.svg preserves icons/
   const output = join(dir, "sanitized.svg");
   writeFileSync(input, simulatedUpstream);
 
-  const result = spawnSync("python3", [script.pathname, "--input", input, "--output", output], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  });
+  const result = spawnSync(
+    "python3",
+    [script.pathname, "--allow-strip", "--input", input, "--output", output],
+    {
+      cwd: repoRoot,
+      encoding: "utf8",
+    },
+  );
   assert.equal(result.status, 0, result.stderr);
 
   const outSvg = readFileSync(output, "utf8");
@@ -159,7 +202,7 @@ test("whitelist regression on real assets/github-stats-card.svg preserves icons/
   assert.equal((outSvg.match(/fill="none"/g) ?? []).length, 1);
 });
 
-test("generator rejects malformed or incompatible cards without publishing output", () => {
+test("generator fails closed without overwriting output on malformed, incompatible, or unsupported-element cards", () => {
   const invalidCards = [
     ["non-SVG root", validUpstreamCard.replace("<svg", "<card").replace("</svg>", "</card>")],
     [
@@ -177,6 +220,24 @@ test("generator rejects malformed or incompatible cards without publishing outpu
         '    <g transform="translate(220,20)"><path id="github-mark" /></g>',
         '    <g transform="translate(220,20)"><path id="github-mark" /></g><rect id="after-badge" />',
       ),
+    ],
+    [
+      "unsupported SVG defs/clipPath element (fail-closed anti-degradation)",
+      validUpstreamCard.replace(
+        "<rect",
+        '<defs><clipPath id="c"><rect x="0" y="0" width="10" height="10" /></clipPath></defs><rect',
+      ),
+    ],
+    [
+      "unsupported SVG use element in stats column (fail-closed)",
+      validUpstreamCard.replace(
+        '<text x="21" y="14"',
+        '<use href="#icon-star" /><text x="21" y="14"',
+      ),
+    ],
+    [
+      "unsupported url() paint reference (fail-closed)",
+      validUpstreamCard.replace('fill="#1a1b27"', 'fill="url(#grad)"'),
     ],
     ["malformed XML", "<svg>"],
   ];
