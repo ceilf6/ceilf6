@@ -35,6 +35,9 @@
   --particle-dot2-rgb: 245, 248, 255;
   --particle-link-rgb: 255, 192, 105;
   --particle-link-alpha: 0.45;
+  --danger-bg-rgb: 239, 68, 68;
+  --danger-border-rgb: 248, 113, 113;
+  --danger-text-rgb: 254, 202, 202;
 
   /* 派生不透明色 */
   --bg-void: rgb(var(--bg-void-rgb));
