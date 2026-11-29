@@ -17,6 +17,7 @@ import {
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = resolve(SCRIPTS_DIR, "..");
 const TOKENS_CSS_PATH = resolve(SITE_DIR, "src/styles/tokens.css");
+const CONTEXT_PROCESSORS_PATH = resolve(SITE_DIR, "server/accounts/context_processors.py");
 const TEMPLATES_DIR = resolve(SITE_DIR, "server/templates");
 const BASE_HTML_REL = "server/templates/account/base.html";
 const SETTINGS_HTML_REL = "server/templates/account/settings.html";
@@ -245,11 +246,28 @@ test("2) 两边共有的同名变量在 :root（及各主题块）取值一致�
   const tokensRoot = buildSelectorVarMap(tokensRules, ":root");
   const baseRoot = buildSelectorVarMap(baseRules, ":root");
 
+  const contextPy = readFileSync(CONTEXT_PROCESSORS_PATH, "utf8");
+  const defaultMatch = /DEFAULT_SITE_THEME\s*=\s*"([^"]+)"/.exec(contextPy);
+  const publishedMatch = /PUBLISHED_SITE_THEMES[^=]*=\s*frozenset\(\{([^}]+)\}\)/.exec(
+    contextPy,
+  );
+  assert.ok(defaultMatch && publishedMatch, "未能从 context_processors.py 解析主题白名单");
+  const defaultTheme = defaultMatch[1];
+  const publishedThemes = [...publishedMatch[1].matchAll(/"([a-z0-9-]+)"/g)].map(
+    (m) => m[1],
+  );
+  const expectedSelectors = [
+    ":root",
+    ...publishedThemes
+      .filter((t) => t !== defaultTheme)
+      .map((t) => `:root[data-theme="${t}"]`),
+  ].sort();
+
   const baseThemeRules = baseRules.filter(isCanonicalThemeRule);
   assert.deepEqual(
     baseThemeRules.map((r) => r.selector).sort(),
-    [":root", ':root[data-theme="forest"]'].sort(),
-    "base.html 规范主题块集合须精确等于 :root 与当前已发布的 :root[data-theme=\"forest\"]",
+    expectedSelectors,
+    "base.html 规范主题块集合须与 context_processors.py 的 PUBLISHED_SITE_THEMES 完全一致",
   );
 
   const mismatches = [];

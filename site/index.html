@@ -12,6 +12,7 @@
     </style>
     <script>
       (function () {
+        var has = Object.prototype.hasOwnProperty;
         var ok = { midnight: 1, forest: 1 };
         var mmeta = { midnight: "#0b1226", forest: "#07120c" };
         var t = "";
@@ -19,18 +20,18 @@
           var m = document.cookie.match(/(?:^|;\s*)wjh_theme=([^;]*)/);
           if (m) { try { t = decodeURIComponent(m[1]); } catch (e) { t = m[1]; } }
         } catch (e) {}
-        var fromCookie = !!ok[t];
+        var fromCookie = has.call(ok, t);
         if (!fromCookie) {
           t = "";
-          try { t = localStorage.getItem("wjh-theme") || ""; } catch (e) {}
-          if (!ok[t]) t = "midnight";
+          try { t = window.localStorage.getItem("wjh-theme") || ""; } catch (e) {}
+          if (!has.call(ok, t)) t = "midnight";
           try {
             document.cookie = "wjh_theme=" + t + ";path=/;max-age=31536000;samesite=lax";
           } catch (e) {}
         }
         document.documentElement.dataset.theme = t;
         var meta = document.querySelector('meta[name="theme-color"]');
-        if (meta && mmeta[t]) meta.setAttribute("content", mmeta[t]);
+        if (meta && has.call(mmeta, t)) meta.setAttribute("content", mmeta[t]);
       })();
     </script>
   </head>

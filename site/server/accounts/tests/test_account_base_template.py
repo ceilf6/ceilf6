@@ -6,7 +6,9 @@ import re
 from pathlib import Path
 
 from django.conf import settings
-from django.test import Client, SimpleTestCase, TestCase
+from django.core.exceptions import PermissionDenied
+from django.test import Client, RequestFactory, SimpleTestCase, TestCase
+from django.views.defaults import permission_denied
 
 STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.DOTALL)
 
@@ -168,9 +170,11 @@ class AccountThemeCookieRenderingTests(TestCase):
             self.assertIn('<html lang="zh-CN" data-theme="forest">', html_forest)
             self.assertIn(':root[data-theme="forest"]', html_forest)
 
-        # 3) Unpublished `shore`, traversal, XSS, malformed percent-encoding, empty, and overlong values -> `midnight`
+        # 3) Unpublished `shore`, prototype keys, traversal, XSS, malformed percent-encoding, empty, and overlong values -> `midnight`
         for bad_val in (
             "shore",
+            "__proto__",
+            "constructor",
             "../../evil",
             "<script>alert(1)</script>",
             "%ZZ",
@@ -188,3 +192,22 @@ class AccountThemeCookieRenderingTests(TestCase):
             )
             self.assertNotIn("<script>alert(1)</script>", html_bad)
 
+    def test_21_non_accounts_403_template_inherits_whitelisted_site_theme(self) -> None:
+        rf = RequestFactory()
+
+        req_forest = rf.get("/blog/restricted/")
+        req_forest.COOKIES["wjh_theme"] = "forest"
+        res_forest = permission_denied(req_forest, PermissionDenied("forbidden"))
+        self.assertEqual(res_forest.status_code, 403)
+        html_forest = res_forest.content.decode("utf-8")
+        self.assertIn('<html lang="zh-CN" data-theme="forest">', html_forest)
+        self.assertIn("403 · 无访问权限", html_forest)
+
+        req_bad = rf.get("/blog/restricted/")
+        req_bad.COOKIES["wjh_theme"] = "__proto__"
+        res_bad = permission_denied(req_bad, PermissionDenied("forbidden"))
+        self.assertEqual(res_bad.status_code, 403)
+        self.assertIn(
+            '<html lang="zh-CN" data-theme="midnight">',
+            res_bad.content.decode("utf-8"),
+        )

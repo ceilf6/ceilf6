@@ -110,20 +110,60 @@ describe("theme 基础设施与首屏防闪契约（Step 05）", () => {
     expect(meta.getAttribute("content")).toBe("#0b1226");
     expect(document.documentElement.style.backgroundColor).toBe("");
 
-    // 2) Cookie 含非法百分号编码 %ZZ、shore（未发布）、路径穿越或脚本注入：均不抛错且显式回落 midnight
-    for (const badCookie of ["%ZZ", "shore", "../../evil", "<script>", "x".repeat(300)]) {
+    // 2) Cookie 含原型链属性名（__proto__/constructor/toString）、非法百分号编码 %ZZ、shore（未发布）、路径穿越或脚本注入：均不抛错且显式回落 midnight 与默认 theme-color
+    for (const badCookie of [
+      "__proto__",
+      "constructor",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+      "%ZZ",
+      "shore",
+      "../../evil",
+      "<script>",
+      "x".repeat(300),
+    ]) {
       delete document.documentElement.dataset.theme;
-      localStorage.removeItem(THEME_STORAGE_KEY);
+      window.localStorage.removeItem(THEME_STORAGE_KEY);
+      meta.setAttribute("content", "#ffffff");
       document.cookie = `${THEME_COOKIE_NAME}=${badCookie};path=/`;
       runHeadScript();
       expect(document.documentElement.dataset.theme, `cookie=${badCookie}`).toBe("midnight");
-      expect(readThemeCookie()).toBe("midnight");
+      expect(readThemeCookie(), `cookie=${badCookie}`).toBe("midnight");
+      expect(meta.getAttribute("content"), `cookie=${badCookie}`).toBe("#0b1226");
     }
+
+    // 2b) localStorage 含原型链属性名或未发布主题：同样回落 midnight 与默认 theme-color
+    for (const badStorage of [
+      "__proto__",
+      "constructor",
+      "toString",
+      "shore",
+      "<script>",
+    ]) {
+      document.cookie = `${THEME_COOKIE_NAME}=;path=/;max-age=0`;
+      delete document.documentElement.dataset.theme;
+      meta.setAttribute("content", "#ffffff");
+      window.localStorage.setItem(THEME_STORAGE_KEY, badStorage);
+      runHeadScript();
+      expect(document.documentElement.dataset.theme, `storage=${badStorage}`).toBe("midnight");
+      expect(readThemeCookie(), `storage=${badStorage}`).toBe("midnight");
+      expect(meta.getAttribute("content"), `storage=${badStorage}`).toBe("#0b1226");
+    }
+
+    // 2c) Cookie 为 __proto__ 但 localStorage 为合法 forest：必须拒绝原型属性名并回退到 localStorage=forest、补写 Cookie
+    document.cookie = `${THEME_COOKIE_NAME}=__proto__;path=/`;
+    delete document.documentElement.dataset.theme;
+    window.localStorage.setItem(THEME_STORAGE_KEY, "forest");
+    runHeadScript();
+    expect(document.documentElement.dataset.theme).toBe("forest");
+    expect(readThemeCookie()).toBe("forest");
+    expect(meta.getAttribute("content")).toBe("#07120c");
 
     // 3) Cookie 被清掉但 localStorage 仍是 forest：首屏脚本必须把 Cookie 补写回 forest 并同步 meta
     document.cookie = `${THEME_COOKIE_NAME}=;path=/;max-age=0`;
     delete document.documentElement.dataset.theme;
-    localStorage.setItem(THEME_STORAGE_KEY, "forest");
+    window.localStorage.setItem(THEME_STORAGE_KEY, "forest");
     runHeadScript();
     expect(document.documentElement.dataset.theme).toBe("forest");
     expect(readThemeCookie()).toBe("forest");
@@ -132,10 +172,119 @@ describe("theme 基础设施与首屏防闪契约（Step 05）", () => {
     // 4) initTheme() 对同一「Cookie 缺失 + localStorage=forest」场景同样补写 Cookie
     document.cookie = `${THEME_COOKIE_NAME}=;path=/;max-age=0`;
     delete document.documentElement.dataset.theme;
-    localStorage.setItem(THEME_STORAGE_KEY, "forest");
+    window.localStorage.setItem(THEME_STORAGE_KEY, "forest");
     expect(initTheme()).toBe("forest");
     expect(document.documentElement.dataset.theme).toBe("forest");
     expect(readThemeCookie()).toBe("forest");
+  });
+
+  it("跨源一致性守卫：theme.ts、index.html、Django context_processors.py、tokens.css 与 account/base.html 五处主题清单及底色完全同步", () => {
+    const contextPy = readFileSync(
+      resolve(process.cwd(), "server/accounts/context_processors.py"),
+      "utf8",
+    );
+    const tokensCss = readFileSync(
+      resolve(process.cwd(), "src/styles/tokens.css"),
+      "utf8",
+    );
+    const accountBaseHtml = readFileSync(
+      resolve(process.cwd(), "server/templates/account/base.html"),
+      "utf8",
+    );
+
+    // 1) Python context_processors.py 常量比对
+    const pyCookie = /THEME_COOKIE_NAME\s*=\s*"([^"]+)"/.exec(contextPy);
+    const pyDefault = /DEFAULT_SITE_THEME\s*=\s*"([^"]+)"/.exec(contextPy);
+    const pyPublishedMatch = /PUBLISHED_SITE_THEMES[^=]*=\s*frozenset\(\{([^}]+)\}\)/.exec(
+      contextPy,
+    );
+    expect(pyCookie?.[1]).toBe(THEME_COOKIE_NAME);
+    expect(pyDefault?.[1]).toBe(DEFAULT_THEME);
+    expect(pyPublishedMatch).not.toBeNull();
+    const pyThemes = [...pyPublishedMatch![1].matchAll(/"([a-z0-9-]+)"/g)]
+      .map((m) => m[1])
+      .sort();
+    expect(pyThemes).toEqual([...PUBLISHED_THEMES].sort());
+
+    // 2) index.html <script> ok 白名单、mmeta 颜色表与 <style> 底色规则比对
+    const inlineScript = extractHeadInlineScript(indexHtml);
+    const okMatch = /var\s+ok\s*=\s*\{([^}]+)\}/.exec(inlineScript);
+    const mmetaMatch = /var\s+mmeta\s*=\s*\{([^}]+)\}/.exec(inlineScript);
+    expect(okMatch).not.toBeNull();
+    expect(mmetaMatch).not.toBeNull();
+
+    const htmlOkThemes = [...okMatch![1].matchAll(/([a-z0-9-]+)\s*:\s*1\b/g)]
+      .map((m) => m[1])
+      .sort();
+    expect(htmlOkThemes).toEqual([...PUBLISHED_THEMES].sort());
+
+    const htmlMmeta = Object.fromEntries(
+      [...mmetaMatch![1].matchAll(/([a-z0-9-]+)\s*:\s*"(#[0-9a-fA-F]{6})"/g)].map((m) => [
+        m[1],
+        m[2].toLowerCase(),
+      ]),
+    );
+    expect(htmlMmeta).toEqual(THEME_META_COLOR);
+    expect(inlineScript).toContain(`${THEME_COOKIE_NAME}=`);
+    expect(inlineScript).toContain(`"${THEME_STORAGE_KEY}"`);
+
+    const headStyle = /<style>([\s\S]*?)<\/style>/i.exec(indexHtml)?.[1] ?? "";
+    const defaultHtmlBg = /html\s*\{\s*background-color:\s*(#[0-9a-fA-F]{6})\s*\}/
+      .exec(headStyle)?.[1]
+      ?.toLowerCase();
+    expect(defaultHtmlBg).toBe(THEME_META_COLOR[DEFAULT_THEME]);
+
+    const htmlStyleThemeColors = Object.fromEntries(
+      [
+        ...headStyle.matchAll(
+          /html\[data-theme="([a-z0-9-]+)"\]\s*\{\s*background-color:\s*(#[0-9a-fA-F]{6})\s*\}/g,
+        ),
+      ].map((m) => [m[1], m[2].toLowerCase()]),
+    );
+    const nonDefaultThemes = PUBLISHED_THEMES.filter((t) => t !== DEFAULT_THEME);
+    expect(Object.keys(htmlStyleThemeColors).sort()).toEqual([...nonDefaultThemes].sort());
+    for (const id of nonDefaultThemes) {
+      expect(htmlStyleThemeColors[id]).toBe(THEME_META_COLOR[id]);
+    }
+
+    // 3) tokens.css 的 :root 与 :root[data-theme="<id>"] 中 --bg-void-rgb 转 #rrggbb 必须精确等于 THEME_META_COLOR
+    const rgbTripletToHex = (triplet: string): string => {
+      const nums = triplet.split(",").map((s) => Number(s.trim()));
+      return (
+        "#" +
+        nums
+          .map((n) => n.toString(16).padStart(2, "0"))
+          .join("")
+          .toLowerCase()
+      );
+    };
+
+    const rootBlock = /:root\s*\{([^}]+)\}/.exec(tokensCss);
+    expect(rootBlock).not.toBeNull();
+    const rootVoid = /--bg-void-rgb\s*:\s*([^;]+);/.exec(rootBlock![1]);
+    expect(rootVoid).not.toBeNull();
+    expect(rgbTripletToHex(rootVoid![1])).toBe(THEME_META_COLOR[DEFAULT_THEME]);
+
+    const tokenThemeBlocks = [
+      ...tokensCss.matchAll(/:root\[data-theme="([a-z0-9-]+)"\]\s*\{([^}]+)\}/g),
+    ];
+    expect(tokenThemeBlocks.map((m) => m[1]).sort()).toEqual([...nonDefaultThemes].sort());
+    for (const [, id, body] of tokenThemeBlocks) {
+      const voidMatch = /--bg-void-rgb\s*:\s*([^;]+);/.exec(body);
+      expect(voidMatch, `tokens.css ${id} --bg-void-rgb`).not.toBeNull();
+      expect(rgbTripletToHex(voidMatch![1]), `tokens.css ${id} hex`).toBe(
+        THEME_META_COLOR[id as keyof typeof THEME_META_COLOR],
+      );
+    }
+
+    // 4) account/base.html 的 :root[data-theme="<id>"] 块与模板默认回退值比对
+    const baseThemeIds = [
+      ...accountBaseHtml.matchAll(/:root\[data-theme="([a-z0-9-]+)"\]\s*\{/g),
+    ]
+      .map((m) => m[1])
+      .sort();
+    expect(baseThemeIds).toEqual([...nonDefaultThemes].sort());
+    expect(accountBaseHtml).toContain(`data-theme="{{ site_theme|default:'${DEFAULT_THEME}' }}"`);
   });
 
   it("setTheme 同步更新 dataset.theme、localStorage、Cookie、meta[name=theme-color] 并通知订阅者；开启 200ms .theme-switching 且尊重 prefers-reduced-motion", () => {

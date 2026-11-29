@@ -51,7 +51,6 @@ export function SiteHeader() {
     () => typeof window !== "undefined" && window.scrollY > 8,
   );
   const [themeOpen, setThemeOpen] = useState(false);
-  const [accountCloseSignal, setAccountCloseSignal] = useState(0);
 
   const themeContainerRef = useRef<HTMLDivElement | null>(null);
   const themeTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -128,13 +127,7 @@ export function SiteHeader() {
   };
 
   const handleThemeTriggerClick = () => {
-    setThemeOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        setAccountCloseSignal((sig) => sig + 1);
-      }
-      return next;
-    });
+    setThemeOpen((prev) => !prev);
   };
 
   const markPointerDownInsideTheme = () => {
@@ -325,7 +318,7 @@ export function SiteHeader() {
               user={session.user}
               csrfToken={session.csrfToken}
               nextTarget={nextTarget}
-              closeSignal={accountCloseSignal}
+              forceClosed={themeOpen}
               onOpen={() => setThemeOpen(false)}
             />
           )}

@@ -22,3 +22,50 @@ if (!window.matchMedia) {
       dispatchEvent: () => false,
     }) as MediaQueryList;
 }
+
+// Node 25+ 内置未配置 --localstorage-file 的 globalThis.localStorage 桩对象会遮蔽 jsdom Storage 方法
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      const k = String(key);
+      return store.has(k) ? store.get(k)! : null;
+    },
+    key(index: number) {
+      return [...store.keys()][index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(String(key));
+    },
+    setItem(key: string, value: string) {
+      store.set(String(key), String(value));
+    },
+  };
+}
+
+if (typeof window !== "undefined") {
+  const storage =
+    typeof window.localStorage?.getItem === "function"
+      ? window.localStorage
+      : createMemoryStorage();
+  if (typeof window.localStorage?.getItem !== "function") {
+    Object.defineProperty(window, "localStorage", {
+      value: storage,
+      configurable: true,
+      writable: true,
+    });
+  }
+  if (typeof globalThis.localStorage?.getItem !== "function") {
+    Object.defineProperty(globalThis, "localStorage", {
+      value: storage,
+      configurable: true,
+      writable: true,
+    });
+  }
+}

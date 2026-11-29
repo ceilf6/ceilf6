@@ -72,7 +72,5 @@ def account_feedback(request: HttpRequest) -> dict[str, object]:
 
 
 def site_theme(request: HttpRequest) -> dict[str, str]:
-    """Inject whitelisted `site_theme` for /accounts/ HTML templates."""
-    if not request.path.startswith("/accounts/"):
-        return {}
+    """Inject whitelisted `site_theme` for all HTML templates extending `account/base.html` (including `403.html`)."""
     return {"site_theme": resolve_site_theme(request)}

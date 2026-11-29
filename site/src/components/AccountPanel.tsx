@@ -26,7 +26,7 @@ export interface AccountPanelProps {
   csrfToken: string;
   nextTarget?: string;
   onOpen?: () => void;
-  closeSignal?: number;
+  forceClosed?: boolean;
 }
 
 export function AccountPanel({
@@ -34,7 +34,7 @@ export function AccountPanel({
   csrfToken,
   nextTarget,
   onOpen,
-  closeSignal,
+  forceClosed = false,
 }: AccountPanelProps) {
   const location = useLocation();
   const effectiveNext = nextTarget ?? `${location.pathname}${location.search}`;
@@ -47,9 +47,6 @@ export function AccountPanel({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pointerDownInsideRef = useRef(false);
-  const onOpenRef = useRef(onOpen);
-  onOpenRef.current = onOpen;
-  const prevCloseSignalRef = useRef(closeSignal);
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current !== null) {
@@ -76,21 +73,13 @@ export function AccountPanel({
   }, [location.pathname, location.search, location.hash, location.key]);
 
   useEffect(() => {
-    if (open) {
-      onOpenRef.current?.();
+    if (!forceClosed) return;
+    if (closeTimerRef.current !== null) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
     }
-  }, [open]);
-
-  useEffect(() => {
-    if (prevCloseSignalRef.current !== closeSignal) {
-      prevCloseSignalRef.current = closeSignal;
-      if (closeTimerRef.current !== null) {
-        clearTimeout(closeTimerRef.current);
-        closeTimerRef.current = null;
-      }
-      setMode("closed");
-    }
-  }, [closeSignal]);
+    setMode("closed");
+  }, [forceClosed]);
 
   useEffect(() => {
     if (!open) return;
@@ -133,6 +122,7 @@ export function AccountPanel({
     if (event.pointerType === "touch") return;
     if (!supportsFineHover()) return;
     clearCloseTimer();
+    onOpen?.();
     setMode((prev) => (prev === "closed" ? "hover" : prev));
   };
 
@@ -154,7 +144,11 @@ export function AccountPanel({
 
   const handleTriggerClick = () => {
     clearCloseTimer();
-    setMode((prev) => (prev === "pinned" ? "closed" : "pinned"));
+    const next: PanelMode = mode === "pinned" ? "closed" : "pinned";
+    if (next === "pinned") {
+      onOpen?.();
+    }
+    setMode(next);
   };
 
   const markPointerDownInside = () => {

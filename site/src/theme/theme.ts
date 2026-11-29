@@ -15,17 +15,18 @@ export interface ThemeOption {
   readonly metaColor: string;
 }
 
-export const THEME_OPTIONS: readonly ThemeOption[] = [
-  { id: "midnight", label: "午夜蓝", metaColor: "#0b1226" },
-  { id: "forest", label: "森林", metaColor: "#07120c" },
-];
-
 export const THEME_META_COLOR: Readonly<Record<ThemeId, string>> = {
   midnight: "#0b1226",
   forest: "#07120c",
 };
 
+export const THEME_OPTIONS: readonly ThemeOption[] = [
+  { id: "midnight", label: "午夜蓝", metaColor: THEME_META_COLOR.midnight },
+  { id: "forest", label: "森林", metaColor: THEME_META_COLOR.forest },
+];
+
 const PUBLISHED_THEME_SET: ReadonlySet<string> = new Set(PUBLISHED_THEMES);
+const THEME_COOKIE_RE = new RegExp(`(?:^|;\\s*)${THEME_COOKIE_NAME}=([^;]*)`);
 
 export function isPublishedTheme(value: unknown): value is ThemeId {
   return typeof value === "string" && PUBLISHED_THEME_SET.has(value);
@@ -39,7 +40,7 @@ export function readThemeCookie(cookieSource?: string): string {
   const raw =
     cookieSource ?? (typeof document !== "undefined" ? document.cookie : "");
   if (!raw) return "";
-  const match = raw.match(/(?:^|;\s*)wjh_theme=([^;]*)/);
+  const match = raw.match(THEME_COOKIE_RE);
   if (!match) return "";
   try {
     return decodeURIComponent(match[1]);
@@ -112,8 +113,8 @@ export function initTheme(): ThemeId {
     let fromStorage = "";
     try {
       fromStorage =
-        typeof localStorage !== "undefined"
-          ? localStorage.getItem(THEME_STORAGE_KEY) || ""
+        typeof window !== "undefined" && window.localStorage
+          ? window.localStorage.getItem(THEME_STORAGE_KEY) || ""
           : "";
     } catch {
       fromStorage = "";
@@ -167,8 +168,8 @@ export function setTheme(next: unknown): ThemeId {
   }
 
   try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(THEME_STORAGE_KEY, resolved);
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(THEME_STORAGE_KEY, resolved);
     }
   } catch {
     // 忽略存储配额或隐私模式异常
@@ -218,8 +219,8 @@ export function resetThemeStateForTests(): void {
     document.cookie = `${THEME_COOKIE_NAME}=;path=/;max-age=0;samesite=lax`;
   }
   try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.removeItem(THEME_STORAGE_KEY);
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.removeItem(THEME_STORAGE_KEY);
     }
   } catch {
     // ignore

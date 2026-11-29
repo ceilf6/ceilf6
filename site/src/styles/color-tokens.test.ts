@@ -81,11 +81,10 @@ const REQUIRED_ROOT_COMPOSITES = [
   "--card-index-fg",
 ] as const;
 
-/** 允许在 :root[data-theme="..."] 主题覆盖块中按需覆盖的派生变量白名单（方案 §4.6） */
+/** 允许在 :root[data-theme="..."] 主题覆盖块中按需覆盖的派生变量白名单（每项必须在 :root 中存在默认定义） */
 const THEME_OVERRIDABLE = new Set([
   "--panel-bg",
   "--card-index-fg",
-  "--card-action-fg",
 ]);
 
 function isThemeParameterProp(prop: string): boolean {
@@ -526,6 +525,7 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
     expect(rootIdx).toBeGreaterThanOrEqual(0);
     const rootRule = tokensEntry.rules[rootIdx];
 
+    const rootDefinedProps = new Set(rootRule.declarations.map((d) => d.prop));
     const rootParams = new Set(
       rootRule.declarations
         .map((d) => d.prop)
@@ -538,6 +538,12 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
     const themeRuleRegex = /^:root\[data-theme="([a-z0-9-]+)"\]$/;
     const discoveredThemes: string[] = [];
     const violations: string[] = [];
+
+    for (const overridable of THEME_OVERRIDABLE) {
+      if (!rootDefinedProps.has(overridable)) {
+        violations.push(`THEME_OVERRIDABLE 包含 :root 未定义的派生变量: ${overridable}`);
+      }
+    }
 
     const lockIdx = tokensEntry.rules.findIndex((r) => {
       if (r.atRule !== null) return false;
