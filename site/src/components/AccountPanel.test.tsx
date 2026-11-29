@@ -416,8 +416,37 @@ describe("AccountPanel Disclosure 面板与交互", () => {
       unmount();
     }
 
-    // 兜底色 #ffc069 配 #0b1226 对比度同样 >= 4.5
-    expect(contrastRatio("#ffc069", "#0b1226")).toBeGreaterThanOrEqual(4.5);
+    // 兜底色：逐主题读取 tokens.css 的 --accent-gold-rgb 与 --on-accent-rgb 并校验对比度 >= 4.5
+    const tokensCss = readFileSync(
+      resolve(process.cwd(), "src/styles/tokens.css"),
+      "utf8",
+    );
+    const tripletToHex = (raw: string): string =>
+      "#" +
+      raw
+        .split(",")
+        .map((n) => Number(n.trim()).toString(16).padStart(2, "0"))
+        .join("");
+    const extractThemePair = (blockRegex: RegExp, label: string) => {
+      const m = blockRegex.exec(tokensCss);
+      expect(m, `tokens.css 缺少 ${label} 块`).not.toBeNull();
+      const gold = /--accent-gold-rgb\s*:\s*([^;]+);/.exec(m![1]);
+      const onAccent = /--on-accent-rgb\s*:\s*([^;]+);/.exec(m![1]);
+      expect(gold && onAccent, `${label} 缺少 --accent-gold-rgb / --on-accent-rgb`).toBeTruthy();
+      return [tripletToHex(gold![1]), tripletToHex(onAccent![1])] as const;
+    };
+
+    for (const [label, blockRe] of [
+      ["midnight", /(?:^|\n):root\s*\{([^}]+)\}/],
+      ["forest", /:root\[data-theme="forest"\]\s*\{([^}]+)\}/],
+      ["shore", /:root\[data-theme="shore"\]\s*\{([^}]+)\}/],
+    ] as const) {
+      const [goldHex, onAccentHex] = extractThemePair(blockRe, label);
+      expect(
+        contrastRatio(goldHex, onAccentHex),
+        `${label} (${goldHex} vs ${onAccentHex})`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
   it.each([

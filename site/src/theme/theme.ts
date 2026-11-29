@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 
-export const PUBLISHED_THEMES = ["midnight", "forest"] as const;
+export const PUBLISHED_THEMES = ["midnight", "forest", "shore"] as const;
 export type ThemeId = (typeof PUBLISHED_THEMES)[number];
 
 export const DEFAULT_THEME: ThemeId = "midnight";
@@ -18,11 +18,13 @@ export interface ThemeOption {
 export const THEME_META_COLOR: Readonly<Record<ThemeId, string>> = {
   midnight: "#0b1226",
   forest: "#07120c",
+  shore: "#f7f0e1",
 };
 
 export const THEME_OPTIONS: readonly ThemeOption[] = [
   { id: "midnight", label: "午夜蓝", metaColor: THEME_META_COLOR.midnight },
   { id: "forest", label: "森林", metaColor: THEME_META_COLOR.forest },
+  { id: "shore", label: "沙滩海洋", metaColor: THEME_META_COLOR.shore },
 ];
 
 const PUBLISHED_THEME_SET: ReadonlySet<string> = new Set(PUBLISHED_THEMES);
@@ -142,7 +144,7 @@ export function getTheme(): ThemeId {
     currentTheme = domTheme;
     return domTheme;
   }
-  return initTheme();
+  return currentTheme;
 }
 
 export function setTheme(next: unknown): ThemeId {

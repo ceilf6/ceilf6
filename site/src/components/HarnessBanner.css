@@ -108,6 +108,14 @@
   color: rgba(var(--text-soft-rgb), 0.8);
 }
 
+:root[data-theme="shore"] .harness-banner-desc {
+  color: var(--text-muted);
+}
+
+:root[data-theme="shore"] .harness-banner:hover .harness-banner-desc {
+  color: var(--text-main);
+}
+
 .harness-banner:hover .harness-banner-dot {
   box-shadow: 0 0 16px rgba(var(--accent-gold-rgb), 0.85);
 }

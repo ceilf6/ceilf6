@@ -142,6 +142,57 @@
   --rc-badge-fg-rgb: 238, 247, 239;
 }
 
+:root[data-theme="shore"] {
+  --bg-void-rgb: 247, 240, 225;
+  --bg-deep-rgb: 236, 224, 201;
+  --bg-midnight-rgb: 220, 205, 176;
+  --bg-ink-rgb: 253, 249, 240;
+  --panel-rgb: 255, 255, 255;
+  --overlay-rgb: 4, 8, 18;
+  --card-top-rgb: 252, 247, 237;
+  --card-bottom-rgb: 229, 215, 190;
+  --shadow-rgb: 138, 122, 95;
+  --text-main-rgb: 35, 50, 58;
+  --text-soft-rgb: 54, 73, 84;
+  --text-muted-rgb: 77, 100, 112;
+  --text-faint-rgb: 98, 120, 132;
+  --accent-gold-rgb: 149, 81, 10;
+  --accent-gold-light-rgb: 160, 72, 15;
+  --accent-gold-pale-rgb: 138, 75, 6;
+  --accent-gold-mist-rgb: 124, 71, 0;
+  --accent-dawn-rgb: 166, 58, 28;
+  --accent-violet-rgb: 19, 92, 107;
+  --accent-cyan-rgb: 14, 98, 112;
+  --accent-amber-rgb: 152, 76, 10;
+  --grid-line-rgb: 168, 148, 116;
+  --sheen-rgb: 0, 0, 0;
+  --text-halo-rgb: 255, 255, 255;
+  --header-halo-rgb: 255, 252, 245;
+  --on-accent-rgb: 255, 253, 247;
+  --aurora-base-rgb: 247, 240, 225;
+  --aurora-1-rgb: 108, 22, 28;
+  --aurora-2-rgb: 6, 38, 108;
+  --aurora-3-rgb: 68, 14, 18;
+  --aurora-4-rgb: 4, 28, 86;
+  --particle-dot-rgb: 19, 92, 107;
+  --particle-dot2-rgb: 56, 122, 136;
+  --particle-link-rgb: 168, 146, 112;
+  --particle-link-alpha: 0.28;
+  --danger-bg-rgb: 220, 38, 38;
+  --danger-border-rgb: 185, 28, 28;
+  --danger-text-rgb: 153, 27, 27;
+  --rc-bg-rgb: 252, 248, 239;
+  --rc-title-rgb: 19, 92, 107;
+  --rc-icon-rgb: 149, 81, 10;
+  --rc-text-rgb: 35, 50, 58;
+  --rc-badge-fg-rgb: 35, 50, 58;
+
+  /* 浅色主题按需覆盖的派生与局部回落变量（--card-action-fg 仅在浅色主题声明，保护深色主题 --brand 原色） */
+  --panel-bg: rgba(var(--panel-rgb), 0.62);
+  --card-index-fg: rgba(var(--sheen-rgb), 0.55);
+  --card-action-fg: var(--text-main);
+}
+
 /* 灯箱在任何主题下都保持午夜蓝：看奖状原件时浅底会干扰对图片本身的判读。 */
 .viewer-screen,
 .note-zoom {

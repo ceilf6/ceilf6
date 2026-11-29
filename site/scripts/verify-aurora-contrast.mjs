@@ -628,7 +628,7 @@ function buildBrowserProbeExpression() {
           a2: parseTriplet("--aurora-2-rgb"),
           a3: parseTriplet("--aurora-3-rgb"),
           a4: parseTriplet("--aurora-4-rgb"),
-          sign: 1.0,
+          sign: document.documentElement.dataset.theme === "shore" ? -1.0 : 1.0,
         },
       };
     };
@@ -831,6 +831,7 @@ export async function runAuroraContrastVerification({
     });
 
     const results = {};
+    const themeResults = {};
     for (const [key, vp] of [
       ["desktop_1280x800", { width: 1280, height: 800, mobile: false }],
       ["mobile_375x812", { width: 375, height: 812, mobile: true }],
@@ -841,9 +842,18 @@ export async function runAuroraContrastVerification({
         deviceScaleFactor: 1,
         mobile: vp.mobile,
       });
+      // 确保每个视口起始回到默认 midnight，先校验 a24f7626 固定基线与突变门禁，再在同一个页面原地切换扫描 forest 与 shore
+      await cdp.send("Network.enable");
+      await cdp.send("Network.clearBrowserCookies");
       const loadDone = cdp.onceEvent("Page.loadEventFired", 15000);
       await cdp.send("Page.navigate", { url: `${server.origin}/` }, 15000);
       await loadDone;
+      await cdp.send("Runtime.evaluate", {
+        expression: `window.localStorage.removeItem("wjh-theme"); document.cookie = "wjh_theme=midnight;path=/";`,
+      });
+      const reloadDone = cdp.onceEvent("Page.loadEventFired", 15000);
+      await cdp.send("Page.reload", {}, 15000);
+      await reloadDone;
       await cdp.send(
         "Runtime.evaluate",
         {
@@ -867,11 +877,74 @@ export async function runAuroraContrastVerification({
         );
       }
       results[key] = evalRes.result.value;
+      themeResults[key] = { midnight: evalRes.result.value };
+
+      for (const [themeId, radioLabel, expectedSign] of [
+        ["forest", "森林", 1],
+        ["shore", "沙滩海洋", -1],
+      ]) {
+        await cdp.send(
+          "Runtime.evaluate",
+          {
+            expression: `(() => {
+              const trigger = document.querySelector('button[aria-label="切换主题"]');
+              if (!trigger) throw new Error("未找到顶栏切换主题按钮");
+              if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
+              const opt = document.querySelector('[role="radio"][aria-label="${radioLabel}"]');
+              if (!opt) throw new Error("未找到主题选项: ${radioLabel}");
+              opt.click();
+              return new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 260));
+            })()`,
+            awaitPromise: true,
+          },
+          10000,
+        );
+        const themeEval = await cdp.send(
+          "Runtime.evaluate",
+          {
+            expression: buildBrowserProbeExpression(),
+            returnByValue: true,
+          },
+          30000,
+        );
+        if (themeEval.exceptionDetails) {
+          throw new Error(
+            `浏览器极光采样执行异常 (${key} / ${themeId}): ${JSON.stringify(themeEval.exceptionDetails)}`,
+          );
+        }
+        const tv = themeEval.result.value;
+        assert.equal(tv.expectedAuroraFromCss.sign, expectedSign);
+        assertProductionUniformWiring(tv.productionUniforms, tv.expectedAuroraFromCss);
+        assert.ok(
+          tv.grid.panelBodyText >= 4.5 && tv.fullResAtWorstT.panelBodyText >= 4.5,
+          `${key}/${themeId} .hero-content 正文色对比度未达 4.5: ${JSON.stringify(tv)}`,
+        );
+        assert.ok(
+          tv.grid.panelSecondary >= 4.5 && tv.fullResAtWorstT.panelSecondary >= 4.5,
+          `${key}/${themeId} .hero-eyebrow/.hero-bio 次要文字对比度未达 4.5: ${JSON.stringify(tv)}`,
+        );
+        assert.ok(
+          tv.grid.panelMention >= 4.5 && tv.fullResAtWorstT.panelMention >= 4.5,
+          `${key}/${themeId} .hero-mention 链接对比度未达 4.5: ${JSON.stringify(tv)}`,
+        );
+        assert.ok(
+          tv.heroTitleFontSizePx >= 24 &&
+            tv.grid.panelHeroTitleGradient >= 3.0 &&
+            tv.fullResAtWorstT.panelHeroTitleGradient >= 3.0,
+          `${key}/${themeId} .hero-name 大字号渐变标题对比度未达 3.0: ${JSON.stringify(tv)}`,
+        );
+        themeResults[key][themeId] = tv;
+      }
     }
 
     cdp.close();
     assertContrastReport(results);
-    return { ok: true, baseline: "a24f7626", results: roundDeep(results) };
+    return {
+      ok: true,
+      baseline: "a24f7626",
+      results: roundDeep(results),
+      themeResults: roundDeep(themeResults),
+    };
   } finally {
     if (chrome) await chrome.cleanup();
     await server.close();

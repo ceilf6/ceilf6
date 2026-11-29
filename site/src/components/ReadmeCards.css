@@ -46,6 +46,14 @@
   color: rgba(var(--accent-dawn-rgb), 0.92);
 }
 
+:root[data-theme="shore"] .readme-card-loader {
+  color: var(--text-muted);
+}
+
+:root[data-theme="shore"] .readme-card.is-error .readme-card-loader {
+  color: var(--accent-dawn);
+}
+
 .readme-card.is-error .readme-card-loader::before {
   display: none;
 }

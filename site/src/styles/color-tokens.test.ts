@@ -81,11 +81,19 @@ const REQUIRED_ROOT_COMPOSITES = [
   "--card-index-fg",
 ] as const;
 
-/** 允许在 :root[data-theme="..."] 主题覆盖块中按需覆盖的派生变量白名单（每项必须在 :root 中存在默认定义） */
-const THEME_OVERRIDABLE = new Set([
+/** 允许在 :root[data-theme="..."] 主题覆盖块中覆盖、且必须在 :root 中存在默认定义的复合变量 */
+const THEME_OVERRIDABLE_ROOT_COMPOSITES = new Set([
   "--panel-bg",
   "--card-index-fg",
 ]);
+
+/**
+ * 仅允许在特定主题块声明、且严禁写入 :root 的局部回落覆盖变量（方案 §4.6、§5.2）：
+ * 键为自定义属性名，值为组件使用处必须提供的 var(...) 回退表达式，确保默认/深色主题不因 :root 缺局部变量而变为 guaranteed-invalid。
+ */
+const THEME_SCOPED_FALLBACK_OVERRIDES: Readonly<Record<string, string>> = {
+  "--card-action-fg": "var(--brand)",
+};
 
 function isThemeParameterProp(prop: string): boolean {
   return prop.endsWith("-rgb") || prop === "--particle-link-alpha";
@@ -539,9 +547,38 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
     const discoveredThemes: string[] = [];
     const violations: string[] = [];
 
-    for (const overridable of THEME_OVERRIDABLE) {
+    for (const overridable of THEME_OVERRIDABLE_ROOT_COMPOSITES) {
       if (!rootDefinedProps.has(overridable)) {
-        violations.push(`THEME_OVERRIDABLE 包含 :root 未定义的派生变量: ${overridable}`);
+        violations.push(`THEME_OVERRIDABLE_ROOT_COMPOSITES 包含 :root 未定义的派生变量: ${overridable}`);
+      }
+    }
+    for (const [scopedProp, requiredFallback] of Object.entries(
+      THEME_SCOPED_FALLBACK_OVERRIDES,
+    )) {
+      if (rootDefinedProps.has(scopedProp)) {
+        violations.push(
+          `${scopedProp} 严禁写入 :root（会导致深色主题 ${requiredFallback} 回落失效，见方案 §5.2）`,
+        );
+      }
+      const expectedCall = `var(${scopedProp}, ${requiredFallback})`;
+      let foundConsumer = false;
+      for (const [rel, { rules }] of parsedByFile.entries()) {
+        if (rel === TOKENS_REL_PATH) continue;
+        for (const r of rules) {
+          for (const d of r.declarations) {
+            if (d.value.includes(scopedProp)) {
+              foundConsumer = true;
+              if (!d.value.replace(/\s+/g, " ").includes(expectedCall)) {
+                violations.push(
+                  `${d.file}:${d.line} 引用 ${scopedProp} 时必须提供回退 ${expectedCall}: ${d.value}`,
+                );
+              }
+            }
+          }
+        }
+      }
+      if (!foundConsumer) {
+        violations.push(`THEME_SCOPED_FALLBACK_OVERRIDES 中的 ${scopedProp} 未被任何组件 CSS 消费`);
       }
     }
 
@@ -585,9 +622,12 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
               );
             }
           }
-        } else if (!THEME_OVERRIDABLE.has(decl.prop)) {
+        } else if (
+          !THEME_OVERRIDABLE_ROOT_COMPOSITES.has(decl.prop) &&
+          !(decl.prop in THEME_SCOPED_FALLBACK_OVERRIDES)
+        ) {
           violations.push(
-            `${decl.file}:${decl.line} (${rule.selector}) 声明了未登记进 THEME_OVERRIDABLE 的非参数变量: ${decl.prop}`,
+            `${decl.file}:${decl.line} (${rule.selector}) 声明了未授权的非参数变量: ${decl.prop}`,
           );
         }
       }

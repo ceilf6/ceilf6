@@ -65,6 +65,26 @@
       --danger-text-rgb: 254, 202, 202;
     }
 
+    :root[data-theme="shore"] {
+      --bg-void-rgb: 247, 240, 225;
+      --bg-deep-rgb: 236, 224, 201;
+      --bg-midnight-rgb: 220, 205, 176;
+      --bg-ink-rgb: 253, 249, 240;
+      --panel-rgb: 255, 255, 255;
+      --shadow-rgb: 138, 122, 95;
+      --text-main-rgb: 35, 50, 58;
+      --text-muted-rgb: 77, 100, 112;
+      --accent-gold-rgb: 149, 81, 10;
+      --accent-gold-pale-rgb: 138, 75, 6;
+      --accent-dawn-rgb: 166, 58, 28;
+      --accent-violet-rgb: 19, 92, 107;
+      --sheen-rgb: 0, 0, 0;
+      --on-accent-rgb: 255, 253, 247;
+      --danger-bg-rgb: 220, 38, 38;
+      --danger-border-rgb: 185, 28, 28;
+      --danger-text-rgb: 153, 27, 27;
+    }
+
     * {
       box-sizing: border-box;
       margin: 0;
@@ -285,6 +305,11 @@
       outline: none;
       border-color: var(--accent-gold);
       box-shadow: 0 0 0 3px rgba(var(--accent-gold-rgb), 0.18);
+    }
+
+    .auth-card input::placeholder {
+      color: var(--text-muted);
+      opacity: 1;
     }
 
     .auth-card input[type="checkbox"] {

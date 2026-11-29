@@ -161,18 +161,19 @@ class AccountThemeCookieRenderingTests(TestCase):
         self.assertIn('<html lang="zh-CN" data-theme="midnight">', html_default)
         self.assertIn("Cookie", res_default.headers.get("Vary", ""))
 
-        # 2) Valid `forest` cookie -> data-theme="forest" + :root[data-theme="forest"] CSS block
-        client.cookies["wjh_theme"] = "forest"
-        for path in ("/accounts/login/", "/accounts/signup/", "/accounts/password/reset/"):
-            res_forest = client.get(path)
-            self.assertEqual(res_forest.status_code, 200)
-            html_forest = res_forest.content.decode("utf-8")
-            self.assertIn('<html lang="zh-CN" data-theme="forest">', html_forest)
-            self.assertIn(':root[data-theme="forest"]', html_forest)
+        # 2) Valid `forest` and `shore` cookies -> matching data-theme + CSS block
+        for valid_theme in ("forest", "shore"):
+            client.cookies["wjh_theme"] = valid_theme
+            for path in ("/accounts/login/", "/accounts/signup/", "/accounts/password/reset/"):
+                res_valid = client.get(path)
+                self.assertEqual(res_valid.status_code, 200)
+                html_valid = res_valid.content.decode("utf-8")
+                self.assertIn(f'<html lang="zh-CN" data-theme="{valid_theme}">', html_valid)
+                self.assertIn(f':root[data-theme="{valid_theme}"]', html_valid)
 
-        # 3) Unpublished `shore`, prototype keys, traversal, XSS, malformed percent-encoding, empty, and overlong values -> `midnight`
+        # 3) Unknown themes, prototype keys, traversal, XSS, malformed percent-encoding, empty, and overlong values -> `midnight`
         for bad_val in (
-            "shore",
+            "solarized",
             "__proto__",
             "constructor",
             "../../evil",
@@ -195,13 +196,14 @@ class AccountThemeCookieRenderingTests(TestCase):
     def test_21_non_accounts_403_template_inherits_whitelisted_site_theme(self) -> None:
         rf = RequestFactory()
 
-        req_forest = rf.get("/blog/restricted/")
-        req_forest.COOKIES["wjh_theme"] = "forest"
-        res_forest = permission_denied(req_forest, PermissionDenied("forbidden"))
-        self.assertEqual(res_forest.status_code, 403)
-        html_forest = res_forest.content.decode("utf-8")
-        self.assertIn('<html lang="zh-CN" data-theme="forest">', html_forest)
-        self.assertIn("403 · 无访问权限", html_forest)
+        for valid_theme in ("forest", "shore"):
+            req_valid = rf.get("/blog/restricted/")
+            req_valid.COOKIES["wjh_theme"] = valid_theme
+            res_valid = permission_denied(req_valid, PermissionDenied("forbidden"))
+            self.assertEqual(res_valid.status_code, 403)
+            html_valid = res_valid.content.decode("utf-8")
+            self.assertIn(f'<html lang="zh-CN" data-theme="{valid_theme}">', html_valid)
+            self.assertIn("403 · 无访问权限", html_valid)
 
         req_bad = rf.get("/blog/restricted/")
         req_bad.COOKIES["wjh_theme"] = "__proto__"

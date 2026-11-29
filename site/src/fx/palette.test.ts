@@ -1,12 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { PUBLISHED_THEMES } from "../theme/theme";
 import {
   FX_NUMBER_FALLBACKS,
   FX_RGB_FALLBACKS,
   PARTICLE_SPEED_BY_THEME,
   getParticleSpeedScale,
   readAlphaToken,
+  readAuroraPalette,
   readRgbToken,
   rgba,
   scaleParticleSpeeds,
@@ -47,6 +49,7 @@ function parseFirstRootBlock(css: string): Map<string, string> {
 
 afterEach(() => {
   document.documentElement.removeAttribute("style");
+  delete document.documentElement.dataset.theme;
 });
 
 describe("fx/palette", () => {
@@ -145,15 +148,27 @@ describe("fx/palette", () => {
     });
   });
 
-  describe("粒子速度倍率辅助函数", () => {
-    it("midnight 默认速度倍率为 1，forest 为更慢的 0.65，未知主题安全回落 1", () => {
+  describe("粒子速度倍率与极光混合符号辅助函数", () => {
+    it("PARTICLE_SPEED_BY_THEME 覆盖全部已发布主题：midnight 为 1、forest 为更慢的 0.65、shore 为 0.85，未知主题安全回落 1", () => {
+      expect(Object.keys(PARTICLE_SPEED_BY_THEME).sort()).toEqual([...PUBLISHED_THEMES].sort());
       expect(PARTICLE_SPEED_BY_THEME.midnight).toBe(1);
       expect(PARTICLE_SPEED_BY_THEME.forest).toBe(0.65);
-      expect(PARTICLE_SPEED_BY_THEME.forest).toBeLessThan(1);
+      expect(PARTICLE_SPEED_BY_THEME.shore).toBe(0.85);
+      expect(PARTICLE_SPEED_BY_THEME.forest).toBeLessThan(PARTICLE_SPEED_BY_THEME.shore);
+      expect(PARTICLE_SPEED_BY_THEME.shore).toBeLessThan(PARTICLE_SPEED_BY_THEME.midnight);
       expect(getParticleSpeedScale("midnight")).toBe(1);
       expect(getParticleSpeedScale("forest")).toBe(0.65);
+      expect(getParticleSpeedScale("shore")).toBe(0.85);
       expect(getParticleSpeedScale("unknown-theme")).toBe(1);
       expect(getParticleSpeedScale("__proto__")).toBe(1);
+    });
+
+    it("readAuroraPalette 在 midnight/forest 下返回 sign = +1，在 shore 下返回减色合成 sign = -1", () => {
+      expect(readAuroraPalette().sign).toBe(1);
+      document.documentElement.dataset.theme = "forest";
+      expect(readAuroraPalette().sign).toBe(1);
+      document.documentElement.dataset.theme = "shore";
+      expect(readAuroraPalette().sign).toBe(-1);
     });
 
     it("scaleParticleSpeeds 原地等比缩放 vx/vy/bvx/bvy 且不改动坐标", () => {

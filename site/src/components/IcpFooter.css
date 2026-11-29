@@ -27,3 +27,13 @@
   outline-offset: 3px;
   border-radius: 4px;
 }
+
+:root[data-theme="shore"] .icp-footer a {
+  color: var(--text-main);
+  opacity: 0.88;
+}
+
+:root[data-theme="shore"] .icp-footer a:hover {
+  color: var(--accent-gold);
+  opacity: 1;
+}
