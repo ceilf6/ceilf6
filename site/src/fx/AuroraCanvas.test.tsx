@@ -68,7 +68,7 @@ describe("AuroraCanvas", () => {
     expect(uniform1f).toHaveBeenCalledWith({ name: "uSign" }, 1);
   });
 
-  it("页内切换主题时在同一个 WebGL program 上原地重传新主题的 uniform3f 与 uSign，不重建上下文", () => {
+  it("页内连续切换 midnight -> shore -> forest 时在同一个 WebGL program 上原地重传颜色，且 uSign 依次传入 +1 -> -1 -> +1", () => {
     document.documentElement.style.setProperty("--aurora-base-rgb", "11, 18, 38");
     document.documentElement.style.setProperty("--aurora-1-rgb", "255, 192, 105");
     vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
@@ -91,19 +91,33 @@ describe("AuroraCanvas", () => {
 
     render(<AuroraCanvas className="hero-aurora" />);
     expect(initQuadProgram).toHaveBeenCalledTimes(1);
-    uniform3f.mockClear();
-    uniform1f.mockClear();
 
+    // 1) 初始挂载 midnight -> uSign = +1
+    const getUSignCalls = () =>
+      uniform1f.mock.calls
+        .filter((call) => (call[0] as { name?: string })?.name === "uSign")
+        .map((call) => call[1]);
+    expect(getUSignCalls()).toEqual([1]);
+
+    // 2) 切换到浅色 shore -> 同一 program 重传颜色且 uSign = -1
+    document.documentElement.style.setProperty("--aurora-base-rgb", "247, 240, 225");
+    document.documentElement.style.setProperty("--aurora-1-rgb", "108, 22, 28");
+    setTheme("shore");
+    expect(initQuadProgram).toHaveBeenCalledTimes(1);
+    expect(destroy).not.toHaveBeenCalled();
+    expect(uniform3f).toHaveBeenCalledWith({ name: "uBase" }, 247 / 255, 240 / 255, 225 / 255);
+    expect(uniform3f).toHaveBeenCalledWith({ name: "uA1" }, 108 / 255, 22 / 255, 28 / 255);
+    expect(getUSignCalls()).toEqual([1, -1]);
+
+    // 3) 切回深色 forest -> 同一 program 重传颜色且 uSign 恢复 +1
     document.documentElement.style.setProperty("--aurora-base-rgb", "7, 18, 12");
     document.documentElement.style.setProperty("--aurora-1-rgb", "96, 168, 92");
     setTheme("forest");
-
     expect(initQuadProgram).toHaveBeenCalledTimes(1);
     expect(destroy).not.toHaveBeenCalled();
-    expect(uniform3f).toHaveBeenCalledTimes(5);
     expect(uniform3f).toHaveBeenCalledWith({ name: "uBase" }, 7 / 255, 18 / 255, 12 / 255);
     expect(uniform3f).toHaveBeenCalledWith({ name: "uA1" }, 96 / 255, 168 / 255, 92 / 255);
-    expect(uniform1f).toHaveBeenCalledWith({ name: "uSign" }, 1);
+    expect(getUSignCalls()).toEqual([1, -1, 1]);
   });
 
   it("无 WebGL(jsdom)渲染静态渐变兜底 div", () => {

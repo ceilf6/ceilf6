@@ -10,7 +10,7 @@ from django.utils.functional import SimpleLazyObject
 
 THEME_COOKIE_NAME = "wjh_theme"
 DEFAULT_SITE_THEME = "midnight"
-PUBLISHED_SITE_THEMES: frozenset[str] = frozenset({"midnight", "forest"})
+PUBLISHED_SITE_THEMES: frozenset[str] = frozenset({"midnight", "forest", "shore"})
 
 
 def resolve_site_theme(request: HttpRequest) -> str:

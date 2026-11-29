@@ -78,22 +78,7 @@ body::after {
   content: "";
   position: fixed;
   inset: -12%;
-  background:
-    radial-gradient(
-      32% 38% at 14% 72%,
-      rgba(var(--accent-gold-rgb), 0.22) 0%,
-      transparent 100%
-    ),
-    radial-gradient(
-      36% 42% at 83% 18%,
-      rgba(var(--accent-violet-rgb), 0.16) 0%,
-      transparent 100%
-    ),
-    radial-gradient(
-      34% 36% at 44% 48%,
-      rgba(var(--accent-dawn-rgb), 0.14) 0%,
-      transparent 100%
-    );
+  background: var(--page-orbs);
   filter: blur(14px);
   animation: floatOrbs 30s ease-in-out infinite;
   z-index: -2;

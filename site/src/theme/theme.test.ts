@@ -49,14 +49,15 @@ afterEach(() => {
   document.querySelector('meta[name="theme-color"]')?.remove();
 });
 
-describe("theme 基础设施与首屏防闪契约（Step 05）", () => {
-  it("本步仅发布 midnight 与 forest 两套主题，尚未发布的 shore 与异常输入全部回落 midnight", () => {
-    expect(PUBLISHED_THEMES).toEqual(["midnight", "forest"]);
-    expect(THEME_OPTIONS.map((o) => o.id)).toEqual(["midnight", "forest"]);
+describe("theme 基础设施与首屏防闪契约（三套主题完整版）", () => {
+  it("完整发布 midnight、forest、shore 三套主题，未知主题与原型链/脏输入全部回落 midnight", () => {
+    expect(PUBLISHED_THEMES).toEqual(["midnight", "forest", "shore"]);
+    expect(THEME_OPTIONS.map((o) => o.id)).toEqual(["midnight", "forest", "shore"]);
+    expect(THEME_OPTIONS.map((o) => o.label)).toEqual(["午夜蓝", "森林", "沙滩海洋"]);
     expect(DEFAULT_THEME).toBe("midnight");
 
     const dirtyInputs: unknown[] = [
-      "shore",
+      "solarized",
       "../../evil",
       "<script>alert(1)</script>",
       "%ZZ",
@@ -76,7 +77,7 @@ describe("theme 基础设施与首屏防闪契约（Step 05）", () => {
     }
   });
 
-  it("index.html <head> 含 theme-color、按 data-theme 选择的 <style> 及同步防闪内联脚本，且绝不写行内 backgroundColor", () => {
+  it("index.html <head> 含 theme-color、按 data-theme 选择的 <style>（含 forest 与 shore）及同步防闪内联脚本，且绝不写行内 backgroundColor", () => {
     const headMatch = /<head>([\s\S]*?)<\/head>/i.exec(indexHtml);
     expect(headMatch).not.toBeNull();
     const headHtml = headMatch![1];
@@ -88,7 +89,7 @@ describe("theme 基础设施与首屏防闪契约（Step 05）", () => {
     const headCss = styleMatch![1];
     expect(headCss).toMatch(/html\s*\{\s*background-color:\s*#0b1226\s*\}/);
     expect(headCss).toMatch(/html\[data-theme="forest"\]\s*\{\s*background-color:\s*#07120c\s*\}/);
-    expect(headCss).not.toContain("shore");
+    expect(headCss).toMatch(/html\[data-theme="shore"\]\s*\{\s*background-color:\s*#f7f0e1\s*\}/);
 
     const inlineScript = extractHeadInlineScript(indexHtml);
     expect(inlineScript).not.toMatch(/\bimport\b/);
@@ -96,7 +97,7 @@ describe("theme 基础设施与首屏防闪契约（Step 05）", () => {
     expect(inlineScript).not.toContain("style.");
   });
 
-  it("首屏内联脚本与 initTheme() 在非法编码/脏 Cookie/空存储下均显式写入 data-theme=midnight，且 Cookie 缺失但 localStorage=forest 时自动回写 Cookie", () => {
+  it("首屏内联脚本与 initTheme() 在非法编码/脏 Cookie/空存储下均显式写入 data-theme=midnight，遵循合法 Cookie 优先于 localStorage 的优先级并自动补写缺失 Cookie", () => {
     const inlineScript = extractHeadInlineScript(indexHtml);
     const runHeadScript = () => {
       new Function(inlineScript)();
@@ -110,7 +111,7 @@ describe("theme 基础设施与首屏防闪契约（Step 05）", () => {
     expect(meta.getAttribute("content")).toBe("#0b1226");
     expect(document.documentElement.style.backgroundColor).toBe("");
 
-    // 2) Cookie 含原型链属性名（__proto__/constructor/toString）、非法百分号编码 %ZZ、shore（未发布）、路径穿越或脚本注入：均不抛错且显式回落 midnight 与默认 theme-color
+    // 2) Cookie 含原型链属性名（__proto__/constructor/toString）、非法百分号编码 %ZZ、未知主题、路径穿越或脚本注入：均不抛错且显式回落 midnight 与默认 theme-color
     for (const badCookie of [
       "__proto__",
       "constructor",
@@ -118,7 +119,7 @@ describe("theme 基础设施与首屏防闪契约（Step 05）", () => {
       "valueOf",
       "hasOwnProperty",
       "%ZZ",
-      "shore",
+      "solarized",
       "../../evil",
       "<script>",
       "x".repeat(300),
@@ -133,12 +134,12 @@ describe("theme 基础设施与首屏防闪契约（Step 05）", () => {
       expect(meta.getAttribute("content"), `cookie=${badCookie}`).toBe("#0b1226");
     }
 
-    // 2b) localStorage 含原型链属性名或未发布主题：同样回落 midnight 与默认 theme-color
+    // 2b) localStorage 含原型链属性名或未知主题：同样回落 midnight 与默认 theme-color
     for (const badStorage of [
       "__proto__",
       "constructor",
       "toString",
-      "shore",
+      "solarized",
       "<script>",
     ]) {
       document.cookie = `${THEME_COOKIE_NAME}=;path=/;max-age=0`;
@@ -151,23 +152,35 @@ describe("theme 基础设施与首屏防闪契约（Step 05）", () => {
       expect(meta.getAttribute("content"), `storage=${badStorage}`).toBe("#0b1226");
     }
 
-    // 2c) Cookie 为 __proto__ 但 localStorage 为合法 forest：必须拒绝原型属性名并回退到 localStorage=forest、补写 Cookie
+    // 2c) Cookie 为 __proto__ 但 localStorage 为合法 shore：必须拒绝原型属性名并回退到 localStorage=shore、补写 Cookie
     document.cookie = `${THEME_COOKIE_NAME}=__proto__;path=/`;
     delete document.documentElement.dataset.theme;
-    window.localStorage.setItem(THEME_STORAGE_KEY, "forest");
+    window.localStorage.setItem(THEME_STORAGE_KEY, "shore");
+    runHeadScript();
+    expect(document.documentElement.dataset.theme).toBe("shore");
+    expect(readThemeCookie()).toBe("shore");
+    expect(meta.getAttribute("content")).toBe("#f7f0e1");
+
+    // 2d) 双向合法冲突时始终以 Cookie 为准（兼容 %66orest 百分号编码）
+    document.cookie = `${THEME_COOKIE_NAME}=%66orest;path=/`;
+    window.localStorage.setItem(THEME_STORAGE_KEY, "shore");
     runHeadScript();
     expect(document.documentElement.dataset.theme).toBe("forest");
-    expect(readThemeCookie()).toBe("forest");
     expect(meta.getAttribute("content")).toBe("#07120c");
 
-    // 3) Cookie 被清掉但 localStorage 仍是 forest：首屏脚本必须把 Cookie 补写回 forest 并同步 meta
+    document.cookie = `${THEME_COOKIE_NAME}=shore;path=/`;
+    window.localStorage.setItem(THEME_STORAGE_KEY, "forest");
+    expect(initTheme()).toBe("shore");
+    expect(meta.getAttribute("content")).toBe("#f7f0e1");
+
+    // 3) Cookie 被清掉但 localStorage 仍是 shore：首屏脚本必须把 Cookie 补写回 shore 并同步 meta
     document.cookie = `${THEME_COOKIE_NAME}=;path=/;max-age=0`;
     delete document.documentElement.dataset.theme;
-    window.localStorage.setItem(THEME_STORAGE_KEY, "forest");
+    window.localStorage.setItem(THEME_STORAGE_KEY, "shore");
     runHeadScript();
-    expect(document.documentElement.dataset.theme).toBe("forest");
-    expect(readThemeCookie()).toBe("forest");
-    expect(meta.getAttribute("content")).toBe("#07120c");
+    expect(document.documentElement.dataset.theme).toBe("shore");
+    expect(readThemeCookie()).toBe("shore");
+    expect(meta.getAttribute("content")).toBe("#f7f0e1");
 
     // 4) initTheme() 对同一「Cookie 缺失 + localStorage=forest」场景同样补写 Cookie
     document.cookie = `${THEME_COOKIE_NAME}=;path=/;max-age=0`;
@@ -178,11 +191,16 @@ describe("theme 基础设施与首屏防闪契约（Step 05）", () => {
     expect(readThemeCookie()).toBe("forest");
   });
 
-  it("跨源一致性守卫：theme.ts、index.html、Django context_processors.py、tokens.css 与 account/base.html 五处主题清单及底色完全同步", () => {
+  it("跨源一致性守卫：theme.ts、index.html、Django context_processors.py + settings.py、tokens.css 与 account/base.html 全部同步", () => {
     const contextPy = readFileSync(
       resolve(process.cwd(), "server/accounts/context_processors.py"),
       "utf8",
     );
+    const settingsPy = readFileSync(
+      resolve(process.cwd(), "server/config/settings.py"),
+      "utf8",
+    );
+    expect(settingsPy).toContain('"accounts.context_processors.site_theme"');
     const tokensCss = readFileSync(
       resolve(process.cwd(), "src/styles/tokens.css"),
       "utf8",

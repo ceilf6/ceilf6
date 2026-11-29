@@ -62,7 +62,7 @@
   align-items: center;
   justify-content: center;
   gap: 12px;
-  color: rgba(var(--text-soft-rgb), 0.66);
+  color: var(--loader-fg);
   font-size: 13px;
   letter-spacing: 0;
   background:

@@ -9,12 +9,13 @@
     <style>
       html { background-color: #0b1226 }
       html[data-theme="forest"] { background-color: #07120c }
+      html[data-theme="shore"] { background-color: #f7f0e1 }
     </style>
     <script>
       (function () {
         var has = Object.prototype.hasOwnProperty;
-        var ok = { midnight: 1, forest: 1 };
-        var mmeta = { midnight: "#0b1226", forest: "#07120c" };
+        var ok = { midnight: 1, forest: 1, shore: 1 };
+        var mmeta = { midnight: "#0b1226", forest: "#07120c", shore: "#f7f0e1" };
         var t = "";
         try {
           var m = document.cookie.match(/(?:^|;\s*)wjh_theme=([^;]*)/);

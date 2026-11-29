@@ -81,11 +81,33 @@ const REQUIRED_ROOT_COMPOSITES = [
   "--card-index-fg",
 ] as const;
 
-/** 允许在 :root[data-theme="..."] 主题覆盖块中按需覆盖的派生变量白名单（每项必须在 :root 中存在默认定义） */
-const THEME_OVERRIDABLE = new Set([
+/** 允许在 :root[data-theme="..."] 主题覆盖块中覆盖、且必须在 :root 中存在默认定义的复合与语义变量 */
+const THEME_OVERRIDABLE_ROOT_COMPOSITES = new Set([
   "--panel-bg",
   "--card-index-fg",
+  "--footer-fg",
+  "--footer-opacity",
+  "--banner-desc-fg",
+  "--banner-desc-hover-fg",
+  "--loader-fg",
+  "--comment-meta-fg",
+  "--placeholder-fg",
+  "--page-background",
+  "--page-orbs",
 ]);
+
+/**
+ * 仅允许在特定主题块声明、且严禁写入 :root 的局部回落覆盖变量（方案 §4.6、§5.2）：
+ * 键为自定义属性名，包含使用处必须提供的 var(...) 回退表达式与必须声明它的主题块及取值。
+ */
+const THEME_SCOPED_FALLBACK_OVERRIDES: Readonly<
+  Record<string, { fallback: string; requiredThemeValues: Readonly<Record<string, string>> }>
+> = {
+  "--card-action-fg": {
+    fallback: "var(--brand)",
+    requiredThemeValues: { shore: "var(--text-main)" },
+  },
+};
 
 function isThemeParameterProp(prop: string): boolean {
   return prop.endsWith("-rgb") || prop === "--particle-link-alpha";
@@ -473,6 +495,15 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       }
     }
 
+    const allTokensVars = new Set<string>();
+    for (const r of tokensEntry.rules) {
+      if (r.atRule === null && (r.selector === ":root" || r.selector.startsWith(":root[data-theme="))) {
+        for (const d of r.declarations) {
+          if (d.prop.startsWith("--")) allTokensVars.add(d.prop);
+        }
+      }
+    }
+
     let matchedNoteZoomClose = false;
     for (const [, { rules }] of parsedByFile.entries()) {
       for (const rule of rules) {
@@ -484,7 +515,7 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
             /var\(\s*(--[a-zA-Z0-9-]+)/g,
           )) {
             const varName = m[1];
-            if (rootMap.has(varName) && !lockMap.has(varName)) {
+            if (allTokensVars.has(varName) && !lockMap.has(varName)) {
               lockErrors.push(
                 `${decl.file}:${decl.line} (${rule.selector}) 使用了 ${varName}，但 tokens.css 灯箱锁定块未重新声明它`,
               );
@@ -539,9 +570,61 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
     const discoveredThemes: string[] = [];
     const violations: string[] = [];
 
-    for (const overridable of THEME_OVERRIDABLE) {
+    // 禁止除 tokens.css 外的任何组件/全局 CSS 文件私自书写 [data-theme] 选择器
+    for (const [rel, { rules }] of parsedByFile.entries()) {
+      if (rel === TOKENS_REL_PATH) continue;
+      for (const r of rules) {
+        if (/data-theme/i.test(r.selector)) {
+          violations.push(
+            `${r.file}:${r.line} 禁止在 tokens.css 之外私自声明主题选择器（请改用 tokens.css 语义变量）: ${r.selector}`,
+          );
+        }
+      }
+    }
+
+    for (const overridable of THEME_OVERRIDABLE_ROOT_COMPOSITES) {
       if (!rootDefinedProps.has(overridable)) {
-        violations.push(`THEME_OVERRIDABLE 包含 :root 未定义的派生变量: ${overridable}`);
+        violations.push(`THEME_OVERRIDABLE_ROOT_COMPOSITES 包含 :root 未定义的派生变量: ${overridable}`);
+      }
+    }
+    for (const [scopedProp, spec] of Object.entries(
+      THEME_SCOPED_FALLBACK_OVERRIDES,
+    )) {
+      if (rootDefinedProps.has(scopedProp)) {
+        violations.push(
+          `${scopedProp} 严禁写入 :root（会导致深色主题 ${spec.fallback} 回落失效，见方案 §5.2）`,
+        );
+      }
+      const expectedCall = `var(${scopedProp}, ${spec.fallback})`;
+      let foundConsumer = false;
+      for (const [rel, { rules }] of parsedByFile.entries()) {
+        if (rel === TOKENS_REL_PATH) continue;
+        for (const r of rules) {
+          for (const d of r.declarations) {
+            if (d.value.includes(scopedProp)) {
+              foundConsumer = true;
+              if (!d.value.replace(/\s+/g, " ").includes(expectedCall)) {
+                violations.push(
+                  `${d.file}:${d.line} 引用 ${scopedProp} 时必须提供回退 ${expectedCall}: ${d.value}`,
+                );
+              }
+            }
+          }
+        }
+      }
+      if (!foundConsumer) {
+        violations.push(`THEME_SCOPED_FALLBACK_OVERRIDES 中的 ${scopedProp} 未被任何组件 CSS 消费`);
+      }
+      for (const [reqTheme, reqVal] of Object.entries(spec.requiredThemeValues)) {
+        const tRule = tokensEntry.rules.find(
+          (r) => r.atRule === null && r.selector === `:root[data-theme="${reqTheme}"]`,
+        );
+        const foundDecl = tRule?.declarations.find((d) => d.prop === scopedProp);
+        if (!foundDecl || foundDecl.value.trim() !== reqVal) {
+          violations.push(
+            `:root[data-theme="${reqTheme}"] 必须声明 ${scopedProp}: ${reqVal}（实际: ${foundDecl?.value ?? "缺失"}）`,
+          );
+        }
       }
     }
 
@@ -585,9 +668,12 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
               );
             }
           }
-        } else if (!THEME_OVERRIDABLE.has(decl.prop)) {
+        } else if (
+          !THEME_OVERRIDABLE_ROOT_COMPOSITES.has(decl.prop) &&
+          !(decl.prop in THEME_SCOPED_FALLBACK_OVERRIDES)
+        ) {
           violations.push(
-            `${decl.file}:${decl.line} (${rule.selector}) 声明了未登记进 THEME_OVERRIDABLE 的非参数变量: ${decl.prop}`,
+            `${decl.file}:${decl.line} (${rule.selector}) 声明了未授权的非参数变量: ${decl.prop}`,
           );
         }
       }

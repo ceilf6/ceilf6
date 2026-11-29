@@ -39,10 +39,16 @@
       --panel-border: rgba(var(--accent-gold-pale-rgb), 0.22);
       --input-bg: rgba(var(--bg-ink-rgb), 0.72);
       --input-border: rgba(var(--text-muted-rgb), 0.28);
+      --input-placeholder: rgba(var(--text-muted-rgb), 0.85);
       --danger-bg: rgba(var(--danger-bg-rgb), 0.14);
       --danger-border: rgba(var(--danger-border-rgb), 0.45);
       --info-border: rgba(var(--accent-gold-rgb), 0.36);
       --card-shadow: 0 1px 2px rgba(var(--shadow-rgb), 0.4), 0 18px 38px rgba(var(--shadow-rgb), 0.42);
+      --page-background:
+        radial-gradient(120% 130% at 8% 6%, rgba(var(--accent-gold-rgb), 0.24) 0%, transparent 44%),
+        radial-gradient(120% 150% at 95% 8%, rgba(var(--accent-violet-rgb), 0.16) 0%, transparent 48%),
+        radial-gradient(90% 120% at 50% 104%, rgba(var(--accent-dawn-rgb), 0.28) 0%, transparent 58%),
+        linear-gradient(138deg, var(--bg-void) 0%, var(--bg-deep) 44%, var(--bg-midnight) 100%);
     }
 
     :root[data-theme="forest"] {
@@ -65,6 +71,32 @@
       --danger-text-rgb: 254, 202, 202;
     }
 
+    :root[data-theme="shore"] {
+      --bg-void-rgb: 247, 240, 225;
+      --bg-deep-rgb: 241, 232, 214;
+      --bg-midnight-rgb: 234, 223, 202;
+      --bg-ink-rgb: 253, 249, 240;
+      --panel-rgb: 255, 255, 255;
+      --shadow-rgb: 138, 122, 95;
+      --text-main-rgb: 35, 50, 58;
+      --text-muted-rgb: 64, 86, 98;
+      --accent-gold-rgb: 138, 72, 8;
+      --accent-gold-pale-rgb: 132, 70, 6;
+      --accent-dawn-rgb: 154, 52, 24;
+      --accent-violet-rgb: 19, 92, 107;
+      --sheen-rgb: 0, 0, 0;
+      --on-accent-rgb: 255, 253, 247;
+      --danger-bg-rgb: 220, 38, 38;
+      --danger-border-rgb: 185, 28, 28;
+      --danger-text-rgb: 153, 27, 27;
+      --input-placeholder: var(--text-muted);
+      --page-background:
+        radial-gradient(120% 130% at 8% 6%, rgba(var(--accent-gold-rgb), 0.05) 0%, transparent 44%),
+        radial-gradient(120% 150% at 95% 8%, rgba(var(--accent-violet-rgb), 0.04) 0%, transparent 48%),
+        radial-gradient(90% 120% at 50% 104%, rgba(var(--accent-dawn-rgb), 0.06) 0%, transparent 58%),
+        linear-gradient(138deg, var(--bg-void) 0%, var(--bg-deep) 44%, var(--bg-midnight) 100%);
+    }
+
     * {
       box-sizing: border-box;
       margin: 0;
@@ -74,11 +106,7 @@
     html {
       min-height: 100%;
       background-color: var(--bg-void);
-      background-image:
-        radial-gradient(120% 130% at 8% 6%, rgba(var(--accent-gold-rgb), 0.24) 0%, transparent 44%),
-        radial-gradient(120% 150% at 95% 8%, rgba(var(--accent-violet-rgb), 0.16) 0%, transparent 48%),
-        radial-gradient(90% 120% at 50% 104%, rgba(var(--accent-dawn-rgb), 0.28) 0%, transparent 58%),
-        linear-gradient(138deg, var(--bg-void) 0%, var(--bg-deep) 44%, var(--bg-midnight) 100%);
+      background-image: var(--page-background);
       background-attachment: fixed;
     }
 
@@ -285,6 +313,11 @@
       outline: none;
       border-color: var(--accent-gold);
       box-shadow: 0 0 0 3px rgba(var(--accent-gold-rgb), 0.18);
+    }
+
+    .auth-card input::placeholder {
+      color: var(--input-placeholder);
+      opacity: 1;
     }
 
     .auth-card input[type="checkbox"] {

@@ -78,7 +78,7 @@
 .harness-banner-desc {
   font-size: 13px;
   line-height: 1.7;
-  color: rgba(var(--text-soft-rgb), 0.62);
+  color: var(--banner-desc-fg);
   transition: color 0.35s ease;
 }
 
@@ -105,7 +105,7 @@
 }
 
 .harness-banner:hover .harness-banner-desc {
-  color: rgba(var(--text-soft-rgb), 0.8);
+  color: var(--banner-desc-hover-fg);
 }
 
 .harness-banner:hover .harness-banner-dot {

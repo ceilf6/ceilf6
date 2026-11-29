@@ -447,7 +447,7 @@ describe("SiteHeader 全站单行顶栏", () => {
     expect(awardsCss).toContain("calc(var(--site-header-h) + 32px)");
   });
 
-  it("顶栏主题切换器：位于 GitHub 左侧、仅展示已发布主题（午夜蓝/森林）、键盘可达同步存储/Cookie，并与 AccountPanel 浮层严格互斥", async () => {
+  it("顶栏主题切换器：位于 GitHub 左侧、展示全部三套主题（午夜蓝/森林/沙滩海洋）、键盘可达同步存储/Cookie，并与 AccountPanel 浮层严格互斥", async () => {
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
       matches: query === "(hover: hover) and (pointer: fine)",
       media: query,
@@ -491,34 +491,45 @@ describe("SiteHeader 全站单行顶栏", () => {
     expect(themePanel.hidden).toBe(true);
     expect(accountPanel.hidden).toBe(true);
 
-    // 展开主题浮层：包含 radiogroup 与两项 radio（不含未发布的沙滩海洋）
+    // 展开主题浮层：包含 radiogroup 与三项 radio（午夜蓝 / 森林 / 沙滩海洋）
     await user.click(themeTrigger);
     expect(themeTrigger).toHaveAttribute("aria-expanded", "true");
     expect(themePanel.hidden).toBe(false);
 
     const group = within(themePanel).getByRole("radiogroup", { name: "站点主题" });
     const radios = within(group).getAllByRole("radio");
-    expect(radios.map((r) => r.getAttribute("aria-label"))).toEqual(["午夜蓝", "森林"]);
+    expect(radios.map((r) => r.getAttribute("aria-label"))).toEqual([
+      "午夜蓝",
+      "森林",
+      "沙滩海洋",
+    ]);
     expect(radios[0]).toHaveAttribute("aria-checked", "true");
     expect(radios[1]).toHaveAttribute("aria-checked", "false");
+    expect(radios[2]).toHaveAttribute("aria-checked", "false");
 
-    // Tab 进入当前选中的 radio，方向键切换到「森林」，localStorage 与 Cookie 同步写入
+    // Tab 进入当前选中的 radio，方向键依次切换到「森林」与「沙滩海洋」，localStorage 与 Cookie 同步写入
     await user.tab();
     expect(document.activeElement).toBe(radios[0]);
     await user.keyboard("{ArrowDown}");
     expect(document.activeElement).toBe(radios[1]);
     expect(radios[1]).toHaveAttribute("aria-checked", "true");
-    expect(radios[0]).toHaveAttribute("aria-checked", "false");
     expect(document.documentElement.dataset.theme).toBe("forest");
-    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("forest");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("forest");
     expect(readThemeCookie()).toBe("forest");
+
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(radios[2]);
+    expect(radios[2]).toHaveAttribute("aria-checked", "true");
+    expect(document.documentElement.dataset.theme).toBe("shore");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("shore");
+    expect(readThemeCookie()).toBe("shore");
 
     // Esc 关闭主题浮层并归还焦点给切换主题按钮
     await user.keyboard("{Escape}");
     expect(themePanel.hidden).toBe(true);
     expect(document.activeElement).toBe(themeTrigger);
 
-    // 浮层互斥 1：先开主题浮层，再悬停或点击打开 AccountPanel，主题浮层自动收起
+    // 浮层互斥 1：先开主题浮层，再悬停打开 AccountPanel，主题浮层自动收起
     await user.click(themeTrigger);
     expect(themePanel.hidden).toBe(false);
     fireEvent.pointerOver(accountTrigger.parentElement!, { pointerType: "mouse" });
@@ -527,10 +538,21 @@ describe("SiteHeader 全站单行顶栏", () => {
       expect(themePanel.hidden).toBe(true);
     });
 
-    // 浮层互斥 2：AccountPanel 固定展开时点击打开主题浮层，AccountPanel 自动收起
+    // 浮层互斥 2a：AccountPanel 固定展开时通过真实指针点击打开主题浮层，AccountPanel 收起
     fireEvent.click(accountTrigger);
     expect(accountPanel.hidden).toBe(false);
     await user.click(themeTrigger);
+    expect(themePanel.hidden).toBe(false);
+    await waitFor(() => {
+      expect(accountPanel.hidden).toBe(true);
+    });
+    await user.keyboard("{Escape}");
+    expect(themePanel.hidden).toBe(true);
+
+    // 浮层互斥 2b：无外部 pointerdown 的键盘/合成 click 打开主题浮层，直接验证 forceClosed 关闭 AccountPanel
+    fireEvent.click(accountTrigger);
+    expect(accountPanel.hidden).toBe(false);
+    fireEvent.click(themeTrigger);
     expect(themePanel.hidden).toBe(false);
     await waitFor(() => {
       expect(accountPanel.hidden).toBe(true);

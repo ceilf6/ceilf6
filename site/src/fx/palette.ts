@@ -27,6 +27,7 @@ export const FX_NUMBER_FALLBACKS = {
 export const PARTICLE_SPEED_BY_THEME: Readonly<Record<string, number>> = {
   midnight: 1,
   forest: 0.65,
+  shore: 0.85,
 };
 
 export function getParticleSpeedScale(theme = "midnight"): number {
@@ -112,13 +113,16 @@ export interface AuroraPalette {
 }
 
 export function readAuroraPalette(): AuroraPalette {
+  const isShore =
+    typeof document !== "undefined" &&
+    document.documentElement.dataset.theme === "shore";
   return {
     base: toVec3(readRgbToken("--aurora-base-rgb", FX_RGB_FALLBACKS["--aurora-base-rgb"])),
     a1: toVec3(readRgbToken("--aurora-1-rgb", FX_RGB_FALLBACKS["--aurora-1-rgb"])),
     a2: toVec3(readRgbToken("--aurora-2-rgb", FX_RGB_FALLBACKS["--aurora-2-rgb"])),
     a3: toVec3(readRgbToken("--aurora-3-rgb", FX_RGB_FALLBACKS["--aurora-3-rgb"])),
     a4: toVec3(readRgbToken("--aurora-4-rgb", FX_RGB_FALLBACKS["--aurora-4-rgb"])),
-    sign: 1,
+    sign: isShore ? -1 : 1,
   };
 }
 

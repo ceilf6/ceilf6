@@ -8,8 +8,8 @@
 }
 
 .icp-footer a {
-  color: var(--text-muted);
-  opacity: 0.55;
+  color: var(--footer-fg);
+  opacity: var(--footer-opacity);
   font-size: 12px;
   text-decoration: none;
   transition:
