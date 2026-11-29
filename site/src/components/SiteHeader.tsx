@@ -1,7 +1,15 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent,
+} from "react";
 import { Link, useLocation } from "react-router";
 import { GITHUB_URL } from "../data/site";
 import { useSession } from "../session/SessionProvider";
+import { THEME_OPTIONS, useTheme, type ThemeId } from "../theme/theme";
 import { AccountPanel } from "./AccountPanel";
 import "./SiteHeader.css";
 
@@ -38,9 +46,16 @@ const NAV_ITEMS: readonly NavItem[] = [
 export function SiteHeader() {
   const location = useLocation();
   const { status, session } = useSession();
+  const { theme, setTheme } = useTheme();
   const [scrolled, setScrolled] = useState(
     () => typeof window !== "undefined" && window.scrollY > 8,
   );
+  const [themeOpen, setThemeOpen] = useState(false);
+
+  const themeContainerRef = useRef<HTMLDivElement | null>(null);
+  const themeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pointerDownInsideThemeRef = useRef(false);
 
   useEffect(() => {
     const syncScrollState = () => {
@@ -52,6 +67,38 @@ export function SiteHeader() {
       window.removeEventListener("scroll", syncScrollState);
     };
   }, [location.pathname]);
+
+  useEffect(() => {
+    setThemeOpen(false);
+  }, [location.pathname, location.search, location.hash, location.key]);
+
+  useEffect(() => {
+    if (!themeOpen) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setThemeOpen(false);
+        themeTriggerRef.current?.focus();
+      }
+    };
+
+    const handleOutsideDown = (event: PointerEvent) => {
+      const root = themeContainerRef.current;
+      if (!root) return;
+      if (event.target instanceof Node && !root.contains(event.target)) {
+        setThemeOpen(false);
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("pointerdown", handleOutsideDown);
+
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("pointerdown", handleOutsideDown);
+    };
+  }, [themeOpen]);
 
   const isTransparent = location.pathname === "/" && !scrolled;
   const nextTarget = `${location.pathname}${location.search}`;
@@ -79,6 +126,74 @@ export function SiteHeader() {
     });
   };
 
+  const handleThemeTriggerClick = () => {
+    setThemeOpen((prev) => !prev);
+  };
+
+  const markPointerDownInsideTheme = () => {
+    pointerDownInsideThemeRef.current = true;
+    setTimeout(() => {
+      pointerDownInsideThemeRef.current = false;
+    }, 0);
+  };
+
+  const handleThemeContainerBlur = (event: FocusEvent<HTMLDivElement>) => {
+    const root = themeContainerRef.current;
+    if (!root || !themeOpen) return;
+
+    const nextFocused = event.relatedTarget;
+    if (nextFocused instanceof Node) {
+      if (!root.contains(nextFocused)) {
+        setThemeOpen(false);
+      }
+      return;
+    }
+
+    if (pointerDownInsideThemeRef.current) {
+      return;
+    }
+
+    queueMicrotask(() => {
+      const currentRoot = themeContainerRef.current;
+      if (!currentRoot) return;
+      if (!currentRoot.contains(document.activeElement)) {
+        setThemeOpen(false);
+      }
+    });
+  };
+
+  const selectAndFocusIndex = (targetIdx: number) => {
+    const normalizedIdx =
+      ((targetIdx % THEME_OPTIONS.length) + THEME_OPTIONS.length) %
+      THEME_OPTIONS.length;
+    const option = THEME_OPTIONS[normalizedIdx];
+    setTheme(option.id);
+    radioRefs.current[normalizedIdx]?.focus();
+  };
+
+  const handleRadioKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    idx: number,
+  ) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+      event.preventDefault();
+      selectAndFocusIndex(idx + 1);
+    } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      selectAndFocusIndex(idx - 1);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      selectAndFocusIndex(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      selectAndFocusIndex(THEME_OPTIONS.length - 1);
+    }
+  };
+
+  const handleSelectTheme = (id: ThemeId) => {
+    setTheme(id);
+  };
+
   return (
     <header
       className={`site-header ${isTransparent ? "is-transparent" : "is-frosted"}`}
@@ -102,6 +217,75 @@ export function SiteHeader() {
         </nav>
 
         <div className="site-header-actions">
+          <div
+            ref={themeContainerRef}
+            className="site-theme-disclosure"
+            onPointerDownCapture={markPointerDownInsideTheme}
+            onBlur={handleThemeContainerBlur}
+          >
+            <button
+              ref={themeTriggerRef}
+              type="button"
+              className="site-header-theme-trigger"
+              aria-label="切换主题"
+              aria-expanded={themeOpen}
+              aria-controls="site-theme-panel"
+              onClick={handleThemeTriggerClick}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="18"
+                height="18"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 3v2M12 19v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M3 12h2M19 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+              </svg>
+            </button>
+
+            <div
+              id="site-theme-panel"
+              className="site-theme-panel account-panel-frosted"
+              hidden={!themeOpen}
+            >
+              <div
+                role="radiogroup"
+                aria-label="站点主题"
+                className="site-theme-radiogroup"
+              >
+                {THEME_OPTIONS.map((option, idx) => {
+                  const active = option.id === theme;
+                  return (
+                    <button
+                      key={option.id}
+                      ref={(el) => {
+                        radioRefs.current[idx] = el;
+                      }}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      aria-label={option.label}
+                      tabIndex={active ? 0 : -1}
+                      className={`site-theme-option${active ? " is-active" : ""}`}
+                      onClick={() => handleSelectTheme(option.id)}
+                      onKeyDown={(event) => handleRadioKeyDown(event, idx)}
+                    >
+                      <span className="site-theme-radio-dot" aria-hidden="true" />
+                      <span className="site-theme-option-label">
+                        {option.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
           <a
             href={GITHUB_URL}
             target="_blank"
@@ -134,6 +318,8 @@ export function SiteHeader() {
               user={session.user}
               csrfToken={session.csrfToken}
               nextTarget={nextTarget}
+              forceClosed={themeOpen}
+              onOpen={() => setThemeOpen(false)}
             />
           )}
         </div>

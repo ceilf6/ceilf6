@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { getTheme, subscribeTheme } from "../theme/theme";
 import {
   getParticleSpeedScale,
   readParticlePalette,
@@ -56,7 +57,7 @@ export function ParticleField({ count = 130 }: { count?: number }) {
       currentSpeedScale = nextScale;
       return nextPalette;
     };
-    const palette = loadParticleTheme("midnight");
+    let palette = loadParticleTheme(getTheme());
     const mouse = { x: -1e4, y: -1e4 };
     // rect 用缓存,省逐 mousemove 的 getBoundingClientRect 强制回流;滚动会让 rect 相对
     // 视口漂移,故缓存连同 scrollX/Y 一起记——每 move 只付一次数值比较,滚动后的首个
@@ -106,6 +107,10 @@ export function ParticleField({ count = 130 }: { count?: number }) {
     };
     if (quality === "full") raf = requestAnimationFrame(loop);
     else draw(); // lite：静态一帧当氛围底
+    const unsubscribeTheme = subscribeTheme((nextTheme) => {
+      palette = loadParticleTheme(nextTheme);
+      if (quality !== "full") draw(); // lite 无 rAF 循环，必须显式主动补画一帧
+    });
     // 不能把重分布/补帧塞进 resize 本体:首挂载调 resize() 时 ps/draw 还在 TDZ
     const onResize = () => {
       const ow = w;
@@ -122,6 +127,7 @@ export function ParticleField({ count = 130 }: { count?: number }) {
     cv.addEventListener("mouseleave", onLeave);
     document.addEventListener("visibilitychange", onVis);
     return () => {
+      unsubscribeTheme();
       cancelAnimationFrame(raf);
       ro.disconnect();
       cv.removeEventListener("mousemove", onMove);

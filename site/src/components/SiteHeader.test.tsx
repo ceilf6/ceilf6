@@ -2,9 +2,15 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { GITHUB_URL, readmeCards } from "../data/site";
 import { SessionProvider } from "../session/SessionProvider";
+import {
+  THEME_STORAGE_KEY,
+  readThemeCookie,
+  resetThemeStateForTests,
+} from "../theme/theme";
 import { SiteHeader } from "./SiteHeader";
 import rawHeaderCss from "./SiteHeader.css?raw";
 import rawGlobalCss from "../styles/global.css?raw";
@@ -81,6 +87,7 @@ describe("SiteHeader 全站单行顶栏", () => {
       writable: true,
       value: 0,
     });
+    resetThemeStateForTests();
     vi.restoreAllMocks();
   });
 
@@ -366,7 +373,7 @@ describe("SiteHeader 全站单行顶栏", () => {
     );
   });
 
-  it("样式护栏：单行 56px、左对齐导航与 margin-left:auto、基础规则 min-height:32px、359px 隐藏 GitHub、html text-size-adjust", () => {
+  it("样式护栏：单行 56px、左对齐导航与 margin-left:auto、基础规则 min-height:32px、400px 隐藏 GitHub 与窄屏 4px 间距、html text-size-adjust", () => {
     expect(headerCss).toMatch(/z-index:\s*100\b/);
 
     // 1) SiteHeader.css 与 global.css 均不再含 88px、grid-template-rows、.site-header-brand
@@ -395,16 +402,31 @@ describe("SiteHeader 全站单行顶栏", () => {
     expect(baseHeaderCss).toMatch(
       /\.site-header-nav-link\s*\{[^}]*display:\s*inline-flex\b/s,
     );
+    expect(baseHeaderCss).toMatch(
+      /\.site-header-theme-trigger\s*\{[^}]*min-height:\s*32px\b/s,
+    );
+    expect(baseHeaderCss).toMatch(
+      /#site-theme-panel\[hidden\]\s*\{[^}]*display:\s*none\s*!important/s,
+    );
+    expect(baseHeaderCss).toMatch(
+      /\.site-theme-panel\s*\{[^}]*text-shadow:\s*none\b/s,
+    );
 
-    // 4) <= 560px 压缩规则与 <= 359px 隐藏 GitHub 规则
+    // 4) <= 560px 压缩规则（含右侧操作区 gap: 4px 与 28×32 图标按钮）与 <= 400px 隐藏 GitHub 规则
     const media560 = extractMediaBlock(headerCss, /@media\s*\(\s*max-width:\s*560px\s*\)/);
     expect(media560).not.toBeNull();
+    expect(media560!).toMatch(/\.site-header-actions\s*\{[^}]*gap:\s*4px\b/s);
+    expect(media560!).toMatch(/\.site-header-theme-trigger\s*\{[^}]*width:\s*28px/s);
+    expect(media560!).toMatch(/\.site-header-theme-trigger\s*\{[^}]*height:\s*32px/s);
     expect(media560!).toMatch(/\.site-header-github\s*\{[^}]*width:\s*28px/s);
     expect(media560!).toMatch(/\.site-header-github\s*\{[^}]*height:\s*32px/s);
 
+    const media400 = extractMediaBlock(headerCss, /@media\s*\(\s*max-width:\s*400px\s*\)/);
+    expect(media400).not.toBeNull();
+    expect(media400!).toMatch(/\.site-header-github\s*\{[^}]*display:\s*none\b/s);
+
     const media359 = extractMediaBlock(headerCss, /@media\s*\(\s*max-width:\s*359px\s*\)/);
     expect(media359).not.toBeNull();
-    expect(media359!).toMatch(/\.site-header-github\s*\{[^}]*display:\s*none\b/s);
 
     // 5) global.css html 带 text-size-adjust: 100%
     expect(globalCss).toMatch(
@@ -423,5 +445,95 @@ describe("SiteHeader 全站单行顶栏", () => {
     expect(stageCss).toContain("calc(var(--site-header-h) + 32px)");
     expect(noteCss).toContain("calc(var(--site-header-h) + 32px)");
     expect(awardsCss).toContain("calc(var(--site-header-h) + 32px)");
+  });
+
+  it("顶栏主题切换器：位于 GitHub 左侧、仅展示已发布主题（午夜蓝/森林）、键盘可达同步存储/Cookie，并与 AccountPanel 浮层严格互斥", async () => {
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(hover: hover) and (pointer: fine)",
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+      onchange: null,
+      dispatchEvent: () => false,
+    }));
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({
+        user: { id: 1, displayName: "王景宏", isCommentAdmin: true },
+        csrfToken: "csrf-theme",
+        guestCommentsAllowed: true,
+      }),
+    );
+
+    const user = userEvent.setup();
+    const { container } = render(
+      <MemoryRouter initialEntries={["/"]}>
+        <SessionProvider>
+          <SiteHeader />
+        </SessionProvider>
+      </MemoryRouter>,
+    );
+
+    const accountTrigger = await screen.findByRole("button", { name: /账号/ });
+    const themeTrigger = screen.getByRole("button", { name: "切换主题" });
+    const ghLink = screen.getByRole("link", { name: "GitHub 主页（新窗口打开）" });
+
+    // 顺序：切换主题 在 GitHub 图标左侧
+    expect(
+      themeTrigger.compareDocumentPosition(ghLink) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    const themePanel = container.querySelector("#site-theme-panel") as HTMLElement;
+    const accountPanel = container.querySelector("#account-panel") as HTMLElement;
+    expect(themePanel.hidden).toBe(true);
+    expect(accountPanel.hidden).toBe(true);
+
+    // 展开主题浮层：包含 radiogroup 与两项 radio（不含未发布的沙滩海洋）
+    await user.click(themeTrigger);
+    expect(themeTrigger).toHaveAttribute("aria-expanded", "true");
+    expect(themePanel.hidden).toBe(false);
+
+    const group = within(themePanel).getByRole("radiogroup", { name: "站点主题" });
+    const radios = within(group).getAllByRole("radio");
+    expect(radios.map((r) => r.getAttribute("aria-label"))).toEqual(["午夜蓝", "森林"]);
+    expect(radios[0]).toHaveAttribute("aria-checked", "true");
+    expect(radios[1]).toHaveAttribute("aria-checked", "false");
+
+    // Tab 进入当前选中的 radio，方向键切换到「森林」，localStorage 与 Cookie 同步写入
+    await user.tab();
+    expect(document.activeElement).toBe(radios[0]);
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(radios[1]);
+    expect(radios[1]).toHaveAttribute("aria-checked", "true");
+    expect(radios[0]).toHaveAttribute("aria-checked", "false");
+    expect(document.documentElement.dataset.theme).toBe("forest");
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("forest");
+    expect(readThemeCookie()).toBe("forest");
+
+    // Esc 关闭主题浮层并归还焦点给切换主题按钮
+    await user.keyboard("{Escape}");
+    expect(themePanel.hidden).toBe(true);
+    expect(document.activeElement).toBe(themeTrigger);
+
+    // 浮层互斥 1：先开主题浮层，再悬停或点击打开 AccountPanel，主题浮层自动收起
+    await user.click(themeTrigger);
+    expect(themePanel.hidden).toBe(false);
+    fireEvent.pointerOver(accountTrigger.parentElement!, { pointerType: "mouse" });
+    await waitFor(() => {
+      expect(accountPanel.hidden).toBe(false);
+      expect(themePanel.hidden).toBe(true);
+    });
+
+    // 浮层互斥 2：AccountPanel 固定展开时点击打开主题浮层，AccountPanel 自动收起
+    fireEvent.click(accountTrigger);
+    expect(accountPanel.hidden).toBe(false);
+    await user.click(themeTrigger);
+    expect(themePanel.hidden).toBe(false);
+    await waitFor(() => {
+      expect(accountPanel.hidden).toBe(true);
+    });
   });
 });

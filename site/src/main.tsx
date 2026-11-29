@@ -10,7 +10,10 @@ import "@fontsource/azeret-mono/700.css";
 import "@fontsource/zcool-xiaowei/400.css";
 import "./styles/tokens.css";
 import "./styles/global.css";
+import { initTheme } from "./theme/theme";
 import App from './App.tsx'
+
+initTheme();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

@@ -6,7 +6,9 @@ import re
 from pathlib import Path
 
 from django.conf import settings
-from django.test import SimpleTestCase
+from django.core.exceptions import PermissionDenied
+from django.test import Client, RequestFactory, SimpleTestCase, TestCase
+from django.views.defaults import permission_denied
 
 STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.DOTALL)
 
@@ -142,3 +144,70 @@ class AccountBaseTemplateGuardrailTests(SimpleTestCase):
         self.assertIsNotNone(narrow_body_decl)
         assert narrow_body_decl is not None
         self.assertRegex(narrow_body_decl, r"padding:\s*4\.25rem\b")
+
+
+class AccountThemeCookieRenderingTests(TestCase):
+    """Verify /accounts/* pages honor whitelisted `wjh_theme` cookies and fall back to `midnight`."""
+
+    def test_20_login_and_signup_render_whitelisted_site_theme_and_reject_invalid_cookies(
+        self,
+    ) -> None:
+        client = Client()
+
+        # 1) No cookie -> explicit data-theme="midnight"
+        res_default = client.get("/accounts/login/")
+        self.assertEqual(res_default.status_code, 200)
+        html_default = res_default.content.decode("utf-8")
+        self.assertIn('<html lang="zh-CN" data-theme="midnight">', html_default)
+        self.assertIn("Cookie", res_default.headers.get("Vary", ""))
+
+        # 2) Valid `forest` cookie -> data-theme="forest" + :root[data-theme="forest"] CSS block
+        client.cookies["wjh_theme"] = "forest"
+        for path in ("/accounts/login/", "/accounts/signup/", "/accounts/password/reset/"):
+            res_forest = client.get(path)
+            self.assertEqual(res_forest.status_code, 200)
+            html_forest = res_forest.content.decode("utf-8")
+            self.assertIn('<html lang="zh-CN" data-theme="forest">', html_forest)
+            self.assertIn(':root[data-theme="forest"]', html_forest)
+
+        # 3) Unpublished `shore`, prototype keys, traversal, XSS, malformed percent-encoding, empty, and overlong values -> `midnight`
+        for bad_val in (
+            "shore",
+            "__proto__",
+            "constructor",
+            "../../evil",
+            "<script>alert(1)</script>",
+            "%ZZ",
+            "",
+            "x" * 200,
+        ):
+            client.cookies["wjh_theme"] = bad_val
+            res_bad = client.get("/accounts/login/")
+            self.assertEqual(res_bad.status_code, 200)
+            html_bad = res_bad.content.decode("utf-8")
+            self.assertIn(
+                '<html lang="zh-CN" data-theme="midnight">',
+                html_bad,
+                f"Expected fallback to midnight for cookie={bad_val!r}",
+            )
+            self.assertNotIn("<script>alert(1)</script>", html_bad)
+
+    def test_21_non_accounts_403_template_inherits_whitelisted_site_theme(self) -> None:
+        rf = RequestFactory()
+
+        req_forest = rf.get("/blog/restricted/")
+        req_forest.COOKIES["wjh_theme"] = "forest"
+        res_forest = permission_denied(req_forest, PermissionDenied("forbidden"))
+        self.assertEqual(res_forest.status_code, 403)
+        html_forest = res_forest.content.decode("utf-8")
+        self.assertIn('<html lang="zh-CN" data-theme="forest">', html_forest)
+        self.assertIn("403 · 无访问权限", html_forest)
+
+        req_bad = rf.get("/blog/restricted/")
+        req_bad.COOKIES["wjh_theme"] = "__proto__"
+        res_bad = permission_denied(req_bad, PermissionDenied("forbidden"))
+        self.assertEqual(res_bad.status_code, 403)
+        self.assertIn(
+            '<html lang="zh-CN" data-theme="midnight">',
+            res_bad.content.decode("utf-8"),
+        )

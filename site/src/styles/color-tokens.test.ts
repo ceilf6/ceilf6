@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { PUBLISHED_THEMES } from "../theme/theme";
 import {
   ALL_COLOR_FN_RE,
   NAMED_COLOR_RE,
@@ -79,6 +80,16 @@ const REQUIRED_ROOT_COMPOSITES = [
   "--page-background",
   "--card-index-fg",
 ] as const;
+
+/** 允许在 :root[data-theme="..."] 主题覆盖块中按需覆盖的派生变量白名单（每项必须在 :root 中存在默认定义） */
+const THEME_OVERRIDABLE = new Set([
+  "--panel-bg",
+  "--card-index-fg",
+]);
+
+function isThemeParameterProp(prop: string): boolean {
+  return prop.endsWith("-rgb") || prop === "--particle-link-alpha";
+}
 
 function toPosixRel(fullPath: string): string {
   return relative(SITE_DIR, fullPath).replace(/\\/g, "/");
@@ -347,7 +358,7 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       if (!discoveredRuntimeWrites.has(varName)) {
         discoveredRuntimeWrites.set(varName, new Set());
       }
-      discoveredRuntimeWrites.get(varName)!.add(varName ? relFile : relFile);
+      discoveredRuntimeWrites.get(varName)!.add(relFile);
     };
 
     for (const fullPath of collectFiles(
@@ -504,5 +515,96 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
     expect(anyBranchAffectsLockedScope(".outside, .viewer-screen .nav-btn")).toBe(true);
     expect(anyBranchAffectsLockedScope("::-webkit-scrollbar-thumb")).toBe(true);
     expect(anyBranchAffectsLockedScope("::-webkit-scrollbar-thumb:hover")).toBe(true);
+  });
+
+  it("8) 已发布主题（PUBLISHED_THEMES）的主题参数键集合（--*-rgb + --particle-link-alpha）完全一致，且仅允许覆盖 THEME_OVERRIDABLE 派生变量", () => {
+    const tokensEntry = parsedByFile.get(TOKENS_REL_PATH)!;
+    const rootIdx = tokensEntry.rules.findIndex(
+      (r) => r.selector === ":root" && r.atRule === null,
+    );
+    expect(rootIdx).toBeGreaterThanOrEqual(0);
+    const rootRule = tokensEntry.rules[rootIdx];
+
+    const rootDefinedProps = new Set(rootRule.declarations.map((d) => d.prop));
+    const rootParams = new Set(
+      rootRule.declarations
+        .map((d) => d.prop)
+        .filter((prop) => isThemeParameterProp(prop)),
+    );
+    expect(rootParams.has("--particle-link-alpha")).toBe(true);
+    expect(rootParams.size).toBeGreaterThanOrEqual(40);
+
+    const expectedNonDefaultThemes = PUBLISHED_THEMES.filter((t) => t !== "midnight");
+    const themeRuleRegex = /^:root\[data-theme="([a-z0-9-]+)"\]$/;
+    const discoveredThemes: string[] = [];
+    const violations: string[] = [];
+
+    for (const overridable of THEME_OVERRIDABLE) {
+      if (!rootDefinedProps.has(overridable)) {
+        violations.push(`THEME_OVERRIDABLE 包含 :root 未定义的派生变量: ${overridable}`);
+      }
+    }
+
+    const lockIdx = tokensEntry.rules.findIndex((r) => {
+      if (r.atRule !== null) return false;
+      const branches = splitSelectorList(r.selector);
+      return (
+        branches.length === LOCKED_ROOT_SELECTORS.length &&
+        LOCKED_ROOT_SELECTORS.every((p) => branches.includes(p))
+      );
+    });
+    expect(lockIdx).toBeGreaterThan(rootIdx);
+
+    for (let i = 0; i < tokensEntry.rules.length; i += 1) {
+      const rule = tokensEntry.rules[i];
+      if (!/data-theme/i.test(rule.selector)) continue;
+      const m = rule.atRule === null ? themeRuleRegex.exec(rule.selector) : null;
+      if (!m) {
+        violations.push(
+          `${rule.file}:${rule.line} 主题块必须写成顶层 :root[data-theme="<id>"]: ${rule.selector}`,
+        );
+        continue;
+      }
+      const themeId = m[1];
+      discoveredThemes.push(themeId);
+      if (i > lockIdx) {
+        violations.push(
+          `${rule.file}:${rule.line} 主题块 ${rule.selector} 必须位于灯箱锁定块之前`,
+        );
+      }
+
+      const themeParams = new Set<string>();
+      for (const decl of rule.declarations) {
+        if (isThemeParameterProp(decl.prop)) {
+          themeParams.add(decl.prop);
+          if (decl.prop === "--particle-link-alpha") {
+            const alpha = Number(decl.value);
+            if (!Number.isFinite(alpha) || alpha < 0 || alpha > 1) {
+              violations.push(
+                `${decl.file}:${decl.line} (${rule.selector}) --particle-link-alpha 越出 [0, 1]: ${decl.value}`,
+              );
+            }
+          }
+        } else if (!THEME_OVERRIDABLE.has(decl.prop)) {
+          violations.push(
+            `${decl.file}:${decl.line} (${rule.selector}) 声明了未登记进 THEME_OVERRIDABLE 的非参数变量: ${decl.prop}`,
+          );
+        }
+      }
+
+      for (const req of rootParams) {
+        if (!themeParams.has(req)) {
+          violations.push(`${rule.selector} 缺少主题参数 ${req}`);
+        }
+      }
+      for (const extra of themeParams) {
+        if (!rootParams.has(extra)) {
+          violations.push(`${rule.selector} 多出 :root 未定义的主题参数 ${extra}`);
+        }
+      }
+    }
+
+    expect(discoveredThemes.sort()).toEqual([...expectedNonDefaultThemes].sort());
+    expect(violations).toEqual([]);
   });
 });

@@ -204,6 +204,17 @@ html::after {
   background: var(--page-background);
 }
 
+/* 主题切换瞬态平滑过渡（仅在 setTheme 触发的 200ms 内挂载，避免常驻过渡拖累首屏与滚动） */
+html.theme-switching,
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition:
+    background-color 0.2s ease,
+    color 0.2s ease,
+    border-color 0.2s ease;
+}
+
 /* 旧站同款减动偏好兜底（背景 floatOrbs 一并停）；
    原块里的 .gallery .card 那半留给瀑布流组件 */
 @media (prefers-reduced-motion: reduce) {

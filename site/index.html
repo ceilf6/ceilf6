@@ -4,7 +4,36 @@
     <meta charset="UTF-8" />
     <link rel="icon" id="favicon" href="/assets/Profile.jpg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0b1226" />
     <title>王景宏 · 个人主页</title>
+    <style>
+      html { background-color: #0b1226 }
+      html[data-theme="forest"] { background-color: #07120c }
+    </style>
+    <script>
+      (function () {
+        var has = Object.prototype.hasOwnProperty;
+        var ok = { midnight: 1, forest: 1 };
+        var mmeta = { midnight: "#0b1226", forest: "#07120c" };
+        var t = "";
+        try {
+          var m = document.cookie.match(/(?:^|;\s*)wjh_theme=([^;]*)/);
+          if (m) { try { t = decodeURIComponent(m[1]); } catch (e) { t = m[1]; } }
+        } catch (e) {}
+        var fromCookie = has.call(ok, t);
+        if (!fromCookie) {
+          t = "";
+          try { t = window.localStorage.getItem("wjh-theme") || ""; } catch (e) {}
+          if (!has.call(ok, t)) t = "midnight";
+          try {
+            document.cookie = "wjh_theme=" + t + ";path=/;max-age=31536000;samesite=lax";
+          } catch (e) {}
+        }
+        document.documentElement.dataset.theme = t;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta && has.call(mmeta, t)) meta.setAttribute("content", mmeta[t]);
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

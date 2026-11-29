@@ -25,12 +25,16 @@ export interface AccountPanelProps {
   user: SessionUser;
   csrfToken: string;
   nextTarget?: string;
+  onOpen?: () => void;
+  forceClosed?: boolean;
 }
 
 export function AccountPanel({
   user,
   csrfToken,
   nextTarget,
+  onOpen,
+  forceClosed = false,
 }: AccountPanelProps) {
   const location = useLocation();
   const effectiveNext = nextTarget ?? `${location.pathname}${location.search}`;
@@ -67,6 +71,15 @@ export function AccountPanel({
     }
     setMode("closed");
   }, [location.pathname, location.search, location.hash, location.key]);
+
+  useEffect(() => {
+    if (!forceClosed) return;
+    if (closeTimerRef.current !== null) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setMode("closed");
+  }, [forceClosed]);
 
   useEffect(() => {
     if (!open) return;
@@ -109,6 +122,7 @@ export function AccountPanel({
     if (event.pointerType === "touch") return;
     if (!supportsFineHover()) return;
     clearCloseTimer();
+    onOpen?.();
     setMode((prev) => (prev === "closed" ? "hover" : prev));
   };
 
@@ -130,7 +144,11 @@ export function AccountPanel({
 
   const handleTriggerClick = () => {
     clearCloseTimer();
-    setMode((prev) => (prev === "pinned" ? "closed" : "pinned"));
+    const next: PanelMode = mode === "pinned" ? "closed" : "pinned";
+    if (next === "pinned") {
+      onOpen?.();
+    }
+    setMode(next);
   };
 
   const markPointerDownInside = () => {
