@@ -144,7 +144,7 @@ export function getTheme(): ThemeId {
     currentTheme = domTheme;
     return domTheme;
   }
-  return currentTheme;
+  return initTheme();
 }
 
 export function setTheme(next: unknown): ThemeId {

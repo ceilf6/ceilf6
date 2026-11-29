@@ -29,6 +29,7 @@ export const ACCOUNT_OVERRIDES = Object.freeze({
   "--panel-bg": "账号页有意加深面板不透明度（0.76 vs 前端 0.56）",
   "--panel-border": "账号页有意加深面板描边不透明度（0.22 vs 前端 0.2）",
   "--card-shadow": "账号页有意加深卡片外阴影不透明度（0.42 vs 前端 0.36）",
+  "--page-background": "账号页深色主题有意采用更柔和的径向光晕透明度（0.24/0.16/0.28 vs 前端 0.28/0.18/0.32）",
 });
 
 /**

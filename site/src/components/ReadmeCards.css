@@ -11,7 +11,7 @@
   align-items: center;
   justify-content: center;
   gap: 12px;
-  color: rgba(var(--text-soft-rgb), 0.66);
+  color: var(--loader-fg);
   font-size: 13px;
   letter-spacing: 0;
   background:
@@ -44,14 +44,6 @@
 
 .readme-card.is-error .readme-card-loader {
   color: rgba(var(--accent-dawn-rgb), 0.92);
-}
-
-:root[data-theme="shore"] .readme-card-loader {
-  color: var(--text-muted);
-}
-
-:root[data-theme="shore"] .readme-card.is-error .readme-card-loader {
-  color: var(--accent-dawn);
 }
 
 .readme-card.is-error .readme-card-loader::before {

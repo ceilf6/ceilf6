@@ -182,12 +182,10 @@ describe("theme 基础设施与首屏防闪契约（三套主题完整版）", (
     expect(readThemeCookie()).toBe("shore");
     expect(meta.getAttribute("content")).toBe("#f7f0e1");
 
-    // 4) initTheme() 对同一「Cookie 缺失 + localStorage=forest」场景同样补写 Cookie；getTheme() 纯读取上一次 currentTheme 而不提前读存储或写 Cookie
+    // 4) initTheme() 对同一「Cookie 缺失 + localStorage=forest」场景同样补写 Cookie
     document.cookie = `${THEME_COOKIE_NAME}=;path=/;max-age=0`;
     delete document.documentElement.dataset.theme;
     window.localStorage.setItem(THEME_STORAGE_KEY, "forest");
-    expect(getTheme()).toBe("shore");
-    expect(readThemeCookie()).toBe("");
     expect(initTheme()).toBe("forest");
     expect(document.documentElement.dataset.theme).toBe("forest");
     expect(readThemeCookie()).toBe("forest");

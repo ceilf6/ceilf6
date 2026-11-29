@@ -923,6 +923,16 @@ export async function runAuroraContrastVerification({
           tv.grid.panelSecondary >= 4.5 && tv.fullResAtWorstT.panelSecondary >= 4.5,
           `${key}/${themeId} .hero-eyebrow/.hero-bio 次要文字对比度未达 4.5: ${JSON.stringify(tv)}`,
         );
+        if (themeId === "shore") {
+          // 浅色主题额外强制校验无遮罩裸极光上的正文与次级文字（覆盖透明顶栏 .site-header-nav-link 等非面板文字）
+          assert.ok(
+            tv.grid.rawBodyText >= 4.5 &&
+              tv.fullResAtWorstT.rawBodyText >= 4.5 &&
+              tv.grid.rawSecondary >= 4.5 &&
+              tv.fullResAtWorstT.rawSecondary >= 4.5,
+            `${key}/shore 无遮罩裸极光文字对比度未达 4.5: ${JSON.stringify(tv)}`,
+          );
+        }
         assert.ok(
           tv.grid.panelMention >= 4.5 && tv.fullResAtWorstT.panelMention >= 4.5,
           `${key}/${themeId} .hero-mention 链接对比度未达 4.5: ${JSON.stringify(tv)}`,

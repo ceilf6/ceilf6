@@ -69,6 +69,13 @@
   --panel-bg: rgba(var(--panel-rgb), 0.56);
   --panel-border: rgba(var(--accent-gold-pale-rgb), 0.2);
   --card-index-fg: rgba(var(--text-faint-rgb), 0.4);
+  --footer-fg: var(--text-muted);
+  --footer-opacity: 0.55;
+  --banner-desc-fg: rgba(var(--text-soft-rgb), 0.62);
+  --banner-desc-hover-fg: rgba(var(--text-soft-rgb), 0.8);
+  --loader-fg: rgba(var(--text-soft-rgb), 0.66);
+  --comment-meta-fg: var(--text-muted);
+  --placeholder-fg: rgba(var(--text-muted-rgb), 0.85);
   --card-shadow:
     0 1px 2px rgba(var(--shadow-rgb), 0.4),
     0 18px 38px rgba(var(--shadow-rgb), 0.36);
@@ -93,6 +100,22 @@
       var(--bg-void) 0%,
       var(--bg-deep) 44%,
       var(--bg-midnight) 100%
+    );
+  --page-orbs:
+    radial-gradient(
+      32% 38% at 14% 72%,
+      rgba(var(--accent-gold-rgb), 0.22) 0%,
+      transparent 100%
+    ),
+    radial-gradient(
+      36% 42% at 83% 18%,
+      rgba(var(--accent-violet-rgb), 0.16) 0%,
+      transparent 100%
+    ),
+    radial-gradient(
+      34% 36% at 44% 48%,
+      rgba(var(--accent-dawn-rgb), 0.14) 0%,
+      transparent 100%
     );
 }
 
@@ -144,26 +167,26 @@
 
 :root[data-theme="shore"] {
   --bg-void-rgb: 247, 240, 225;
-  --bg-deep-rgb: 236, 224, 201;
-  --bg-midnight-rgb: 220, 205, 176;
+  --bg-deep-rgb: 241, 232, 214;
+  --bg-midnight-rgb: 234, 223, 202;
   --bg-ink-rgb: 253, 249, 240;
   --panel-rgb: 255, 255, 255;
   --overlay-rgb: 4, 8, 18;
   --card-top-rgb: 252, 247, 237;
-  --card-bottom-rgb: 229, 215, 190;
+  --card-bottom-rgb: 234, 223, 202;
   --shadow-rgb: 138, 122, 95;
   --text-main-rgb: 35, 50, 58;
-  --text-soft-rgb: 54, 73, 84;
-  --text-muted-rgb: 77, 100, 112;
-  --text-faint-rgb: 98, 120, 132;
-  --accent-gold-rgb: 149, 81, 10;
-  --accent-gold-light-rgb: 160, 72, 15;
-  --accent-gold-pale-rgb: 138, 75, 6;
-  --accent-gold-mist-rgb: 124, 71, 0;
-  --accent-dawn-rgb: 166, 58, 28;
+  --text-soft-rgb: 48, 66, 76;
+  --text-muted-rgb: 64, 86, 98;
+  --text-faint-rgb: 86, 108, 120;
+  --accent-gold-rgb: 138, 72, 8;
+  --accent-gold-light-rgb: 152, 68, 12;
+  --accent-gold-pale-rgb: 132, 70, 6;
+  --accent-gold-mist-rgb: 120, 66, 0;
+  --accent-dawn-rgb: 154, 52, 24;
   --accent-violet-rgb: 19, 92, 107;
-  --accent-cyan-rgb: 14, 98, 112;
-  --accent-amber-rgb: 152, 76, 10;
+  --accent-cyan-rgb: 12, 92, 106;
+  --accent-amber-rgb: 142, 70, 8;
   --grid-line-rgb: 168, 148, 116;
   --sheen-rgb: 0, 0, 0;
   --text-halo-rgb: 255, 255, 255;
@@ -183,14 +206,59 @@
   --danger-text-rgb: 153, 27, 27;
   --rc-bg-rgb: 252, 248, 239;
   --rc-title-rgb: 19, 92, 107;
-  --rc-icon-rgb: 149, 81, 10;
+  --rc-icon-rgb: 138, 72, 8;
   --rc-text-rgb: 35, 50, 58;
   --rc-badge-fg-rgb: 35, 50, 58;
 
-  /* 浅色主题按需覆盖的派生与局部回落变量（--card-action-fg 仅在浅色主题声明，保护深色主题 --brand 原色） */
+  /* 浅色主题集中覆盖的复合与局部语义变量（组件 CSS 零 [data-theme] 选择器） */
   --panel-bg: rgba(var(--panel-rgb), 0.62);
-  --card-index-fg: rgba(var(--sheen-rgb), 0.55);
+  --card-index-fg: rgba(var(--sheen-rgb), 0.72);
   --card-action-fg: var(--text-main);
+  --footer-fg: var(--text-main);
+  --footer-opacity: 0.88;
+  --banner-desc-fg: var(--text-muted);
+  --banner-desc-hover-fg: var(--text-main);
+  --loader-fg: var(--text-muted);
+  --comment-meta-fg: var(--text-main);
+  --placeholder-fg: var(--text-muted);
+  --page-background:
+    radial-gradient(
+      120% 130% at 8% 6%,
+      rgba(var(--accent-gold-rgb), 0.05) 0%,
+      transparent 44%
+    ),
+    radial-gradient(
+      120% 150% at 95% 8%,
+      rgba(var(--accent-violet-rgb), 0.04) 0%,
+      transparent 48%
+    ),
+    radial-gradient(
+      90% 120% at 50% 104%,
+      rgba(var(--accent-dawn-rgb), 0.06) 0%,
+      transparent 58%
+    ),
+    linear-gradient(
+      138deg,
+      var(--bg-void) 0%,
+      var(--bg-deep) 44%,
+      var(--bg-midnight) 100%
+    );
+  --page-orbs:
+    radial-gradient(
+      32% 38% at 14% 72%,
+      rgba(var(--accent-gold-rgb), 0.05) 0%,
+      transparent 100%
+    ),
+    radial-gradient(
+      36% 42% at 83% 18%,
+      rgba(var(--accent-violet-rgb), 0.04) 0%,
+      transparent 100%
+    ),
+    radial-gradient(
+      34% 36% at 44% 48%,
+      rgba(var(--accent-dawn-rgb), 0.04) 0%,
+      transparent 100%
+    );
 }
 
 /* 灯箱在任何主题下都保持午夜蓝：看奖状原件时浅底会干扰对图片本身的判读。 */

@@ -62,7 +62,7 @@
   align-items: center;
   justify-content: center;
   gap: 12px;
-  color: rgba(var(--text-soft-rgb), 0.66);
+  color: var(--loader-fg);
   font-size: 13px;
   letter-spacing: 0;
   background:
@@ -95,14 +95,6 @@
 
 .gallery .card.is-error .card-loader {
   color: rgba(var(--accent-dawn-rgb), 0.92);
-}
-
-:root[data-theme="shore"] .gallery .card-loader {
-  color: var(--text-muted);
-}
-
-:root[data-theme="shore"] .gallery .card.is-error .card-loader {
-  color: var(--accent-dawn);
 }
 
 .gallery .card.is-error .card-loader::before {

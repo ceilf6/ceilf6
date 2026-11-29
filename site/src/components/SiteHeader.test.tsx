@@ -538,7 +538,18 @@ describe("SiteHeader 全站单行顶栏", () => {
       expect(themePanel.hidden).toBe(true);
     });
 
-    // 浮层互斥 2：AccountPanel 固定展开时通过无 pointerdown 的合成 click 打开主题浮层，直接验证 forceClosed 关闭 AccountPanel
+    // 浮层互斥 2a：AccountPanel 固定展开时通过真实指针点击打开主题浮层，AccountPanel 收起
+    fireEvent.click(accountTrigger);
+    expect(accountPanel.hidden).toBe(false);
+    await user.click(themeTrigger);
+    expect(themePanel.hidden).toBe(false);
+    await waitFor(() => {
+      expect(accountPanel.hidden).toBe(true);
+    });
+    await user.keyboard("{Escape}");
+    expect(themePanel.hidden).toBe(true);
+
+    // 浮层互斥 2b：无外部 pointerdown 的键盘/合成 click 打开主题浮层，直接验证 forceClosed 关闭 AccountPanel
     fireEvent.click(accountTrigger);
     expect(accountPanel.hidden).toBe(false);
     fireEvent.click(themeTrigger);
