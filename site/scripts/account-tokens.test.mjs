@@ -246,10 +246,23 @@ test("2) 两边共有的同名变量在 :root（及各主题块）取值一致�
   const baseRoot = buildSelectorVarMap(baseRules, ":root");
 
   const baseThemeRules = baseRules.filter(isCanonicalThemeRule);
-  assert.ok(baseThemeRules.length >= 1);
+  assert.deepEqual(
+    baseThemeRules.map((r) => r.selector).sort(),
+    [":root", ':root[data-theme="forest"]'].sort(),
+    "base.html 规范主题块集合须精确等于 :root 与当前已发布的 :root[data-theme=\"forest\"]",
+  );
 
   const mismatches = [];
   for (const bRule of baseThemeRules) {
+    const bRgbKeys = bRule.declarations
+      .filter((d) => d.prop.endsWith("-rgb"))
+      .map((d) => d.prop)
+      .sort();
+    assert.deepEqual(
+      bRgbKeys,
+      [...ALLOWED_ACCOUNT_RGB_CHANNELS].sort(),
+      `${bRule.selector} 必须完整声明全部 17 个账号页通道变量`,
+    );
     const tMap = buildSelectorVarMap(tokensRules, bRule.selector);
     if (!tMap) {
       mismatches.push(`base.html 声明了主题块 ${bRule.selector}，但 tokens.css 中不存在同名块`);

@@ -146,9 +146,12 @@ describe("fx/palette", () => {
   });
 
   describe("粒子速度倍率辅助函数", () => {
-    it("midnight 默认速度倍率为 1，未知主题安全回落 1", () => {
+    it("midnight 默认速度倍率为 1，forest 为更慢的 0.65，未知主题安全回落 1", () => {
       expect(PARTICLE_SPEED_BY_THEME.midnight).toBe(1);
+      expect(PARTICLE_SPEED_BY_THEME.forest).toBe(0.65);
+      expect(PARTICLE_SPEED_BY_THEME.forest).toBeLessThan(1);
       expect(getParticleSpeedScale("midnight")).toBe(1);
+      expect(getParticleSpeedScale("forest")).toBe(0.65);
       expect(getParticleSpeedScale("unknown-theme")).toBe(1);
       expect(getParticleSpeedScale("__proto__")).toBe(1);
     });

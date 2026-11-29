@@ -25,12 +25,16 @@ export interface AccountPanelProps {
   user: SessionUser;
   csrfToken: string;
   nextTarget?: string;
+  onOpen?: () => void;
+  closeSignal?: number;
 }
 
 export function AccountPanel({
   user,
   csrfToken,
   nextTarget,
+  onOpen,
+  closeSignal,
 }: AccountPanelProps) {
   const location = useLocation();
   const effectiveNext = nextTarget ?? `${location.pathname}${location.search}`;
@@ -43,6 +47,9 @@ export function AccountPanel({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pointerDownInsideRef = useRef(false);
+  const onOpenRef = useRef(onOpen);
+  onOpenRef.current = onOpen;
+  const prevCloseSignalRef = useRef(closeSignal);
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current !== null) {
@@ -67,6 +74,23 @@ export function AccountPanel({
     }
     setMode("closed");
   }, [location.pathname, location.search, location.hash, location.key]);
+
+  useEffect(() => {
+    if (open) {
+      onOpenRef.current?.();
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (prevCloseSignalRef.current !== closeSignal) {
+      prevCloseSignalRef.current = closeSignal;
+      if (closeTimerRef.current !== null) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      setMode("closed");
+    }
+  }, [closeSignal]);
 
   useEffect(() => {
     if (!open) return;

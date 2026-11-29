@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "@testing-library/react";
+import { resetThemeStateForTests, setTheme } from "../theme/theme";
 import { AURORA_FRAG, AuroraCanvas } from "./AuroraCanvas";
 import { useFxQuality } from "./quality";
 import { initQuadProgram } from "./webgl";
@@ -21,6 +22,7 @@ afterEach(() => {
   vi.mocked(useFxQuality).mockReset();
   vi.mocked(initQuadProgram).mockReset();
   vi.restoreAllMocks();
+  resetThemeStateForTests();
   document.documentElement.removeAttribute("style");
 });
 
@@ -63,6 +65,44 @@ describe("AuroraCanvas", () => {
     expect(uniform3f).toHaveBeenCalledWith({ name: "uA2" }, 70 / 255, 80 / 255, 90 / 255);
     expect(uniform3f).toHaveBeenCalledWith({ name: "uA3" }, 100 / 255, 110 / 255, 120 / 255);
     expect(uniform3f).toHaveBeenCalledWith({ name: "uA4" }, 130 / 255, 140 / 255, 150 / 255);
+    expect(uniform1f).toHaveBeenCalledWith({ name: "uSign" }, 1);
+  });
+
+  it("页内切换主题时在同一个 WebGL program 上原地重传新主题的 uniform3f 与 uSign，不重建上下文", () => {
+    document.documentElement.style.setProperty("--aurora-base-rgb", "11, 18, 38");
+    document.documentElement.style.setProperty("--aurora-1-rgb", "255, 192, 105");
+    vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+
+    const uniform3f = vi.fn();
+    const uniform1f = vi.fn();
+    const destroy = vi.fn();
+    const prog: QuadProgram = {
+      gl: {
+        viewport() {},
+        uniform1f,
+        uniform2f() {},
+        uniform3f,
+      } as unknown as WebGLRenderingContext,
+      uniform: (name) => ({ name }) as unknown as WebGLUniformLocation,
+      draw() {},
+      destroy,
+    };
+    vi.mocked(initQuadProgram).mockReturnValue(prog);
+
+    render(<AuroraCanvas className="hero-aurora" />);
+    expect(initQuadProgram).toHaveBeenCalledTimes(1);
+    uniform3f.mockClear();
+    uniform1f.mockClear();
+
+    document.documentElement.style.setProperty("--aurora-base-rgb", "7, 18, 12");
+    document.documentElement.style.setProperty("--aurora-1-rgb", "96, 168, 92");
+    setTheme("forest");
+
+    expect(initQuadProgram).toHaveBeenCalledTimes(1);
+    expect(destroy).not.toHaveBeenCalled();
+    expect(uniform3f).toHaveBeenCalledTimes(5);
+    expect(uniform3f).toHaveBeenCalledWith({ name: "uBase" }, 7 / 255, 18 / 255, 12 / 255);
+    expect(uniform3f).toHaveBeenCalledWith({ name: "uA1" }, 96 / 255, 168 / 255, 92 / 255);
     expect(uniform1f).toHaveBeenCalledWith({ name: "uSign" }, 1);
   });
 

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="{{ site_theme|default:'midnight' }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -43,6 +43,26 @@
       --danger-border: rgba(var(--danger-border-rgb), 0.45);
       --info-border: rgba(var(--accent-gold-rgb), 0.36);
       --card-shadow: 0 1px 2px rgba(var(--shadow-rgb), 0.4), 0 18px 38px rgba(var(--shadow-rgb), 0.42);
+    }
+
+    :root[data-theme="forest"] {
+      --bg-void-rgb: 7, 18, 12;
+      --bg-deep-rgb: 14, 36, 24;
+      --bg-midnight-rgb: 20, 48, 31;
+      --bg-ink-rgb: 4, 12, 8;
+      --panel-rgb: 10, 26, 17;
+      --shadow-rgb: 1, 10, 6;
+      --text-main-rgb: 238, 247, 239;
+      --text-muted-rgb: 179, 204, 184;
+      --accent-gold-rgb: 232, 197, 106;
+      --accent-gold-pale-rgb: 230, 240, 215;
+      --accent-dawn-rgb: 143, 224, 106;
+      --accent-violet-rgb: 111, 214, 176;
+      --sheen-rgb: 255, 255, 255;
+      --on-accent-rgb: 7, 18, 12;
+      --danger-bg-rgb: 239, 68, 68;
+      --danger-border-rgb: 248, 113, 113;
+      --danger-text-rgb: 254, 202, 202;
     }
 
     * {

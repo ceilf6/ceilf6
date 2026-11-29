@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { subscribeTheme } from "../theme/theme";
 import { readAuroraPalette } from "./palette";
 import { initQuadProgram } from "./webgl";
 import { useFxQuality } from "./quality";
@@ -73,6 +74,9 @@ export function AuroraCanvas({ className = "" }: { className?: string }) {
       prog.gl.uniform1f(uSign, palette.sign);
     };
     applyAuroraUniforms();
+    const unsubscribeTheme = subscribeTheme(() => {
+      applyAuroraUniforms();
+    });
     let raf = 0;
     const loop = (now: number) => {
       prog.gl.viewport(0, 0, cv.width, cv.height);
@@ -92,6 +96,7 @@ export function AuroraCanvas({ className = "" }: { className?: string }) {
     ro.observe(cv);
     document.addEventListener("visibilitychange", onVis);
     return () => {
+      unsubscribeTheme();
       cancelAnimationFrame(raf);
       ro.disconnect();
       document.removeEventListener("visibilitychange", onVis);

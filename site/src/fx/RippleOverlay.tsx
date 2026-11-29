@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { RefObject } from "react";
+import { subscribeTheme } from "../theme/theme";
 import { readRippleGoldVec3 } from "./palette";
 import { initQuadProgram } from "./webgl";
 import { useFxQuality } from "./quality";
@@ -119,11 +120,16 @@ export function RippleOverlay({ containerRef }: { containerRef: RefObject<HTMLDi
     };
     // 悬停中改窗口尺寸是罕见路径:失活即无错位,下次 mouseover 会重新定位
     const onResize = () => leave();
+    const unsubscribeTheme = subscribeTheme(() => {
+      applyRippleUniforms();
+      if (active) drawFrame(performance.now());
+    });
     host.addEventListener("mouseover", onOver);
     host.addEventListener("mouseout", onOut);
     host.addEventListener("mousemove", onMove);
     window.addEventListener("resize", onResize);
     return () => {
+      unsubscribeTheme();
       // leave 一并清 is-on/active/rAF——不清 is-on 就是「冻结帧永久悬浮」事故本体
       leave();
       window.removeEventListener("resize", onResize);

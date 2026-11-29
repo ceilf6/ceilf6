@@ -1,6 +1,7 @@
 import { useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "@testing-library/react";
+import { resetThemeStateForTests, setTheme } from "../theme/theme";
 import { RIPPLE_FRAG, RippleOverlay } from "./RippleOverlay";
 import { useFxQuality } from "./quality";
 import { initQuadProgram } from "./webgl";
@@ -29,6 +30,7 @@ afterEach(() => {
   vi.mocked(useFxQuality).mockReset();
   vi.mocked(initQuadProgram).mockReset();
   vi.restoreAllMocks();
+  resetThemeStateForTests();
   document.documentElement.removeAttribute("style");
 });
 
@@ -72,6 +74,17 @@ describe("RippleOverlay", () => {
 
     render(<Host />);
     expect(uniform3f).toHaveBeenCalledWith({ name: "uGold" }, 0, 1, 0);
+
+    uniform3f.mockClear();
+    document.documentElement.style.setProperty("--accent-gold-rgb", "232, 197, 106");
+    setTheme("forest");
+    expect(initQuadProgram).toHaveBeenCalledTimes(1);
+    expect(uniform3f).toHaveBeenCalledWith(
+      { name: "uGold" },
+      232 / 255,
+      197 / 255,
+      106 / 255,
+    );
   });
 
   it("prefers-reduced-motion: reduce 与 lite 档下不触碰 WebGL", () => {

@@ -26,6 +26,7 @@ export const FX_NUMBER_FALLBACKS = {
 /** 星座粒子（ParticleField）按主题名取值的漂移速度倍率表；开屏 NameParticles 固定时序不适用。 */
 export const PARTICLE_SPEED_BY_THEME: Readonly<Record<string, number>> = {
   midnight: 1,
+  forest: 0.65,
 };
 
 export function getParticleSpeedScale(theme = "midnight"): number {
