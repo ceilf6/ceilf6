@@ -447,7 +447,7 @@ describe("SiteHeader 全站单行顶栏", () => {
     expect(awardsCss).toContain("calc(var(--site-header-h) + 32px)");
   });
 
-  it("顶栏主题切换器：位于 GitHub 左侧、展示全部三套主题（午夜蓝/森林/沙滩海洋）、键盘可达同步存储/Cookie，并与 AccountPanel 浮层严格互斥", async () => {
+  it("顶栏主题切换器：位于 GitHub 左侧、展示全部三套主题（星夜/森林/海滩）、键盘可达同步存储/Cookie，并与 AccountPanel 浮层严格互斥", async () => {
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
       matches: query === "(hover: hover) and (pointer: fine)",
       media: query,
@@ -491,7 +491,7 @@ describe("SiteHeader 全站单行顶栏", () => {
     expect(themePanel.hidden).toBe(true);
     expect(accountPanel.hidden).toBe(true);
 
-    // 展开主题浮层：包含 radiogroup 与三项 radio（午夜蓝 / 森林 / 沙滩海洋）
+    // 展开主题浮层：包含 radiogroup 与三项 radio（星夜 / 森林 / 海滩）
     await user.click(themeTrigger);
     expect(themeTrigger).toHaveAttribute("aria-expanded", "true");
     expect(themePanel.hidden).toBe(false);
@@ -499,15 +499,34 @@ describe("SiteHeader 全站单行顶栏", () => {
     const group = within(themePanel).getByRole("radiogroup", { name: "站点主题" });
     const radios = within(group).getAllByRole("radio");
     expect(radios.map((r) => r.getAttribute("aria-label"))).toEqual([
-      "午夜蓝",
+      "星夜",
       "森林",
-      "沙滩海洋",
+      "海滩",
     ]);
+    expect(radios.map((r) => r.getAttribute("data-theme-id"))).toEqual([
+      "midnight",
+      "forest",
+      "shore",
+    ]);
+    // 每项都有 aria-hidden 的主题图标；旧圆点已移除
+    radios.forEach((r, i) => {
+      const icon = r.querySelector(".site-theme-option-icon svg");
+      expect(icon).not.toBeNull();
+      expect(icon).toHaveAttribute("aria-hidden", "true");
+      expect(icon).toHaveAttribute("data-icon", ["midnight", "forest", "shore"][i]);
+    });
+    expect(themePanel.querySelector(".site-theme-radio-dot")).toBeNull();
     expect(radios[0]).toHaveAttribute("aria-checked", "true");
     expect(radios[1]).toHaveAttribute("aria-checked", "false");
     expect(radios[2]).toHaveAttribute("aria-checked", "false");
+    // 选中不只靠颜色：只有 aria-checked="true" 的一项带勾号；触发按钮图标跟随当前主题
+    const checkedIds = () =>
+      radios.filter((r) => r.querySelector("[data-check]")).map((r) => r.dataset.themeId);
+    expect(checkedIds()).toEqual(["midnight"]);
+    const triggerIcon = () => themeTrigger.querySelector("svg")?.getAttribute("data-icon");
+    expect(triggerIcon()).toBe("midnight");
 
-    // Tab 进入当前选中的 radio，方向键依次切换到「森林」与「沙滩海洋」，localStorage 与 Cookie 同步写入
+    // Tab 进入当前选中的 radio，方向键依次切换到「森林」与「海滩」，localStorage 与 Cookie 同步写入
     await user.tab();
     expect(document.activeElement).toBe(radios[0]);
     await user.keyboard("{ArrowDown}");
@@ -516,6 +535,8 @@ describe("SiteHeader 全站单行顶栏", () => {
     expect(document.documentElement.dataset.theme).toBe("forest");
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("forest");
     expect(readThemeCookie()).toBe("forest");
+    expect(checkedIds()).toEqual(["forest"]);
+    expect(triggerIcon()).toBe("forest");
 
     await user.keyboard("{ArrowDown}");
     expect(document.activeElement).toBe(radios[2]);
@@ -523,6 +544,8 @@ describe("SiteHeader 全站单行顶栏", () => {
     expect(document.documentElement.dataset.theme).toBe("shore");
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("shore");
     expect(readThemeCookie()).toBe("shore");
+    expect(checkedIds()).toEqual(["shore"]);
+    expect(triggerIcon()).toBe("shore");
 
     // Esc 关闭主题浮层并归还焦点给切换主题按钮
     await user.keyboard("{Escape}");

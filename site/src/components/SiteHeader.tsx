@@ -13,6 +13,37 @@ import { THEME_OPTIONS, useTheme, type ThemeId } from "../theme/theme";
 import { AccountPanel } from "./AccountPanel";
 import "./SiteHeader.css";
 
+/** 主题图标的线性路径：星夜为新月加一颗小星，森林为叶片，海滩为遮阳伞。颜色全部继承 currentColor。 */
+const THEME_ICON_PATHS: Readonly<Record<ThemeId, readonly string[]>> = {
+  midnight: [
+    "M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z",
+    "M17.5 3v3M16 4.5h3",
+  ],
+  forest: ["M5 19c0-8.5 5.5-14 14-14 0 8.5-5.5 14-14 14z", "M5 19l8.5-8.5"],
+  shore: ["M3 12a9 9 0 0 1 18 0z", "M12 12v7a2 2 0 0 1-4 0", "M12 1.5v1.5"],
+};
+
+function ThemeIcon({ theme, size }: { theme: ThemeId; size: number }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      data-icon={theme}
+    >
+      {THEME_ICON_PATHS[theme].map((d) => (
+        <path key={d} d={d} />
+      ))}
+    </svg>
+  );
+}
+
 interface NavItem {
   label: string;
   to: string;
@@ -232,20 +263,7 @@ export function SiteHeader() {
               aria-controls="site-theme-panel"
               onClick={handleThemeTriggerClick}
             >
-              <svg
-                viewBox="0 0 24 24"
-                width="18"
-                height="18"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.8"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <circle cx="12" cy="12" r="4" />
-                <path d="M12 3v2M12 19v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M3 12h2M19 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
-              </svg>
+              <ThemeIcon theme={theme} size={18} />
             </button>
 
             <div
@@ -270,15 +288,35 @@ export function SiteHeader() {
                       role="radio"
                       aria-checked={active}
                       aria-label={option.label}
+                      data-theme-id={option.id}
                       tabIndex={active ? 0 : -1}
                       className={`site-theme-option${active ? " is-active" : ""}`}
                       onClick={() => handleSelectTheme(option.id)}
                       onKeyDown={(event) => handleRadioKeyDown(event, idx)}
                     >
-                      <span className="site-theme-radio-dot" aria-hidden="true" />
+                      <span className="site-theme-option-icon" aria-hidden="true">
+                        <ThemeIcon theme={option.id} size={16} />
+                      </span>
                       <span className="site-theme-option-label">
                         {option.label}
                       </span>
+                      {active && (
+                        <svg
+                          className="site-theme-option-check"
+                          data-check=""
+                          viewBox="0 0 24 24"
+                          width="14"
+                          height="14"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M5 12.5l4.5 4.5L19 7.5" />
+                        </svg>
+                      )}
                     </button>
                   );
                 })}

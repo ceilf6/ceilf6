@@ -18,6 +18,14 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_SWITCH_THEMES,
+  THEME_EXPECTED_AURORA_SIGN,
+  assertThemeSwitched,
+  buildThemeSwitchExpression,
+  parseThemesArg,
+  validateSwitchThemes,
+} from "./aurora-theme-switch.mjs";
 
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = resolve(SCRIPTS_DIR, "..");
@@ -813,7 +821,9 @@ function buildBrowserProbeExpression() {
 export async function runAuroraContrastVerification({
   distDir = DIST_DIR,
   headless = false,
+  themes = DEFAULT_SWITCH_THEMES,
 } = {}) {
+  validateSwitchThemes(themes);
   if (!existsSync(join(distDir, "index.html"))) {
     throw new Error(`未找到构建产物 ${distDir}/index.html，请先运行 npm run build`);
   }
@@ -879,26 +889,18 @@ export async function runAuroraContrastVerification({
       results[key] = evalRes.result.value;
       themeResults[key] = { midnight: evalRes.result.value };
 
-      for (const [themeId, radioLabel, expectedSign] of [
-        ["forest", "森林", 1],
-        ["shore", "沙滩海洋", -1],
-      ]) {
-        await cdp.send(
+      for (const themeId of themes) {
+        const expectedSign = THEME_EXPECTED_AURORA_SIGN[themeId];
+        const switchEval = await cdp.send(
           "Runtime.evaluate",
           {
-            expression: `(() => {
-              const trigger = document.querySelector('button[aria-label="切换主题"]');
-              if (!trigger) throw new Error("未找到顶栏切换主题按钮");
-              if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
-              const opt = document.querySelector('[role="radio"][aria-label="${radioLabel}"]');
-              if (!opt) throw new Error("未找到主题选项: ${radioLabel}");
-              opt.click();
-              return new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 260));
-            })()`,
+            expression: buildThemeSwitchExpression(themeId),
             awaitPromise: true,
+            returnByValue: true,
           },
           10000,
         );
+        assertThemeSwitched(switchEval, themeId, key);
         const themeEval = await cdp.send(
           "Runtime.evaluate",
           {
@@ -965,7 +967,17 @@ const isDirectCli =
   process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isDirectCli) {
-  runAuroraContrastVerification({ headless: process.argv.includes("--headless") })
+  let themes;
+  try {
+    themes = parseThemesArg(process.argv);
+  } catch (err) {
+    console.error(err.message);
+    process.exit(2);
+  }
+  runAuroraContrastVerification({
+    headless: process.argv.includes("--headless"),
+    ...(themes ? { themes } : {}),
+  })
     .then((report) => {
       console.log(JSON.stringify(report, null, 2));
     })

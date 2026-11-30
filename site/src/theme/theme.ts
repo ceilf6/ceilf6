@@ -22,9 +22,9 @@ export const THEME_META_COLOR: Readonly<Record<ThemeId, string>> = {
 };
 
 export const THEME_OPTIONS: readonly ThemeOption[] = [
-  { id: "midnight", label: "午夜蓝", metaColor: THEME_META_COLOR.midnight },
+  { id: "midnight", label: "星夜", metaColor: THEME_META_COLOR.midnight },
   { id: "forest", label: "森林", metaColor: THEME_META_COLOR.forest },
-  { id: "shore", label: "沙滩海洋", metaColor: THEME_META_COLOR.shore },
+  { id: "shore", label: "海滩", metaColor: THEME_META_COLOR.shore },
 ];
 
 const PUBLISHED_THEME_SET: ReadonlySet<string> = new Set(PUBLISHED_THEMES);

@@ -5,10 +5,17 @@ import {
   PRE_REFACTOR_WEBGL_BASELINE,
   assertContrastReport,
   assertProductionUniformWiring,
+  runAuroraContrastVerification,
   contrastWithAlphaFg,
   createCdpRpc,
   trackChildProcessLifecycle,
 } from "./verify-aurora-contrast.mjs";
+import {
+  assertThemeSwitched,
+  buildThemeSwitchExpression,
+  parseThemesArg,
+} from "./aurora-theme-switch.mjs";
+import { fileURLToPath } from "node:url";
 
 class FakeWebSocket extends EventTarget {
   sent = [];
@@ -161,4 +168,92 @@ test("assertContrastReport 对未舍入的 4.4996 严格判定未达 4.5，且�
   nearMiss.desktop_1280x800.grid.panelSecondary = 5.457;
   nearMiss.desktop_1280x800.liveHeroAuroraMounted = false;
   assert.throws(() => assertContrastReport(nearMiss), /canvas\.hero-aurora 未挂载/);
+});
+
+test("主题切换断言：求值抛错或实际主题不符时在采样前失败", () => {
+  assert.throws(
+    () =>
+      assertThemeSwitched(
+        { exceptionDetails: { text: "Uncaught Error: 未找到主题选项: forest-x" } },
+        "forest-x",
+      ),
+    /主题切换执行异常/,
+  );
+  assert.throws(
+    () => assertThemeSwitched({ result: { value: "midnight" } }, "forest"),
+    /主题切换未生效.*期望 forest/,
+  );
+  assert.throws(() => assertThemeSwitched(undefined, "forest"), /主题切换执行异常/);
+  assert.doesNotThrow(() => assertThemeSwitched({ result: { value: "shore" } }, "shore"));
+});
+
+test("主题切换表达式按 data-theme-id 选择，不依赖展示名", () => {
+  const expr = buildThemeSwitchExpression("forest");
+  assert.match(expr, /data-theme-id=/);
+  assert.match(expr, /"forest"/);
+  assert.doesNotMatch(expr, /aria-label="(?:森林|海滩|星夜|午夜蓝|沙滩海洋)"/);
+  assert.match(expr, /dataset\.theme/);
+});
+
+test("--themes= 为空、含未知主题或 midnight 时在启动浏览器前报错，省略时沿用默认主题", async () => {
+  assert.equal(parseThemesArg(["node", "x.mjs", "--headless"]), undefined);
+  assert.deepEqual(parseThemesArg(["--themes=forest, shore"]), ["forest", "shore"]);
+  assert.throws(() => parseThemesArg(["--themes="]), /不能为空/);
+  assert.throws(() => parseThemesArg(["--themes=,,"]), /不能为空/);
+  // 主题 ID 在启动浏览器前校验：未知主题、基线 midnight 和重复项都直接报错
+  assert.throws(() => parseThemesArg(["--themes=forest-x"]), /未知主题 "forest-x"/);
+  assert.throws(() => parseThemesArg(["--themes=midnight,forest,shore"]), /midnight 是基线主题/);
+  assert.throws(() => parseThemesArg(["--themes=forest,forest"]), /重复/);
+  assert.throws(() => parseThemesArg(["--themes=forest", "--themes=shore"]), /只能传一次/);
+  await assert.rejects(
+    runAuroraContrastVerification({ distDir: "/nonexistent-dist", themes: ["forest-x"] }),
+    /未知主题/,
+  );
+  // 入口函数在启动静态服务和浏览器之前就拒绝空列表
+  await assert.rejects(
+    runAuroraContrastVerification({ distDir: "/nonexistent-dist", themes: [] }),
+    /至少包含一个/,
+  );
+});
+
+test("CLI 传入空的 --themes= 以非零状态退出，不进入采样", () => {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [fileURLToPath(new URL("./verify-aurora-contrast.mjs", import.meta.url)), "--themes="], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      try {
+        assert.equal(code, 2);
+        assert.match(stderr, /不能为空/);
+        resolvePromise();
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
+});
+
+test("CLI 重复传入 --themes= 时在启动浏览器前以状态码 2 退出", () => {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(
+      process.execPath,
+      [fileURLToPath(new URL("./verify-aurora-contrast.mjs", import.meta.url)), "--themes=forest", "--themes=shore"],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      try {
+        assert.equal(code, 2);
+        assert.match(stderr, /只能传一次/);
+        resolvePromise();
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
 });

@@ -53,7 +53,7 @@ describe("theme 基础设施与首屏防闪契约（三套主题完整版）", (
   it("完整发布 midnight、forest、shore 三套主题，未知主题与原型链/脏输入全部回落 midnight", () => {
     expect(PUBLISHED_THEMES).toEqual(["midnight", "forest", "shore"]);
     expect(THEME_OPTIONS.map((o) => o.id)).toEqual(["midnight", "forest", "shore"]);
-    expect(THEME_OPTIONS.map((o) => o.label)).toEqual(["午夜蓝", "森林", "沙滩海洋"]);
+    expect(THEME_OPTIONS.map((o) => o.label)).toEqual(["星夜", "森林", "海滩"]);
     expect(DEFAULT_THEME).toBe("midnight");
 
     const dirtyInputs: unknown[] = [
