@@ -11,13 +11,16 @@
 3. 回退：仓库变量 REPO_GUARD_ENGINE / AGY_MODEL。
 
 所有取值都经过白名单校验，非法声明会被忽略并回退，不会把任意文本传给 action。
-输入通过环境变量传入，结果写入 $GITHUB_OUTPUT（engine、agy_model、reason）。
+正文从 $GITHUB_EVENT_PATH 的事件 JSON 读取，提交信息用固定参数调用 git 读取评审树（$REVIEW_TREE）的 HEAD，
+用户文本不经环境变量或 shell 传递。结果写入 $GITHUB_OUTPUT（engine、agy_model、reason）。
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import subprocess
 import sys
 from dataclasses import dataclass
 
@@ -102,6 +105,29 @@ def vendor_from_text(text: str) -> str | None:
     return None
 
 
+FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+QUOTE_RE = re.compile(r"^[ \t]{0,3}>")
+
+
+def plain_text(body: str) -> str:
+    """去掉 Markdown 围栏代码块和引用行，只保留正文普通文本，避免示例被当作生成标记。"""
+    kept: list[str] = []
+    fence: str | None = None
+    for line in (body or "").replace("\r\n", "\n").split("\n"):
+        m = FENCE_RE.match(line)
+        if fence is None and m:
+            fence = m.group(1)[0] * 3
+            continue
+        if fence is not None:
+            if line.strip().startswith(fence):
+                fence = None
+            continue
+        if QUOTE_RE.match(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def infer_author_vendor(commit_message: str, body: str) -> str | None:
     co_authors = _trailer_values(CO_AUTHOR_RE, commit_message, is_commit=True)
     vendors = {v for v in (vendor_from_text(c) for c in co_authors) if v}
@@ -109,7 +135,9 @@ def infer_author_vendor(commit_message: str, body: str) -> str | None:
         return vendors.pop()
     if len(vendors) > 1:
         return None  # 多厂商合写时无法确定，回退默认
-    body_vendors = {BODY_MARKER_VENDOR[m.lower()] for m in BODY_VENDOR_MARKER_RE.findall(body or "")}
+    body_vendors = {
+        BODY_MARKER_VENDOR[m.lower()] for m in BODY_VENDOR_MARKER_RE.findall(plain_text(body))
+    }
     return body_vendors.pop() if len(body_vendors) == 1 else None
 
 
@@ -202,13 +230,48 @@ def select(
     return Selection(",".join(fallback), model, f"未声明也无法推断开发方，使用仓库默认{warnings}{note}")
 
 
+def read_event(path: str | None, event_name: str) -> tuple[bool, str]:
+    """从事件 JSON 读取 (是否为 PR, 正文)。文件缺失或格式错误时按非 PR、空正文处理。"""
+    try:
+        with open(path or "", encoding="utf-8") as fh:
+            event = json.load(fh)
+    except (OSError, ValueError):
+        return False, ""
+    if not isinstance(event, dict):
+        return False, ""
+    pr = event.get("pull_request") if isinstance(event.get("pull_request"), dict) else None
+    issue = event.get("issue") if isinstance(event.get("issue"), dict) else None
+    is_pr = event_name == "pull_request" or (
+        event_name == "issue_comment" and issue is not None and issue.get("pull_request") is not None
+    )
+    body = (pr or issue or {}).get("body") or ""
+    return is_pr, body if isinstance(body, str) else ""
+
+
+def read_head_commit_message(tree: str) -> str:
+    """用固定参数读取评审树 HEAD 的提交信息；失败时返回空串。"""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", tree, "log", "-1", "--format=%B", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
 def main() -> int:
     env = os.environ
-    is_pr = env.get("IS_PR", "").lower() == "true"
-    commit_message = env.get("HEAD_COMMIT_MESSAGE", "") if is_pr else ""
+    is_pr, body = read_event(env.get("GITHUB_EVENT_PATH"), env.get("GITHUB_EVENT_NAME", ""))
+    commit_message = read_head_commit_message(env.get("REVIEW_TREE", ".")) if is_pr else ""
     result = select(
         commit_message=commit_message,
-        body=env.get("EVENT_BODY", ""),
+        body=body,
         default_engine=env.get("DEFAULT_ENGINE", ""),
         default_agy_model=env.get("DEFAULT_AGY_MODEL", ""),
     )

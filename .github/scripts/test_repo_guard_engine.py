@@ -1,5 +1,7 @@
 import io
+import json
 import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -195,39 +197,83 @@ class AgyVendorExclusionTests(unittest.TestCase):
         self.assertIn("提交信息中格式非法", r.reason)
 
 
-class MainTests(unittest.TestCase):
-    def _run(self, env):
-        with tempfile.NamedTemporaryFile("r+", delete=False) as fh:
-            out_path = fh.name
-        try:
-            full_env = {"GITHUB_OUTPUT": out_path, **env}
-            with mock.patch.dict(os.environ, full_env, clear=True), redirect_stdout(io.StringIO()):
-                self.assertEqual(rge.main(), 0)
-            with open(out_path, encoding="utf-8") as fh:
-                return dict(line.split("=", 1) for line in fh.read().splitlines())
-        finally:
-            os.unlink(out_path)
+class PlainTextTests(unittest.TestCase):
+    def test_quote_and_fenced_code_markers_are_ignored(self):
+        for body in (
+            "> Generated with Codex\n",
+            "说明\n\n```\nGenerated with Codex\n```\n",
+            "~~~md\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n~~~\n",
+        ):
+            r = rge.select(commit_message="", body=body, **DEFAULTS)
+            self.assertEqual(r.engine, "claude-code,codex,dsh", body)
 
-    def test_commit_message_ignored_for_non_pr_events(self):
-        out = self._run(
-            {
-                "IS_PR": "false",
-                "HEAD_COMMIT_MESSAGE": CLAUDE_COMMIT,
-                "EVENT_BODY": "",
-                "DEFAULT_ENGINE": "claude-code,codex,dsh",
-            }
-        )
+    def test_marker_after_closed_fence_still_counts(self):
+        body = "```\nGenerated with Codex\n```\n\nGenerated with Codex\n"
+        self.assertEqual(rge.select(commit_message="", body=body, **DEFAULTS).engine, "claude-code,agy,dsh")
+
+
+def _git(cwd, *args):
+    subprocess.run(["git", "-C", cwd, *args], check=True, capture_output=True)
+
+
+class MainTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.tree = os.path.join(self.tmp.name, "pr")
+        os.makedirs(self.tree)
+        _git(self.tree, "init", "-q")
+        _git(self.tree, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "commit", "-q", "--allow-empty", "-m", CLAUDE_COMMIT)
+
+    def _run(self, event_name, event, extra_env=None):
+        event_path = os.path.join(self.tmp.name, "event.json")
+        with open(event_path, "w", encoding="utf-8") as fh:
+            json.dump(event, fh, ensure_ascii=False)
+        out_path = os.path.join(self.tmp.name, "out.txt")
+        open(out_path, "w").close()
+        env = {
+            "GITHUB_OUTPUT": out_path,
+            "GITHUB_EVENT_PATH": event_path,
+            "GITHUB_EVENT_NAME": event_name,
+            "REVIEW_TREE": self.tree,
+            "DEFAULT_ENGINE": "claude-code,codex,dsh",
+            "PATH": os.environ.get("PATH", ""),
+            **(extra_env or {}),
+        }
+        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(io.StringIO()):
+            self.assertEqual(rge.main(), 0)
+        with open(out_path, encoding="utf-8") as fh:
+            return dict(line.split("=", 1) for line in fh.read().splitlines())
+
+    def test_pr_event_reads_commit_from_review_tree(self):
+        out = self._run("pull_request", {"pull_request": {"body": "说明"}})
+        self.assertEqual(out["engine"], "codex,agy,dsh")
+
+    def test_pr_comment_reads_commit_for_inference(self):
+        event = {"issue": {"body": "说明", "pull_request": {"url": "u"}}}
+        self.assertEqual(self._run("issue_comment", event)["engine"], "codex,agy,dsh")
+
+    def test_pr_comment_body_declaration_beats_inference(self):
+        event = {"issue": {"body": "x\n\nRepo-Guard-Engine: dsh", "pull_request": {"url": "u"}}}
+        self.assertEqual(self._run("issue_comment", event)["engine"], "dsh")
+
+    def test_commit_message_ignored_for_plain_issue_events(self):
+        out = self._run("issues", {"issue": {"body": "普通 Issue"}})
+        self.assertEqual(out["engine"], "claude-code,codex,dsh")
+
+    def test_large_body_is_read_from_event_file(self):
+        body = ("长正文" * 60000) + "\n\nRepo-Guard-Engine: dsh\n"  # 远超单个环境变量上限
+        out = self._run("issues", {"issue": {"body": body}})
+        self.assertEqual(out["engine"], "dsh")
+
+    def test_missing_or_bad_event_file_falls_back(self):
+        out = self._run("pull_request", [], {"GITHUB_EVENT_PATH": os.path.join(self.tmp.name, "nope.json")})
         self.assertEqual(out["engine"], "claude-code,codex,dsh")
 
     def test_outputs_are_single_line_even_with_hostile_input(self):
-        out = self._run(
-            {
-                "IS_PR": "true",
-                "HEAD_COMMIT_MESSAGE": "x\n\nRepo-Guard-Engine: codex\r\nengine=api\n",
-                "EVENT_BODY": "",
-                "DEFAULT_ENGINE": "",
-            }
-        )
+        event = {"issue": {"body": "x\n\nRepo-Guard-Engine: codex\r\nengine=api\n"}}
+        out = self._run("issues", event)
         self.assertEqual(set(out), {"engine", "agy_model", "reason"})
         self.assertEqual(out["engine"], "codex")
 

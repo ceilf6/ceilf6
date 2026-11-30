@@ -49,7 +49,7 @@ jobs:
       # 按开发方厂商选择跨厂商评审引擎：提交信息或正文最后一段中的 `Repo-Guard-Engine: codex,agy` 尾注优先，
       # 其次按 Co-Authored-By 推断开发方并排除同厂商引擎，否则回退仓库变量。规则见 .github/scripts/repo_guard_engine.py。
       # 选择器从可信版本（github.sha：评论/Issue 事件为默认分支，PR 事件为同仓 PR 的合并提交）单独检出，
-      # 不执行评论触发时检出的 PR head 代码；PR head 的提交信息和正文只作为数据经环境变量传入，输出经白名单校验。
+      # 不执行评论触发时检出的 PR head 代码；PR head 的提交信息和正文只作为数据读取，输出经白名单校验。
       - name: Checkout trusted engine selector
         uses: actions/checkout@v4
         with:
@@ -60,16 +60,12 @@ jobs:
       - name: Select review engine
         id: engine
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) }}
-          EVENT_BODY: ${{ github.event.pull_request.body || github.event.issue.body }}
           DEFAULT_ENGINE: ${{ vars.REPO_GUARD_ENGINE || 'api' }}
           DEFAULT_AGY_MODEL: ${{ vars.AGY_MODEL }}
+          REVIEW_TREE: pr
+        # 正文由选择器从 $GITHUB_EVENT_PATH 读取，提交信息由选择器调用 git 读取，均不经环境变量传递
         run: |
           selector=trusted/.github/scripts/repo_guard_engine.py
-          if [ "$IS_PR" = "true" ]; then
-            HEAD_COMMIT_MESSAGE="$(git -C pr log -1 --format=%B HEAD 2>/dev/null || true)"
-            export HEAD_COMMIT_MESSAGE
-          fi
           if [ -f "$selector" ]; then
             python3 "$selector"
           else
