@@ -12,13 +12,13 @@
 
 所有取值都经过白名单校验，非法声明会被忽略并回退，不会把任意文本传给 action。
 选择器本身由工作流从 PR 基线（base.sha）或默认分支检出，不受被评审改动影响。
-事件类型从 $GITHUB_EVENT_PATH 的事件 JSON 判定，提交信息用固定参数调用 git 读取评审树（$REVIEW_TREE）的 HEAD，
+是否为 PR 事件由工作流按 GitHub 表达式计算后以 $IS_PR 传入（缺失或非法时失败），
+提交信息用固定参数调用 git 读取评审树（$REVIEW_TREE）的 HEAD，
 用户文本不经环境变量或 shell 传递。结果写入 $GITHUB_OUTPUT（engine、agy_model、reason）。
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
@@ -195,19 +195,12 @@ def select(*, commit_message: str, default_engine: str, default_agy_model: str) 
     return Selection(",".join(fallback), model, f"未声明也无法推断开发方，使用仓库默认{warnings}{note}")
 
 
-def read_is_pr(path: str | None, event_name: str) -> bool:
-    """从事件 JSON 判定是否为 PR 事件。文件缺失或格式错误时按非 PR 处理。"""
-    if event_name == "pull_request":
-        return True
-    if event_name != "issue_comment":
-        return False
-    try:
-        with open(path or "", encoding="utf-8") as fh:
-            event = json.load(fh)
-    except (OSError, ValueError):
-        return False
-    issue = event.get("issue") if isinstance(event, dict) else None
-    return isinstance(issue, dict) and issue.get("pull_request") is not None
+def parse_is_pr(raw: str | None) -> bool:
+    """解析工作流传入的 IS_PR（由 GitHub 表达式计算的布尔值）；缺失或非法时抛出 ValueError。"""
+    value = (raw or "").strip().lower()
+    if value not in ("true", "false"):
+        raise ValueError(f"IS_PR 必须是 true 或 false，实际为 {value[:20]!r}")
+    return value == "true"
 
 
 class CommitReadError(RuntimeError):
@@ -235,7 +228,12 @@ def read_head_commit_message(tree: str) -> str:
 
 def main() -> int:
     env = os.environ
-    is_pr = read_is_pr(env.get("GITHUB_EVENT_PATH"), env.get("GITHUB_EVENT_NAME", ""))
+    try:
+        is_pr = parse_is_pr(env.get("IS_PR"))
+    except ValueError as exc:
+        # 无法判定事件归属时不能静默回退到可能同厂商的默认链
+        print(f"::error::{exc}", file=sys.stderr)
+        return 1
     commit_message = ""
     if is_pr:
         try:

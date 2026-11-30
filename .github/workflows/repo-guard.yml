@@ -67,10 +67,11 @@ jobs:
       - name: Select review engine
         id: engine
         env:
+          IS_PR: ${{ github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) }}
           DEFAULT_ENGINE: ${{ vars.REPO_GUARD_ENGINE || 'api' }}
           DEFAULT_AGY_MODEL: ${{ vars.AGY_MODEL }}
           REVIEW_TREE: pr
-        # 事件类型由选择器读取 $GITHUB_EVENT_PATH 判定，提交信息由选择器以固定参数调用 git 读取，不经环境变量传递
+        # IS_PR 是 GitHub 表达式算出的布尔值；提交信息由选择器以固定参数调用 git 读取，不经环境变量传递
         run: |
           selector=trusted/.github/scripts/repo_guard_engine.py
           if [ -f "$selector" ]; then
@@ -83,22 +84,22 @@ jobs:
           rm -rf trusted
           # 旧版工作流直接检出在工作区根目录；改为 pr/ 子目录后清理根目录的历史残留
           find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 ! -name pr -exec rm -rf {} +
-      # PR 事件：评审前确认事件对应的 head.sha 仍是 PR 当前 HEAD（例如重跑旧提交时已过期），过期则跳过评审。
-      # 读取失败时步骤失败，不在不确定的状态下评审。
+      # PR 与 PR 评论事件：评审前确认实际检出并用于选择引擎的提交仍是 PR 当前 HEAD
+      # （例如重跑旧提交、或评论复审期间有新推送），过期则跳过评审；读取失败时步骤失败。
       - name: Check PR head is current
         id: fresh
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
+          checked_out=$(git -C pr rev-parse HEAD)
           current=$(curl -fsS --retry 3 --retry-all-errors --max-time 30 \
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])')
-          if [ "$current" != "$EVENT_HEAD_SHA" ]; then
-            echo "::notice::PR 当前 HEAD 已更新为 $current，跳过对过期提交 $EVENT_HEAD_SHA 的评审"
+          if [ "$current" != "$checked_out" ]; then
+            echo "::notice::PR 当前 HEAD 已更新为 $current，跳过对过期提交 $checked_out 的评审"
             echo "stale=true" >> "$GITHUB_OUTPUT"
           else
             echo "stale=false" >> "$GITHUB_OUTPUT"

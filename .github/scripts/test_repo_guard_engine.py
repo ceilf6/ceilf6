@@ -1,5 +1,4 @@
 import io
-import json
 import os
 import subprocess
 import tempfile
@@ -199,20 +198,17 @@ class MainTests(unittest.TestCase):
         _git(self.tree, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
              "commit", "-q", "--allow-empty", "-m", message)
 
-    def _run(self, event_name, event, tree=None, expect_rc=0):
-        event_path = os.path.join(self.tmp.name, "event.json")
-        with open(event_path, "w", encoding="utf-8") as fh:
-            json.dump(event, fh, ensure_ascii=False)
+    def _run(self, is_pr, tree=None, expect_rc=0):
         out_path = os.path.join(self.tmp.name, "out.txt")
         open(out_path, "w").close()
         env = {
             "GITHUB_OUTPUT": out_path,
-            "GITHUB_EVENT_PATH": event_path,
-            "GITHUB_EVENT_NAME": event_name,
             "REVIEW_TREE": tree or self.tree,
             "DEFAULT_ENGINE": "claude-code,codex,dsh",
             "PATH": os.environ.get("PATH", ""),
         }
+        if is_pr is not None:
+            env["IS_PR"] = is_pr
         stdout = io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(stdout), \
                 mock.patch("sys.stderr", new_callable=io.StringIO):
@@ -222,40 +218,35 @@ class MainTests(unittest.TestCase):
             return dict(line.split("=", 1) for line in fh.read().splitlines())
 
     def test_pr_event_reads_commit_from_review_tree(self):
-        self.assertEqual(self._run("pull_request", {"pull_request": {"body": "x"}})["engine"], "codex,agy,dsh")
+        self.assertEqual(self._run("true")["engine"], "codex,agy,dsh")
 
-    def test_pr_comment_reads_commit(self):
-        event = {"issue": {"body": "x", "pull_request": {"url": "u"}}}
-        self.assertEqual(self._run("issue_comment", event)["engine"], "codex,agy,dsh")
+    def test_non_pr_event_ignores_commit(self):
+        self.assertEqual(self._run("false")["engine"], "claude-code,codex,dsh")
 
-    def test_body_is_never_parsed(self):
-        event = {"issue": {"body": "x\n\nRepo-Guard-Engine: dsh\n", "pull_request": {"url": "u"}}}
-        self.assertEqual(self._run("issue_comment", event)["engine"], "codex,agy,dsh")
-
-    def test_plain_issue_events_use_repo_default(self):
-        self.assertEqual(self._run("issues", {"issue": {"body": "x"}})["engine"], "claude-code,codex,dsh")
-        self.assertEqual(self._run("issue_comment", {"issue": {"body": "x"}})["engine"], "claude-code,codex,dsh")
-
-    def test_bad_event_file_on_comment_falls_back(self):
-        self.assertEqual(self._run("issue_comment", [])["engine"], "claude-code,codex,dsh")
+    def test_missing_or_invalid_is_pr_fails_without_output(self):
+        for value in (None, "", "yes", "True "):
+            out = self._run(value, expect_rc=0 if value == "True " else 1)
+            if value == "True ":
+                self.assertEqual(out["engine"], "codex,agy,dsh")  # 大小写与首尾空白容忍
+            else:
+                self.assertEqual(out, {}, value)
 
     def test_pr_event_fails_when_commit_cannot_be_read(self):
         missing = os.path.join(self.tmp.name, "not-a-repo")
         os.makedirs(missing)
-        out = self._run("pull_request", {"pull_request": {}}, tree=missing, expect_rc=1)
-        self.assertEqual(out, {})  # 失败时不写任何选择结果
+        self.assertEqual(self._run("true", tree=missing, expect_rc=1), {})
 
     def test_pr_event_with_commit_lacking_trailers_uses_repo_default(self):
         self._commit("docs: 只有标题")
-        self.assertEqual(self._run("pull_request", {"pull_request": {}})["engine"], "claude-code,codex,dsh")
+        self.assertEqual(self._run("true")["engine"], "claude-code,codex,dsh")
 
     def test_issue_event_does_not_need_review_tree(self):
         missing = os.path.join(self.tmp.name, "absent")
-        self.assertEqual(self._run("issues", {"issue": {}}, tree=missing)["engine"], "claude-code,codex,dsh")
+        self.assertEqual(self._run("false", tree=missing)["engine"], "claude-code,codex,dsh")
 
     def test_invalid_declaration_text_is_never_echoed_to_stdout(self):
         self._commit("x\n\nRepo-Guard-Engine: ::error::injected,codex\nCo-Authored-By: Codex <noreply@openai.com>\n")
-        out = self._run("pull_request", {"pull_request": {}})
+        out = self._run("true")
         self.assertIn("engine=", self.last_stdout)  # 确认确实捕获到了标准输出
         self.assertNotIn("::error::", self.last_stdout)
         self.assertNotIn("injected", self.last_stdout + "".join(out.values()))
@@ -264,7 +255,7 @@ class MainTests(unittest.TestCase):
 
     def test_outputs_are_single_line_even_with_hostile_commit(self):
         self._commit("x\n\nRepo-Guard-Engine: codex\r\nengine=api\n")
-        out = self._run("pull_request", {"pull_request": {}})
+        out = self._run("true")
         self.assertEqual(set(out), {"engine", "agy_model", "reason"})
         self.assertEqual(out["engine"], "codex")
 
