@@ -204,6 +204,7 @@ test("--themes= 为空、含未知主题或 midnight 时在启动浏览器前报
   assert.throws(() => parseThemesArg(["--themes=forest-x"]), /未知主题 "forest-x"/);
   assert.throws(() => parseThemesArg(["--themes=midnight,forest,shore"]), /midnight 是基线主题/);
   assert.throws(() => parseThemesArg(["--themes=forest,forest"]), /重复/);
+  assert.throws(() => parseThemesArg(["--themes=forest", "--themes=shore"]), /只能传一次/);
   await assert.rejects(
     runAuroraContrastVerification({ distDir: "/nonexistent-dist", themes: ["forest-x"] }),
     /未知主题/,
@@ -227,6 +228,28 @@ test("CLI 传入空的 --themes= 以非零状态退出，不进入采样", () =>
       try {
         assert.equal(code, 2);
         assert.match(stderr, /不能为空/);
+        resolvePromise();
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
+});
+
+test("CLI 重复传入 --themes= 时在启动浏览器前以状态码 2 退出", () => {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(
+      process.execPath,
+      [fileURLToPath(new URL("./verify-aurora-contrast.mjs", import.meta.url)), "--themes=forest", "--themes=shore"],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      try {
+        assert.equal(code, 2);
+        assert.match(stderr, /只能传一次/);
         resolvePromise();
       } catch (err) {
         reject(err);

@@ -34,8 +34,12 @@ export function buildThemeSwitchExpression(themeId) {
  * 显式传入空列表会让切换与采样循环执行零次却报告通过，因此直接报参数错误。
  */
 export function parseThemesArg(argv) {
-  const arg = argv.find((a) => a.startsWith("--themes="));
-  if (arg === undefined) return undefined;
+  const args = argv.filter((a) => a.startsWith("--themes="));
+  if (args.length === 0) return undefined;
+  if (args.length > 1) {
+    throw new Error("--themes= 只能传一次，请写成 --themes=forest,shore");
+  }
+  const [arg] = args;
   const themes = arg
     .slice("--themes=".length)
     .split(",")
