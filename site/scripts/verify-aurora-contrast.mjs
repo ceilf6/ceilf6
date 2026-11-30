@@ -810,9 +810,50 @@ function buildBrowserProbeExpression() {
   })()`;
 }
 
+/** 非默认主题的极光 uSign 期望值：森林加色（1），海滩减色（-1） */
+export const THEME_EXPECTED_AURORA_SIGN = Object.freeze({ forest: 1, shore: -1 });
+export const DEFAULT_SWITCH_THEMES = Object.freeze(["forest", "shore"]);
+
+/**
+ * 生成在页面内点击主题选项的表达式。按稳定的 data-theme-id 查询，不依赖展示名；
+ * 等待颜色过渡后返回 <html> 上实际生效的 data-theme，供 Node 端核对。
+ */
+export function buildThemeSwitchExpression(themeId) {
+  const id = JSON.stringify(String(themeId));
+  return `(() => {
+    const trigger = document.querySelector('button[aria-label="切换主题"]');
+    if (!trigger) throw new Error("未找到顶栏切换主题按钮");
+    if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
+    const opt = document.querySelector('[role="radio"][data-theme-id="' + CSS.escape(${id}) + '"]');
+    if (!opt) throw new Error("未找到主题选项: " + ${id});
+    opt.click();
+    return new Promise((r) =>
+      setTimeout(
+        () => requestAnimationFrame(() => requestAnimationFrame(() => r(document.documentElement.dataset.theme ?? null))),
+        260,
+      ),
+    );
+  })()`;
+}
+
+/** 切换求值抛错或实际主题与目标不符时立即失败，绝不在旧主题上继续采样 */
+export function assertThemeSwitched(evalRes, themeId, label = "") {
+  const where = label ? `${label} / ${themeId}` : themeId;
+  if (!evalRes || evalRes.exceptionDetails) {
+    throw new Error(
+      `主题切换执行异常 (${where}): ${JSON.stringify(evalRes?.exceptionDetails ?? evalRes)}`,
+    );
+  }
+  const actual = evalRes.result?.value;
+  if (actual !== themeId) {
+    throw new Error(`主题切换未生效 (${where}): 期望 ${themeId}，实际 ${JSON.stringify(actual)}`);
+  }
+}
+
 export async function runAuroraContrastVerification({
   distDir = DIST_DIR,
   headless = false,
+  themes = DEFAULT_SWITCH_THEMES,
 } = {}) {
   if (!existsSync(join(distDir, "index.html"))) {
     throw new Error(`未找到构建产物 ${distDir}/index.html，请先运行 npm run build`);
@@ -879,26 +920,18 @@ export async function runAuroraContrastVerification({
       results[key] = evalRes.result.value;
       themeResults[key] = { midnight: evalRes.result.value };
 
-      for (const [themeId, radioLabel, expectedSign] of [
-        ["forest", "森林", 1],
-        ["shore", "沙滩海洋", -1],
-      ]) {
-        await cdp.send(
+      for (const themeId of themes) {
+        const expectedSign = THEME_EXPECTED_AURORA_SIGN[themeId];
+        const switchEval = await cdp.send(
           "Runtime.evaluate",
           {
-            expression: `(() => {
-              const trigger = document.querySelector('button[aria-label="切换主题"]');
-              if (!trigger) throw new Error("未找到顶栏切换主题按钮");
-              if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
-              const opt = document.querySelector('[role="radio"][aria-label="${radioLabel}"]');
-              if (!opt) throw new Error("未找到主题选项: ${radioLabel}");
-              opt.click();
-              return new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 260));
-            })()`,
+            expression: buildThemeSwitchExpression(themeId),
             awaitPromise: true,
+            returnByValue: true,
           },
           10000,
         );
+        assertThemeSwitched(switchEval, themeId, key);
         const themeEval = await cdp.send(
           "Runtime.evaluate",
           {
@@ -965,7 +998,11 @@ const isDirectCli =
   process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isDirectCli) {
-  runAuroraContrastVerification({ headless: process.argv.includes("--headless") })
+  const themesArg = process.argv.find((a) => a.startsWith("--themes="));
+  runAuroraContrastVerification({
+    headless: process.argv.includes("--headless"),
+    ...(themesArg ? { themes: themesArg.slice("--themes=".length).split(",").filter(Boolean) } : {}),
+  })
     .then((report) => {
       console.log(JSON.stringify(report, null, 2));
     })

@@ -5,6 +5,8 @@ import {
   PRE_REFACTOR_WEBGL_BASELINE,
   assertContrastReport,
   assertProductionUniformWiring,
+  assertThemeSwitched,
+  buildThemeSwitchExpression,
   contrastWithAlphaFg,
   createCdpRpc,
   trackChildProcessLifecycle,
@@ -161,4 +163,29 @@ test("assertContrastReport 对未舍入的 4.4996 严格判定未达 4.5，且�
   nearMiss.desktop_1280x800.grid.panelSecondary = 5.457;
   nearMiss.desktop_1280x800.liveHeroAuroraMounted = false;
   assert.throws(() => assertContrastReport(nearMiss), /canvas\.hero-aurora 未挂载/);
+});
+
+test("主题切换断言：求值抛错或实际主题不符时在采样前失败", () => {
+  assert.throws(
+    () =>
+      assertThemeSwitched(
+        { exceptionDetails: { text: "Uncaught Error: 未找到主题选项: forest-x" } },
+        "forest-x",
+      ),
+    /主题切换执行异常/,
+  );
+  assert.throws(
+    () => assertThemeSwitched({ result: { value: "midnight" } }, "forest"),
+    /主题切换未生效.*期望 forest/,
+  );
+  assert.throws(() => assertThemeSwitched(undefined, "forest"), /主题切换执行异常/);
+  assert.doesNotThrow(() => assertThemeSwitched({ result: { value: "shore" } }, "shore"));
+});
+
+test("主题切换表达式按 data-theme-id 选择，不依赖展示名", () => {
+  const expr = buildThemeSwitchExpression("forest");
+  assert.match(expr, /data-theme-id=/);
+  assert.match(expr, /"forest"/);
+  assert.doesNotMatch(expr, /aria-label="(?:森林|海滩|星夜|午夜蓝|沙滩海洋)"/);
+  assert.match(expr, /dataset\.theme/);
 });

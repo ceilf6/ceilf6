@@ -132,7 +132,7 @@
   position: absolute;
   top: calc(100% + 10px);
   right: 0;
-  min-width: 148px;
+  min-width: 128px;
   max-width: min(220px, calc(100vw - 16px));
   padding: 8px;
   border-radius: 14px;
@@ -186,17 +186,25 @@
   outline-offset: 1px;
 }
 
-.site-theme-radio-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  border: 1.5px solid currentColor;
+.site-theme-option-icon {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
   flex-shrink: 0;
 }
 
-.site-theme-option.is-active .site-theme-radio-dot {
-  background: var(--accent-gold);
-  border-color: var(--accent-gold);
+/* 两字主题名用站点展示字体；末字后的字距用负外边距回补，保持视觉居中（同 global.css splash 做法） */
+.site-theme-option-label {
+  font-family: "ZCOOL XiaoWei", "Kaiti SC", "STKaiti", "KaiTi", serif;
+  font-size: 0.92rem;
+  letter-spacing: 0.24em;
+  margin-right: -0.24em;
+}
+
+/* 选中项除颜色外再加勾号，色觉障碍用户也能分辨当前主题 */
+.site-theme-option-check {
+  margin-left: auto;
+  flex-shrink: 0;
 }
 
 .site-header-github {
