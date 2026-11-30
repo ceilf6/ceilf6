@@ -10,6 +10,7 @@
 3. 回退：仓库变量 REPO_GUARD_ENGINE / AGY_MODEL。Issue 事件没有提交，直接回退。
 
 所有取值都经过白名单校验，非法声明会被忽略并回退，不会把任意文本传给 action。
+选择器本身由工作流从 PR 基线（base.sha）或默认分支检出，不受被评审改动影响。
 事件类型从 $GITHUB_EVENT_PATH 的事件 JSON 判定，提交信息用固定参数调用 git 读取评审树（$REVIEW_TREE）的 HEAD，
 用户文本不经环境变量或 shell 传递。结果写入 $GITHUB_OUTPUT（engine、agy_model、reason）。
 """
@@ -58,7 +59,7 @@ AGY_MODEL_VENDOR_PREFIXES = (
 # 开发方厂商 -> agy 可用的评审模型厂商（Claude 开发按 #90 只用 Gemini），以及不满足时的替换模型
 AGY_ALLOWED_VENDORS = {
     "anthropic": ({"google"}, CROSS_VENDOR_AGY_MODEL),
-    "openai": ({"google", "anthropic"}, CROSS_VENDOR_AGY_MODEL),
+    "openai": ({"google", "anthropic"}, ""),  # agy 默认的 Claude 模型已满足跨厂商
     "google": ({"anthropic", "openai"}, ""),  # 空值即 agy 默认的 Claude 模型
 }
 
@@ -129,27 +130,29 @@ def _resolve_agy_model(
     author_vendor: str | None,
     candidates: list[tuple[str, str | None]],
 ) -> tuple[str, str]:
-    """按优先级逐个校验候选来源，取第一个格式合法的值；再按开发方厂商排除同厂商模型。
+    """按优先级逐个校验候选来源（格式，以及链中含 agy 时的厂商约束），取第一个同时满足的值。
 
-    返回 (agy_model, 附加说明)。
+    全部不满足时：有厂商约束则用替代模型，否则为空（agy 默认模型）。返回 (agy_model, 附加说明)。
     """
-    model = ""
+    constraint = AGY_ALLOWED_VENDORS.get(author_vendor) if "agy" in chain else None
     note = ""
     for source, raw in candidates:
         if raw is None or not raw.strip():
             continue
         value = raw.strip().lower()
-        if AGY_MODEL_RE.match(value):
-            model = value
-            break
-        note += f"；忽略{source}中格式非法的 agy 模型"
-    if "agy" in chain and author_vendor in AGY_ALLOWED_VENDORS:
-        allowed, replacement = AGY_ALLOWED_VENDORS[author_vendor]
-        if agy_model_vendor(model) not in allowed:
-            shown = model or "agy 默认模型"
-            model = replacement
-            note += f"；{shown} 与开发方 {author_vendor} 同厂商或厂商未知，agy 改用 {replacement or 'agy 默认模型'}"
-    return model, note
+        if not AGY_MODEL_RE.match(value):
+            note += f"；忽略{source}中格式非法的 agy 模型"
+            continue
+        if constraint and agy_model_vendor(value) not in constraint[0]:
+            note += f"；{source}的 agy 模型 {value} 与开发方 {author_vendor} 同厂商或厂商未知，跳过"
+            continue
+        return value, note
+    if constraint:
+        allowed, replacement = constraint
+        if agy_model_vendor("") not in allowed:
+            note += f"；agy 改用 {replacement or 'agy 默认模型'}"
+            return replacement, note
+    return "", note
 
 
 def select(*, commit_message: str, default_engine: str, default_agy_model: str) -> Selection:

@@ -48,12 +48,12 @@ jobs:
           persist-credentials: false
       # 按开发方厂商选择跨厂商评审引擎：只读 PR 最新提交的尾注块，`Repo-Guard-Engine: codex,agy` 优先，
       # 其次按 Co-Authored-By 的厂商邮箱域名推断开发方并排除同厂商引擎，否则回退仓库变量（Issue 事件直接回退）。
-      # 规则见 .github/scripts/repo_guard_engine.py。选择器从可信版本（github.sha：评论/Issue 事件为默认分支，
-      # PR 事件为同仓 PR 的合并提交）单独检出，不执行评论触发时检出的 PR head 代码；提交信息只作为数据读取。
+      # 规则见 .github/scripts/repo_guard_engine.py。选择器从可信版本单独检出：PR 事件用 PR 基线 base.sha，
+      # 评论/Issue 事件用默认分支（github.sha），不执行被评审改动中的代码；提交信息只作为数据读取。
       - name: Checkout trusted engine selector
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           path: trusted
           sparse-checkout: .github/scripts
           persist-credentials: false

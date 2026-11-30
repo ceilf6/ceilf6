@@ -118,10 +118,13 @@ class AgyModelTests(unittest.TestCase):
         self.assertEqual(sel(CLAUDE_COMMIT + "Repo-Guard-Agy-Model: gemini-5-pro\n").agy_model, "gemini-5-pro")
 
     def test_codex_author_never_reviewed_by_openai_agy_model(self):
-        self.assertEqual(sel(CODEX_COMMIT, default_agy_model="gpt-6.2-astra").agy_model, rge.CROSS_VENDOR_AGY_MODEL)
-        self.assertEqual(
-            sel(CODEX_COMMIT + "Repo-Guard-Agy-Model: codex-mini\n").agy_model, rge.CROSS_VENDOR_AGY_MODEL
-        )
+        # 候选都是 OpenAI 模型时被跳过，回到 agy 默认模型（Claude），对 Codex 开发方仍是跨厂商
+        for r in (
+            sel(CODEX_COMMIT, default_agy_model="gpt-6.2-astra"),
+            sel(CODEX_COMMIT + "Repo-Guard-Agy-Model: codex-mini\n"),
+        ):
+            self.assertEqual(r.agy_model, "")
+            self.assertEqual(rge.agy_model_vendor(r.agy_model), "anthropic")
 
     def test_codex_author_keeps_cross_vendor_agy_models(self):
         self.assertEqual(sel(CODEX_COMMIT).agy_model, "")
@@ -134,8 +137,20 @@ class AgyModelTests(unittest.TestCase):
         self.assertEqual(r.engine, "agy")
         self.assertEqual(r.agy_model, "")
 
-    def test_unknown_vendor_model_is_replaced_for_known_author(self):
-        self.assertEqual(sel(CODEX_COMMIT, default_agy_model="deepseek-v4").agy_model, rge.CROSS_VENDOR_AGY_MODEL)
+    def test_unknown_vendor_model_is_skipped_for_known_author(self):
+        self.assertEqual(sel(CODEX_COMMIT, default_agy_model="deepseek-v4").agy_model, "")
+        self.assertEqual(sel(CLAUDE_COMMIT, default_agy_model="deepseek-v4").agy_model, rge.CROSS_VENDOR_AGY_MODEL)
+
+    def test_vendor_rejected_commit_model_falls_back_to_valid_repo_variable(self):
+        r = sel(CODEX_COMMIT + "Repo-Guard-Agy-Model: gpt-6.2-astra\n", default_agy_model="claude-opus-5-5-high")
+        self.assertEqual(r.agy_model, "claude-opus-5-5-high")
+        self.assertIn("跳过", r.reason)
+
+    def test_all_candidates_rejected_uses_allowed_default_or_replacement(self):
+        r = sel(CODEX_COMMIT + "Repo-Guard-Agy-Model: gpt-6.2-astra\n", default_agy_model="codex-mini")
+        self.assertEqual(r.agy_model, "")  # agy 默认 Claude 模型对 Codex 开发方可用
+        r = sel(CLAUDE_COMMIT + "Repo-Guard-Agy-Model: claude-x\n", default_agy_model="gpt-6")
+        self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL)  # Claude 开发方只能用 Gemini
 
     def test_invalid_repo_variable_model_is_dropped(self):
         r = sel("docs: a\n", default_agy_model="bad model;rm")
