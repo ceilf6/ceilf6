@@ -108,6 +108,14 @@ class TrailerBlockTests(unittest.TestCase):
         self.assertEqual(r.engine, "claude-code,agy,dsh")
         self.assertNotIn("显式声明", r.reason)
 
+    def test_subject_only_commit_has_no_trailer_block(self):
+        r = rge.select(commit_message="Repo-Guard-Engine: dsh\n", body="", default_engine="codex", default_agy_model="")
+        self.assertEqual(r.engine, "codex")
+        self.assertNotIn("显式声明", r.reason)
+        # 正文仍支持只有一段的显式声明
+        r2 = rge.select(commit_message="", body="Repo-Guard-Engine: dsh", default_engine="codex", default_agy_model="")
+        self.assertEqual(r2.engine, "dsh")
+
     def test_crlf_trailer_block(self):
         msg = "x\r\n\r\nRepo-Guard-Engine: dsh\r\n"
         self.assertEqual(rge.select(commit_message=msg, body="", **DEFAULTS).engine, "dsh")

@@ -70,18 +70,25 @@ def parse_engine_chain(raw: str) -> tuple[str, ...] | None:
     return tuple(items)
 
 
-def trailer_block(text: str) -> list[str]:
-    """返回最后一个非空段落的各行（git 尾注约定），段落以空行分隔。"""
-    paragraphs = re.split(r"\n[ \t\r]*\n", (text or "").replace("\r\n", "\n").strip())
-    return paragraphs[-1].split("\n") if paragraphs and paragraphs[-1] else []
+def trailer_block(text: str, *, skip_subject: bool = False) -> list[str]:
+    """返回最后一个非空段落的各行（git 尾注约定），段落以空行分隔。
+
+    skip_subject=True 用于提交信息：首段是标题，不算尾注；只有标题的提交没有尾注块。
+    PR / Issue 正文允许只有一段的显式声明。
+    """
+    paragraphs = [p for p in re.split(r"\n[ \t\r]*\n", (text or "").replace("\r\n", "\n").strip()) if p]
+    if skip_subject:
+        paragraphs = paragraphs[1:]
+    return paragraphs[-1].split("\n") if paragraphs else []
 
 
-def _trailer_values(regex: re.Pattern[str], text: str) -> list[str]:
-    return [m.group(1) for m in (regex.match(line) for line in trailer_block(text)) if m]
+def _trailer_values(regex: re.Pattern[str], text: str, *, is_commit: bool) -> list[str]:
+    lines = trailer_block(text, skip_subject=is_commit)
+    return [m.group(1) for m in (regex.match(line) for line in lines) if m]
 
 
-def _last_match(regex: re.Pattern[str], text: str) -> str | None:
-    values = _trailer_values(regex, text)
+def _last_match(regex: re.Pattern[str], text: str, *, is_commit: bool) -> str | None:
+    values = _trailer_values(regex, text, is_commit=is_commit)
     return values[-1] if values else None
 
 
@@ -94,7 +101,7 @@ def vendor_from_text(text: str) -> str | None:
 
 
 def infer_author_vendor(commit_message: str, body: str) -> str | None:
-    co_authors = _trailer_values(CO_AUTHOR_RE, commit_message)
+    co_authors = _trailer_values(CO_AUTHOR_RE, commit_message, is_commit=True)
     vendors = {v for v in (vendor_from_text(c) for c in co_authors) if v}
     if len(vendors) == 1:
         return vendors.pop()
@@ -164,15 +171,15 @@ def select(
     default_agy_model: str,
 ) -> Selection:
     agy_candidates = [
-        ("提交信息", _last_match(AGY_MODEL_TRAILER_RE, commit_message)),
-        ("正文", _last_match(AGY_MODEL_TRAILER_RE, body)),
+        ("提交信息", _last_match(AGY_MODEL_TRAILER_RE, commit_message, is_commit=True)),
+        ("正文", _last_match(AGY_MODEL_TRAILER_RE, body, is_commit=False)),
         ("仓库变量 AGY_MODEL", default_agy_model),
     ]
     author_vendor = infer_author_vendor(commit_message, body)
     warnings = ""
 
-    for source, text in (("提交信息", commit_message), ("正文", body)):
-        raw = _last_match(ENGINE_TRAILER_RE, text)
+    for source, text, is_commit in (("提交信息", commit_message, True), ("正文", body, False)):
+        raw = _last_match(ENGINE_TRAILER_RE, text, is_commit=is_commit)
         if raw is None:
             continue
         chain = parse_engine_chain(raw)

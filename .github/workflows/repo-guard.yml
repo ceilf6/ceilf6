@@ -38,8 +38,11 @@ jobs:
     timeout-minutes: 45
     steps:
       # 评审工作目录:PR 检出 PR head,Issue 检出默认分支(供核实仓库上下文并避免 _work 残留旧分支);凭据不落盘。
-      - uses: actions/checkout@v4
+      # 评审树(pr/)与可信选择器(trusted/)检出为工作区下的同级目录，互不嵌套。
+      - name: Checkout review tree
+        uses: actions/checkout@v4
         with:
+          path: pr
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'issue_comment' && github.event.issue.pull_request && format('refs/pull/{0}/head', github.event.issue.number)) || github.event.repository.default_branch }}
           clean: true
           persist-credentials: false
@@ -51,7 +54,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          path: .repo-guard-trusted
+          path: trusted
           sparse-checkout: .github/scripts
           persist-credentials: false
       - name: Select review engine
@@ -62,9 +65,9 @@ jobs:
           DEFAULT_ENGINE: ${{ vars.REPO_GUARD_ENGINE || 'api' }}
           DEFAULT_AGY_MODEL: ${{ vars.AGY_MODEL }}
         run: |
-          selector=.repo-guard-trusted/.github/scripts/repo_guard_engine.py
+          selector=trusted/.github/scripts/repo_guard_engine.py
           if [ "$IS_PR" = "true" ]; then
-            HEAD_COMMIT_MESSAGE="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
+            HEAD_COMMIT_MESSAGE="$(git -C pr log -1 --format=%B HEAD 2>/dev/null || true)"
             export HEAD_COMMIT_MESSAGE
           fi
           if [ -f "$selector" ]; then
@@ -74,7 +77,7 @@ jobs:
             echo "engine=$DEFAULT_ENGINE" >> "$GITHUB_OUTPUT"
             echo "agy_model=$DEFAULT_AGY_MODEL" >> "$GITHUB_OUTPUT"
           fi
-          rm -rf .repo-guard-trusted
+          rm -rf trusted
       - uses: ceilf6/repo-guard@main
         with:
           type: both
@@ -85,3 +88,4 @@ jobs:
           model: ${{ vars.LLM_MODEL }}
           api-key: ${{ secrets.LLM_API_KEY }}
           base-url: ${{ vars.LLM_BASE_URL }}
+          workspace: ${{ github.workspace }}/pr
