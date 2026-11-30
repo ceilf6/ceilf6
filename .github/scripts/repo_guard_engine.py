@@ -5,7 +5,7 @@
 1. 显式声明：PR 最新提交信息或 PR/Issue 正文**最后一段**（尾注块）中的
    `Repo-Guard-Engine: codex,agy`（提交信息优先，同一来源取最后一次出现）。
    可选 `Repo-Guard-Agy-Model: <slug>`。正文中间的示例行不会被当作声明。
-2. 自动推断：从提交尾注块的 `Co-Authored-By:` 或正文中独占一行的生成标记推断开发方厂商，
+2. 自动推断：从提交尾注块 `Co-Authored-By:` 署名的厂商邮箱域名，或正文中独占一行的生成标记推断开发方厂商，
    选用不含该厂商的引擎链。链中含 agy 时，agy 模型同样排除开发方厂商（见 AGY_ALLOWED_VENDORS）：
    Claude 开发只用 Gemini，Codex 开发不用 OpenAI，Gemini 开发不用 Gemini。
 3. 回退：仓库变量 REPO_GUARD_ENGINE / AGY_MODEL。
@@ -43,11 +43,13 @@ AGY_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 CO_AUTHOR_RE = re.compile(r"^[ \t]*Co-Authored-By[ \t]*:[ \t]*(\S[^\r\n]*?)[ \t\r]*$", re.I)
 
 # 按出现位置判定的厂商关键词（小写匹配）
-VENDOR_KEYWORDS = (
-    ("anthropic", ("claude", "anthropic")),
-    ("openai", ("codex", "openai", "gpt-")),
-    ("google", ("gemini", "antigravity", "google")),
-)
+# 共同作者只按署名邮箱的厂商域名识别，不看姓名（普通人名可能含 Claude、Gemini 等词）
+VENDOR_EMAIL_DOMAINS = {
+    "anthropic.com": "anthropic",
+    "openai.com": "openai",
+    "google.com": "google",
+}
+CO_AUTHOR_EMAIL_RE = re.compile(r"<[^<>@\s]+@([^<>\s]+)>\s*$")
 # 正文生成标记：必须独占一行（行首只允许空白和表情符号等非字母数字字符），可出现在正文任意段落，
 # 与配置尾注分段也能识别；行内引用的示例文字不算。只用于推断开发方，不会覆盖显式声明。
 BODY_VENDOR_MARKER_RE = re.compile(
@@ -97,10 +99,14 @@ def _last_match(regex: re.Pattern[str], text: str, *, is_commit: bool) -> str | 
     return values[-1] if values else None
 
 
-def vendor_from_text(text: str) -> str | None:
-    for vendor, words in VENDOR_KEYWORDS:
-        lowered = text.lower()
-        if any(w in lowered for w in words):
+def vendor_from_co_author(value: str) -> str | None:
+    """从 `Name <email>` 署名中按邮箱域名（含子域名）识别厂商。"""
+    m = CO_AUTHOR_EMAIL_RE.search(value or "")
+    if not m:
+        return None
+    domain = m.group(1).lower().rstrip(".")
+    for vendor_domain, vendor in VENDOR_EMAIL_DOMAINS.items():
+        if domain == vendor_domain or domain.endswith("." + vendor_domain):
             return vendor
     return None
 
@@ -123,6 +129,7 @@ def plain_text(body: str) -> str:
     kept: list[str] = []
     fence_char = ""
     fence_len = 0
+    in_quote = False
     for line in (body or "").replace("\r\n", "\n").split("\n"):
         if fence_char:
             stripped = line.lstrip(" ")
@@ -141,14 +148,20 @@ def plain_text(body: str) -> str:
             fence_char, fence_len = fence[0], len(fence)
             kept.append(PLACEHOLDER)
             continue
-        skip = QUOTE_RE.match(line) or (INDENTED_CODE_RE.match(line) and line.strip())
+        if not line.strip():
+            in_quote = False
+            kept.append(line)
+            continue
+        if QUOTE_RE.match(line):
+            in_quote = True  # 引用段落持续到下一个空行，惰性续行同样属于引用
+        skip = in_quote or INDENTED_CODE_RE.match(line)
         kept.append(PLACEHOLDER if skip else line)
     return "\n".join(kept)
 
 
 def infer_author_vendor(commit_message: str, body: str) -> str | None:
     co_authors = _trailer_values(CO_AUTHOR_RE, commit_message, is_commit=True)
-    vendors = {v for v in (vendor_from_text(c) for c in co_authors) if v}
+    vendors = {v for v in (vendor_from_co_author(c) for c in co_authors) if v}
     if len(vendors) == 1:
         return vendors.pop()
     if len(vendors) > 1:

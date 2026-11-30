@@ -142,6 +142,23 @@ class BodyMarkerTests(unittest.TestCase):
         r = rge.select(commit_message="", body=body, **DEFAULTS)
         self.assertEqual(r.engine, "claude-code,codex,dsh")
 
+class CoAuthorIdentityTests(unittest.TestCase):
+    def test_human_name_containing_vendor_word_is_ignored(self):
+        msg = "fix: a\n\nCo-Authored-By: Claude Martin <claude.martin@example.org>\nCo-Authored-By: Codex <noreply@openai.com>\n"
+        r = rge.select(commit_message=msg, body="", **DEFAULTS)
+        self.assertEqual(r.engine, "claude-code,agy,dsh")
+
+    def test_vendor_identified_by_email_domain_only(self):
+        self.assertEqual(rge.vendor_from_co_author("Gemini Fan <g@example.com>"), None)
+        self.assertEqual(rge.vendor_from_co_author("Bot <noreply@anthropic.com>"), "anthropic")
+        self.assertEqual(rge.vendor_from_co_author("Bot <x@mail.openai.com>"), "openai")
+        self.assertEqual(rge.vendor_from_co_author("Bot <x@notopenai.com>"), None)
+        self.assertEqual(rge.vendor_from_co_author("no email"), None)
+
+    def test_real_multi_vendor_coauthors_still_ambiguous(self):
+        msg = CLAUDE_COMMIT + "Co-Authored-By: Codex <noreply@openai.com>\n"
+        self.assertEqual(rge.select(commit_message=msg, body="", **DEFAULTS).engine, "claude-code,codex,dsh")
+
 class AgyModelTests(unittest.TestCase):
     def test_claude_author_forces_gemini_for_non_gemini_slugs(self):
         for slug in ("gpt-6.2-astra", "claude-opus-5-5-high", "deepseek-v4"):
@@ -242,6 +259,14 @@ class PlainTextTests(unittest.TestCase):
     def test_up_to_three_space_indent_still_counts(self):
         body = "说明\n\n   Repo-Guard-Engine: dsh\n"
         self.assertEqual(rge.select(commit_message="", body=body, **DEFAULTS).engine, "dsh")
+
+    def test_quote_lazy_continuation_is_ignored(self):
+        body = "> 示例：\nGenerated with Codex\n"
+        self.assertEqual(rge.select(commit_message="", body=body, **DEFAULTS).engine, "claude-code,codex,dsh")
+
+    def test_marker_after_blank_line_following_quote_counts(self):
+        body = "> 引用\n\nGenerated with Codex\n"
+        self.assertEqual(rge.select(commit_message="", body=body, **DEFAULTS).engine, "claude-code,agy,dsh")
 
     def test_declaration_after_fence_still_counts(self):
         body = "```\nRepo-Guard-Engine: dsh\n```\n\nRepo-Guard-Engine: codex\n"
