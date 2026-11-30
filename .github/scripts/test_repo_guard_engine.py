@@ -50,6 +50,15 @@ class InferenceTests(unittest.TestCase):
         msg = CLAUDE_COMMIT + "Co-Authored-By: Gemini <noreply@google.com>\n"
         self.assertEqual(sel(msg).engine, "codex,dsh")
 
+    def test_reason_distinguishes_agy_without_model_from_same_vendor(self):
+        msg = CLAUDE_COMMIT + "Co-Authored-By: Gemini <noreply@google.com>\n"
+        r = sel(msg + "Repo-Guard-Engine: agy\n")
+        self.assertEqual(r.engine, "codex,dsh")
+        self.assertIn("只剩 agy", r.reason)
+        self.assertNotIn("都与开发方", r.reason)
+        r = sel(CLAUDE_COMMIT + "Repo-Guard-Engine: claude-code\n")
+        self.assertIn("都与开发方", r.reason)
+
     def test_all_three_vendors_leave_only_third_party(self):
         msg = CLAUDE_COMMIT + "Co-Authored-By: Codex <noreply@openai.com>\nCo-Authored-By: Gemini <noreply@google.com>\n"
         r = sel(msg)

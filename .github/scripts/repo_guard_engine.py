@@ -218,10 +218,14 @@ def select(*, commit_message: str, default_engine: str, default_agy_model: str) 
             kept = tuple(e for e in chain if ENGINE_VENDORS.get(e) not in authors)
             dropped = [e for e in chain if e not in kept]
             note = f"；剔除与开发方 {who} 同厂商的引擎 {','.join(dropped)}" if dropped else ""
-            result = _finalize(kept, authors, agy_candidates, f"提交信息显式声明 Repo-Guard-Engine{note}") if kept else None
-            if result is not None:
-                return result
-            warnings = f"；显式声明的引擎都与开发方 {who} 同厂商，已忽略"
+            if not kept:
+                warnings = f"；显式声明的引擎都与开发方 {who} 同厂商，已忽略"
+            else:
+                result = _finalize(kept, authors, agy_candidates, f"提交信息显式声明 Repo-Guard-Engine{note}")
+                if result is not None:
+                    return result
+                # kept 只剩 agy，且 agy 没有与所有开发方都不同厂商的模型
+                warnings = f"；显式声明剔除同厂商引擎后只剩 agy，但 agy 没有与开发方 {who} 都不同厂商的模型，已忽略"
 
     if authors:
         result = _finalize(
