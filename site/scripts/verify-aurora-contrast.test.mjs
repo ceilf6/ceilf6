@@ -5,14 +5,17 @@ import {
   PRE_REFACTOR_WEBGL_BASELINE,
   assertContrastReport,
   assertProductionUniformWiring,
-  assertThemeSwitched,
-  buildThemeSwitchExpression,
-  parseThemesArg,
   runAuroraContrastVerification,
   contrastWithAlphaFg,
   createCdpRpc,
   trackChildProcessLifecycle,
 } from "./verify-aurora-contrast.mjs";
+import {
+  assertThemeSwitched,
+  buildThemeSwitchExpression,
+  parseThemesArg,
+} from "./aurora-theme-switch.mjs";
+import { fileURLToPath } from "node:url";
 
 class FakeWebSocket extends EventTarget {
   sent = [];
@@ -206,7 +209,7 @@ test("--themes= 显式为空时报参数错误，省略时沿用默认主题", a
 
 test("CLI 传入空的 --themes= 以非零状态退出，不进入采样", () => {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(process.execPath, [new URL("./verify-aurora-contrast.mjs", import.meta.url).pathname, "--themes="], {
+    const child = spawn(process.execPath, [fileURLToPath(new URL("./verify-aurora-contrast.mjs", import.meta.url)), "--themes="], {
       stdio: ["ignore", "ignore", "pipe"],
     });
     let stderr = "";
