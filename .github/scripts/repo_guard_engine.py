@@ -2,10 +2,12 @@
 """为 Repo Guard 选择评审引擎链，保证评审与开发来自不同厂商。
 
 优先级（高到低）：
-1. 显式声明：PR 最新提交信息或 PR/Issue 正文中的 `Repo-Guard-Engine: codex,agy`
-   尾注（提交信息优先，同一来源取最后一次出现）。可选 `Repo-Guard-Agy-Model: <slug>`。
-2. 自动推断：从提交信息的 `Co-Authored-By:` 尾注或正文中的生成标记推断开发方厂商，
-   选用不含该厂商的引擎链。
+1. 显式声明：PR 最新提交信息或 PR/Issue 正文**最后一段**（尾注块）中的
+   `Repo-Guard-Engine: codex,agy`（提交信息优先，同一来源取最后一次出现）。
+   可选 `Repo-Guard-Agy-Model: <slug>`。正文中间的示例行不会被当作声明。
+2. 自动推断：从尾注块的 `Co-Authored-By:` 或正文尾注块中的生成标记推断开发方厂商，
+   选用不含该厂商的引擎链。Claude 开发且链中含 agy 时，agy 只接受 `gemini-` 模型，
+   否则固定为 CROSS_VENDOR_AGY_MODEL。
 3. 回退：仓库变量 REPO_GUARD_ENGINE / AGY_MODEL。
 
 所有取值都经过白名单校验，非法声明会被忽略并回退，不会把任意文本传给 action。
@@ -31,10 +33,11 @@ CROSS_VENDOR_CHAINS = {
     "google": ("claude-code", "codex", "dsh"),
 }
 
-ENGINE_TRAILER_RE = re.compile(r"^\s*Repo-Guard-Engine\s*:\s*(.+?)\s*$", re.I | re.M)
-AGY_MODEL_TRAILER_RE = re.compile(r"^\s*Repo-Guard-Agy-Model\s*:\s*(.+?)\s*$", re.I | re.M)
+# 逐行匹配；字段两侧空白限定在同一行内，不会跨行读到下一行
+ENGINE_TRAILER_RE = re.compile(r"^[ \t]*Repo-Guard-Engine[ \t]*:[ \t]*(\S[^\r\n]*?)[ \t\r]*$", re.I)
+AGY_MODEL_TRAILER_RE = re.compile(r"^[ \t]*Repo-Guard-Agy-Model[ \t]*:[ \t]*(\S[^\r\n]*?)[ \t\r]*$", re.I)
 AGY_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-CO_AUTHOR_RE = re.compile(r"^\s*Co-Authored-By\s*:\s*(.+?)\s*$", re.I | re.M)
+CO_AUTHOR_RE = re.compile(r"^[ \t]*Co-Authored-By[ \t]*:[ \t]*(\S[^\r\n]*?)[ \t\r]*$", re.I)
 
 # 按出现位置判定的厂商关键词（小写匹配）
 VENDOR_KEYWORDS = (
@@ -67,9 +70,19 @@ def parse_engine_chain(raw: str) -> tuple[str, ...] | None:
     return tuple(items)
 
 
+def trailer_block(text: str) -> list[str]:
+    """返回最后一个非空段落的各行（git 尾注约定），段落以空行分隔。"""
+    paragraphs = re.split(r"\n[ \t\r]*\n", (text or "").replace("\r\n", "\n").strip())
+    return paragraphs[-1].split("\n") if paragraphs and paragraphs[-1] else []
+
+
+def _trailer_values(regex: re.Pattern[str], text: str) -> list[str]:
+    return [m.group(1) for m in (regex.match(line) for line in trailer_block(text)) if m]
+
+
 def _last_match(regex: re.Pattern[str], text: str) -> str | None:
-    matches = regex.findall(text or "")
-    return matches[-1] if matches else None
+    values = _trailer_values(regex, text)
+    return values[-1] if values else None
 
 
 def vendor_from_text(text: str) -> str | None:
@@ -81,13 +94,13 @@ def vendor_from_text(text: str) -> str | None:
 
 
 def infer_author_vendor(commit_message: str, body: str) -> str | None:
-    co_authors = CO_AUTHOR_RE.findall(commit_message or "")
+    co_authors = _trailer_values(CO_AUTHOR_RE, commit_message)
     vendors = {v for v in (vendor_from_text(c) for c in co_authors) if v}
     if len(vendors) == 1:
         return vendors.pop()
     if len(vendors) > 1:
         return None  # 多厂商合写时无法确定，回退默认
-    lowered = (body or "").lower()
+    lowered = "\n".join(trailer_block(body)).lower()
     body_vendors = {v for v, marks in BODY_VENDOR_MARKERS if any(m in lowered for m in marks)}
     return body_vendors.pop() if len(body_vendors) == 1 else None
 
@@ -99,15 +112,18 @@ def _resolve_agy_model(
     default_model: str,
 ) -> tuple[str, str]:
     """返回 (agy_model, 附加说明)。"""
-    model = default_model.strip()
+    model = default_model.strip().lower()
     note = ""
+    if model and not AGY_MODEL_RE.match(model):
+        model = ""
+        note = "；忽略格式非法的仓库变量 AGY_MODEL"
     if declared is not None:
         candidate = declared.strip().lower()
         if AGY_MODEL_RE.match(candidate):
             model = candidate
         else:
-            note = "；忽略非法的 Repo-Guard-Agy-Model"
-    if "agy" in chain and author_vendor == "anthropic" and (not model or model.startswith("claude")):
+            note += "；忽略非法的 Repo-Guard-Agy-Model"
+    if "agy" in chain and author_vendor == "anthropic" and not model.startswith("gemini-"):
         model = CROSS_VENDOR_AGY_MODEL
         note += f"；开发方为 Claude，agy 改用 {CROSS_VENDOR_AGY_MODEL}"
     return model, note

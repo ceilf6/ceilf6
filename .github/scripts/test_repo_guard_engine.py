@@ -90,6 +90,52 @@ class SelectTests(unittest.TestCase):
         self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL)
 
 
+class TrailerBlockTests(unittest.TestCase):
+    def test_example_in_middle_of_body_is_not_a_declaration(self):
+        body = "用法示例：\n\nRepo-Guard-Engine: claude-code\n\n其他说明。\n"
+        r = rge.select(commit_message=CODEX_COMMIT, body=body, **DEFAULTS)
+        self.assertEqual(r.engine, "claude-code,agy,dsh")  # 来自推断，不是示例
+        self.assertNotIn("显式声明", r.reason)
+
+    def test_declaration_in_commit_subject_area_is_ignored(self):
+        msg = "ci: 支持 Repo-Guard-Engine: codex 尾注\n\nRepo-Guard-Engine: agy\n\nCo-Authored-By: Codex <noreply@openai.com>\n"
+        r = rge.select(commit_message=msg, body="", **DEFAULTS)
+        self.assertEqual(r.engine, "claude-code,agy,dsh")
+
+    def test_empty_declaration_does_not_read_next_line(self):
+        msg = "x\n\nRepo-Guard-Engine:\ncodex\nCo-Authored-By: Codex <noreply@openai.com>\n"
+        r = rge.select(commit_message=msg, body="", **DEFAULTS)
+        self.assertEqual(r.engine, "claude-code,agy,dsh")
+        self.assertNotIn("显式声明", r.reason)
+
+    def test_crlf_trailer_block(self):
+        msg = "x\r\n\r\nRepo-Guard-Engine: dsh\r\n"
+        self.assertEqual(rge.select(commit_message=msg, body="", **DEFAULTS).engine, "dsh")
+
+
+class AgyModelTests(unittest.TestCase):
+    def test_claude_author_forces_gemini_for_non_gemini_slugs(self):
+        for slug in ("gpt-6.2-astra", "claude-opus-5-5-high", "deepseek-v4"):
+            msg = CLAUDE_COMMIT + f"Repo-Guard-Agy-Model: {slug}\n"
+            r = rge.select(commit_message=msg, body="", **DEFAULTS)
+            self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL, slug)
+        r = rge.select(
+            commit_message=CLAUDE_COMMIT, body="", default_engine="", default_agy_model="gpt-6.2-astra"
+        )
+        self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL)
+
+    def test_claude_author_keeps_declared_gemini_model(self):
+        msg = CLAUDE_COMMIT + "Repo-Guard-Agy-Model: gemini-5-pro\n"
+        self.assertEqual(rge.select(commit_message=msg, body="", **DEFAULTS).agy_model, "gemini-5-pro")
+
+    def test_invalid_repo_variable_model_is_dropped(self):
+        r = rge.select(
+            commit_message=CODEX_COMMIT, body="", default_engine="", default_agy_model="bad model;rm"
+        )
+        self.assertEqual(r.agy_model, "")
+        self.assertIn("AGY_MODEL", r.reason)
+
+
 class MainTests(unittest.TestCase):
     def _run(self, env):
         with tempfile.NamedTemporaryFile("r+", delete=False) as fh:
