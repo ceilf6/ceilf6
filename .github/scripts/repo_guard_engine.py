@@ -105,26 +105,39 @@ def vendor_from_text(text: str) -> str | None:
     return None
 
 
-FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
-QUOTE_RE = re.compile(r"^[ \t]{0,3}>")
+FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
+QUOTE_RE = re.compile(r"^[ ]{0,3}>")
+PLACEHOLDER = "\x00"
 
 
 def plain_text(body: str) -> str:
-    """去掉 Markdown 围栏代码块和引用行，只保留正文普通文本，避免示例被当作生成标记。"""
+    """把 Markdown 围栏代码块和引用行替换为占位行，只保留正文普通文本。
+
+    围栏按 CommonMark 规则：记录开栏字符与长度，只有同字符、长度不小于开栏、其后只有空白的行才闭合。
+    被跳过的行替换为不会匹配任何规则的占位行（而不是删除或留空），代码块仍是独立的一段：
+    正文以代码示例结尾时，最后一段就是这个占位段，前面的普通段落不会被当成尾注块。
+    """
     kept: list[str] = []
-    fence: str | None = None
+    fence_char = ""
+    fence_len = 0
     for line in (body or "").replace("\r\n", "\n").split("\n"):
-        m = FENCE_RE.match(line)
-        if fence is None and m:
-            fence = m.group(1)[0] * 3
+        if fence_char:
+            stripped = line.lstrip(" ")
+            run = len(stripped) - len(stripped.lstrip(fence_char))
+            if (
+                len(line) - len(stripped) <= 3
+                and run >= fence_len
+                and not stripped[run:].strip(" \t")
+            ):
+                fence_char, fence_len = "", 0
+            kept.append(PLACEHOLDER)
             continue
-        if fence is not None:
-            if line.strip().startswith(fence):
-                fence = None
+        m = FENCE_OPEN_RE.match(line)
+        if m:
+            fence_char, fence_len = m.group(1)[0], len(m.group(1))
+            kept.append(PLACEHOLDER)
             continue
-        if QUOTE_RE.match(line):
-            continue
-        kept.append(line)
+        kept.append(PLACEHOLDER if QUOTE_RE.match(line) else line)
     return "\n".join(kept)
 
 
@@ -201,13 +214,14 @@ def select(
 ) -> Selection:
     agy_candidates = [
         ("提交信息", _last_match(AGY_MODEL_TRAILER_RE, commit_message, is_commit=True)),
-        ("正文", _last_match(AGY_MODEL_TRAILER_RE, body, is_commit=False)),
+        ("正文", _last_match(AGY_MODEL_TRAILER_RE, plain_text(body), is_commit=False)),
         ("仓库变量 AGY_MODEL", default_agy_model),
     ]
     author_vendor = infer_author_vendor(commit_message, body)
     warnings = ""
 
-    for source, text, is_commit in (("提交信息", commit_message, True), ("正文", body, False)):
+    body_text = plain_text(body)
+    for source, text, is_commit in (("提交信息", commit_message, True), ("正文", body_text, False)):
         raw = _last_match(ENGINE_TRAILER_RE, text, is_commit=is_commit)
         if raw is None:
             continue

@@ -207,6 +207,33 @@ class PlainTextTests(unittest.TestCase):
             r = rge.select(commit_message="", body=body, **DEFAULTS)
             self.assertEqual(r.engine, "claude-code,codex,dsh", body)
 
+    def test_longer_fence_not_closed_by_shorter_or_suffixed_lines(self):
+        body = "````\n```\n```js\nGenerated with Codex\n````\n"
+        r = rge.select(commit_message="", body=body, **DEFAULTS)
+        self.assertEqual(r.engine, "claude-code,codex,dsh")
+
+    def test_declaration_inside_trailing_fence_is_ignored(self):
+        for body in (
+            "示例：\n\n```\nRepo-Guard-Engine: dsh\nRepo-Guard-Agy-Model: gemini-x\n```\n",
+            "示例：\n```\nRepo-Guard-Engine: dsh\n```",
+        ):
+            r = rge.select(commit_message="", body=body, **DEFAULTS)
+            self.assertEqual(r.engine, "claude-code,codex,dsh", body)
+            self.assertEqual(r.agy_model, "", body)
+
+    def test_paragraph_before_removed_fence_is_not_a_trailer_block(self):
+        body = "Repo-Guard-Engine: dsh\n\n```\ncode\n```\n"
+        r = rge.select(commit_message="", body=body, **DEFAULTS)
+        self.assertEqual(r.engine, "claude-code,codex,dsh")
+
+    def test_paragraph_before_trailing_quote_is_not_a_trailer_block(self):
+        body = "Repo-Guard-Engine: dsh\n\n> 引用\n"
+        self.assertEqual(rge.select(commit_message="", body=body, **DEFAULTS).engine, "claude-code,codex,dsh")
+
+    def test_declaration_after_fence_still_counts(self):
+        body = "```\nRepo-Guard-Engine: dsh\n```\n\nRepo-Guard-Engine: codex\n"
+        self.assertEqual(rge.select(commit_message="", body=body, **DEFAULTS).engine, "codex")
+
     def test_marker_after_closed_fence_still_counts(self):
         body = "```\nGenerated with Codex\n```\n\nGenerated with Codex\n"
         self.assertEqual(rge.select(commit_message="", body=body, **DEFAULTS).engine, "claude-code,agy,dsh")
