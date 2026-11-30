@@ -172,7 +172,8 @@ def select(*, commit_message: str, default_engine: str, default_agy_model: str) 
     if raw is not None:
         chain = parse_engine_chain(raw)
         if chain is None:
-            warnings = f"；忽略非法的 Repo-Guard-Engine: {raw[:80]!r}"
+            # 只记录固定原因，不回显原文：stdout 会被 runner 解析，原文可能被当作工作流命令
+            warnings = "；已忽略非法的 Repo-Guard-Engine 声明"
         else:
             kept = tuple(e for e in chain if author_vendor is None or ENGINE_VENDORS.get(e) != author_vendor)
             dropped = [e for e in chain if e not in kept]

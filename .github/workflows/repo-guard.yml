@@ -10,9 +10,10 @@ on:
     types: [created]
 
 # 同一 PR 的新推送取消仍在运行的旧评审，避免旧提交选出的引擎去评审新提交。
-# 只对 pull_request 事件生效；评论与 Issue 事件各自独立（按 run_id 分组），不会互相取消。
+# 只有 pull_request 事件的首次运行进入按 PR 编号的分组；重跑（run_attempt > 1）、评论与 Issue 事件
+# 各自独立（按 run_id + run_attempt 分组），重跑旧提交不会取消当前 HEAD 的评审。
 concurrency:
-  group: repo-guard-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  group: repo-guard-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.run_id, github.run_attempt) }}
   cancel-in-progress: true
 
 permissions:
@@ -82,7 +83,28 @@ jobs:
           rm -rf trusted
           # 旧版工作流直接检出在工作区根目录；改为 pr/ 子目录后清理根目录的历史残留
           find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 ! -name pr -exec rm -rf {} +
+      # PR 事件：评审前确认事件对应的 head.sha 仍是 PR 当前 HEAD（例如重跑旧提交时已过期），过期则跳过评审。
+      # 读取失败时步骤失败，不在不确定的状态下评审。
+      - name: Check PR head is current
+        id: fresh
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          current=$(curl -fsS --retry 3 --retry-all-errors --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])')
+          if [ "$current" != "$EVENT_HEAD_SHA" ]; then
+            echo "::notice::PR 当前 HEAD 已更新为 $current，跳过对过期提交 $EVENT_HEAD_SHA 的评审"
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: ceilf6/repo-guard@main
+        if: steps.fresh.outputs.stale != 'true'
         with:
           type: both
           engine: ${{ steps.engine.outputs.engine }}

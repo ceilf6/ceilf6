@@ -213,9 +213,11 @@ class MainTests(unittest.TestCase):
             "DEFAULT_ENGINE": "claude-code,codex,dsh",
             "PATH": os.environ.get("PATH", ""),
         }
-        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(io.StringIO()), \
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(stdout), \
                 mock.patch("sys.stderr", new_callable=io.StringIO):
             self.assertEqual(rge.main(), expect_rc)
+        self.last_stdout = stdout.getvalue()
         with open(out_path, encoding="utf-8") as fh:
             return dict(line.split("=", 1) for line in fh.read().splitlines())
 
@@ -250,6 +252,15 @@ class MainTests(unittest.TestCase):
     def test_issue_event_does_not_need_review_tree(self):
         missing = os.path.join(self.tmp.name, "absent")
         self.assertEqual(self._run("issues", {"issue": {}}, tree=missing)["engine"], "claude-code,codex,dsh")
+
+    def test_invalid_declaration_text_is_never_echoed_to_stdout(self):
+        self._commit("x\n\nRepo-Guard-Engine: ::error::injected,codex\nCo-Authored-By: Codex <noreply@openai.com>\n")
+        out = self._run("pull_request", {"pull_request": {}})
+        self.assertIn("engine=", self.last_stdout)  # 确认确实捕获到了标准输出
+        self.assertNotIn("::error::", self.last_stdout)
+        self.assertNotIn("injected", self.last_stdout + "".join(out.values()))
+        self.assertEqual(out["engine"], "claude-code,agy,dsh")  # 回退到按 Codex 开发方推断的链
+        self.assertIn("已忽略非法", out["reason"])
 
     def test_outputs_are_single_line_even_with_hostile_commit(self):
         self._commit("x\n\nRepo-Guard-Engine: codex\r\nengine=api\n")
