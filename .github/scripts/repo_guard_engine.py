@@ -105,7 +105,10 @@ def vendor_from_text(text: str) -> str | None:
     return None
 
 
-FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
+# 反引号围栏的信息串不能含反引号（否则是行内代码，不是围栏）；波浪线围栏不限
+FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(?:(`{3,})[^`]*|(~{3,}).*)$")
+# 缩进代码块：行首至少 4 个空格或一个制表符
+INDENTED_CODE_RE = re.compile(r"^(?: {4}|[ ]{0,3}\t)")
 QUOTE_RE = re.compile(r"^[ ]{0,3}>")
 PLACEHOLDER = "\x00"
 
@@ -113,7 +116,7 @@ PLACEHOLDER = "\x00"
 def plain_text(body: str) -> str:
     """把 Markdown 围栏代码块和引用行替换为占位行，只保留正文普通文本。
 
-    围栏按 CommonMark 规则：记录开栏字符与长度，只有同字符、长度不小于开栏、其后只有空白的行才闭合。
+    缩进代码（行首 4 个空格或制表符）同样跳过。围栏按 CommonMark 规则：记录开栏字符与长度，只有同字符、长度不小于开栏、其后只有空白的行才闭合。
     被跳过的行替换为不会匹配任何规则的占位行（而不是删除或留空），代码块仍是独立的一段：
     正文以代码示例结尾时，最后一段就是这个占位段，前面的普通段落不会被当成尾注块。
     """
@@ -134,10 +137,12 @@ def plain_text(body: str) -> str:
             continue
         m = FENCE_OPEN_RE.match(line)
         if m:
-            fence_char, fence_len = m.group(1)[0], len(m.group(1))
+            fence = m.group(1) or m.group(2)
+            fence_char, fence_len = fence[0], len(fence)
             kept.append(PLACEHOLDER)
             continue
-        kept.append(PLACEHOLDER if QUOTE_RE.match(line) else line)
+        skip = QUOTE_RE.match(line) or (INDENTED_CODE_RE.match(line) and line.strip())
+        kept.append(PLACEHOLDER if skip else line)
     return "\n".join(kept)
 
 

@@ -230,6 +230,19 @@ class PlainTextTests(unittest.TestCase):
         body = "Repo-Guard-Engine: dsh\n\n> 引用\n"
         self.assertEqual(rge.select(commit_message="", body=body, **DEFAULTS).engine, "claude-code,codex,dsh")
 
+    def test_indented_code_declaration_and_marker_are_ignored(self):
+        for body in ("示例：\n\n    Repo-Guard-Engine: dsh\n", "示例：\n\n\tGenerated with Codex\n"):
+            r = rge.select(commit_message="", body=body, **DEFAULTS)
+            self.assertEqual(r.engine, "claude-code,codex,dsh", body)
+
+    def test_inline_triple_backtick_code_does_not_open_fence(self):
+        body = "```inline``` 是行内代码\n\nRepo-Guard-Engine: dsh\n"
+        self.assertEqual(rge.select(commit_message="", body=body, **DEFAULTS).engine, "dsh")
+
+    def test_up_to_three_space_indent_still_counts(self):
+        body = "说明\n\n   Repo-Guard-Engine: dsh\n"
+        self.assertEqual(rge.select(commit_message="", body=body, **DEFAULTS).engine, "dsh")
+
     def test_declaration_after_fence_still_counts(self):
         body = "```\nRepo-Guard-Engine: dsh\n```\n\nRepo-Guard-Engine: codex\n"
         self.assertEqual(rge.select(commit_message="", body=body, **DEFAULTS).engine, "codex")
