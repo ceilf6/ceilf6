@@ -195,11 +195,19 @@ test("主题切换表达式按 data-theme-id 选择，不依赖展示名", () =>
   assert.match(expr, /dataset\.theme/);
 });
 
-test("--themes= 显式为空时报参数错误，省略时沿用默认主题", async () => {
+test("--themes= 为空、含未知主题或 midnight 时在启动浏览器前报错，省略时沿用默认主题", async () => {
   assert.equal(parseThemesArg(["node", "x.mjs", "--headless"]), undefined);
   assert.deepEqual(parseThemesArg(["--themes=forest, shore"]), ["forest", "shore"]);
   assert.throws(() => parseThemesArg(["--themes="]), /不能为空/);
   assert.throws(() => parseThemesArg(["--themes=,,"]), /不能为空/);
+  // 主题 ID 在启动浏览器前校验：未知主题、基线 midnight 和重复项都直接报错
+  assert.throws(() => parseThemesArg(["--themes=forest-x"]), /未知主题 "forest-x"/);
+  assert.throws(() => parseThemesArg(["--themes=midnight,forest,shore"]), /midnight 是基线主题/);
+  assert.throws(() => parseThemesArg(["--themes=forest,forest"]), /重复/);
+  await assert.rejects(
+    runAuroraContrastVerification({ distDir: "/nonexistent-dist", themes: ["forest-x"] }),
+    /未知主题/,
+  );
   // 入口函数在启动静态服务和浏览器之前就拒绝空列表
   await assert.rejects(
     runAuroraContrastVerification({ distDir: "/nonexistent-dist", themes: [] }),

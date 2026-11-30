@@ -24,6 +24,7 @@ import {
   assertThemeSwitched,
   buildThemeSwitchExpression,
   parseThemesArg,
+  validateSwitchThemes,
 } from "./aurora-theme-switch.mjs";
 
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -822,9 +823,7 @@ export async function runAuroraContrastVerification({
   headless = false,
   themes = DEFAULT_SWITCH_THEMES,
 } = {}) {
-  if (!Array.isArray(themes) || themes.length === 0) {
-    throw new Error("themes 至少包含一个待切换的主题，否则非默认主题不会被采样");
-  }
+  validateSwitchThemes(themes);
   if (!existsSync(join(distDir, "index.html"))) {
     throw new Error(`未找到构建产物 ${distDir}/index.html，请先运行 npm run build`);
   }

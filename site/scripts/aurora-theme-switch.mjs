@@ -44,7 +44,30 @@ export function parseThemesArg(argv) {
   if (themes.length === 0) {
     throw new Error("--themes= 不能为空：省略该参数即使用默认主题 forest,shore");
   }
+  validateSwitchThemes(themes);
   return themes;
+}
+
+/**
+ * 在启动静态服务与浏览器之前校验待切换主题：只接受有极光符号期望值的非默认主题。
+ * midnight 是基线，每次都会先自动采样，不能再列入切换列表。
+ */
+export function validateSwitchThemes(themes) {
+  if (!Array.isArray(themes) || themes.length === 0) {
+    throw new Error("themes 至少包含一个待切换的主题，否则非默认主题不会被采样");
+  }
+  const allowed = Object.keys(THEME_EXPECTED_AURORA_SIGN);
+  for (const id of themes) {
+    if (id === "midnight") {
+      throw new Error("midnight 是基线主题，每次都会自动采样；--themes= 只可列出 " + allowed.join("、"));
+    }
+    if (!Object.hasOwn(THEME_EXPECTED_AURORA_SIGN, id)) {
+      throw new Error(`未知主题 ${JSON.stringify(id)}：--themes= 只可列出 ${allowed.join("、")}`);
+    }
+  }
+  if (new Set(themes).size !== themes.length) {
+    throw new Error("--themes= 含重复主题");
+  }
 }
 
 /** 切换求值抛错或实际主题与目标不符时立即失败，绝不在旧主题上继续采样 */
