@@ -9,6 +9,12 @@ on:
   issue_comment:
     types: [created]
 
+# 同一 PR 的新推送取消仍在运行的旧评审，避免旧提交选出的引擎去评审新提交。
+# 只对 pull_request 事件生效；评论与 Issue 事件各自独立（按 run_id 分组），不会互相取消。
+concurrency:
+  group: repo-guard-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
   pull-requests: write

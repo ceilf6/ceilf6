@@ -209,8 +209,12 @@ def read_is_pr(path: str | None, event_name: str) -> bool:
     return isinstance(issue, dict) and issue.get("pull_request") is not None
 
 
+class CommitReadError(RuntimeError):
+    """PR 事件下无法读取评审树 HEAD 的提交信息。"""
+
+
 def read_head_commit_message(tree: str) -> str:
-    """用固定参数读取评审树 HEAD 的提交信息；失败时返回空串。"""
+    """用固定参数读取评审树 HEAD 的提交信息；git 异常或非零退出时抛出 CommitReadError。"""
     try:
         proc = subprocess.run(
             ["git", "-C", tree, "log", "-1", "--format=%B", "HEAD"],
@@ -221,15 +225,24 @@ def read_head_commit_message(tree: str) -> str:
             timeout=30,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return proc.stdout if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CommitReadError(f"读取 {tree} 的 HEAD 提交失败: {exc}") from exc
+    if proc.returncode != 0:
+        raise CommitReadError(f"读取 {tree} 的 HEAD 提交失败（git 退出码 {proc.returncode}）: {proc.stderr.strip()[:300]}")
+    return proc.stdout
 
 
 def main() -> int:
     env = os.environ
     is_pr = read_is_pr(env.get("GITHUB_EVENT_PATH"), env.get("GITHUB_EVENT_NAME", ""))
-    commit_message = read_head_commit_message(env.get("REVIEW_TREE", ".")) if is_pr else ""
+    commit_message = ""
+    if is_pr:
+        try:
+            commit_message = read_head_commit_message(env.get("REVIEW_TREE", "."))
+        except CommitReadError as exc:
+            # PR 事件读不到提交时不能静默回退到可能同厂商的默认链，直接让选择步骤失败
+            print(f"::error::{exc}", file=sys.stderr)
+            return 1
     result = select(
         commit_message=commit_message,
         default_engine=env.get("DEFAULT_ENGINE", ""),

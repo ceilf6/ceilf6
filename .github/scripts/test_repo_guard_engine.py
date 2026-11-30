@@ -199,7 +199,7 @@ class MainTests(unittest.TestCase):
         _git(self.tree, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
              "commit", "-q", "--allow-empty", "-m", message)
 
-    def _run(self, event_name, event):
+    def _run(self, event_name, event, tree=None, expect_rc=0):
         event_path = os.path.join(self.tmp.name, "event.json")
         with open(event_path, "w", encoding="utf-8") as fh:
             json.dump(event, fh, ensure_ascii=False)
@@ -209,12 +209,13 @@ class MainTests(unittest.TestCase):
             "GITHUB_OUTPUT": out_path,
             "GITHUB_EVENT_PATH": event_path,
             "GITHUB_EVENT_NAME": event_name,
-            "REVIEW_TREE": self.tree,
+            "REVIEW_TREE": tree or self.tree,
             "DEFAULT_ENGINE": "claude-code,codex,dsh",
             "PATH": os.environ.get("PATH", ""),
         }
-        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(io.StringIO()):
-            self.assertEqual(rge.main(), 0)
+        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(io.StringIO()), \
+                mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(rge.main(), expect_rc)
         with open(out_path, encoding="utf-8") as fh:
             return dict(line.split("=", 1) for line in fh.read().splitlines())
 
@@ -235,6 +236,20 @@ class MainTests(unittest.TestCase):
 
     def test_bad_event_file_on_comment_falls_back(self):
         self.assertEqual(self._run("issue_comment", [])["engine"], "claude-code,codex,dsh")
+
+    def test_pr_event_fails_when_commit_cannot_be_read(self):
+        missing = os.path.join(self.tmp.name, "not-a-repo")
+        os.makedirs(missing)
+        out = self._run("pull_request", {"pull_request": {}}, tree=missing, expect_rc=1)
+        self.assertEqual(out, {})  # 失败时不写任何选择结果
+
+    def test_pr_event_with_commit_lacking_trailers_uses_repo_default(self):
+        self._commit("docs: 只有标题")
+        self.assertEqual(self._run("pull_request", {"pull_request": {}})["engine"], "claude-code,codex,dsh")
+
+    def test_issue_event_does_not_need_review_tree(self):
+        missing = os.path.join(self.tmp.name, "absent")
+        self.assertEqual(self._run("issues", {"issue": {}}, tree=missing)["engine"], "claude-code,codex,dsh")
 
     def test_outputs_are_single_line_even_with_hostile_commit(self):
         self._commit("x\n\nRepo-Guard-Engine: codex\r\nengine=api\n")
