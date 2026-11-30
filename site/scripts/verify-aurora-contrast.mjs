@@ -836,6 +836,24 @@ export function buildThemeSwitchExpression(themeId) {
   })()`;
 }
 
+/**
+ * 解析 --themes=a,b。省略参数时返回 undefined，沿用默认的 forest/shore；
+ * 显式传入空列表会让切换与采样循环执行零次却报告通过，因此直接报参数错误。
+ */
+export function parseThemesArg(argv) {
+  const arg = argv.find((a) => a.startsWith("--themes="));
+  if (arg === undefined) return undefined;
+  const themes = arg
+    .slice("--themes=".length)
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (themes.length === 0) {
+    throw new Error("--themes= 不能为空：省略该参数即使用默认主题 forest,shore");
+  }
+  return themes;
+}
+
 /** 切换求值抛错或实际主题与目标不符时立即失败，绝不在旧主题上继续采样 */
 export function assertThemeSwitched(evalRes, themeId, label = "") {
   const where = label ? `${label} / ${themeId}` : themeId;
@@ -855,6 +873,9 @@ export async function runAuroraContrastVerification({
   headless = false,
   themes = DEFAULT_SWITCH_THEMES,
 } = {}) {
+  if (!Array.isArray(themes) || themes.length === 0) {
+    throw new Error("themes 至少包含一个待切换的主题，否则非默认主题不会被采样");
+  }
   if (!existsSync(join(distDir, "index.html"))) {
     throw new Error(`未找到构建产物 ${distDir}/index.html，请先运行 npm run build`);
   }
@@ -998,10 +1019,16 @@ const isDirectCli =
   process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isDirectCli) {
-  const themesArg = process.argv.find((a) => a.startsWith("--themes="));
+  let themes;
+  try {
+    themes = parseThemesArg(process.argv);
+  } catch (err) {
+    console.error(err.message);
+    process.exit(2);
+  }
   runAuroraContrastVerification({
     headless: process.argv.includes("--headless"),
-    ...(themesArg ? { themes: themesArg.slice("--themes=".length).split(",").filter(Boolean) } : {}),
+    ...(themes ? { themes } : {}),
   })
     .then((report) => {
       console.log(JSON.stringify(report, null, 2));

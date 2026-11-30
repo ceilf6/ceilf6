@@ -7,6 +7,8 @@ import {
   assertProductionUniformWiring,
   assertThemeSwitched,
   buildThemeSwitchExpression,
+  parseThemesArg,
+  runAuroraContrastVerification,
   contrastWithAlphaFg,
   createCdpRpc,
   trackChildProcessLifecycle,
@@ -188,4 +190,36 @@ test("主题切换表达式按 data-theme-id 选择，不依赖展示名", () =>
   assert.match(expr, /"forest"/);
   assert.doesNotMatch(expr, /aria-label="(?:森林|海滩|星夜|午夜蓝|沙滩海洋)"/);
   assert.match(expr, /dataset\.theme/);
+});
+
+test("--themes= 显式为空时报参数错误，省略时沿用默认主题", async () => {
+  assert.equal(parseThemesArg(["node", "x.mjs", "--headless"]), undefined);
+  assert.deepEqual(parseThemesArg(["--themes=forest, shore"]), ["forest", "shore"]);
+  assert.throws(() => parseThemesArg(["--themes="]), /不能为空/);
+  assert.throws(() => parseThemesArg(["--themes=,,"]), /不能为空/);
+  // 入口函数在启动静态服务和浏览器之前就拒绝空列表
+  await assert.rejects(
+    runAuroraContrastVerification({ distDir: "/nonexistent-dist", themes: [] }),
+    /至少包含一个/,
+  );
+});
+
+test("CLI 传入空的 --themes= 以非零状态退出，不进入采样", () => {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [new URL("./verify-aurora-contrast.mjs", import.meta.url).pathname, "--themes="], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      try {
+        assert.equal(code, 2);
+        assert.match(stderr, /不能为空/);
+        resolvePromise();
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
 });

@@ -20,7 +20,7 @@ const THEME_ICON_PATHS: Readonly<Record<ThemeId, readonly string[]>> = {
     "M17.5 3v3M16 4.5h3",
   ],
   forest: ["M5 19c0-8.5 5.5-14 14-14 0 8.5-5.5 14-14 14z", "M5 19l8.5-8.5"],
-  shore: ["M3 11a9 9 0 0 1 18 0z", "M12 11v8a2 2 0 0 1-4 0", "M12 2v0"],
+  shore: ["M3 12a9 9 0 0 1 18 0z", "M12 12v7a2 2 0 0 1-4 0", "M12 1.5v1.5"],
 };
 
 function ThemeIcon({ theme, size }: { theme: ThemeId; size: number }) {
