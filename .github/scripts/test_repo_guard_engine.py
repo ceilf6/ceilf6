@@ -121,6 +121,25 @@ class TrailerBlockTests(unittest.TestCase):
         self.assertEqual(rge.select(commit_message=msg, body="", **DEFAULTS).engine, "dsh")
 
 
+class BodyMarkerTests(unittest.TestCase):
+    MARKER = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+
+    def test_marker_separate_from_declaration_still_infers_vendor(self):
+        body = f"改动说明\n\n{self.MARKER}\n\nRepo-Guard-Engine: agy\n"
+        r = rge.select(commit_message="", body=body, **DEFAULTS)
+        self.assertEqual(r.engine, "agy")
+        self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL)
+
+    def test_inline_marker_text_is_not_a_marker(self):
+        body = "文档里提到 Generated with [Claude Code] 这类标记。\n"
+        r = rge.select(commit_message="", body=body, **DEFAULTS)
+        self.assertEqual(r.engine, "claude-code,codex,dsh")
+
+    def test_conflicting_markers_are_ambiguous(self):
+        body = f"{self.MARKER}\n\nGenerated with Codex\n"
+        r = rge.select(commit_message="", body=body, **DEFAULTS)
+        self.assertEqual(r.engine, "claude-code,codex,dsh")
+
 class AgyModelTests(unittest.TestCase):
     def test_claude_author_forces_gemini_for_non_gemini_slugs(self):
         for slug in ("gpt-6.2-astra", "claude-opus-5-5-high", "deepseek-v4"):

@@ -5,7 +5,7 @@
 1. 显式声明：PR 最新提交信息或 PR/Issue 正文**最后一段**（尾注块）中的
    `Repo-Guard-Engine: codex,agy`（提交信息优先，同一来源取最后一次出现）。
    可选 `Repo-Guard-Agy-Model: <slug>`。正文中间的示例行不会被当作声明。
-2. 自动推断：从尾注块的 `Co-Authored-By:` 或正文尾注块中的生成标记推断开发方厂商，
+2. 自动推断：从提交尾注块的 `Co-Authored-By:` 或正文中独占一行的生成标记推断开发方厂商，
    选用不含该厂商的引擎链。链中含 agy 时，agy 模型同样排除开发方厂商（见 AGY_ALLOWED_VENDORS）：
    Claude 开发只用 Gemini，Codex 开发不用 OpenAI，Gemini 开发不用 Gemini。
 3. 回退：仓库变量 REPO_GUARD_ENGINE / AGY_MODEL。
@@ -45,11 +45,13 @@ VENDOR_KEYWORDS = (
     ("openai", ("codex", "openai", "gpt-")),
     ("google", ("gemini", "antigravity", "google")),
 )
-BODY_VENDOR_MARKERS = (
-    ("anthropic", ("generated with [claude code]",)),
-    ("openai", ("generated with codex", "generated with [codex]")),
-    ("google", ("generated with antigravity", "generated with [antigravity]")),
+# 正文生成标记：必须独占一行（行首只允许空白和表情符号等非字母数字字符），可出现在正文任意段落，
+# 与配置尾注分段也能识别；行内引用的示例文字不算。只用于推断开发方，不会覆盖显式声明。
+BODY_VENDOR_MARKER_RE = re.compile(
+    r"^[^\w\n]*generated with \[?(claude code|codex|antigravity)\]?(?:\(\S*\))?[ \t\r]*$",
+    re.I | re.M,
 )
+BODY_MARKER_VENDOR = {"claude code": "anthropic", "codex": "openai", "antigravity": "google"}
 
 
 @dataclass(frozen=True)
@@ -107,8 +109,7 @@ def infer_author_vendor(commit_message: str, body: str) -> str | None:
         return vendors.pop()
     if len(vendors) > 1:
         return None  # 多厂商合写时无法确定，回退默认
-    lowered = "\n".join(trailer_block(body)).lower()
-    body_vendors = {v for v, marks in BODY_VENDOR_MARKERS if any(m in lowered for m in marks)}
+    body_vendors = {BODY_MARKER_VENDOR[m.lower()] for m in BODY_VENDOR_MARKER_RE.findall(body or "")}
     return body_vendors.pop() if len(body_vendors) == 1 else None
 
 
