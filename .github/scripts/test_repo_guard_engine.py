@@ -82,7 +82,7 @@ class SelectTests(unittest.TestCase):
             commit_message=CODEX_COMMIT + "Repo-Guard-Agy-Model: $(whoami)\n", body="", **DEFAULTS
         )
         self.assertEqual(bad.agy_model, "")
-        self.assertIn("忽略非法", bad.reason)
+        self.assertIn("格式非法", bad.reason)
 
     def test_explicit_claude_agy_model_overridden_for_claude_author(self):
         msg = CLAUDE_COMMIT + "Repo-Guard-Agy-Model: claude-opus-5-5-high\n"
@@ -134,6 +134,38 @@ class AgyModelTests(unittest.TestCase):
         )
         self.assertEqual(r.agy_model, "")
         self.assertIn("AGY_MODEL", r.reason)
+
+
+class AgyVendorExclusionTests(unittest.TestCase):
+    def test_codex_author_never_reviewed_by_openai_agy_model(self):
+        r = rge.select(commit_message=CODEX_COMMIT, body="", default_engine="", default_agy_model="gpt-6.2-astra")
+        self.assertEqual(r.engine, "claude-code,agy,dsh")
+        self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL)
+        declared = rge.select(
+            commit_message=CODEX_COMMIT + "Repo-Guard-Agy-Model: codex-mini\n", body="", **DEFAULTS
+        )
+        self.assertEqual(declared.agy_model, rge.CROSS_VENDOR_AGY_MODEL)
+
+    def test_codex_author_keeps_cross_vendor_agy_models(self):
+        self.assertEqual(rge.select(commit_message=CODEX_COMMIT, body="", **DEFAULTS).agy_model, "")
+        r = rge.select(commit_message=CODEX_COMMIT, body="", default_engine="", default_agy_model="claude-opus-5-5-high")
+        self.assertEqual(r.agy_model, "claude-opus-5-5-high")
+
+    def test_gemini_author_with_explicit_agy_chain_drops_gemini_model(self):
+        msg = GEMINI_COMMIT + "Repo-Guard-Engine: agy\n"
+        r = rge.select(commit_message=msg, body="", default_engine="", default_agy_model="gemini-4-carbon-high")
+        self.assertEqual(r.engine, "agy")
+        self.assertEqual(r.agy_model, "")  # agy 默认的 Claude 模型
+
+    def test_unknown_vendor_model_is_replaced_for_known_author(self):
+        r = rge.select(commit_message=CODEX_COMMIT, body="", default_engine="", default_agy_model="deepseek-v4")
+        self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL)
+
+    def test_invalid_commit_model_does_not_mask_valid_body_model(self):
+        msg = CODEX_COMMIT + "Repo-Guard-Agy-Model: $(id)\n"
+        r = rge.select(commit_message=msg, body="x\n\nRepo-Guard-Agy-Model: claude-opus-5-5\n", **DEFAULTS)
+        self.assertEqual(r.agy_model, "claude-opus-5-5")
+        self.assertIn("提交信息中格式非法", r.reason)
 
 
 class MainTests(unittest.TestCase):
