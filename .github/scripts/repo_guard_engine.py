@@ -5,7 +5,7 @@
 优先级（高到低）：
 1. 显式声明：`Repo-Guard-Engine: codex,agy`，可选 `Repo-Guard-Agy-Model: <slug>`（同一键取最后一次出现，
    末次为空视为撤销）。已识别开发方时，链中与开发方同厂商的引擎会被剔除；全部被剔除则按推断处理。
-2. 自动推断：按 `Co-Authored-By:` 署名的厂商邮箱域名推断开发方，选用不含该厂商的引擎链。
+2. 自动推断：按 `Co-Authored-By:` 署名的厂商邮箱域名推断开发方（可多家合写），选用与所有开发方都不同厂商的引擎链。
    链中含 agy 时，agy 模型同样排除开发方厂商（见 AGY_ALLOWED_VENDORS）：
    Claude 开发只用 Gemini，Codex 开发不用 OpenAI，Gemini 开发不用 Gemini。
 3. 回退：仓库变量 REPO_GUARD_ENGINE / AGY_MODEL。Issue 事件没有提交，直接回退。
@@ -61,11 +61,11 @@ AGY_MODEL_VENDOR_PREFIXES = (
     ("google", ("gemini-",)),
     ("openai", ("gpt-", "codex-", "o1", "o3", "o4")),
 )
-# 开发方厂商 -> agy 可用的评审模型厂商（Claude 开发按 #90 只用 Gemini），以及不满足时的替换模型
+# 开发方厂商 -> agy 可用的评审模型厂商（Claude 开发按 #90 只用 Gemini）；多家合写时取交集
 AGY_ALLOWED_VENDORS = {
-    "anthropic": ({"google"}, CROSS_VENDOR_AGY_MODEL),
-    "openai": ({"google", "anthropic"}, ""),  # agy 默认的 Claude 模型已满足跨厂商
-    "google": ({"anthropic", "openai"}, ""),  # 空值即 agy 默认的 Claude 模型
+    "anthropic": {"google"},
+    "openai": {"google", "anthropic"},
+    "google": {"anthropic", "openai"},
 }
 
 
@@ -114,11 +114,36 @@ def vendor_from_co_author(value: str) -> str | None:
     return None
 
 
-def infer_author_vendor(commit_message: str) -> str | None:
-    vendors = {
+def infer_author_vendors(commit_message: str) -> frozenset[str]:
+    """返回尾注块中全部已识别的开发方厂商（可能为空，也可能有多家合写）。"""
+    return frozenset(
         v for v in (vendor_from_co_author(c) for c in trailer_values(CO_AUTHOR_RE, commit_message)) if v
-    }
-    return vendors.pop() if len(vendors) == 1 else None  # 多厂商合写或无法识别时回退默认
+    )
+
+
+def cross_vendor_chain(authors: frozenset[str]) -> tuple[str, ...]:
+    """各开发方跨厂商链的交集，保持优先顺序；多家合写时只留下与所有开发方都不同厂商的引擎。"""
+    order = ("claude-code", "codex", "agy", "dsh")
+    return tuple(e for e in order if all(e in CROSS_VENDOR_CHAINS[v] for v in authors))
+
+
+def agy_allowed_vendors(authors: frozenset[str]) -> set[str] | None:
+    """agy 模型允许的厂商集合；无开发方约束时返回 None。"""
+    if not authors:
+        return None
+    allowed = {"anthropic", "openai", "google"}
+    for v in authors:
+        allowed &= AGY_ALLOWED_VENDORS[v]
+    return allowed
+
+
+def agy_fallback_model(allowed: set[str]) -> str | None:
+    """候选都不满足时的替代模型：agy 默认模型（Claude）允许时用默认，否则用 Gemini；都不允许时 agy 不可用。"""
+    if "anthropic" in allowed:
+        return ""
+    if "google" in allowed:
+        return CROSS_VENDOR_AGY_MODEL
+    return None
 
 
 def agy_model_vendor(model: str) -> str | None:
@@ -132,14 +157,16 @@ def agy_model_vendor(model: str) -> str | None:
 
 def _resolve_agy_model(
     chain: tuple[str, ...],
-    author_vendor: str | None,
+    authors: frozenset[str],
     candidates: list[tuple[str, str | None]],
-) -> tuple[str, str]:
+) -> tuple[str | None, str]:
     """按优先级逐个校验候选来源（格式，以及链中含 agy 时的厂商约束），取第一个同时满足的值。
 
-    全部不满足时：有厂商约束则用替代模型，否则为空（agy 默认模型）。返回 (agy_model, 附加说明)。
+    全部不满足时用允许的替代模型。返回 (agy_model, 附加说明)；agy_model 为 None 表示没有可用的
+    跨厂商模型，调用方应从链中去掉 agy。
     """
-    constraint = AGY_ALLOWED_VENDORS.get(author_vendor) if "agy" in chain else None
+    allowed = agy_allowed_vendors(authors) if "agy" in chain else None
+    who = "、".join(sorted(authors))
     note = ""
     for source, raw in candidates:
         if raw is None or not raw.strip():
@@ -148,16 +175,28 @@ def _resolve_agy_model(
         if not AGY_MODEL_RE.match(value):
             note += f"；忽略{source}中格式非法的 agy 模型"
             continue
-        if constraint and agy_model_vendor(value) not in constraint[0]:
-            note += f"；{source}的 agy 模型 {value} 与开发方 {author_vendor} 同厂商或厂商未知，跳过"
+        if allowed is not None and agy_model_vendor(value) not in allowed:
+            note += f"；{source}的 agy 模型 {value} 与开发方 {who} 同厂商或厂商未知，跳过"
             continue
         return value, note
-    if constraint:
-        allowed, replacement = constraint
-        if agy_model_vendor("") not in allowed:
-            note += f"；agy 改用 {replacement or 'agy 默认模型'}"
-            return replacement, note
-    return "", note
+    if allowed is None:
+        return "", note
+    fallback = agy_fallback_model(allowed)
+    if fallback is None:
+        return None, note + f"；agy 没有与开发方 {who} 都不同厂商的模型"
+    if agy_model_vendor("") not in allowed:
+        note += f"；agy 改用 {fallback or 'agy 默认模型'}"
+    return fallback, note
+
+
+def _finalize(chain: tuple[str, ...], authors, candidates, reason: str) -> Selection | None:
+    model, note = _resolve_agy_model(chain, authors, candidates)
+    if model is None:
+        chain = tuple(e for e in chain if e != "agy")
+        if not chain:
+            return None
+        model = ""
+    return Selection(",".join(chain), model, reason + note)
 
 
 def select(*, commit_message: str, default_engine: str, default_agy_model: str) -> Selection:
@@ -165,7 +204,8 @@ def select(*, commit_message: str, default_engine: str, default_agy_model: str) 
         ("提交信息", _last(trailer_values(AGY_MODEL_TRAILER_RE, commit_message))),
         ("仓库变量 AGY_MODEL", default_agy_model),
     ]
-    author_vendor = infer_author_vendor(commit_message)
+    authors = infer_author_vendors(commit_message)
+    who = "、".join(sorted(authors))
     warnings = ""
 
     raw = _last(trailer_values(ENGINE_TRAILER_RE, commit_message))
@@ -175,24 +215,25 @@ def select(*, commit_message: str, default_engine: str, default_agy_model: str) 
             # 只记录固定原因，不回显原文：stdout 会被 runner 解析，原文可能被当作工作流命令
             warnings = "；已忽略非法的 Repo-Guard-Engine 声明"
         else:
-            kept = tuple(e for e in chain if author_vendor is None or ENGINE_VENDORS.get(e) != author_vendor)
+            kept = tuple(e for e in chain if ENGINE_VENDORS.get(e) not in authors)
             dropped = [e for e in chain if e not in kept]
-            if kept:
-                note = f"；剔除与开发方 {author_vendor} 同厂商的引擎 {','.join(dropped)}" if dropped else ""
-                model, agy_note = _resolve_agy_model(kept, author_vendor, agy_candidates)
-                return Selection(",".join(kept), model, f"提交信息显式声明 Repo-Guard-Engine{note}{agy_note}")
-            warnings = f"；显式声明的引擎 {','.join(dropped)} 全部与开发方 {author_vendor} 同厂商，已忽略"
+            note = f"；剔除与开发方 {who} 同厂商的引擎 {','.join(dropped)}" if dropped else ""
+            result = _finalize(kept, authors, agy_candidates, f"提交信息显式声明 Repo-Guard-Engine{note}") if kept else None
+            if result is not None:
+                return result
+            warnings = f"；显式声明的引擎都与开发方 {who} 同厂商，已忽略"
 
-    if author_vendor in CROSS_VENDOR_CHAINS:
-        chain = CROSS_VENDOR_CHAINS[author_vendor]
-        model, note = _resolve_agy_model(chain, author_vendor, agy_candidates)
-        return Selection(
-            ",".join(chain), model, f"按开发方厂商 {author_vendor} 选择跨厂商引擎链{warnings}{note}"
+    if authors:
+        result = _finalize(
+            cross_vendor_chain(authors), authors, agy_candidates,
+            f"按开发方厂商 {who} 选择跨厂商引擎链{warnings}",
         )
+        if result is not None:
+            return result
 
     fallback = parse_engine_chain(default_engine or "") or ("api",)
-    model, note = _resolve_agy_model(fallback, author_vendor, agy_candidates)
-    return Selection(",".join(fallback), model, f"未声明也无法推断开发方，使用仓库默认{warnings}{note}")
+    model, note = _resolve_agy_model(fallback, frozenset(), agy_candidates)
+    return Selection(",".join(fallback), model or "", f"未声明也无法推断开发方，使用仓库默认{warnings}{note}")
 
 
 def parse_is_pr(raw: str | None) -> bool:

@@ -37,9 +37,25 @@ class InferenceTests(unittest.TestCase):
     def test_invalid_repo_default_falls_back_to_api(self):
         self.assertEqual(sel("", default_engine="bogus").engine, "api")
 
-    def test_mixed_vendor_coauthors_are_ambiguous(self):
+    def test_multi_vendor_coauthors_exclude_every_author_vendor(self):
         msg = CLAUDE_COMMIT + "Co-Authored-By: Codex <noreply@openai.com>\n"
-        self.assertEqual(sel(msg).engine, "claude-code,codex,dsh")
+        r = sel(msg)
+        self.assertEqual(r.engine, "agy,dsh")
+        self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL)
+        # 显式指定参与开发的 codex 会被剔除，回到第三方评审
+        self.assertEqual(sel(msg + "Repo-Guard-Engine: codex\n").engine, "agy,dsh")
+        self.assertEqual(sel(msg + "Repo-Guard-Engine: codex,dsh\n").engine, "dsh")
+
+    def test_claude_and_gemini_coauthors(self):
+        msg = CLAUDE_COMMIT + "Co-Authored-By: Gemini <noreply@google.com>\n"
+        self.assertEqual(sel(msg).engine, "codex,dsh")
+
+    def test_all_three_vendors_leave_only_third_party(self):
+        msg = CLAUDE_COMMIT + "Co-Authored-By: Codex <noreply@openai.com>\nCo-Authored-By: Gemini <noreply@google.com>\n"
+        r = sel(msg)
+        self.assertEqual(r.engine, "dsh")
+        r = sel(msg + "Repo-Guard-Engine: agy,codex\n")
+        self.assertEqual(r.engine, "dsh")  # agy 没有可用模型、codex 同厂商，显式链被清空后回到推断
 
     def test_human_name_containing_vendor_word_is_ignored(self):
         msg = "fix: a\n\nCo-Authored-By: Claude Martin <claude.martin@example.org>\nCo-Authored-By: Codex <noreply@openai.com>\n"

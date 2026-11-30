@@ -16,7 +16,7 @@
 
 - 前端位于 `site/`。在该目录运行 `npm run type-check`、`npx vitest run` 和 `npm run build`。发布脚本变更在仓根运行 `python3 -m unittest discover -s deploy/tests -t .`。本地按本步影响范围选择命令，完整检查清单见 [Verify](.github/workflows/verify.yml)。合并前核对最新 HEAD 的全部 Verify job 成功。
 - Repo Guard 承担 CR 时，读取对当前 PR 版本的评审正文和结论。若本次未产出有效评审，委托其他独立 reviewer 补审。“请求修改”回到修正步骤。“需要人工判断”涉及的真实产品决策交给站主。仅评论的评审逐项处置意见后核对明确通过的结论。修正推送会触发复审，避免重复发送触发 Repo Guard 的顶层评论。
-- Repo Guard 的评审引擎与开发方跨厂商。工作流读取 PR 最新提交的尾注块（标题后的最后一段），按 `Co-Authored-By` 署名的厂商邮箱域名推断开发方，自动排除同厂商引擎：Claude 开发时用 `codex,agy,dsh`，且 agy 改用 Gemini 模型；链中的 agy 模型同样排除开发方厂商。需要指定时，在提交尾注块写 `Repo-Guard-Engine: codex,agy`（可选 `Repo-Guard-Agy-Model: <slug>`）；声明中与开发方同厂商的引擎会被剔除。PR / Issue 正文不参与选择，Issue 事件使用仓库变量 `REPO_GUARD_ENGINE`。规则见 [.github/scripts/repo_guard_engine.py](.github/scripts/repo_guard_engine.py)，选择依据记录在该次运行的 `Select review engine` 步骤输出中。
+- Repo Guard 的评审引擎与开发方跨厂商。工作流读取 PR 最新提交的尾注块（标题后的最后一段），按 `Co-Authored-By` 署名的厂商邮箱域名推断开发方（可多家合写），自动排除所有参与开发的厂商引擎：Claude 开发时用 `codex,agy,dsh`，且 agy 改用 Gemini 模型；链中的 agy 模型同样排除开发方厂商。需要指定时，在提交尾注块写 `Repo-Guard-Engine: codex,agy`（可选 `Repo-Guard-Agy-Model: <slug>`）；声明中与开发方同厂商的引擎会被剔除。PR / Issue 正文不参与选择，Issue 事件使用仓库变量 `REPO_GUARD_ENGINE`。规则见 [.github/scripts/repo_guard_engine.py](.github/scripts/repo_guard_engine.py)，选择依据记录在该次运行的 `Select review engine` 步骤输出中。
 - 合并触发 ECS 静态发布时，跟踪该合并提交的发布结果。发布失败时查明源站与公网探测结果，修复并重试，依赖此次上线的工作等验证通过再继续。下一步依赖线上行为时，先从公开域名验证。发布入口和触发路径见 [deploy/README.md](deploy/README.md) 和 [部署工作流](.github/workflows/deploy-ecs.yml)。
 
 ## 课程作业的文件范围
