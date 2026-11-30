@@ -74,6 +74,8 @@ jobs:
             echo "agy_model=$DEFAULT_AGY_MODEL" >> "$GITHUB_OUTPUT"
           fi
           rm -rf trusted
+          # 旧版工作流直接检出在工作区根目录；改为 pr/ 子目录后清理根目录的历史残留
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 ! -name pr -exec rm -rf {} +
       - uses: ceilf6/repo-guard@main
         with:
           type: both

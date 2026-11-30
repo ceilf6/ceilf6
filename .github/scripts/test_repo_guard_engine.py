@@ -65,6 +65,29 @@ class DeclarationTests(unittest.TestCase):
         self.assertIn("显式声明", r.reason)
         self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL)
 
+    def test_same_vendor_engines_are_removed_from_explicit_chain(self):
+        r = sel(CODEX_COMMIT + "Repo-Guard-Engine: codex,agy\n")
+        self.assertEqual(r.engine, "agy")
+        self.assertIn("剔除", r.reason)
+        r = sel(CLAUDE_COMMIT + "Repo-Guard-Engine: dsh,claude-code\n")
+        self.assertEqual(r.engine, "dsh")
+
+    def test_explicit_chain_of_only_same_vendor_falls_back_to_cross_vendor_chain(self):
+        r = sel(CLAUDE_COMMIT + "Repo-Guard-Engine: claude-code\n")
+        self.assertEqual(r.engine, "codex,agy,dsh")
+        self.assertIn("同厂商", r.reason)
+
+    def test_explicit_chain_kept_when_author_unknown(self):
+        self.assertEqual(sel("x\n\nRepo-Guard-Engine: claude-code\n").engine, "claude-code")
+
+    def test_trailing_empty_declaration_revokes_earlier_one(self):
+        r = sel(CODEX_COMMIT + "Repo-Guard-Engine: dsh\nRepo-Guard-Engine:\n")
+        self.assertEqual(r.engine, "claude-code,agy,dsh")
+        self.assertIn("忽略", r.reason)
+        m = sel(CODEX_COMMIT + "Repo-Guard-Agy-Model: gemini-5\nRepo-Guard-Agy-Model:\n",
+                default_agy_model="claude-opus-5-5")
+        self.assertEqual(m.agy_model, "claude-opus-5-5")
+
     def test_last_trailer_wins(self):
         self.assertEqual(sel("x\n\nRepo-Guard-Engine: codex\nRepo-Guard-Engine: dsh\n").engine, "dsh")
 
@@ -90,6 +113,7 @@ class DeclarationTests(unittest.TestCase):
         r = sel("x\n\nRepo-Guard-Engine:\ncodex\nCo-Authored-By: Codex <noreply@openai.com>\n")
         self.assertEqual(r.engine, "claude-code,agy,dsh")
         self.assertNotIn("显式声明", r.reason)
+        self.assertIn("忽略", r.reason)
 
     def test_crlf_trailer_block(self):
         self.assertEqual(sel("x\r\n\r\nRepo-Guard-Engine: dsh\r\n").engine, "dsh")

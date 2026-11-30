@@ -3,7 +3,8 @@
 
 只读取 PR 最新提交信息的 git 尾注块（标题之后的最后一段），不解析 PR / Issue 正文的 Markdown。
 优先级（高到低）：
-1. 显式声明：`Repo-Guard-Engine: codex,agy`，可选 `Repo-Guard-Agy-Model: <slug>`（同一键取最后一次出现）。
+1. 显式声明：`Repo-Guard-Engine: codex,agy`，可选 `Repo-Guard-Agy-Model: <slug>`（同一键取最后一次出现，
+   末次为空视为撤销）。已识别开发方时，链中与开发方同厂商的引擎会被剔除；全部被剔除则按推断处理。
 2. 自动推断：按 `Co-Authored-By:` 署名的厂商邮箱域名推断开发方，选用不含该厂商的引擎链。
    链中含 agy 时，agy 模型同样排除开发方厂商（见 AGY_ALLOWED_VENDORS）：
    Claude 开发只用 Gemini，Codex 开发不用 OpenAI，Gemini 开发不用 Gemini。
@@ -29,6 +30,9 @@ SUPPORTED_ENGINES = ("api", "claude-code", "codex", "dsh", "agy")
 # agy 默认模型是 Claude；Claude 开发时若链中含 agy，必须改用非 Claude 模型才算跨厂商。
 CROSS_VENDOR_AGY_MODEL = "gemini-4-carbon-high"
 
+# 引擎的固定厂商；agy 取决于模型（见 AGY_ALLOWED_VENDORS），api/dsh 不属于三家开发方厂商
+ENGINE_VENDORS = {"claude-code": "anthropic", "codex": "openai"}
+
 # 开发方厂商 -> 不含该厂商的引擎链
 CROSS_VENDOR_CHAINS = {
     "anthropic": ("codex", "agy", "dsh"),
@@ -37,8 +41,9 @@ CROSS_VENDOR_CHAINS = {
 }
 
 # 尾注行：键在行首，字段两侧空白限定在同一行内
-ENGINE_TRAILER_RE = re.compile(r"^Repo-Guard-Engine[ \t]*:[ \t]*(\S[^\r\n]*?)[ \t\r]*$", re.I)
-AGY_MODEL_TRAILER_RE = re.compile(r"^Repo-Guard-Agy-Model[ \t]*:[ \t]*(\S[^\r\n]*?)[ \t\r]*$", re.I)
+# 声明允许空值：同一键以最后一次出现为准，末次为空即视为撤销（非法），回退到下一优先级
+ENGINE_TRAILER_RE = re.compile(r"^Repo-Guard-Engine[ \t]*:[ \t]*([^\r\n]*?)[ \t\r]*$", re.I)
+AGY_MODEL_TRAILER_RE = re.compile(r"^Repo-Guard-Agy-Model[ \t]*:[ \t]*([^\r\n]*?)[ \t\r]*$", re.I)
 CO_AUTHOR_RE = re.compile(r"^Co-Authored-By[ \t]*:[ \t]*(\S[^\r\n]*?)[ \t\r]*$", re.I)
 AGY_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
@@ -166,10 +171,16 @@ def select(*, commit_message: str, default_engine: str, default_agy_model: str) 
     raw = _last(trailer_values(ENGINE_TRAILER_RE, commit_message))
     if raw is not None:
         chain = parse_engine_chain(raw)
-        if chain is not None:
-            model, note = _resolve_agy_model(chain, author_vendor, agy_candidates)
-            return Selection(",".join(chain), model, f"提交信息显式声明 Repo-Guard-Engine{note}")
-        warnings = f"；忽略非法的 Repo-Guard-Engine: {raw[:80]!r}"
+        if chain is None:
+            warnings = f"；忽略非法的 Repo-Guard-Engine: {raw[:80]!r}"
+        else:
+            kept = tuple(e for e in chain if author_vendor is None or ENGINE_VENDORS.get(e) != author_vendor)
+            dropped = [e for e in chain if e not in kept]
+            if kept:
+                note = f"；剔除与开发方 {author_vendor} 同厂商的引擎 {','.join(dropped)}" if dropped else ""
+                model, agy_note = _resolve_agy_model(kept, author_vendor, agy_candidates)
+                return Selection(",".join(kept), model, f"提交信息显式声明 Repo-Guard-Engine{note}{agy_note}")
+            warnings = f"；显式声明的引擎 {','.join(dropped)} 全部与开发方 {author_vendor} 同厂商，已忽略"
 
     if author_vendor in CROSS_VENDOR_CHAINS:
         chain = CROSS_VENDOR_CHAINS[author_vendor]
