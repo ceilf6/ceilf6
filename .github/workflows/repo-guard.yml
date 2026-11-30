@@ -43,12 +43,28 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'issue_comment' && github.event.issue.pull_request && format('refs/pull/{0}/head', github.event.issue.number)) || github.event.repository.default_branch }}
           clean: true
           persist-credentials: false
+      # 按开发方厂商选择跨厂商评审引擎：提交信息或正文中的 `Repo-Guard-Engine: codex,agy` 尾注优先，
+      # 其次按 Co-Authored-By 推断开发方并排除同厂商引擎，否则回退仓库变量。规则见 .github/scripts/repo_guard_engine.py。
+      # 用户可控文本只经环境变量传入脚本，输出经白名单校验。
+      - name: Select review engine
+        id: engine
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) }}
+          EVENT_BODY: ${{ github.event.pull_request.body || github.event.issue.body }}
+          DEFAULT_ENGINE: ${{ vars.REPO_GUARD_ENGINE || 'api' }}
+          DEFAULT_AGY_MODEL: ${{ vars.AGY_MODEL }}
+        run: |
+          if [ "$IS_PR" = "true" ]; then
+            HEAD_COMMIT_MESSAGE="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
+            export HEAD_COMMIT_MESSAGE
+          fi
+          python3 .github/scripts/repo_guard_engine.py
       - uses: ceilf6/repo-guard@main
         with:
           type: both
-          engine: ${{ vars.REPO_GUARD_ENGINE || 'api' }}
+          engine: ${{ steps.engine.outputs.engine }}
           claude-model: ${{ vars.CLAUDE_CODE_MODEL }}
-          agy-model: ${{ vars.AGY_MODEL }}
+          agy-model: ${{ steps.engine.outputs.agy_model }}
           provider: ${{ vars.LLM_PROVIDER }}
           model: ${{ vars.LLM_MODEL }}
           api-key: ${{ secrets.LLM_API_KEY }}
