@@ -50,4 +50,21 @@ describe("PageTransition 就绪上下文", () => {
       timeout: 2000,
     });
   });
+
+  it("退场中途返回原页（与 App 相同的 mode=\"wait\" 按路径 key）时，重新完成入场前保持 false", async () => {
+    const view = render(<Pages page="a" />);
+    await waitFor(() => expect(screen.getByTestId("settled-a")).toHaveTextContent("true"), {
+      timeout: 2000,
+    });
+    view.rerender(<Pages page="b" />);
+    expect(screen.getByTestId("settled-a")).toHaveTextContent("false");
+    // 旧页尚未退场完毕就切回同一路径：同一实例重新进入
+    view.rerender(<Pages page="a" />);
+    expect(screen.getByTestId("page-a")).toBeInTheDocument();
+    expect(screen.getByTestId("settled-a")).toHaveTextContent("false");
+    await waitFor(() => expect(screen.getByTestId("settled-a")).toHaveTextContent("true"), {
+      timeout: 2000,
+    });
+    expect(screen.queryByTestId("page-b")).toBeNull();
+  });
 });
