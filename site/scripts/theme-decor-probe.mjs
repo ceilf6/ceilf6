@@ -569,7 +569,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
               }
               if (layerSpans) {
                 bandLayerPhaseSpans.push({
-                  layer: targetEl.getAttribute("class") || `svg-${animIdx}`,
+                  layer: targetEl.getAttribute("class") || ("svg-" + animIdx),
                   phaseRects: layerSpans,
                 });
               }
