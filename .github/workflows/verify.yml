@@ -33,6 +33,8 @@ jobs:
         run: node --test site/scripts/*.test.mjs
       - name: Deployment regressions
         run: python3 -m unittest discover -s deploy/tests -t .
+      - name: Repo Guard engine selection
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py"
 
   stats:
     runs-on: ubuntu-latest
