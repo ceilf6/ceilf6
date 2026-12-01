@@ -304,11 +304,18 @@ def read_head_commit_message(tree: str) -> str:
     """用固定参数读取评审树 HEAD 的提交信息；git 异常或非零退出时抛出 CommitReadError。"""
     try:
         proc = subprocess.run(
-            ["git", "-C", tree, "log", "-1", "--format=%B", "HEAD"],
+            # 固定 UTF-8 输出、关闭签名展示，并隔离用户与系统级配置，避免 i18n.logOutputEncoding、
+            # log.showSignature 等配置改变输出导致漏读尾注（仓库本身的配置由可信的检出步骤生成）
+            ["git", "-C", tree, "log", "-1", "--encoding=UTF-8", "--no-show-signature", "--format=%B", "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env={
+                **{k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG")},
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+            },
             timeout=30,
             check=False,
         )

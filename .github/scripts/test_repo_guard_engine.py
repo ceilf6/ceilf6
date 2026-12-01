@@ -322,6 +322,13 @@ class MainTests(unittest.TestCase):
     def test_pr_event_reads_commit_from_review_tree(self):
         self.assertEqual(self._run("true")["engine"], "codex,agy,dsh")
 
+    def test_repository_log_encoding_and_signature_settings_do_not_hide_trailers(self):
+        _git(self.tree, "config", "i18n.logOutputEncoding", "UTF-16LE")
+        _git(self.tree, "config", "log.showSignature", "true")
+        out = self._run("true")
+        self.assertEqual(out["engine"], "codex,agy,dsh")
+        self.assertEqual(out["agy_model"], rge.CROSS_VENDOR_AGY_MODEL)
+
     def test_non_pr_event_ignores_commit(self):
         self.assertEqual(self._run("false")["engine"], "claude-code,codex,dsh")
 
