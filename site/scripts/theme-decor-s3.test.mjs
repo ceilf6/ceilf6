@@ -301,6 +301,7 @@ test("S3 静态交界与探针源码契约：星夜纯静态 surface 交界支�
   assert.match(probeExpr, /spinCenterDriftPx/);
   assert.match(probeExpr, /spinBaseRects/);
   assert.match(probeExpr, /bandLayerPhaseSpans/);
+  assert.match(probeExpr, /Math\.ceil\(availWidth\)/);
 });
 
 test("S3 防假通过反例 3：底边带整体并集满宽，但缺层、半宽缺口或外框满宽内部留空断档（continuousFill: false）均必败", () => {

@@ -317,15 +317,14 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
       }
       const sampleY = partBox.bottom - Math.max(1, Math.min(3, partBox.height * 0.08));
       const v = vb.y + ((sampleY - svgBox.top) / svgBox.height) * vb.height;
-      const cols = 25;
+      const cols = Math.max(2, Math.ceil(availWidth));
+      const pt = new DOMPoint(0, v);
       for (let col = 0; col < cols; col += 1) {
-        const xScreen =
-          cols === 1 ? availWidth / 2 : 1 + (col / (cols - 1)) * Math.max(0, availWidth - 2);
+        const xScreen = Math.min(availWidth - 0.5, Math.max(0.5, col + 0.5));
         if (xScreen < svgBox.left || xScreen > svgBox.right) {
           return { ...rect, continuousFill: false, missingX: Math.round(xScreen) };
         }
-        const u = vb.x + ((xScreen - svgBox.left) / svgBox.width) * vb.width;
-        const pt = new DOMPoint(u, v);
+        pt.x = vb.x + ((xScreen - svgBox.left) / svgBox.width) * vb.width;
         const hitFill = fillShapes.some(
           (s) => typeof s.isPointInFill === "function" && s.isPointInFill(pt),
         );

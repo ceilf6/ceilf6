@@ -731,17 +731,17 @@ export async function runS3ViewportAndGullsChecks(
     );
     shoreGullsScrollAt430.singlePeriodWaveDetectedAsFailure = true;
 
-    // 真实浏览器防假通过反例 2：保留 [0, 2400] 左右两端使联合包围盒满宽，但在路径中间挖空留出断档
-    const hollowMiddleWaveSample = await evalInPage(
+    // 真实浏览器防假通过反例 2：保留 [0, 2400] 左右外缘满宽包围盒，仅在稀疏列间隙处（x≈44..46px，约 2.86 CSS px 宽）留下贯穿窄断档
+    const narrowGapWaveSample = await evalInPage(
       cdp,
       `(() => {
         const wavePath = document.querySelector('[data-decor-part="shore-waves"] svg.decor-wave--near path');
         if (!wavePath) throw new Error("shore-waves 缺少近景 svg path");
         const origD = wavePath.getAttribute("d") || "";
         try {
-          wavePath.setAttribute("d", "M0 60 L0 20 L120 20 L120 60 Z M2280 60 L2280 20 L2400 20 L2400 60 Z");
+          wavePath.setAttribute("d", "M0 60 L0 20 L122 20 L122 60 Z M130 60 L130 20 L2400 20 L2400 60 Z");
           return ${buildCollectViewportSampleExpression({
-            label: "430x932 / shore / /blog/student#hollow-middle-wave-negative",
+            label: "430x932 / shore / /blog/student#narrow-gap-wave-negative",
             route: "/blog/student",
             theme: "shore",
           })};
@@ -751,9 +751,9 @@ export async function runS3ViewportAndGullsChecks(
       })()`,
     );
     assert.throws(
-      () => evaluateViewportSample(hollowMiddleWaveSample, { deliveredThemes }),
+      () => evaluateViewportSample(narrowGapWaveSample, { deliveredThemes }),
       /shore-waves.*decor-wave--near.*内部断档/,
-      "当海浪路径保留 [0, 2400] 外缘包围盒但中间存在空白断档时，真实浏览器门禁必须报错拦截",
+      "当海浪路径保留 [0, 2400] 外缘包围盒但存在约 3px 宽的窄断档时，1 CSS px 步长采样必须报错拦截",
     );
     shoreGullsScrollAt430.internalGapWaveDetectedAsFailure = true;
 
