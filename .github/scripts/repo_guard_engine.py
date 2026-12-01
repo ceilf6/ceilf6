@@ -90,11 +90,26 @@ def parse_engine_chain(raw: str) -> tuple[str, ...] | None:
     return tuple(items)
 
 
+# git 尾注行：行首为键（字母数字与连字符）加冒号；以空白开头的行是上一条尾注的续行
+TRAILER_LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*:")
+
+
 def trailer_block(commit_message: str) -> list[str]:
-    """返回提交信息的尾注块：标题之后的最后一个非空段落；只有标题的提交没有尾注块。"""
+    """返回提交信息的尾注块：标题之后的最后一个非空段落，且整段每行都是尾注或续行。
+
+    只有标题的提交、或最后一段混有普通正文（例如文中举例的 `Repo-Guard-Engine: dsh`）时，
+    视为没有尾注块，与 git 对纯尾注段落的识别一致。
+    """
     text = (commit_message or "").replace("\r\n", "\n").strip()
     paragraphs = [p for p in re.split(r"\n[ \t]*\n", text) if p.strip()]
-    return paragraphs[-1].split("\n") if len(paragraphs) > 1 else []
+    if len(paragraphs) < 2:
+        return []
+    lines = paragraphs[-1].split("\n")
+    if not TRAILER_LINE_RE.match(lines[0]):
+        return []
+    if not all(TRAILER_LINE_RE.match(line) or line[:1] in (" ", "\t") for line in lines):
+        return []
+    return lines
 
 
 def trailer_values(regex: re.Pattern[str], commit_message: str) -> list[str]:

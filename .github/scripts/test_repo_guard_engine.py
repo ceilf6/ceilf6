@@ -139,11 +139,27 @@ class DeclarationTests(unittest.TestCase):
         self.assertEqual(r.engine, "claude-code,agy,dsh")
         self.assertNotIn("显式声明", r.reason)
 
+    def test_last_paragraph_mixing_prose_is_not_a_trailer_block(self):
+        msg = "ci: x\n\n文中举例：可以这样写\nRepo-Guard-Engine: dsh\n"
+        r = sel(msg)
+        self.assertEqual(r.engine, "claude-code,codex,dsh")
+        self.assertNotIn("显式声明", r.reason)
+        # 混入正文的段落里，共同作者署名同样不算
+        msg2 = "ci: x\n\n说明一句\nCo-Authored-By: Codex <noreply@openai.com>\n"
+        self.assertEqual(sel(msg2).engine, "claude-code,codex,dsh")
+
+    def test_pure_trailer_block_with_continuation_line_still_counts(self):
+        msg = "ci: x\n\n正文段落\n\nRepo-Guard-Engine: dsh\nCo-Authored-By: Codex\n <noreply@openai.com>\n"
+        self.assertEqual(sel(msg).engine, "dsh")
+
     def test_indented_declaration_is_not_a_trailer(self):
         self.assertEqual(sel("ci: x\n\n    Repo-Guard-Engine: dsh\n").engine, "claude-code,codex,dsh")
 
     def test_empty_declaration_does_not_read_next_line(self):
+        # 空声明不跨行读取下一行的 codex；该段因含非尾注行也不构成尾注块
         r = sel("x\n\nRepo-Guard-Engine:\ncodex\nCo-Authored-By: Codex <noreply@openai.com>\n")
+        self.assertEqual(r.engine, "claude-code,codex,dsh")
+        r = sel("x\n\nRepo-Guard-Engine:\nCo-Authored-By: Codex <noreply@openai.com>\n")
         self.assertEqual(r.engine, "claude-code,agy,dsh")
         self.assertNotIn("显式声明", r.reason)
         self.assertIn("忽略", r.reason)
@@ -288,10 +304,13 @@ class MainTests(unittest.TestCase):
         self.assertIn("已忽略非法", out["reason"])
 
     def test_outputs_are_single_line_even_with_hostile_commit(self):
-        self._commit("x\n\nRepo-Guard-Engine: codex\r\nengine=api\n")
+        self._commit("x\n\nRepo-Guard-Engine: codex\r\nRepo-Guard-Agy-Model: gemini-5\rengine=api\n")
         out = self._run("true")
         self.assertEqual(set(out), {"engine", "agy_model", "reason"})
-        self.assertEqual(out["engine"], "codex")
+        # 读取提交时单独的回车被当作换行，"engine=api" 成为独立的非尾注行，整段不再是尾注块：
+        # 不会注入额外输出，也不会采纳该段的任何声明
+        self.assertEqual(out["engine"], "claude-code,codex,dsh")
+        self.assertNotIn("api", out["engine"].split(","))
 
 
 if __name__ == "__main__":
