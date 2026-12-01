@@ -335,7 +335,7 @@ function roundDeep(val) {
   return val;
 }
 
-function findChromeBinary() {
+export function findChromeBinary() {
   const explicit = (process.env.CHROME_BIN ?? "").trim();
   if (explicit && existsSync(explicit)) return explicit;
   const candidates =
@@ -356,7 +356,7 @@ function findChromeBinary() {
   throw new Error("未找到可用的 Chrome/Chromium 可执行文件，可通过 CHROME_BIN 指定路径。");
 }
 
-function startStaticDistServer(distDir) {
+export function startStaticDistServer(distDir) {
   const indexHtml = readFileSync(join(distDir, "index.html"));
   const server = createServer((req, res) => {
     const urlObj = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -395,7 +395,7 @@ function startStaticDistServer(distDir) {
   });
 }
 
-function launchChromeWithCdp({ headless }) {
+export function launchChromeWithCdp({ headless }) {
   const chromeBin = findChromeBinary();
   const userDataDir = mkdtempSync(join(tmpdir(), "aurora-webgl-verify-"));
   const args = [
@@ -423,7 +423,7 @@ function launchChromeWithCdp({ headless }) {
         settled = true;
         if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
         await lifecycle.exitPromise;
-        rmSync(userDataDir, { recursive: true, force: true });
+        rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
         rejectPromise(new Error(`等待 Chrome DevTools WebSocket 超时:\n${stderrBuf}`));
       }
     }, 15000);
@@ -440,7 +440,7 @@ function launchChromeWithCdp({ headless }) {
           cleanup: async () => {
             exitSubscribers.clear();
             await lifecycle.terminate();
-            rmSync(userDataDir, { recursive: true, force: true });
+            rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
           },
         });
       }
@@ -450,14 +450,14 @@ function launchChromeWithCdp({ headless }) {
       clearTimeout(timer);
       if (!settled) {
         settled = true;
-        rmSync(userDataDir, { recursive: true, force: true });
+        rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
         rejectPromise(new Error(`Chrome 提前退出 (code=${code}, signal=${signal}):\n${stderrBuf}`));
       }
     });
   });
 }
 
-async function connectCdp(browserWsUrl, onProcessExit) {
+export async function connectCdp(browserWsUrl, onProcessExit) {
   const rpc = await new Promise((resolvePromise, rejectPromise) => {
     const ws = new WebSocket(browserWsUrl);
     const created = createCdpRpc(ws);
