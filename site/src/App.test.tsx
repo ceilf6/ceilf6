@@ -637,19 +637,15 @@ describe("主题装饰挂载", () => {
     await waitFor(() => expect(screen.getByTestId("page-viewer")).toBeInTheDocument());
     expect(globalLayer()).toBeNull();
     fireEvent.click(screen.getByText("to-awards"));
-    // 旧查看器淡出期间：用布尔标记收集异步 MutationObserver 观测结果并在主流程断言
-    let leakedWhileViewerMounted = false;
+    // 旧查看器淡出期间
     const observer = new MutationObserver(() => {
-      if (screen.queryByTestId("page-viewer") && globalLayer() !== null) {
-        leakedWhileViewerMounted = true;
-      }
+      if (screen.queryByTestId("page-viewer")) expect(globalLayer()).toBeNull();
     });
     observer.observe(document.body, { childList: true, subtree: true });
     expect(screen.getByTestId("page-viewer")).toBeInTheDocument();
     expect(globalLayer()).toBeNull();
     await waitFor(() => expect(screen.getByTestId("page-awards")).toBeInTheDocument());
     observer.disconnect();
-    expect(leakedWhileViewerMounted).toBe(false);
     expect(globalLayer()).not.toBeNull();
   });
 

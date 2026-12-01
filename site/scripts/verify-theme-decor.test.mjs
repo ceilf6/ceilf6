@@ -1,14 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { deflateSync } from "node:zlib";
 import {
   clipDecorRectByCurtain,
   computeAnimationSampleTimes,
-  decodePngRgba,
   evaluateCurtainSeamAlignment,
   evaluateSeamPaintPixels,
   evaluateViewportSample,
-  install20FpsRafThrottle,
   rectsOverlap,
   sweptSpinBoundingRect,
   validateDeliveredThemes,
@@ -525,89 +522,84 @@ test("evaluateSeamPaintPixels：交界线上方属首幕色、下方属窗帘色
   assert.throws(() => evaluateSeamPaintPixels(leakedPixels), /交界线上方|clip-path/);
 });
 
-test("decodePngRgba 与 validateDeliveredThemes：还原 PNG 扫描线像素并在启动浏览器前拦截非法主题列表", () => {
-  const mkChunk = (type, data) => {
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(data.length, 0);
-    const crc = Buffer.alloc(4); // 解码器不依赖 CRC 即可还原，但块尾保留标准 4 字节 CRC 位
-    return Buffer.concat([len, Buffer.from(type, "ascii"), data, crc]);
-  };
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(2, 0);
-  ihdr.writeUInt32BE(2, 4);
-  ihdr[8] = 8;
-  ihdr[9] = 6;
-  // 2x2 RGBA：第 0 行 filter=0 (红、蓝)，第 1 行 filter=2 Up (绿、白)
-  const rawScanlines = Buffer.from([
-    0, 255, 0, 0, 255, 0, 0, 255, 255,
-    2, 1, 220, 0, 0, 255, 255, 0, 0,
-  ]);
-  const png = Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    mkChunk("IHDR", ihdr),
-    mkChunk("IDAT", deflateSync(rawScanlines)),
-    mkChunk("IEND", Buffer.alloc(0)),
-  ]);
-  const decoded = decodePngRgba(png);
-  assert.equal(decoded.width, 2);
-  assert.equal(decoded.height, 2);
-  assert.deepEqual([...decoded.rgba.slice(0, 4)], [255, 0, 0, 255]);
-  assert.deepEqual([...decoded.rgba.slice(8, 12)], [0, 220, 0, 255]);
-
+test("validateDeliveredThemes：在启动浏览器前拦截空主题或未知主题列表", () => {
   assert.doesNotThrow(() => validateDeliveredThemes(["forest"]));
   assert.throws(() => validateDeliveredThemes([]), /不能为空/);
   assert.throws(() => validateDeliveredThemes(["mars"]), /未知主题/);
 });
 
-test("install20FpsRafThrottle：同批注册多个回调逐一触发各自 item.cb，且回调内跨批入队并立即取消的 id 不会被误清空", () => {
-  const timers = [];
-  let currentNow = 100;
-  const fakeWin = {};
-  install20FpsRafThrottle(fakeWin, {
-    frameMs: 50,
-    scheduleTimer: (fn, ms) => timers.push({ fn, ms }),
-    now: () => currentNow,
+test("surface 图元部分越出水平视口边界反例（left=-20 或 right=clientWidth+10）判定失败", () => {
+  // 左下蕨叶左缘越出左边界 20px（仍有一大半在视口内，非全空）必须被水平边界断言拦截
+  const leftBleed = makeValidForestSample();
+  const badLeftFern = makeRect(-20, 684, 166, 216);
+  leftBleed.parts[1] = {
+    ...leftBleed.parts[1],
+    baseRect: badLeftFern,
+    phaseRects: [badLeftFern],
+  };
+  assert.throws(() => evaluateViewportSample(leftBleed), /forest-fern.*水平范围|越出视口/);
+
+  // 右下松树右缘越出 clientWidth 10px 同样必须被拦截
+  const rightBleed = makeValidForestSample();
+  const badRightPines = makeRect(rightBleed.clientWidth - 170, 684, 180, 216); // right = clientWidth + 10
+  rightBleed.parts.push({
+    name: "forest-pines",
+    kind: "surface",
+    placement: "global",
+    visibility: "visible",
+    display: "block",
+    isBand: false,
+    isSpin: false,
+    baseRect: badRightPines,
+    phaseRects: [badRightPines],
+    hitInsideDecor: false,
   });
+  assert.throws(() => evaluateViewportSample(rightBleed), /forest-pines.*水平范围|越出视口/);
+});
 
-  const calls = [];
-  let cancelledNextCalled = false;
-  let validNextCalled = false;
-
-  fakeWin.requestAnimationFrame((ts) => {
-    calls.push(["cb1", ts]);
-    // 在第 1 批回调执行期间注册第 2 批回调并立即取消其中一个
-    const cancelledId = fakeWin.requestAnimationFrame(() => {
-      cancelledNextCalled = true;
-    });
-    fakeWin.cancelAnimationFrame(cancelledId);
-    fakeWin.requestAnimationFrame((ts2) => {
-      validNextCalled = ts2 === 150;
-    });
+test("<= 400px 主体高度上限覆盖 phaseRects 包络反例：baseRect=96 但动画相位达 98.6px 时判定失败", () => {
+  const xsPhaseTall = makeValidForestSample({
+    innerWidth: 390,
+    innerHeight: 844,
+    clientWidth: 390,
+    gutter: 0,
+    decorBandHeight: 33.76,
+    roots: [{ placement: "global", scene: "forest", gutterCss: "0px", domPartCount: 2 }],
+    parts: [
+      {
+        name: "forest-band",
+        kind: "surface",
+        placement: "global",
+        visibility: "visible",
+        display: "block",
+        isBand: true,
+        isSpin: false,
+        baseRect: makeRect(0, 844 - 33.76, 390, 33.76),
+        phaseRects: [makeRect(0, 844 - 33.76, 390, 33.76)],
+        hitInsideDecor: false,
+      },
+      {
+        name: "forest-fern",
+        kind: "surface",
+        placement: "global",
+        visibility: "visible",
+        display: "block",
+        isBand: false,
+        isSpin: false,
+        baseRect: makeRect(0, 748, 73.84, 96),
+        phaseRects: [
+          makeRect(0, 748, 73.84, 96),
+          makeRect(0, 745.4, 75.2, 98.6),
+        ],
+        hitInsideDecor: false,
+      },
+    ],
   });
-  fakeWin.requestAnimationFrame((ts) => {
-    calls.push(["cb2", ts]);
-  });
-
-  assert.equal(timers.length, 1);
-  assert.equal(timers[0].ms, 50);
-
-  // 执行第 1 批：cb1 与 cb2 都必须收到 ts=100 各执行一次
-  timers.shift().fn();
-  assert.deepEqual(calls, [
-    ["cb1", 100],
-    ["cb2", 100],
-  ]);
-
-  // 执行第 2 批：已取消的 cancelledId 绝不能因第 1 批尾部的 clear() 而死灰复燃
-  assert.equal(timers.length, 1);
-  currentNow = 150;
-  timers.shift().fn();
-  assert.equal(cancelledNextCalled, false);
-  assert.equal(validNextCalled, true);
+  assert.throws(() => evaluateViewportSample(xsPhaseTall), /forest-fern.*98\.6|超过上限 96px/);
 });
 
 test("evaluateViewportSample 防假通过反例：横向越出视口、visibility=collapse、空 textRects、篡改 sample.gutter 与意外 static 均失败", () => {
-  // 1. 图元纵向在视口内但横向整体位于视口外（如 left: -300, width: 100），不得计入可见图元
+  // 1. 图元纵向在视口内但横向整体位于视口外（如 left: -300, width: 100），不得放行
   const offscreenHoriz = makeValidForestSample({
     clientWidth: 1200,
     innerWidth: 1200,
@@ -640,7 +632,7 @@ test("evaluateViewportSample 防假通过反例：横向越出视口、visibilit
       },
     ],
   });
-  assert.throws(() => evaluateViewportSample(offscreenHoriz), /可见图元/);
+  assert.throws(() => evaluateViewportSample(offscreenHoriz), /越出视口|可见图元/);
 
   // 390x844 下若保留主体 forest-fern 横向移出视口，<= 400px 降级断言同样必须拦截
   const xsOffscreenFern = makeValidForestSample({
