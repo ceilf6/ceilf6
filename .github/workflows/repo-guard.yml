@@ -75,19 +75,28 @@ jobs:
           if [ -f "$selector" ]; then
             python3 "$selector"
           else
-            # 可信版本尚无选择器（本功能合入前），沿用仓库变量并执行与选择器一致的白名单与格式校验
-            head_sha=""
-            if [ "$IS_PR" = "true" ]; then
-              head_sha=$(env -u GIT_DIR -u GIT_WORK_TREE git -C pr rev-parse HEAD)
-              if [[ ! "$head_sha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
-                echo "::error::读取评审树 HEAD SHA 格式非法"
-                exit 1
-              fi
-            elif [ "$IS_PR" != "false" ]; then
-              echo "::error::IS_PR 必须为 true 或 false"
-              exit 1
-            fi
-            python3 -c 'import os,re,sys; hs=sys.argv[1]; sup={"api","claude-code","codex","dsh","agy"}; items=[p.strip().lower() for p in os.environ.get("DEFAULT_ENGINE","").split(",") if p.strip()]; eng=",".join(items) if items and len(set(items))==len(items) and all(p in sup for p in items) else "api"; rm=(os.environ.get("DEFAULT_AGY_MODEL") or "").strip().lower(); am=rm if rm and re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$",rm) else ""; open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8").write(f"engine={eng}\nagy_model={am}\nhead_sha={hs}\n")' "$head_sha"
+            # 仅用于本功能合入 main 前的自举过渡（此时基线 trusted/ 尚无选择器，且绝不能执行不可信的 pr/ 代码）；
+            # 与 repo_guard_engine.py 的常量一致性由 test_repo_guard_engine.py 强校验固定。
+            python3 - <<'PY'
+          import os, re, subprocess, sys
+          is_pr = (os.environ.get("IS_PR") or "").strip().lower()
+          if is_pr not in ("true", "false"):
+              sys.exit("::error::IS_PR 必须为 true 或 false")
+          head_sha = ""
+          if is_pr == "true":
+              env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+              proc = subprocess.run(["git", "-C", os.environ.get("REVIEW_TREE", "pr"), "rev-parse", "HEAD"], capture_output=True, text=True, env=env)
+              head_sha = proc.stdout.strip().lower() if proc.returncode == 0 else ""
+              if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head_sha):
+                  sys.exit("::error::读取评审树 HEAD SHA 失败或格式非法")
+          sup = {"api", "claude-code", "codex", "dsh", "agy"}
+          items = [p.strip().lower() for p in os.environ.get("DEFAULT_ENGINE", "").split(",") if p.strip()]
+          eng = ",".join(items) if items and len(set(items)) == len(items) and all(p in sup for p in items) else "api"
+          rm = (os.environ.get("DEFAULT_AGY_MODEL") or "").strip().lower()
+          am = rm if rm and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", rm) else ""
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"engine={eng}\nagy_model={am}\nhead_sha={head_sha}\n")
+          PY
           fi
           rm -rf trusted
           # 旧版工作流直接检出在工作区根目录；改为 pr/ 子目录后清理根目录的历史残留

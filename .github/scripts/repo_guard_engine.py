@@ -161,11 +161,18 @@ def trailer_block(commit_message: str) -> list[str]:
             check=False,
         )
 
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     try:
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
+        tmp_ctx = tempfile.TemporaryDirectory()
+    except OSError:
+        # Python 在只读沙盒中扫描全部候选临时目录失败时抛 FileNotFoundError（OSError 子类）
+        tmp_ctx = None
+
+    try:
+        if tmp_ctx is not None:
+            with tmp_ctx as tmp:
                 proc = _run_git(tmp, os.path.dirname(tmp))
-        except PermissionError:
+        else:
             root_dir = os.path.abspath(os.sep)
             proc = _run_git(root_dir, root_dir)
     except (OSError, subprocess.SubprocessError) as exc:

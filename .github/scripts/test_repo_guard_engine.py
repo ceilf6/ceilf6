@@ -226,6 +226,54 @@ class DeclarationTests(unittest.TestCase):
             with self.assertRaises(rge.TrailerParseError):
                 sel(CLAUDE_COMMIT)
 
+    def test_trailer_block_falls_back_to_root_on_filenotfound_and_permission_error(self):
+        for exc_cls in (FileNotFoundError, PermissionError):
+            with mock.patch("tempfile.TemporaryDirectory", side_effect=exc_cls("no usable tempdir")):
+                r = sel(CLAUDE_COMMIT)
+                self.assertEqual(r.engine, "codex,agy,dsh")
+                self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL)
+
+    def test_trailer_block_raises_and_main_exits_nonzero_when_root_fallback_also_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "pr")
+            os.makedirs(repo)
+            _git(repo, "init", "-q")
+            _git(
+                repo,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                CLAUDE_COMMIT,
+            )
+            out_file = os.path.join(tmp, "out.txt")
+            # read_head_commit 正常读取提交，随后 trailer_block 临时目录与根目录执行双双失败时 main 必须返回 1
+            orig_run = subprocess.run
+
+            def fail_interpret_trailers(cmd, *args, **kwargs):
+                if len(cmd) >= 2 and cmd[1] == "interpret-trailers":
+                    raise OSError("sandbox blocked git interpret-trailers")
+                return orig_run(cmd, *args, **kwargs)
+
+            with mock.patch("tempfile.TemporaryDirectory", side_effect=FileNotFoundError("rofs")):
+                with mock.patch("subprocess.run", side_effect=fail_interpret_trailers):
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            "IS_PR": "true",
+                            "REVIEW_TREE": repo,
+                            "DEFAULT_ENGINE": "claude-code,codex,dsh",
+                            "DEFAULT_AGY_MODEL": "",
+                            "GITHUB_OUTPUT": out_file,
+                        },
+                    ):
+                        self.assertEqual(rge.main(), 1)
+                        self.assertFalse(os.path.exists(out_file))
+
     def test_indented_declaration_is_not_a_trailer(self):
         self.assertEqual(sel("ci: x\n\n    Repo-Guard-Engine: dsh\n").engine, "claude-code,codex,dsh")
 
@@ -518,12 +566,113 @@ class WorkflowSnippetTests(unittest.TestCase):
                 ("bogus,rm -rf /", "$(whoami)"),
                 ("codex,codex", "bad model;rm"),
                 ("", ""),
+                *(
+                    (eng, "gemini-4-carbon-high")
+                    for eng in rge.SUPPORTED_ENGINES
+                ),
             ):
                 fb = run_fallback(raw_engine, raw_model)
                 expected = rge.select(commit_message="", default_engine=raw_engine, default_agy_model=raw_model)
                 self.assertEqual(fb["engine"], expected.engine, (raw_engine, raw_model))
                 self.assertEqual(fb["agy_model"], expected.agy_model, (raw_engine, raw_model))
                 self.assertEqual(fb["head_sha"], expected_sha)
+
+    def test_trusted_selector_main_path_and_multi_commit_latest_commit_rule(self):
+        import shutil
+
+        script = self._step_script("Select review engine")
+        selector_src = os.path.join(os.path.dirname(__file__), "repo_guard_engine.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            pr_dir = os.path.join(ws, "pr")
+            os.makedirs(pr_dir)
+            _git(pr_dir, "init", "-q")
+            # 提交 1 含 Claude 尾注
+            _git(
+                pr_dir,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                CLAUDE_COMMIT,
+            )
+            # 提交 2 无厂商尾注：按 #90 设计只读最新提交，应回退到 DEFAULT_ENGINE
+            _git(
+                pr_dir,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "fix: manual tweak without vendor trailer",
+            )
+
+            def run_main_selector() -> dict[str, str]:
+                trusted_scripts = os.path.join(ws, "trusted", ".github", "scripts")
+                os.makedirs(trusted_scripts, exist_ok=True)
+                shutil.copy2(selector_src, os.path.join(trusted_scripts, "repo_guard_engine.py"))
+                stray = os.path.join(ws, "legacy_stray.txt")
+                with open(stray, "w", encoding="utf-8") as fh:
+                    fh.write("stale")
+                out_file = os.path.join(tmp, "main_out.txt")
+                open(out_file, "w").close()
+                proc = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", script],
+                    cwd=ws,
+                    env={
+                        "PATH": os.environ.get("PATH", ""),
+                        "IS_PR": "true",
+                        "DEFAULT_ENGINE": "claude-code,codex,dsh",
+                        "DEFAULT_AGY_MODEL": "",
+                        "REVIEW_TREE": "pr",
+                        "GITHUB_OUTPUT": out_file,
+                        "GITHUB_WORKSPACE": ws,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertFalse(os.path.exists(os.path.join(ws, "trusted")))
+                self.assertFalse(os.path.exists(stray))
+                self.assertTrue(os.path.isdir(pr_dir))
+                with open(out_file, encoding="utf-8") as fh:
+                    return dict(line.split("=", 1) for line in fh.read().splitlines() if "=" in line)
+
+            out_no_trailer = run_main_selector()
+            sha2 = subprocess.run(
+                ["git", "-C", pr_dir, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            self.assertEqual(out_no_trailer["engine"], "claude-code,codex,dsh")
+            self.assertEqual(out_no_trailer["agy_model"], "")
+            self.assertEqual(out_no_trailer["head_sha"], sha2)
+
+            # 提交 3 含 Google 尾注：trusted 主路径应选出跨厂商链 claude-code,codex,dsh；提交 4 含 Claude 尾注选出 codex,agy,dsh
+            _git(
+                pr_dir,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                CLAUDE_COMMIT,
+            )
+            out_claude = run_main_selector()
+            sha3 = subprocess.run(
+                ["git", "-C", pr_dir, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            self.assertEqual(out_claude["engine"], "codex,agy,dsh")
+            self.assertEqual(out_claude["agy_model"], rge.CROSS_VENDOR_AGY_MODEL)
+            self.assertEqual(out_claude["head_sha"], sha3)
 
     def test_freshness_check_rejects_null_empty_or_malformed_api_head_sha(self):
         script = self._step_script("Check PR head is current")
