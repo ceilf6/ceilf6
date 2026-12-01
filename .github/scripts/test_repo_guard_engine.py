@@ -101,6 +101,15 @@ class DeclarationTests(unittest.TestCase):
         self.assertEqual(r.engine, "codex,agy,dsh")
         self.assertIn("同厂商", r.reason)
 
+    def test_api_dropped_from_explicit_chain_when_author_known(self):
+        r = sel(CODEX_COMMIT + "Repo-Guard-Engine: api\n")
+        self.assertEqual(r.engine, "claude-code,agy,dsh")  # api 被剔除后链为空，回到推断
+        self.assertIn("厂商无法判断", r.reason)
+        self.assertEqual(sel(CODEX_COMMIT + "Repo-Guard-Engine: api,dsh\n").engine, "dsh")
+
+    def test_api_kept_when_author_unknown(self):
+        self.assertEqual(sel("x\n\nRepo-Guard-Engine: api\n").engine, "api")
+
     def test_explicit_chain_kept_when_author_unknown(self):
         self.assertEqual(sel("x\n\nRepo-Guard-Engine: claude-code\n").engine, "claude-code")
 

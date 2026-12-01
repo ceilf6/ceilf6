@@ -30,8 +30,11 @@ SUPPORTED_ENGINES = ("api", "claude-code", "codex", "dsh", "agy")
 # agy 默认模型是 Claude；Claude 开发时若链中含 agy，必须改用非 Claude 模型才算跨厂商。
 CROSS_VENDOR_AGY_MODEL = "gemini-4-carbon-high"
 
-# 引擎的固定厂商；agy 取决于模型（见 AGY_ALLOWED_VENDORS），api/dsh 不属于三家开发方厂商
+# 引擎的固定厂商；agy 取决于模型（见 AGY_ALLOWED_VENDORS），dsh 不属于三家开发方厂商。
+# api 的后端由仓库变量配置（provider/model/base-url），选择器无法可靠判断其厂商：
+# 已识别开发方时一律视为可能同厂商而剔除。
 ENGINE_VENDORS = {"claude-code": "anthropic", "codex": "openai"}
+UNKNOWN_VENDOR_ENGINES = frozenset({"api"})
 
 # 开发方厂商 -> 不含该厂商的引擎链
 CROSS_VENDOR_CHAINS = {
@@ -215,11 +218,14 @@ def select(*, commit_message: str, default_engine: str, default_agy_model: str) 
             # 只记录固定原因，不回显原文：stdout 会被 runner 解析，原文可能被当作工作流命令
             warnings = "；已忽略非法的 Repo-Guard-Engine 声明"
         else:
-            kept = tuple(e for e in chain if ENGINE_VENDORS.get(e) not in authors)
+            kept = tuple(
+                e for e in chain
+                if ENGINE_VENDORS.get(e) not in authors and not (authors and e in UNKNOWN_VENDOR_ENGINES)
+            )
             dropped = [e for e in chain if e not in kept]
-            note = f"；剔除与开发方 {who} 同厂商的引擎 {','.join(dropped)}" if dropped else ""
+            note = f"；剔除与开发方 {who} 同厂商或厂商无法判断的引擎 {','.join(dropped)}" if dropped else ""
             if not kept:
-                warnings = f"；显式声明的引擎都与开发方 {who} 同厂商，已忽略"
+                warnings = f"；显式声明的引擎都与开发方 {who} 同厂商或厂商无法判断，已忽略"
             else:
                 result = _finalize(kept, authors, agy_candidates, f"提交信息显式声明 Repo-Guard-Engine{note}")
                 if result is not None:
