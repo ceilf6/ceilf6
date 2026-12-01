@@ -3,18 +3,22 @@
  * 旧站 .html 直链（/viewer.html、/index.html）与新路由按同一页面处理。
  */
 
+/** 解码单个路径段；段内解出的 `/` 重新编码为 %2F，非法编码保持原样 */
+function decodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment).replace(/\//g, "%2F");
+  } catch {
+    return segment;
+  }
+}
+
 /**
- * 先按 React Router 的匹配语义解码百分号编码（如 /v%69ewer 与 /viewer 匹配同一路由），
- * 再去掉末尾斜杠并转小写；根路径归一化为空串。非法编码保持原样。
+ * 按 React Router 的匹配语义归一化路径：按字面 `/` 分段后逐段解码百分号编码
+ * （/v%69ewer 与 /viewer 匹配同一路由，而段内的 %2F 不是路径分隔符），
+ * 再去掉末尾斜杠并转小写；根路径归一化为空串。
  */
 export function normalizePath(pathname: string): string {
-  let decoded = pathname;
-  try {
-    decoded = decodeURIComponent(pathname);
-  } catch {
-    // 非法的百分号序列：React Router 同样按原串匹配
-  }
-  return decoded.replace(/\/+$/, "").toLowerCase();
+  return pathname.split("/").map(decodeSegment).join("/").replace(/\/+$/, "").toLowerCase();
 }
 
 /** 沉浸式证书查看器：/viewer 与旧直链 /viewer.html */
