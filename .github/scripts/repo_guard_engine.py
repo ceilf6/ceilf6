@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 
 SUPPORTED_ENGINES = ("api", "claude-code", "codex", "dsh", "agy")
@@ -95,34 +96,39 @@ class TrailerParseError(RuntimeError):
     """无法用 git 解析提交尾注。"""
 
 
-def _hermetic_git_env() -> dict[str, str]:
-    """隔离用户与系统级 git 配置（如 trailer.* 自定义分隔符），保证解析结果只取决于提交信息本身。"""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG")}
+def _hermetic_git_env(ceiling: str) -> dict[str, str]:
+    """隔离所有 git 配置来源（系统、用户、仓库级 .git/config 与 GIT_* 变量），保证解析结果只取决于提交信息本身。"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_NOSYSTEM"] = "1"
+    # 在空临时目录中运行并禁止向上查找仓库，避免读取任何仓库级配置
+    env["GIT_CEILING_DIRECTORIES"] = ceiling
     return env
 
 
 def trailer_block(commit_message: str) -> list[str]:
     """用 git 自身的规则解析提交尾注块，返回规范化后的 `Key: value` 行。
 
-    直接调用 `git interpret-trailers --parse`：标题段不算尾注、多余空行、冒号前空白、续行折叠、
-    混有普通正文的末段等边界都与 git 完全一致，不再自行维护一套近似规则。
+    直接调用 `git interpret-trailers --parse --no-divider`：标题段不算尾注、多余空行、冒号前空白、
+    续行折叠、混有普通正文的末段等边界都与 git 完全一致，不再自行维护一套近似规则。
+    `--no-divider` 与 git 读取提交对象尾注时的行为一致：正文里的 Markdown 分隔线 `---` 不是补丁起点。
     """
     if not (commit_message or "").strip():
         return []
     try:
-        proc = subprocess.run(
-            ["git", "interpret-trailers", "--parse"],
-            input=commit_message,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=_hermetic_git_env(),
-            timeout=30,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                ["git", "interpret-trailers", "--parse", "--no-divider"],
+                input=commit_message,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=tmp,
+                env=_hermetic_git_env(os.path.dirname(tmp)),
+                timeout=30,
+                check=False,
+            )
     except (OSError, subprocess.SubprocessError) as exc:
         raise TrailerParseError(f"git interpret-trailers 执行失败: {exc}") from exc
     if proc.returncode != 0:
@@ -132,8 +138,8 @@ def trailer_block(commit_message: str) -> list[str]:
     return [line for line in proc.stdout.split("\n") if line.strip()]
 
 
-def trailer_values(regex: re.Pattern[str], commit_message: str) -> list[str]:
-    return [m.group(1) for m in (regex.match(line) for line in trailer_block(commit_message)) if m]
+def trailer_values(regex: re.Pattern[str], trailers: list[str]) -> list[str]:
+    return [m.group(1) for m in (regex.match(line) for line in trailers) if m]
 
 
 def _last(values: list[str]) -> str | None:
@@ -152,10 +158,10 @@ def vendor_from_co_author(value: str) -> str | None:
     return None
 
 
-def infer_author_vendors(commit_message: str) -> frozenset[str]:
+def infer_author_vendors(trailers: list[str]) -> frozenset[str]:
     """返回尾注块中全部已识别的开发方厂商（可能为空，也可能有多家合写）。"""
     return frozenset(
-        v for v in (vendor_from_co_author(c) for c in trailer_values(CO_AUTHOR_RE, commit_message)) if v
+        v for v in (vendor_from_co_author(c) for c in trailer_values(CO_AUTHOR_RE, trailers)) if v
     )
 
 
@@ -238,15 +244,16 @@ def _finalize(chain: tuple[str, ...], authors, candidates, reason: str) -> Selec
 
 
 def select(*, commit_message: str, default_engine: str, default_agy_model: str) -> Selection:
+    trailers = trailer_block(commit_message)  # 每次选择只解析一次
     agy_candidates = [
-        ("提交信息", _last(trailer_values(AGY_MODEL_TRAILER_RE, commit_message))),
+        ("提交信息", _last(trailer_values(AGY_MODEL_TRAILER_RE, trailers))),
         ("仓库变量 AGY_MODEL", default_agy_model),
     ]
-    authors = infer_author_vendors(commit_message)
+    authors = infer_author_vendors(trailers)
     who = "、".join(sorted(authors))
     warnings = ""
 
-    raw = _last(trailer_values(ENGINE_TRAILER_RE, commit_message))
+    raw = _last(trailer_values(ENGINE_TRAILER_RE, trailers))
     if raw is not None:
         chain = parse_engine_chain(raw)
         if chain is None:

@@ -178,6 +178,27 @@ class DeclarationTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": cfg}):
                 self.assertEqual(sel(CLAUDE_COMMIT).engine, "codex,agy,dsh")
 
+    def test_markdown_divider_in_body_does_not_hide_trailers(self):
+        msg = (
+            "fix: x\n\nRepo-Guard-Engine: claude-code\n\n---\n\n实现说明\n\n"
+            "Co-Authored-By: Claude <bot@anthropic.com>\n"
+        )
+        r = sel(msg, default_engine="claude-code")
+        self.assertEqual(r.engine, "codex,agy,dsh")  # 分隔线前的段落不是尾注块，末尾署名照常识别
+        self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL)
+
+    def test_repository_git_config_and_git_env_do_not_affect_parsing(self):
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            subprocess.run(["git", "-C", repo, "config", "trailer.separators", "#"], check=True)
+            cwd = os.getcwd()
+            try:
+                os.chdir(repo)
+                with mock.patch.dict(os.environ, {"GIT_DIR": os.path.join(repo, ".git")}):
+                    self.assertEqual(sel(CLAUDE_COMMIT).engine, "codex,agy,dsh")
+            finally:
+                os.chdir(cwd)
+
     def test_trailer_parse_failure_raises_instead_of_falling_back(self):
         with mock.patch.dict(os.environ, {"PATH": ""}):
             with self.assertRaises(rge.TrailerParseError):
