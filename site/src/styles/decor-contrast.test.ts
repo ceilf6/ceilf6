@@ -99,13 +99,12 @@ function findSingleChannelDiscernibilityViolations({
           afterNoOrb[1] - bgNoOrb[1],
           afterNoOrb[2] - bgNoOrb[2],
         );
-        if (region.y <= 15 || region.y >= 90) {
-          if (dNoOrb < 24) {
-            violations.push(
-              `${theme} ${region.id} 单通道 decor-${n}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 24`,
-            );
-          }
-        } else {
+        if (dNoOrb < 24) {
+          violations.push(
+            `${theme} ${region.id} 单通道 decor-${n}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 24`,
+          );
+        }
+        if (region.y > 15 && region.y < 90) {
           const bgWithOrb = bgs[3];
           const afterWithOrb = compositeGroup(bgWithOrb, singleLayer, groupOpacity);
           const dWithOrb = Math.hypot(
@@ -116,11 +115,6 @@ function findSingleChannelDiscernibilityViolations({
           if (dWithOrb < 24) {
             violations.push(
               `${theme} ${region.id} 单通道 decor-${n}: 含光斑 bg-deep dRGB=${dWithOrb.toFixed(2)} < 24`,
-            );
-          }
-          if (dNoOrb < 15) {
-            violations.push(
-              `${theme} ${region.id} 单通道 decor-${n}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 15`,
             );
           }
         }
@@ -229,10 +223,11 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
 
         if (region.y <= 15 || region.y >= 90) {
           cornerAndBandCount += 1;
-          if (dNoOrb < 24) {
-            violations.push(`${theme} ${region.id}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 24`);
-          }
-        } else {
+        }
+        if (dNoOrb < 24) {
+          violations.push(`${theme} ${region.id}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 24`);
+        }
+        if (region.y > 15 && region.y < 90) {
           const bgWithOrb = bgs[3];
           const afterWithOrb = compositeGroup(bgWithOrb, layerRgbs, groupOpacity);
           const dWithOrb = Math.hypot(
@@ -242,9 +237,6 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
           );
           if (dWithOrb < 24) {
             violations.push(`${theme} ${region.id}: 含光斑 bg-deep dRGB=${dWithOrb.toFixed(2)} < 24`);
-          }
-          if (dNoOrb < 15) {
-            violations.push(`${theme} ${region.id}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 15`);
           }
         }
       }

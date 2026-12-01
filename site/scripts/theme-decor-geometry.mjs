@@ -439,24 +439,48 @@ export function evaluateViewportSample(sample, options = {}) {
       }
     }
 
-    if (part.isBand && inViewportRects.length > 0 && Array.isArray(part.bandLayerPhaseSpans)) {
-      for (const layerEntry of part.bandLayerPhaseSpans) {
-        const layerName = layerEntry?.layer ?? "wave-layer";
-        const spans = Array.isArray(layerEntry?.phaseRects) ? layerEntry.phaseRects : [];
+    if (part.isBand && inViewportRects.length > 0) {
+      if (part.name === "shore-waves") {
         assert.ok(
-          spans.length > 0,
-          `${where} 底边带 ${part.name} 子层 (${layerName}) 缺少动画相位跨度采样`,
+          Array.isArray(part.bandLayerPhaseSpans) && part.bandLayerPhaseSpans.length >= 2,
+          `${where} 底边带 shore-waves 必须提交远、近双层海浪采样 bandLayerPhaseSpans`,
         );
-        for (const span of spans) {
-          assert.ok(
-            span &&
-              span.width > 0 &&
-              span.height > 0 &&
-              span.left >= -eps &&
-              span.right <= sample.clientWidth + eps &&
-              span.width >= sample.clientWidth - eps * 2,
-            `${where} 底边带 ${part.name} 子层 (${layerName}) 相位绘制跨度 [${Number(span?.left ?? 0).toFixed(2)}, ${Number(span?.right ?? 0).toFixed(2)}]（宽 ${Number(span?.width ?? 0).toFixed(2)}）未铺满视口可用宽度 [0, ${sample.clientWidth}]`,
+        for (const requiredClass of ["decor-wave--far", "decor-wave--near"]) {
+          const matched = part.bandLayerPhaseSpans.find((entry) =>
+            String(entry?.layer ?? "")
+              .split(/\s+/)
+              .includes(requiredClass),
           );
+          assert.ok(
+            matched && Array.isArray(matched.phaseRects) && matched.phaseRects.length > 0,
+            `${where} 底边带 shore-waves 缺少必选海浪子层 (${requiredClass}) 的有效相位采样`,
+          );
+        }
+      }
+      if (Array.isArray(part.bandLayerPhaseSpans)) {
+        for (const layerEntry of part.bandLayerPhaseSpans) {
+          const layerName = layerEntry?.layer ?? "wave-layer";
+          const spans = Array.isArray(layerEntry?.phaseRects) ? layerEntry.phaseRects : [];
+          assert.ok(
+            spans.length > 0,
+            `${where} 底边带 ${part.name} 子层 (${layerName}) 缺少动画相位跨度采样`,
+          );
+          for (const span of spans) {
+            assert.ok(
+              span &&
+                span.width > 0 &&
+                span.height > 0 &&
+                span.left >= -eps &&
+                span.right <= sample.clientWidth + eps &&
+                span.width >= sample.clientWidth - eps * 2,
+              `${where} 底边带 ${part.name} 子层 (${layerName}) 相位绘制跨度 [${Number(span?.left ?? 0).toFixed(2)}, ${Number(span?.right ?? 0).toFixed(2)}]（宽 ${Number(span?.width ?? 0).toFixed(2)}）未铺满视口可用宽度 [0, ${sample.clientWidth}]`,
+            );
+            assert.equal(
+              span.continuousFill,
+              true,
+              `${where} 底边带 ${part.name} 子层 (${layerName}) 相位横向绘制存在内部断档（x=${span?.missingX ?? "?"}px 处未连续填充）`,
+            );
+          }
         }
       }
     }

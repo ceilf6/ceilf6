@@ -632,50 +632,69 @@ export async function runS3ViewportAndGullsChecks(
         }
         const gRect = gulls.getBoundingClientRect();
         const bqRect = blockquote.getBoundingClientRect();
+        const measureGullsOverlapHit = () => {
+          const gCur = gulls.getBoundingClientRect();
+          const bqCur = blockquote.getBoundingClientRect();
+          const oLeft = Math.max(gCur.left, bqCur.left);
+          const oRight = Math.min(gCur.right, bqCur.right);
+          const oTop = Math.max(gCur.top, bqCur.top);
+          const oBottom = Math.min(gCur.bottom, bqCur.bottom);
+          const probeX = oRight > oLeft ? (oLeft + oRight) / 2 : (gCur.left + gCur.right) / 2;
+          const probeY = oBottom > oTop ? (oTop + oBottom) / 2 : (gCur.top + gCur.bottom) / 2;
+          const hit = document.elementFromPoint(probeX, probeY);
+          return {
+            gullsRect: {
+              left: gCur.left,
+              top: gCur.top,
+              right: gCur.right,
+              bottom: gCur.bottom,
+              width: gCur.width,
+              height: gCur.height,
+            },
+            blockquoteRect: {
+              left: bqCur.left,
+              top: bqCur.top,
+              right: bqCur.right,
+              bottom: bqCur.bottom,
+            },
+            overlapRect: {
+              left: oLeft,
+              top: oTop,
+              right: oRight,
+              bottom: oBottom,
+              width: Math.max(0, oRight - oLeft),
+              height: Math.max(0, oBottom - oTop),
+            },
+            probePoint: { x: probeX, y: probeY },
+            hitTag: hit ? hit.tagName.toLowerCase() : null,
+            hitInsideDecor: !hit || Boolean(hit.closest(".theme-decor")),
+            hitInsideBlockquote: Boolean(hit && hit.closest("blockquote")),
+          };
+        };
+        const beforeScroll = measureGullsOverlapHit();
         const targetY = (gRect.top + gRect.bottom) / 2;
         const curBqCenter = (bqRect.top + bqRect.bottom) / 2;
         window.scrollTo(0, Math.max(0, window.scrollY + (curBqCenter - targetY)));
-        return ${WAIT_TWO_FRAMES_EXPR}.then(() => {
-          const gAfter = gulls.getBoundingClientRect();
-          const bqAfter = blockquote.getBoundingClientRect();
-          const hit = document.elementFromPoint(
-            (gAfter.left + gAfter.right) / 2,
-            (gAfter.top + gAfter.bottom) / 2,
-          );
-          return {
-            gullsRect: {
-              left: gAfter.left,
-              top: gAfter.top,
-              right: gAfter.right,
-              bottom: gAfter.bottom,
-              width: gAfter.width,
-              height: gAfter.height,
-            },
-            blockquoteRect: {
-              left: bqAfter.left,
-              top: bqAfter.top,
-              right: bqAfter.right,
-              bottom: bqAfter.bottom,
-            },
-            hitTag: hit ? hit.tagName.toLowerCase() : null,
-            hitInsideDecor: !hit || Boolean(hit.closest(".theme-decor")),
-          };
-        });
+        return ${WAIT_TWO_FRAMES_EXPR}.then(() => ({
+          beforeScroll,
+          afterScroll: measureGullsOverlapHit(),
+        }));
       })()`,
       { awaitPromise: true, step: "special7:shoreGulls430" },
     );
 
-    assert.ok(
-      shoreGullsScrollAt430.gullsRect.top >= 64 &&
-        shoreGullsScrollAt430.gullsRect.width > 0 &&
-        shoreGullsScrollAt430.gullsRect.height > 0,
-      `430×932 海滩左上海鸥位置或尺寸异常: ${JSON.stringify(shoreGullsScrollAt430.gullsRect)}`,
+    // 真实浏览器反例：未滚动前引用块尚未进入左上海鸥交叠区，assertShoreGullsScrollCheck 必须拦截
+    assert.throws(
+      () => assertShoreGullsScrollCheck(shoreGullsScrollAt430.beforeScroll),
+      /交叠区|引用块/,
+      "引用块未滚入左上海鸥交叠区时必须判定失败",
     );
-    assert.equal(
-      shoreGullsScrollAt430.hitInsideDecor,
-      false,
-      "430×932 正文滚过左上海鸥时 elementFromPoint 不得命中装饰层",
-    );
+    assertShoreGullsScrollCheck(shoreGullsScrollAt430.afterScroll);
+    shoreGullsScrollAt430 = {
+      ...shoreGullsScrollAt430.afterScroll,
+      unscrolledNonOverlapDetectedAsFailure: true,
+    };
+
     const gullsSample = await evalInPage(
       cdp,
       buildCollectViewportSampleExpression({
@@ -686,8 +705,7 @@ export async function runS3ViewportAndGullsChecks(
     );
     evaluateViewportSample(gullsSample, { deliveredThemes });
 
-    // 真实浏览器防假通过反例：保持海浪 <svg> 200% 宽度外框不变，仅将其中一层浪形 <path> 截断为第一周期 [0, 1200]，
-    // 探针采集 bandLayerPhaseSpans 后 evaluateViewportSample 必须在动画移相下识别出绘制缺口并报错
+    // 真实浏览器防假通过反例 1：保持海浪 <svg> 200% 外框不变，仅将一层浪形 <path> 截断为单周期 [0, 1200]
     const truncatedWaveSample = await evalInPage(
       cdp,
       `(() => {
@@ -708,11 +726,91 @@ export async function runS3ViewportAndGullsChecks(
     );
     assert.throws(
       () => evaluateViewportSample(truncatedWaveSample, { deliveredThemes }),
-      /shore-waves.*(?:未铺满|可用宽度)/,
+      /shore-waves.*(?:未铺满|可用宽度|内部断档)/,
       "当海浪 <svg> 外框仍为 200% 宽但内部 <path> 缺失第二周期时，真实浏览器门禁必须报错拦截",
     );
     shoreGullsScrollAt430.singlePeriodWaveDetectedAsFailure = true;
+
+    // 真实浏览器防假通过反例 2：保留 [0, 2400] 左右两端使联合包围盒满宽，但在路径中间挖空留出断档
+    const hollowMiddleWaveSample = await evalInPage(
+      cdp,
+      `(() => {
+        const wavePath = document.querySelector('[data-decor-part="shore-waves"] svg.decor-wave--near path');
+        if (!wavePath) throw new Error("shore-waves 缺少近景 svg path");
+        const origD = wavePath.getAttribute("d") || "";
+        try {
+          wavePath.setAttribute("d", "M0 60 L0 20 L120 20 L120 60 Z M2280 60 L2280 20 L2400 20 L2400 60 Z");
+          return ${buildCollectViewportSampleExpression({
+            label: "430x932 / shore / /blog/student#hollow-middle-wave-negative",
+            route: "/blog/student",
+            theme: "shore",
+          })};
+        } finally {
+          wavePath.setAttribute("d", origD);
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(hollowMiddleWaveSample, { deliveredThemes }),
+      /shore-waves.*decor-wave--near.*内部断档/,
+      "当海浪路径保留 [0, 2400] 外缘包围盒但中间存在空白断档时，真实浏览器门禁必须报错拦截",
+    );
+    shoreGullsScrollAt430.internalGapWaveDetectedAsFailure = true;
+
+    // 真实浏览器防假通过反例 3：删除近景海浪层（保留满宽远景层），必须因缺层而报错拦截
+    const missingNearWaveSample = await evalInPage(
+      cdp,
+      `(() => {
+        const band = document.querySelector('[data-decor-part="shore-waves"]');
+        const nearSvg = band && band.querySelector("svg.decor-wave--near");
+        if (!band || !nearSvg) throw new Error("shore-waves 缺少 svg.decor-wave--near");
+        const nextSibling = nearSvg.nextSibling;
+        nearSvg.remove();
+        try {
+          return ${buildCollectViewportSampleExpression({
+            label: "430x932 / shore / /blog/student#missing-near-wave-negative",
+            route: "/blog/student",
+            theme: "shore",
+          })};
+        } finally {
+          band.insertBefore(nearSvg, nextSibling);
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(missingNearWaveSample, { deliveredThemes }),
+      /shore-waves.*(?:双层海浪|decor-wave--near)/,
+      "删除任一海浪子层时真实浏览器门禁必须报错拦截，不得靠另一层撑满蒙混过关",
+    );
+    shoreGullsScrollAt430.missingNearLayerDetectedAsFailure = true;
   }
 
   return { wideShortAndConcentricCheck, shoreGullsScrollAt430 };
+}
+
+export function assertShoreGullsScrollCheck(result) {
+  assert.ok(result && result.gullsRect && result.blockquoteRect, "缺少 430×932 海鸥或引用块采样结果");
+  const { gullsRect: g, blockquoteRect: bq } = result;
+  assert.ok(
+    g.top >= 64 && g.width > 0 && g.height > 0,
+    `430×932 海滩左上海鸥位置或尺寸异常: ${JSON.stringify(g)}`,
+  );
+  const overlapLeft = Math.max(g.left, bq.left);
+  const overlapRight = Math.min(g.right, bq.right);
+  const overlapTop = Math.max(g.top, bq.top);
+  const overlapBottom = Math.min(g.bottom, bq.bottom);
+  assert.ok(
+    overlapRight - overlapLeft > 2 && overlapBottom - overlapTop > 2,
+    `430×932 滚动后引用块未与左上海鸥产生有效交叠区: gulls=${JSON.stringify(g)}, blockquote=${JSON.stringify(bq)}`,
+  );
+  assert.equal(
+    result.hitInsideDecor,
+    false,
+    "430×932 正文滚过左上海鸥时交叠区 elementFromPoint 不得命中装饰层",
+  );
+  assert.equal(
+    result.hitInsideBlockquote,
+    true,
+    `430×932 左上海鸥与引用块交叠区命中元素必须属于引用块（实测 hitTag=${result.hitTag}）`,
+  );
 }

@@ -7,7 +7,10 @@ import {
   evaluateViewportSample,
 } from "./verify-theme-decor.mjs";
 import { buildCollectViewportSampleExpression } from "./theme-decor-probe.mjs";
-import { assertLowFpsDowngradeResult } from "./theme-decor-special-checks.mjs";
+import {
+  assertLowFpsDowngradeResult,
+  assertShoreGullsScrollCheck,
+} from "./theme-decor-special-checks.mjs";
 
 function makeRect(left, top, width, height) {
   return {
@@ -18,6 +21,14 @@ function makeRect(left, top, width, height) {
     right: left + width,
     bottom: top + height,
   };
+}
+
+function makeWaveLayerSpans(bandRect) {
+  const span = { ...bandRect, continuousFill: true };
+  return [
+    { layer: "decor-wave decor-wave--far", phaseRects: [span, span] },
+    { layer: "decor-wave decor-wave--near", phaseRects: [span, span] },
+  ];
 }
 
 function makeBaseSample(overrides = {}) {
@@ -61,6 +72,7 @@ function makeBaseSample(overrides = {}) {
         isBand: true,
         isSpin: false,
         baseRect: bandRect,
+        bandLayerPhaseSpans: makeWaveLayerSpans(bandRect),
         phaseRects: [bandRect],
         hitInsideDecor: false,
       },
@@ -117,6 +129,7 @@ test("S3 三主题交付契约：默认 DELIVERED_THEMES 包含三主题，<= 40
         isBand: true,
         isSpin: false,
         baseRect: makeRect(0, 844 - 33.76, 390, 33.76),
+        bandLayerPhaseSpans: makeWaveLayerSpans(makeRect(0, 844 - 33.76, 390, 33.76)),
         phaseRects: [makeRect(0, 844 - 33.76, 390, 33.76)],
         hitInsideDecor: false,
       },
@@ -290,10 +303,12 @@ test("S3 静态交界与探针源码契约：星夜纯静态 surface 交界支�
   assert.match(probeExpr, /bandLayerPhaseSpans/);
 });
 
-test("S3 防假通过反例 3：底边带整体并集满宽，但单层子海浪 SVG 在某相位出现半宽缺口（bandLayerPhaseSpans）必败", () => {
+test("S3 防假通过反例 3：底边带整体并集满宽，但缺层、半宽缺口或外框满宽内部留空断档（continuousFill: false）均必败", () => {
+  const fullBand = { ...makeRect(0, 846, 1440, 54), continuousFill: true };
+  const halfBand = { ...makeRect(0, 846, 720, 54), continuousFill: false, missingX: 721 };
+  const hollowMiddleBand = { ...makeRect(0, 846, 1440, 54), continuousFill: false, missingX: 720 };
+
   const sampleWithSingleLayerGap = makeBaseSample();
-  const fullBand = makeRect(0, 846, 1440, 54);
-  const halfBand = makeRect(0, 846, 720, 54);
   sampleWithSingleLayerGap.parts[0] = {
     ...sampleWithSingleLayerGap.parts[0],
     baseRect: fullBand,
@@ -305,13 +320,82 @@ test("S3 防假通过反例 3：底边带整体并集满宽，但单层子海浪
       },
       {
         layer: "decor-wave decor-wave--near",
-        phaseRects: [fullBand, makeRect(0, 846, 1080, 54), halfBand, makeRect(0, 846, 360, 54)],
+        phaseRects: [fullBand, { ...makeRect(0, 846, 1080, 54), continuousFill: false }, halfBand],
       },
     ],
   };
   assert.throws(
     () => evaluateViewportSample(sampleWithSingleLayerGap),
     /shore-waves.*decor-wave--near.*(?:未铺满|可用宽度)/,
+  );
+
+  // 外缘包围盒保持 [0, 1440] 满宽但中间挖空（continuousFill: false）必须拦截
+  const sampleWithInternalGap = makeBaseSample();
+  sampleWithInternalGap.parts[0] = {
+    ...sampleWithInternalGap.parts[0],
+    bandLayerPhaseSpans: [
+      { layer: "decor-wave decor-wave--far", phaseRects: [fullBand] },
+      { layer: "decor-wave decor-wave--near", phaseRects: [hollowMiddleBand] },
+    ],
+  };
+  assert.throws(
+    () => evaluateViewportSample(sampleWithInternalGap),
+    /shore-waves.*decor-wave--near.*内部断档/,
+  );
+
+  // 删除近景层或缺失 bandLayerPhaseSpans 必须报错，不得靠远景单层满宽绕过
+  const sampleMissingNearLayer = makeBaseSample();
+  sampleMissingNearLayer.parts[0] = {
+    ...sampleMissingNearLayer.parts[0],
+    bandLayerPhaseSpans: [{ layer: "decor-wave decor-wave--far", phaseRects: [fullBand] }],
+  };
+  assert.throws(
+    () => evaluateViewportSample(sampleMissingNearLayer),
+    /shore-waves.*(?:双层海浪|decor-wave--near)/,
+  );
+
+  const sampleMissingSpans = makeBaseSample();
+  delete sampleMissingSpans.parts[0].bandLayerPhaseSpans;
+  assert.throws(() => evaluateViewportSample(sampleMissingSpans), /shore-waves.*双层海浪/);
+});
+
+test("S3 防假通过反例 5：430px 左上海鸥滚动专项拒绝未产生交叠区或仅命中背景（非引用块）", () => {
+  const gullsRect = makeRect(12, 72, 64, 30);
+  // 引用块尚未滚入海鸥区域
+  assert.throws(
+    () =>
+      assertShoreGullsScrollCheck({
+        gullsRect,
+        blockquoteRect: makeRect(17, 420, 396, 120),
+        hitTag: "p",
+        hitInsideDecor: false,
+        hitInsideBlockquote: true,
+      }),
+    /交叠区/,
+  );
+
+  // 有交叠区但命中页面背景（非装饰层也非引用块）必须报错
+  assert.throws(
+    () =>
+      assertShoreGullsScrollCheck({
+        gullsRect,
+        blockquoteRect: makeRect(17, 25, 396, 125),
+        hitTag: "body",
+        hitInsideDecor: false,
+        hitInsideBlockquote: false,
+      }),
+    /属于引用块/,
+  );
+
+  // 交叠区有效且命中引用块内部正文通过
+  assert.doesNotThrow(() =>
+    assertShoreGullsScrollCheck({
+      gullsRect,
+      blockquoteRect: makeRect(17, 25, 396, 125),
+      hitTag: "p",
+      hitInsideDecor: false,
+      hitInsideBlockquote: true,
+    }),
   );
 });
 
