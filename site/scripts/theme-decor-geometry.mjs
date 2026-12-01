@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 
 export const ALL_THEMES = Object.freeze(["midnight", "forest", "shore"]);
-export const DEFAULT_DELIVERED_THEMES = Object.freeze(["forest"]);
+export const DEFAULT_DELIVERED_THEMES = Object.freeze(["midnight", "forest", "shore"]);
 
 /** <= 400px 窄屏降级表（主方案 §4.4）：已交付场景必须保留专属主体并隐藏次要图元 */
 export const XS_DEGRADATION_RULES = Object.freeze({
@@ -14,7 +14,7 @@ export const XS_DEGRADATION_RULES = Object.freeze({
     maxCornerHeightPx: 96,
   }),
   shore: Object.freeze({
-    keep: Object.freeze(["shore-band", "shore-umbrella"]),
+    keep: Object.freeze(["shore-waves", "shore-umbrella"]),
     hide: Object.freeze(["shore-sun", "shore-palm", "shore-gulls"]),
     maxCornerHeightPx: 96,
   }),
@@ -22,6 +22,7 @@ export const XS_DEGRADATION_RULES = Object.freeze({
     keep: Object.freeze(["midnight-moon"]),
     hide: Object.freeze([]),
     maxCornerHeightPx: 48,
+    maxWidthPx: 48,
   }),
 });
 
@@ -308,8 +309,23 @@ export function evaluateViewportSample(sample, options = {}) {
 
     const rawCandidates = [];
     if (part.isSpin) {
-      assert.ok(part.baseRect, `${where} 旋转图元 ${part.name} 缺少 0deg 基准矩形 baseRect`);
-      rawCandidates.push(sweptSpinBoundingRect(part.baseRect));
+      const spinBases =
+        Array.isArray(part.spinBaseRects) && part.spinBaseRects.length > 0
+          ? part.spinBaseRects
+          : part.baseRect
+            ? [part.baseRect]
+            : [];
+      assert.ok(
+        spinBases.length > 0,
+        `${where} 旋转图元 ${part.name} 缺少 0deg 基准矩形 spinBaseRects/baseRect`,
+      );
+      assert.ok(
+        (part.spinCenterDriftPx ?? 0) <= 1,
+        `${where} 旋转图元 ${part.name} 四相位实测中心相对 0deg 基准中心漂移过大 (${Number(part.spinCenterDriftPx).toFixed(2)}px > 1px)，疑似偏心旋转或缺失 transform-box: fill-box`,
+      );
+      for (const sb of spinBases) {
+        rawCandidates.push(sweptSpinBoundingRect(sb));
+      }
     }
     if (Array.isArray(part.phaseRects) && part.phaseRects.length > 0) {
       rawCandidates.push(...part.phaseRects);
@@ -412,6 +428,14 @@ export function evaluateViewportSample(sample, options = {}) {
           rect.top >= bandMinTop && rect.bottom <= sample.innerHeight + eps,
           `${where} 底边带 ${part.name} 纵向范围 [${rect.top.toFixed(2)}, ${rect.bottom.toFixed(2)}] 超出视口底部 --decor-band-h 区间 [${(sample.innerHeight - sample.decorBandHeight).toFixed(2)}, ${sample.innerHeight}]`,
         );
+        if (inViewportRects.length > 0) {
+          assert.ok(
+            rect.left >= -eps &&
+              rect.right <= sample.clientWidth + eps &&
+              rect.width >= sample.clientWidth - eps * 2,
+            `${where} 底边带 ${part.name} 横向范围 [${rect.left.toFixed(2)}, ${rect.right.toFixed(2)}]（宽 ${rect.width.toFixed(2)}）未贴齐视口可用宽度 [0, ${sample.clientWidth}]`,
+          );
+        }
       }
     }
   }
@@ -437,23 +461,39 @@ export function evaluateViewportSample(sample, options = {}) {
         visiblePartNames.has(requiredName),
         `${where} <= 400px 窄屏必须保留主体 ${requiredName} 可见，实测可见集合: [${[...visiblePartNames].join(", ")}]`,
       );
-      if (!requiredName.endsWith("-band") && rule.maxCornerHeightPx) {
+      if (!requiredName.endsWith("-band")) {
         const matchingParts = sample.parts.filter(
-          (p) => p.name === requiredName && p.visibility === "visible" && p.display !== "none",
+          (p) =>
+            p.name === requiredName &&
+            !p.isBand &&
+            p.visibility === "visible" &&
+            p.display !== "none",
         );
         for (const mp of matchingParts) {
           const envelopeRects = [
             ...(mp.baseRect ? [mp.baseRect] : []),
             ...(Array.isArray(mp.phaseRects) ? mp.phaseRects : []),
           ];
-          const maxHeight = envelopeRects.reduce(
-            (acc, r) => Math.max(acc, Number(r?.height) || 0),
-            0,
-          );
-          assert.ok(
-            maxHeight <= rule.maxCornerHeightPx + eps,
-            `${where} <= 400px 窄屏主体 ${requiredName} 包络最大高度 (${maxHeight}) 超过上限 ${rule.maxCornerHeightPx}px`,
-          );
+          if (rule.maxCornerHeightPx) {
+            const maxHeight = envelopeRects.reduce(
+              (acc, r) => Math.max(acc, Number(r?.height) || 0),
+              0,
+            );
+            assert.ok(
+              maxHeight <= rule.maxCornerHeightPx + eps,
+              `${where} <= 400px 窄屏主体 ${requiredName} 包络最大高度 (${maxHeight}) 超过上限 ${rule.maxCornerHeightPx}px`,
+            );
+          }
+          if (rule.maxWidthPx) {
+            const maxWidth = envelopeRects.reduce(
+              (acc, r) => Math.max(acc, Number(r?.width) || 0),
+              0,
+            );
+            assert.ok(
+              maxWidth <= rule.maxWidthPx + eps,
+              `${where} <= 400px 窄屏主体 ${requiredName} 包络最大宽度 (${maxWidth}) 超过上限 ${rule.maxWidthPx}px`,
+            );
+          }
         }
       }
     }

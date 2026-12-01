@@ -1,5 +1,5 @@
 import { useIsPresent } from "framer-motion";
-import { useEffect, useState, type CSSProperties, type ReactElement } from "react";
+import { useEffect, useId, useState, type CSSProperties, type ReactElement } from "react";
 import { useFxProbeStart, useFxQuality } from "../fx/quality";
 import { useTheme, type ThemeId } from "../theme/theme";
 import { usePageSettled } from "./PageTransition";
@@ -19,6 +19,12 @@ export type DecorPlacement = "global" | "hero" | "curtain";
 export const CONTENT_MAX_PX = 1200;
 /** 外侧留白不足该宽度时不渲染亮点 */
 export const ACCENT_MIN_GUTTER_PX = 48;
+/** 海滩右上太阳光芯（28×28，中心距右 78px）零偏移同心且留 8px 内侧余量所需最小留白（78 + 14 + 8） */
+export const SHORE_CORE_MIN_GUTTER_PX = 100;
+/** 星夜右上亮月牙芯（28×28，中心距右 68px）零偏移同心且留 8px 内侧余量所需最小留白（68 + 14 + 8） */
+export const MIDNIGHT_CORE_MIN_GUTTER_PX = 90;
+
+const SHORT_VIEWPORT_MAX_HEIGHT_PX = 540;
 
 /** 内容列外侧单边留白（含 16px 安全距离）；clientWidth 不含常驻滚动条 */
 export function computeGutter(clientWidth: number): number {
@@ -29,21 +35,50 @@ function readClientWidth(): number {
   return typeof document === "undefined" ? 0 : document.documentElement.clientWidth;
 }
 
-/** 根元素可用宽度：挂载时读取，之后在窗口尺寸或根元素宽度（如开屏结束恢复滚动条）变化时重读 */
-function useViewportGutter(): number {
-  const [width, setWidth] = useState(readClientWidth);
+function readIsShortViewport(): boolean {
+  return typeof window !== "undefined" && window.innerHeight <= SHORT_VIEWPORT_MAX_HEIGHT_PX;
+}
+
+export interface ViewportMetrics {
+  gutter: number;
+  isShortViewport: boolean;
+}
+
+/** 视口度量：统一监听 resize、根元素 ResizeObserver 与 (max-height: 540px) 媒体查询变化 */
+function useViewportMetrics(): ViewportMetrics {
+  const [metrics, setMetrics] = useState(() => ({
+    width: readClientWidth(),
+    isShortViewport: readIsShortViewport(),
+  }));
   useEffect(() => {
-    const update = () => setWidth(readClientWidth());
+    const update = () => {
+      const width = readClientWidth();
+      const isShortViewport = readIsShortViewport();
+      setMetrics((prev) =>
+        prev.width === width && prev.isShortViewport === isShortViewport
+          ? prev
+          : { width, isShortViewport },
+      );
+    };
     update();
     window.addEventListener("resize", update);
     const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
     ro?.observe(document.documentElement);
+    const mql =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(max-height: 540px)")
+        : null;
+    mql?.addEventListener?.("change", update);
     return () => {
       window.removeEventListener("resize", update);
       ro?.disconnect();
+      mql?.removeEventListener?.("change", update);
     };
   }, []);
-  return computeGutter(width);
+  return {
+    gutter: computeGutter(metrics.width),
+    isShortViewport: metrics.isShortViewport,
+  };
 }
 
 function FxProbeStarter() {
@@ -54,6 +89,7 @@ function FxProbeStarter() {
 // ---------- 森林场景几何（确定性生成，无随机数） ----------
 
 const round = (n: number) => Math.round(n * 10) / 10;
+const round2 = (n: number) => Math.round(n * 100) / 100;
 
 /** 底边草叶带：沿底边排布高低错落的尖叶，viewBox 1200×60，横向随视口拉伸 */
 function grassPath(): string {
@@ -182,8 +218,177 @@ const FIREFLIES = [
   { side: "right", along: 0.18, top: 86, dur: 7, delay: -2 },
 ] as const;
 
+// ---------- 海滩场景几何（确定性生成，无随机数） ----------
+
+/** 双周期无缝拼接海浪路径：两个完全相同的 1200 宽周期拼成 2400 宽，translateX(-50%) 无缝循环 */
+function dualWavePath(yBase: number, wavesPerPeriod: number, amp: number): string {
+  const segW = 1200 / wavesPerPeriod;
+  const c1 = segW * 0.25;
+  const c2 = segW * 0.75;
+  const cmds = [`M0 ${yBase}`];
+  for (let period = 0; period < 2; period++) {
+    const ox = period * 1200;
+    for (let i = 0; i < wavesPerPeriod; i++) {
+      const sx = ox + i * segW;
+      const a = i % 2 === 0 ? amp : round(amp * 0.82);
+      cmds.push(
+        `C${round(sx + c1)} ${round(yBase - a)} ${round(sx + c2)} ${round(yBase + a)} ${round(sx + segW)} ${yBase}`,
+      );
+    }
+  }
+  cmds.push("L2400 60 L0 60 Z");
+  return cmds.join(" ");
+}
+
+const FAR_WAVE_D = dualWavePath(23, 4, 13);
+const NEAR_WAVE_D = dualWavePath(35, 3, 12);
+
+/** 左下遮阳伞与沙丘（viewBox 200×260）：浪沫沙丘弧 + 倾斜伞杆 + 四瓣交替条纹伞面 */
+const UMBRELLA_DUNE_D = "M0 260 L0 226 Q68 206 168 260 Z";
+const UMBRELLA_POLE_D = "M54 240 L89 68";
+const UMBRELLA_STRIPE_A_D =
+  "M87 76 Q36 62 7 99 Q26 96 43 106 Q58 76 87 76 Z M87 76 Q83 92 79 114 Q98 111 115 122 Q108 87 87 76 Z";
+const UMBRELLA_STRIPE_B_D =
+  "M87 76 Q58 76 43 106 Q62 103 79 114 Q83 92 87 76 Z M87 76 Q108 87 115 122 Q134 118 151 129 Q134 83 87 76 Z";
+
+/** 右下棕榈树（viewBox 220×260）：向内倾斜树干 + 5 片羽状裂叶 */
+const PALM_TRUNK_D = "M186 260 Q160 176 112 88 L121 85 Q172 174 206 260 Z";
+
+interface PalmLeafSpec {
+  cx: number;
+  cy: number;
+  x1: number;
+  y1: number;
+  droop: number;
+}
+
+const PALM_LEAF_SPECS: readonly PalmLeafSpec[] = [
+  { cx: 66, cy: 76, x1: 20, y1: 118, droop: 16 },
+  { cx: 74, cy: 42, x1: 30, y1: 60, droop: 15 },
+  { cx: 112, cy: 26, x1: 96, y1: 22, droop: 13 },
+  { cx: 158, cy: 36, x1: 196, y1: 54, droop: -15 },
+  { cx: 168, cy: 70, x1: 210, y1: 112, droop: -16 },
+];
+
+function palmLeafPath(spec: PalmLeafSpec): string {
+  const x0 = 116;
+  const y0 = 86;
+  const qPt = (t: number): [number, number] => {
+    const u = 1 - t;
+    return [
+      u * u * x0 + 2 * u * t * spec.cx + t * t * spec.x1,
+      u * u * y0 + 2 * u * t * spec.cy + t * t * spec.y1,
+    ];
+  };
+  const segs = [`M${x0} ${y0} Q${spec.cx} ${spec.cy} ${spec.x1} ${spec.y1}`];
+  const notches = 5;
+  for (let k = notches - 1; k >= 1; k--) {
+    const tTip = (k + 0.35) / notches;
+    const tNotch = k / notches;
+    const [tx, ty] = qPt(tTip);
+    const [nx, ny] = qPt(tNotch);
+    const scale = Math.sin(Math.PI * tTip);
+    const barbY = Math.abs(spec.droop) * scale;
+    const barbX = (spec.droop >= 0 ? 5 : -5) * scale;
+    segs.push(`L${round(tx + barbX)} ${round(ty + barbY)} L${round(nx)} ${round(ny + 3.5 * scale)}`);
+  }
+  segs.push("Z");
+  return segs.join(" ");
+}
+
+const PALM_LEAVES_D = PALM_LEAF_SPECS.map(palmLeafPath);
+
+/**
+ * 右上太阳（viewBox 160×160）：中心 (80, 80) 半径 30 圆面 + 8 条等角短射线（尖端半径 52）。
+ * k = 4..7 由 k = 0..3 关于 (80, 80) 精确中心反射 (160 - x, 160 - y) 生成，
+ * 保证未旋转 fill-box 严格为 [28, 28, 132, 132]，绕 50% 50% 旋转零偏心摆动。
+ */
+function sunSymmetricPath(): string {
+  const cx = 80;
+  const cy = 80;
+  const rDisc = 30;
+  const rBase = 36;
+  const rTip = 52;
+  const halfAngle = 0.14;
+
+  const halfRays: Array<[[number, number], [number, number], [number, number]]> = [];
+  for (let k = 0; k < 4; k++) {
+    const theta = (k * Math.PI) / 4;
+    const b1: [number, number] = [
+      round2(cx + rBase * Math.cos(theta - halfAngle)),
+      round2(cy + rBase * Math.sin(theta - halfAngle)),
+    ];
+    const tip: [number, number] =
+      k === 0
+        ? [cx + rTip, cy]
+        : k === 2
+          ? [cx, cy + rTip]
+          : [round2(cx + rTip * Math.cos(theta)), round2(cy + rTip * Math.sin(theta))];
+    const b2: [number, number] = [
+      round2(cx + rBase * Math.cos(theta + halfAngle)),
+      round2(cy + rBase * Math.sin(theta + halfAngle)),
+    ];
+    halfRays.push([b1, tip, b2]);
+  }
+
+  const allRays = [
+    ...halfRays,
+    ...halfRays.map(
+      ([b1, tip, b2]): [[number, number], [number, number], [number, number]] => [
+        [round2(160 - b1[0]), round2(160 - b1[1])],
+        [round2(160 - tip[0]), round2(160 - tip[1])],
+        [round2(160 - b2[0]), round2(160 - b2[1])],
+      ],
+    ),
+  ];
+
+  const disc = `M${cx - rDisc} ${cy} A${rDisc} ${rDisc} 0 1 0 ${cx + rDisc} ${cy} A${rDisc} ${rDisc} 0 1 0 ${cx - rDisc} ${cy} Z`;
+  const rays = allRays
+    .map(([b1, tip, b2]) => `M${b1[0]} ${b1[1]} L${tip[0]} ${tip[1]} L${b2[0]} ${b2[1]} Z`)
+    .join(" ");
+  return `${disc} ${rays}`;
+}
+
+const SUN_D = sunSymmetricPath();
+
+/** 左上 3 只简洁弧线海鸥（viewBox 120×56） */
+const GULLS_D =
+  "M6 26 Q18 12 30 24 Q42 12 54 26 M62 16 Q72 5 82 15 Q92 5 102 16 M38 44 Q46 35 54 43 Q62 35 70 44";
+
+const GLINT_STAR_D = "M6 0 L7.4 4.6 L12 6 L7.4 7.4 L6 12 L4.6 7.4 L0 6 L4.6 4.6 Z";
+
+const SHORE_GLINTS = [
+  { side: "left", along: 0.28, top: 64, dur: 5, delay: -1 },
+  { side: "left", along: 0.62, top: 82, dur: 7, delay: -4 },
+  { side: "right", along: 0.34, top: 68, dur: 6, delay: -2.5 },
+  { side: "right", along: 0.58, top: 85, dur: 8, delay: -5 },
+] as const;
+
+// ---------- 星夜场景几何（确定性生成，无随机数） ----------
+
+/** 蚀月主体弯月剪影（viewBox 120×120，外圆中心 (60, 60) r=30，内切圆 (50, 52) r=23.5） */
+const MOON_SURFACE_D = "M58.38 30.04 A30 30 0 1 1 30.42 64.99 A23.5 23.5 0 1 0 58.38 30.04 Z";
+/** 同心亮月牙芯纤细新月弧（viewBox 28×28，外圆中心 (14, 14) r=12，内切圆 (10.5, 11.2) r=9.8） */
+const MOON_CORE_D = "M13.88 2 A12 12 0 1 1 2.27 16.52 A9.8 9.8 0 1 0 13.88 2 Z";
+const MIDNIGHT_STAR_D = "M5 0 L6.2 3.8 L10 5 L6.2 6.2 L5 10 L3.8 6.2 L0 5 L3.8 3.8 Z";
+
+const MIDNIGHT_STARS = [
+  { side: "left", along: 0.24, top: 18, dur: 5, delay: -1 },
+  { side: "left", along: 0.64, top: 32, dur: 7, delay: -3.5 },
+  { side: "left", along: 0.36, top: 48, dur: 4, delay: -2 },
+  { side: "left", along: 0.72, top: 66, dur: 8, delay: -5.5 },
+  { side: "left", along: 0.3, top: 82, dur: 6, delay: -4 },
+  { side: "right", along: 0.66, top: 24, dur: 9, delay: -6 },
+  { side: "right", along: 0.28, top: 40, dur: 5, delay: -2.5 },
+  { side: "right", along: 0.58, top: 56, dur: 7, delay: -1.5 },
+  { side: "right", along: 0.34, top: 72, dur: 6, delay: -4.5 },
+  { side: "right", along: 0.62, top: 84, dur: 8, delay: -3 },
+] as const;
+
 interface SceneProps {
   accents: boolean;
+  gutter: number;
+  isShortViewport: boolean;
 }
 
 function ForestScene({ accents }: SceneProps): ReactElement {
@@ -261,15 +466,157 @@ function ForestScene({ accents }: SceneProps): ReactElement {
   );
 }
 
-/** 星夜与海滩场景在 S3 交付，此前为空场景占位 */
-function EmptyScene(): ReactElement {
-  return <svg className="decor-part decor-empty" />;
+function ShoreScene({ accents, gutter, isShortViewport }: SceneProps): ReactElement {
+  return (
+    <>
+      <div
+        className="decor-part decor-band decor-band--clip"
+        data-decor-part="shore-waves"
+        data-decor-kind="surface"
+      >
+        <svg className="decor-wave decor-wave--far" viewBox="0 0 2400 60" preserveAspectRatio="none">
+          <path className="decor-fill-1" d={FAR_WAVE_D} />
+        </svg>
+        <svg className="decor-wave decor-wave--near" viewBox="0 0 2400 60" preserveAspectRatio="none">
+          <path className="decor-fill-2" d={NEAR_WAVE_D} />
+        </svg>
+      </div>
+      <svg
+        className="decor-part decor-corner decor-corner--left"
+        data-decor-part="shore-umbrella"
+        data-decor-kind="surface"
+        viewBox="0 0 200 260"
+        preserveAspectRatio="xMinYMax meet"
+      >
+        <path className="decor-fill-4" d={UMBRELLA_DUNE_D} />
+        <path className="decor-stroke-4" d={UMBRELLA_POLE_D} />
+        <path className="decor-fill-3" d={UMBRELLA_STRIPE_A_D} />
+        <path className="decor-fill-2" d={UMBRELLA_STRIPE_B_D} />
+      </svg>
+      <svg
+        className="decor-part decor-corner decor-corner--right decor-hide-xs"
+        data-decor-part="shore-palm"
+        data-decor-kind="surface"
+        viewBox="0 0 220 260"
+        preserveAspectRatio="xMaxYMax meet"
+      >
+        <path className="decor-fill-4" d={PALM_TRUNK_D} />
+        <g className="decor-palm-sway">
+          {PALM_LEAVES_D.map((d) => (
+            <path key={d} className="decor-fill-2" d={d} />
+          ))}
+        </g>
+      </svg>
+      <svg
+        className="decor-part decor-sun-surface decor-hide-xs"
+        data-decor-part="shore-sun"
+        data-decor-kind="surface"
+        viewBox="0 0 160 160"
+      >
+        <g className="decor-spin" data-decor-spin="true">
+          <path className="decor-fill-3" d={SUN_D} />
+        </g>
+      </svg>
+      {accents && !isShortViewport && gutter >= SHORE_CORE_MIN_GUTTER_PX && (
+        <svg
+          className="decor-part decor-sun-core"
+          data-decor-part="shore-sun-core"
+          data-decor-kind="accent"
+          viewBox="0 0 28 28"
+        >
+          <circle className="decor-glow decor-glow--halo" cx="14" cy="14" r="14" />
+          <circle className="decor-glow" cx="14" cy="14" r="9" />
+        </svg>
+      )}
+      <svg
+        className="decor-part decor-top-left decor-hide-xs"
+        data-decor-part="shore-gulls"
+        data-decor-kind="surface"
+        viewBox="0 0 120 56"
+      >
+        <path className="decor-stroke-4" d={GULLS_D} />
+      </svg>
+      {accents &&
+        SHORE_GLINTS.map((g, i) => (
+          <svg
+            key={i}
+            className="decor-part decor-glint"
+            data-decor-part={`shore-glint-${i + 1}`}
+            data-decor-kind="accent"
+            viewBox="0 0 12 12"
+            style={{
+              [g.side]: `clamp(8px, calc((var(--decor-gutter) - 12px) * ${g.along}), calc(var(--decor-gutter) - 20px))`,
+              top: `max(76px, ${g.top}%)`,
+              animationDuration: `${g.dur}s`,
+              animationDelay: `${g.delay}s`,
+            }}
+          >
+            <path className="decor-glow" d={GLINT_STAR_D} />
+          </svg>
+        ))}
+    </>
+  );
+}
+
+function MidnightScene({ accents, gutter, isShortViewport }: SceneProps): ReactElement {
+  const rawId = useId();
+  const haloId = `decor-moon-halo-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+
+  return (
+    <>
+      <svg
+        className="decor-part decor-moon-surface"
+        data-decor-part="midnight-moon"
+        data-decor-kind="surface"
+        viewBox="0 0 120 120"
+      >
+        <defs>
+          <radialGradient id={haloId} cx="50%" cy="50%" r="50%">
+            <stop offset="0%" className="decor-stop-1" />
+            <stop offset="56%" className="decor-stop-1" />
+            <stop offset="100%" className="decor-stop-1-fade" />
+          </radialGradient>
+        </defs>
+        <circle cx="60" cy="60" r="58" fill={`url(#${haloId})`} />
+        <path className="decor-fill-2" d={MOON_SURFACE_D} />
+      </svg>
+      {accents && !isShortViewport && gutter >= MIDNIGHT_CORE_MIN_GUTTER_PX && (
+        <svg
+          className="decor-part decor-moon-core"
+          data-decor-part="midnight-moon-core"
+          data-decor-kind="accent"
+          viewBox="0 0 28 28"
+        >
+          <circle className="decor-glow decor-glow--halo" cx="14" cy="14" r="14" />
+          <path className="decor-glow" d={MOON_CORE_D} />
+        </svg>
+      )}
+      {accents &&
+        MIDNIGHT_STARS.map((s, i) => (
+          <svg
+            key={i}
+            className="decor-part decor-star"
+            data-decor-part={`midnight-star-${i + 1}`}
+            data-decor-kind="accent"
+            viewBox="0 0 10 10"
+            style={{
+              [s.side]: `clamp(8px, calc((var(--decor-gutter) - 10px) * ${s.along}), calc(var(--decor-gutter) - 18px))`,
+              top: `max(76px, ${s.top}%)`,
+              animationDuration: `${s.dur}s`,
+              animationDelay: `${s.delay}s`,
+            }}
+          >
+            <path className="decor-glow" d={MIDNIGHT_STAR_D} />
+          </svg>
+        ))}
+    </>
+  );
 }
 
 const SCENES: Readonly<Record<ThemeId, (props: SceneProps) => ReactElement>> = {
-  midnight: EmptyScene,
+  midnight: MidnightScene,
   forest: ForestScene,
-  shore: EmptyScene,
+  shore: ShoreScene,
 };
 
 export function ThemeDecor({ placement }: { placement: DecorPlacement }): ReactElement {
@@ -277,7 +624,7 @@ export function ThemeDecor({ placement }: { placement: DecorPlacement }): ReactE
   const quality = useFxQuality();
   const settled = usePageSettled();
   const isPresent = useIsPresent();
-  const gutter = useViewportGutter();
+  const { gutter, isShortViewport } = useViewportMetrics();
 
   // 只有用户切换主题时才淡入：首屏与路由切换直接呈现终态；lite 质量下不播放
   const [shownTheme, setShownTheme] = useState(theme);
@@ -313,7 +660,7 @@ export function ThemeDecor({ placement }: { placement: DecorPlacement }): ReactE
     >
       {placement === "global" && <FxProbeStarter />}
       <div className="theme-decor-scene">
-        <Scene accents={accents} />
+        <Scene accents={accents} gutter={gutter} isShortViewport={isShortViewport} />
       </div>
     </div>
   );

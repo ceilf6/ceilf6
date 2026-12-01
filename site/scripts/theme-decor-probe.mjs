@@ -254,14 +254,57 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
     const clipDecorRectByCurtain = ${clipDecorRectByCurtain.toString()};
     ${PAGE_GEOMETRY_HELPERS_SOURCE}
 
+    const CLIP_OVERFLOWS = new Set(["hidden", "clip", "auto", "scroll"]);
+
+    const clipBoxToPart = (tb, partBox, clipsX, clipsY) => {
+      const left = clipsX ? Math.max(partBox.left, tb.left) : tb.left;
+      const right = clipsX ? Math.min(partBox.right, tb.right) : tb.right;
+      const top = clipsY ? Math.max(partBox.top, tb.top) : tb.top;
+      const bottom = clipsY ? Math.min(partBox.bottom, tb.bottom) : tb.bottom;
+      if (right <= left || bottom <= top) return null;
+      return { left, top, right, bottom, width: right - left, height: bottom - top };
+    };
+
+    const measureChildTargetInPart = (partEl, targetEl) => {
+      const partBox = partEl.getBoundingClientRect();
+      const partCs = getComputedStyle(partEl);
+      const clipsX = CLIP_OVERFLOWS.has(partCs.overflowX);
+      const clipsY = CLIP_OVERFLOWS.has(partCs.overflowY);
+      const clipped = clipBoxToPart(targetEl.getBoundingClientRect(), partBox, clipsX, clipsY);
+      return clipped ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    };
+
     const measureDecorPartRect = (partEl, animTargets, rootPaintClipRect) => {
-      const boxes = [partEl.getBoundingClientRect()];
+      const partBox = partEl.getBoundingClientRect();
+      const partCs = getComputedStyle(partEl);
+      const clipsX = CLIP_OVERFLOWS.has(partCs.overflowX);
+      const clipsY = CLIP_OVERFLOWS.has(partCs.overflowY);
+      const isSvgRoot = partEl.tagName.toLowerCase() === "svg";
+
+      if (!isSvgRoot) {
+        const candidates = new Set([...partEl.querySelectorAll("svg"), ...animTargets]);
+        candidates.delete(partEl);
+        const childBoxes = [];
+        for (const t of candidates) {
+          if (t && typeof t.getBoundingClientRect === "function" && isVisiblyRendered(t)) {
+            const clipped = clipBoxToPart(t.getBoundingClientRect(), partBox, clipsX, clipsY);
+            if (clipped) childBoxes.push(clipped);
+          }
+        }
+        if (childBoxes.length === 0) {
+          return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        }
+        return unionRects(childBoxes);
+      }
+
+      const boxes = [toPlainRect(partBox)];
       for (const t of animTargets) {
-        if (t && t !== partEl && typeof t.getBoundingClientRect === "function") {
-          const rawTargetRect = t.getBoundingClientRect();
-          const paintedTargetRect = rootPaintClipRect
-            ? intersectRect(rawTargetRect, rootPaintClipRect)
-            : rawTargetRect;
+        if (t && t !== partEl && typeof t.getBoundingClientRect === "function" && isVisiblyRendered(t)) {
+          const partClipped = clipBoxToPart(t.getBoundingClientRect(), partBox, clipsX, clipsY);
+          const paintedTargetRect =
+            partClipped && rootPaintClipRect
+              ? intersectRect(partClipped, rootPaintClipRect)
+              : partClipped;
           if (paintedTargetRect) boxes.push(paintedTargetRect);
         }
       }
@@ -398,26 +441,84 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
         }));
 
         let baseRect;
+        let spinBaseRects;
+        let spinCenterDriftPx;
         const phaseRects = [];
         try {
           if (display === "none") {
             baseRect = toPlainRect(partEl.getBoundingClientRect());
             phaseRects.push(baseRect);
           } else if (isSpin && infiniteAnims.length > 0) {
-            for (const anim of infiniteAnims) {
+            const animSampleLists = infiniteAnims.map((anim) => {
               const t = anim.effect.getTiming();
-              const [baseTime] = computeAnimationSampleTimes({
+              const times = computeAnimationSampleTimes({
                 duration: Number(t.duration),
                 delay: Number(t.delay) || 0,
                 direction: t.direction || "normal",
               });
               anim.pause();
-              anim.currentTime = baseTime;
+              anim.currentTime = times[0];
+              return { anim, times };
+            });
+
+            const rawSpinTargets = partEl.classList.contains("decor-spin")
+              ? [partEl]
+              : [...partEl.querySelectorAll(".decor-spin")];
+            const spinTargets = (rawSpinTargets.length > 0 ? rawSpinTargets : animTargets).filter(
+              (t) => t && typeof t.getBoundingClientRect === "function" && isVisiblyRendered(t),
+            );
+
+            spinBaseRects = spinTargets.map((t) => toPlainRect(t.getBoundingClientRect()));
+            const baseCenters = spinBaseRects.map((r) => ({
+              cx: r.left + r.width / 2,
+              cy: r.top + r.height / 2,
+            }));
+
+            const staticLeafRects = [];
+            if (!partEl.classList.contains("decor-spin")) {
+              for (const leaf of partEl.querySelectorAll(
+                "path, circle, ellipse, rect, polygon, polyline, line",
+              )) {
+                if (leaf.closest(".decor-spin, defs")) continue;
+                if (!isVisiblyRendered(leaf)) continue;
+                const lr = toPlainRect(leaf.getBoundingClientRect());
+                const paintedLr = rootPaintClipRect ? intersectRect(lr, rootPaintClipRect) : lr;
+                if (paintedLr && paintedLr.width > 0 && paintedLr.height > 0) {
+                  staticLeafRects.push(paintedLr);
+                }
+              }
             }
-            baseRect = measureDecorPartRect(partEl, animTargets, rootPaintClipRect);
-            phaseRects.push(baseRect);
+
+            baseRect =
+              spinBaseRects.length > 0 || staticLeafRects.length > 0
+                ? unionRects([...spinBaseRects, ...staticLeafRects])
+                : measureDecorPartRect(partEl, animTargets, rootPaintClipRect);
+            phaseRects.push(...staticLeafRects);
+
+            spinCenterDriftPx = 0;
+            for (const { anim, times } of animSampleLists) {
+              for (const st of times) {
+                anim.currentTime = st;
+                for (let idx = 0; idx < spinTargets.length; idx += 1) {
+                  const pr = toPlainRect(spinTargets[idx].getBoundingClientRect());
+                  const paintedPr = rootPaintClipRect ? intersectRect(pr, rootPaintClipRect) : pr;
+                  if (paintedPr) phaseRects.push(paintedPr);
+                  const cx = pr.left + pr.width / 2;
+                  const cy = pr.top + pr.height / 2;
+                  const drift = Math.hypot(cx - baseCenters[idx].cx, cy - baseCenters[idx].cy);
+                  if (drift > spinCenterDriftPx) {
+                    spinCenterDriftPx = drift;
+                  }
+                }
+              }
+              anim.currentTime = times[0];
+            }
+            if (phaseRects.length === 0) {
+              phaseRects.push(baseRect);
+            }
           } else if (infiniteAnims.length > 0) {
             baseRect = measureDecorPartRect(partEl, animTargets, rootPaintClipRect);
+            const isContainerBand = isBand && partEl.tagName.toLowerCase() !== "svg";
             for (const anim of infiniteAnims) {
               const t = anim.effect.getTiming();
               const sampleTimes = computeAnimationSampleTimes({
@@ -425,10 +526,14 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
                 delay: Number(t.delay) || 0,
                 direction: t.direction || "normal",
               });
+              const targetEl = anim.effect?.target;
               anim.pause();
               for (const st of sampleTimes) {
                 anim.currentTime = st;
                 phaseRects.push(measureDecorPartRect(partEl, animTargets, rootPaintClipRect));
+                if (isContainerBand && targetEl && targetEl !== partEl && isVisiblyRendered(targetEl)) {
+                  phaseRects.push(measureChildTargetInPart(partEl, targetEl));
+                }
               }
             }
           } else {
@@ -459,6 +564,8 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           isBand,
           isSpin,
           baseRect,
+          ...(spinBaseRects !== undefined ? { spinBaseRects } : {}),
+          ...(spinCenterDriftPx !== undefined ? { spinCenterDriftPx } : {}),
           phaseRects,
           hitInsideDecor,
         });

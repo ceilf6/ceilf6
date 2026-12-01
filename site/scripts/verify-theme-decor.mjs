@@ -6,7 +6,8 @@
  * - `theme-decor-png.mjs`：零依赖 PNG RGBA 解码与像素读取；
  * - `theme-decor-geometry.mjs`：纯几何、相位采样与视口/窗帘交界判定；
  * - `theme-decor-probe.mjs`：注入浏览器执行的表达式构造器与预置脚本；
- * - 本文件：Chrome CDP 会话编排、6 项专项检查流程、CLI 入口与向后兼容统一导出。
+ * - `theme-decor-special-checks.mjs`：交界对齐、像素裁剪、双主题灯箱、宽矮视口与海鸥穿透专项；
+ * - 本文件：Chrome CDP 会话编排、主矩阵扫描、CLI 入口与向后兼容统一导出。
  */
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
@@ -37,18 +38,22 @@ import {
   validateDeliveredThemes,
 } from "./theme-decor-geometry.mjs";
 import {
-  PRELOAD_20FPS_RAF_THROTTLE_SCRIPT,
   PRELOAD_CLASSIC_SCROLLBAR_SCRIPT,
   PRELOAD_SKIP_SPLASH_SCRIPT,
   WAIT_TWO_FRAMES_EXPR,
   buildApplyScrollExpression,
-  buildCollectCurtainSeamExpression,
   buildCollectViewportSampleExpression,
   buildReadmeCardTitleAlignExpression,
-  buildSetupSeamPaintTestExpression,
   buildWaitForRouteReadyExpression,
   install20FpsRafThrottle,
 } from "./theme-decor-probe.mjs";
+import {
+  runLightboxAndOpacityChecks,
+  runLowFpsAutoDowngradeCheck,
+  runS3ViewportAndGullsChecks,
+  runSeamPaintPixelCheck,
+  runSingleSeamCondition,
+} from "./theme-decor-special-checks.mjs";
 
 export {
   ALL_THEMES,
@@ -166,145 +171,6 @@ async function applyScrollPosition(cdp, scrollMode, step = "") {
   });
 }
 
-async function runSingleSeamCondition(cdp, serverOrigin, { label, width, height, mobile, tallHero = false }) {
-  await applyViewport(cdp, { name: label, width, height, mobile });
-  await evalInPage(
-    cdp,
-    `window.localStorage.setItem("wjh-theme", "forest"); document.cookie = "wjh_theme=forest;path=/";`,
-  );
-  await navigateTo(cdp, `${serverOrigin}/`);
-  await reloadPage(cdp);
-  await waitForRouteReady(cdp, ROUTE_MATRIX[0]);
-
-  if (tallHero) {
-    await evalInPage(
-      cdp,
-      `(() => {
-        const s = document.createElement("style");
-        s.id = "__decor-tall-hero-test";
-        s.textContent = ".hero-content { min-height: 140vh !important; }";
-        document.head.appendChild(s);
-        return ${WAIT_TWO_FRAMES_EXPR};
-      })()`,
-      { awaitPromise: true },
-    );
-  }
-
-  await applyScrollPosition(cdp, "seam60");
-  const seamSample = await evalInPage(
-    cdp,
-    buildCollectCurtainSeamExpression({ label, tallHero }),
-    { step: `seam:${label}` },
-  );
-
-  evaluateCurtainSeamAlignment(seamSample);
-  return {
-    label,
-    innerHeight: seamSample.innerHeight,
-    actHeroHeight: seamSample.actHeroHeight,
-    pairCount: seamSample.pairs.length,
-  };
-}
-
-async function runSeamPaintPixelCheck(cdp, serverOrigin) {
-  await applyViewport(cdp, { name: "1440x900", width: 1440, height: 900, mobile: false });
-  await evalInPage(
-    cdp,
-    `window.localStorage.setItem("wjh-theme", "forest"); document.cookie = "wjh_theme=forest;path=/";`,
-  );
-  await navigateTo(cdp, `${serverOrigin}/`);
-  await reloadPage(cdp);
-  await waitForRouteReady(cdp, ROUTE_MATRIX[0]);
-
-  const setupInfo = await evalInPage(cdp, buildSetupSeamPaintTestExpression(), {
-    awaitPromise: true,
-    step: "seamPaint:setup",
-  });
-
-  assert.ok(
-    Math.abs(setupInfo.curtainTop - setupInfo.targetSeamY) <= 1,
-    `窗帘上缘 (${setupInfo.curtainTop}) 未对齐目标二分线 (${setupInfo.targetSeamY})`,
-  );
-
-  const aboveY = setupInfo.curtainTop - setupInfo.dy;
-  const belowY = setupInfo.curtainTop + setupInfo.dy;
-  const expectedHeroRgb = [255, 0, 0];
-  const expectedCurtainRgb = [0, 220, 0];
-
-  const shotNormal = await cdp.send("Page.captureScreenshot", { format: "png" }, 15000);
-  const pngNormal = decodePngRgba(Buffer.from(shotNormal.data, "base64"));
-  const aboveRgb = readPngRgbAt(pngNormal, setupInfo.sampleX, aboveY);
-  const belowRgb = readPngRgbAt(pngNormal, setupInfo.sampleX, belowY);
-
-  evaluateSeamPaintPixels({
-    curtainTop: setupInfo.curtainTop,
-    sampleX: setupInfo.sampleX,
-    aboveY,
-    belowY,
-    expectedHeroRgb,
-    expectedCurtainRgb,
-    aboveRgb,
-    belowRgb,
-  });
-
-  await evalInPage(
-    cdp,
-    `(() => {
-      const curtain = document.querySelector(".acts-curtain");
-      curtain.style.clipPath = "none";
-      return ${WAIT_TWO_FRAMES_EXPR};
-    })()`,
-    { awaitPromise: true },
-  );
-  const shotNoClip = await cdp.send("Page.captureScreenshot", { format: "png" }, 15000);
-  const pngNoClip = decodePngRgba(Buffer.from(shotNoClip.data, "base64"));
-  const leakedAboveRgb = readPngRgbAt(pngNoClip, setupInfo.sampleX, aboveY);
-  const leakedBelowRgb = readPngRgbAt(pngNoClip, setupInfo.sampleX, belowY);
-
-  let clipRemovalDetectedAsFailure = false;
-  try {
-    evaluateSeamPaintPixels({
-      curtainTop: setupInfo.curtainTop,
-      sampleX: setupInfo.sampleX,
-      aboveY,
-      belowY,
-      expectedHeroRgb,
-      expectedCurtainRgb,
-      aboveRgb: leakedAboveRgb,
-      belowRgb: leakedBelowRgb,
-    });
-  } catch {
-    clipRemovalDetectedAsFailure = true;
-  } finally {
-    await evalInPage(
-      cdp,
-      `(() => {
-        const curtain = document.querySelector(".acts-curtain");
-        if (curtain) {
-          curtain.style.removeProperty("clip-path");
-          if (!curtain.getAttribute("style")) curtain.removeAttribute("style");
-        }
-        document.getElementById("__decor-seam-paint-test")?.remove();
-      })()`,
-    );
-  }
-  assert.equal(
-    clipRemovalDetectedAsFailure,
-    true,
-    "移除 .acts-curtain clip-path 后未检测到窗帘装饰越界漏色",
-  );
-
-  return {
-    partName: setupInfo.partName,
-    curtainTop: setupInfo.curtainTop,
-    sampleX: setupInfo.sampleX,
-    aboveRgb,
-    belowRgb,
-    leakedAboveRgb,
-    clipRemovalDetectedAsFailure,
-  };
-}
-
 export async function runThemeDecorVerification({
   distDir = DIST_DIR,
   headless = false,
@@ -314,6 +180,15 @@ export async function runThemeDecorVerification({
   if (!existsSync(join(distDir, "index.html"))) {
     throw new Error(`未找到构建产物 ${distDir}/index.html，请先运行 npm run build`);
   }
+
+  const pageOps = {
+    evalInPage,
+    applyViewport,
+    navigateTo,
+    reloadPage,
+    waitForRouteReady,
+    applyScrollPosition,
+  };
 
   const server = await startStaticDistServer(distDir);
   let chrome;
@@ -449,29 +324,62 @@ export async function runThemeDecorVerification({
     );
     evaluateViewportSample(readmeSample, { deliveredThemes });
 
-    // ---------- 专项 3：窗帘交界对齐（390×844 / 844×390 / 140vh 超高首幕）与动态像素裁剪 ----------
-    const seam390x844 = await runSingleSeamCondition(cdp, server.origin, {
+    // ---------- 专项 3：窗帘交界对齐（三主题多视口）与动态像素裁剪 ----------
+    const seam390x844 = await runSingleSeamCondition(cdp, server.origin, pageOps, {
       label: "390x844 / forest / seam",
+      theme: "forest",
       width: 390,
       height: 844,
       mobile: true,
       tallHero: false,
     });
-    const seam844x390 = await runSingleSeamCondition(cdp, server.origin, {
+    const seam844x390 = await runSingleSeamCondition(cdp, server.origin, pageOps, {
       label: "844x390 / forest / seam",
+      theme: "forest",
       width: 844,
       height: 390,
       mobile: true,
       tallHero: false,
     });
-    const seamTallHero = await runSingleSeamCondition(cdp, server.origin, {
+    const seamTallHero = await runSingleSeamCondition(cdp, server.origin, pageOps, {
       label: "1440x900-tallHero140vh / forest / seam",
+      theme: "forest",
       width: 1440,
       height: 900,
       mobile: false,
       tallHero: true,
     });
-    const seamPaintPixels = await runSeamPaintPixelCheck(cdp, server.origin);
+    const seamShore = deliveredThemes.includes("shore")
+      ? await runSingleSeamCondition(cdp, server.origin, pageOps, {
+          label: "1440x900 / shore / seam",
+          theme: "shore",
+          width: 1440,
+          height: 900,
+          mobile: false,
+          tallHero: false,
+        })
+      : null;
+    const seamMidnight = deliveredThemes.includes("midnight")
+      ? await runSingleSeamCondition(cdp, server.origin, pageOps, {
+          label: "1440x900 / midnight / seam",
+          theme: "midnight",
+          width: 1440,
+          height: 900,
+          mobile: false,
+          tallHero: false,
+        })
+      : null;
+    const seamMidnightShort = deliveredThemes.includes("midnight")
+      ? await runSingleSeamCondition(cdp, server.origin, pageOps, {
+          label: "844x390 / midnight / seam",
+          theme: "midnight",
+          width: 844,
+          height: 390,
+          mobile: true,
+          tallHero: false,
+        })
+      : null;
+    const seamPaintPixels = await runSeamPaintPixelCheck(cdp, server.origin, pageOps);
 
     // ---------- 专项 4：首次会话开屏滚动条恢复宽度跨越测试 ----------
     await cdp.send("Page.removeScriptToEvaluateOnNewDocument", {
@@ -604,219 +512,22 @@ export async function runThemeDecorVerification({
     }
 
     // ---------- 专项 5：直接进入 /blog/student 的 ~20fps 低帧率自动降档端到端验证 ----------
-    await applyViewport(cdp, VIEWPORT_MATRIX[1]);
-    await cdp.send("Network.clearBrowserCookies");
-    await evalInPage(
+    const { lowFpsAutoDowngrade, getSkipSplashScript } = await runLowFpsAutoDowngradeCheck(
       cdp,
-      `localStorage.removeItem("wjh-theme"); document.cookie = "wjh_theme=forest;path=/";`,
+      server.origin,
+      pageOps,
     );
+    skipSplashScript = getSkipSplashScript();
 
-    const throttleScript = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: PRELOAD_20FPS_RAF_THROTTLE_SCRIPT,
+    // ---------- 专项 6：/blog/student 配图灯箱遮挡隐藏（森林 + 海滩）与三态透明度一致性 ----------
+    const lightboxAndOpacity = await runLightboxAndOpacityChecks(cdp, pageOps, {
+      deliveredThemes,
+      liteSceneOpacity: lowFpsAutoDowngrade.downgraded.sceneOpacity,
     });
-    let lowFpsAutoDowngrade;
-    try {
-      await navigateTo(cdp, `${server.origin}/blog/student`);
-      await waitForRouteReady(cdp, ROUTE_MATRIX[2]);
 
-      const initialState = await evalInPage(
-        cdp,
-        `(() => {
-          const root = document.querySelector(".theme-decor--global");
-          if (!root) throw new Error("文章页未挂载 .theme-decor--global");
-          const running = root
-            .getAnimations({ subtree: true })
-            .filter((a) => a.playState === "running").length;
-          return {
-            hasStaticClass: root.classList.contains("theme-decor--static"),
-            runningAnimations: running,
-          };
-        })()`,
-      );
-      assert.equal(
-        initialState.hasStaticClass,
-        false,
-        "探针采样尚未完成前不应提前挂上 .theme-decor--static",
-      );
-      assert.ok(
-        initialState.runningAnimations > 0,
-        "20fps 节流采样前 .theme-decor 应有运行中的循环动画",
-      );
-
-      const downgradedState = await evalInPage(
-        cdp,
-        `new Promise((resolveLite, rejectLite) => {
-          const deadline = performance.now() + 9000;
-          const check = () => {
-            const root = document.querySelector(".theme-decor--global");
-            if (root && root.classList.contains("theme-decor--static")) {
-              const running = root
-                .getAnimations({ subtree: true })
-                .filter((a) => a.playState === "running").length;
-              const sceneOpacity = parseFloat(
-                getComputedStyle(root.querySelector(".theme-decor-scene")).opacity,
-              );
-              const visibleSurfaces = [...root.querySelectorAll('[data-decor-kind="surface"]')]
-                .filter((el) => {
-                  const cs = getComputedStyle(el);
-                  const r = el.getBoundingClientRect();
-                  return cs.visibility === "visible" && cs.display !== "none" && r.width > 0 && r.height > 0;
-                })
-                .map((el) => el.getAttribute("data-decor-part"));
-              resolveLite({
-                hasStaticClass: true,
-                runningAnimations: running,
-                sceneOpacity,
-                visibleSurfaces,
-              });
-              return;
-            }
-            if (performance.now() > deadline) {
-              rejectLite(new Error("等待 /blog/student 低帧率自动降档 (.theme-decor--static) 超时"));
-              return;
-            }
-            setTimeout(check, 80);
-          };
-          check();
-        })`,
-        { awaitPromise: true, timeoutMs: 12000 },
-      );
-
-      assert.equal(downgradedState.hasStaticClass, true);
-      assert.equal(
-        downgradedState.runningAnimations,
-        0,
-        `降档为 lite 后装饰子树不应仍有运行中动画 (实测 ${downgradedState.runningAnimations})`,
-      );
-      assert.ok(
-        downgradedState.visibleSurfaces.length > 0,
-        "降档为 lite 后可见 surface 主体必须依然保留可见",
-      );
-
-      lowFpsAutoDowngrade = {
-        initial: initialState,
-        downgraded: downgradedState,
-      };
-    } finally {
-      await cdp.send("Page.removeScriptToEvaluateOnNewDocument", {
-        identifier: throttleScript.identifier,
-      });
-      skipSplashScript = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-        source: PRELOAD_SKIP_SPLASH_SCRIPT,
-      });
-      await reloadPage(cdp);
-      await waitForRouteReady(cdp, ROUTE_MATRIX[2]);
-    }
-
-    // ---------- 专项 6：/blog/student 配图灯箱遮挡隐藏 + 正常/减动/lite 内层透明度一致性 ----------
-    const lightboxCheck = await evalInPage(
-      cdp,
-      `new Promise((resolveLightbox, rejectLightbox) => {
-        const waitFrames = (cb) => {
-          let done = false;
-          const run = () => {
-            if (!done) {
-              done = true;
-              cb();
-            }
-          };
-          requestAnimationFrame(() => requestAnimationFrame(run));
-          setTimeout(run, 100);
-        };
-        try {
-          const root = document.querySelector(".theme-decor--global");
-          const scene = root?.querySelector(".theme-decor-scene");
-          const imgBtn = document.querySelector('.note-body img[role="button"]');
-          if (!root || !scene || !imgBtn) {
-            throw new Error("/blog/student 缺少装饰层或可点击配图");
-          }
-          const beforeVisibility = getComputedStyle(root).visibility;
-          const normalSceneOpacity = parseFloat(getComputedStyle(scene).opacity);
-
-          imgBtn.click();
-          waitFrames(() => {
-            const dialog = document.querySelector('.note-zoom[role="dialog"]');
-            const closeBtn = document.querySelector(".note-zoom-close");
-            const hasHtmlClass = document.documentElement.classList.contains("is-lightbox-open");
-            const duringVisibility = getComputedStyle(root).visibility;
-            if (!dialog || !closeBtn) {
-              rejectLightbox(new Error("点击配图后未打开 .note-zoom 灯箱"));
-              return;
-            }
-            closeBtn.click();
-            waitFrames(() => {
-              const afterDialog = document.querySelector('.note-zoom[role="dialog"]');
-              const afterHtmlClass = document.documentElement.classList.contains("is-lightbox-open");
-              const afterVisibility = getComputedStyle(root).visibility;
-              resolveLightbox({
-                beforeVisibility,
-                hasHtmlClass,
-                duringVisibility,
-                afterDialogPresent: Boolean(afterDialog),
-                afterHtmlClass,
-                afterVisibility,
-                normalSceneOpacity,
-              });
-            });
-          });
-        } catch (err) {
-          rejectLightbox(err);
-        }
-      })`,
-      { awaitPromise: true, step: "special6:lightbox" },
-    );
-
-    assert.equal(lightboxCheck.beforeVisibility, "visible");
-    assert.equal(lightboxCheck.hasHtmlClass, true);
-    assert.equal(
-      lightboxCheck.duringVisibility,
-      "hidden",
-      "配图灯箱打开期间 .theme-decor 的 visibility 必须为 hidden",
-    );
-    assert.equal(lightboxCheck.afterDialogPresent, false);
-    assert.equal(lightboxCheck.afterHtmlClass, false);
-    assert.equal(
-      lightboxCheck.afterVisibility,
-      "visible",
-      "配图灯箱关闭后 .theme-decor 的 visibility 必须恢复 visible",
-    );
-
-    await cdp.send("Emulation.setEmulatedMedia", {
-      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
-    });
-    const reducedMotionState = await evalInPage(
-      cdp,
-      `new Promise((r) => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          const root = document.querySelector(".theme-decor--global");
-          const scene = root.querySelector(".theme-decor-scene");
-          const running = root
-            .getAnimations({ subtree: true })
-            .filter((a) => a.playState === "running").length;
-          r({
-            runningAnimations: running,
-            sceneOpacity: parseFloat(getComputedStyle(scene).opacity),
-          });
-        };
-        requestAnimationFrame(() => requestAnimationFrame(finish));
-        setTimeout(finish, 100);
-      })`,
-      { awaitPromise: true, step: "special6:reducedMotion" },
-    );
-    assert.equal(reducedMotionState.runningAnimations, 0);
-    assert.ok(
-      lightboxCheck.normalSceneOpacity > 0 && lightboxCheck.normalSceneOpacity < 1,
-      `森林主题 .theme-decor-scene 预期透明度 < 1 (实测 ${lightboxCheck.normalSceneOpacity})`,
-    );
-    assert.ok(
-      Math.abs(lightboxCheck.normalSceneOpacity - reducedMotionState.sceneOpacity) < 1e-4 &&
-        Math.abs(lightboxCheck.normalSceneOpacity - lowFpsAutoDowngrade.downgraded.sceneOpacity) <
-          1e-4,
-      `正常 (${lightboxCheck.normalSceneOpacity})、减动 (${reducedMotionState.sceneOpacity})、lite (${lowFpsAutoDowngrade.downgraded.sceneOpacity}) 三态内层计算透明度不一致`,
-    );
+    // ---------- 专项 7：S3 宽矮视口降级与同心光芯 + 430×932 左上海鸥滚动穿透 ----------
+    const { wideShortAndConcentricCheck, shoreGullsScrollAt430 } =
+      await runS3ViewportAndGullsChecks(cdp, server.origin, pageOps, deliveredThemes);
 
     await cdp.send("Page.removeScriptToEvaluateOnNewDocument", {
       identifier: skipSplashScript.identifier,
@@ -837,6 +548,9 @@ export async function runThemeDecorVerification({
           seam390x844,
           seam844x390,
           seamTallHero,
+          seamShore,
+          seamMidnight,
+          seamMidnightShort,
           seamPaintPixels,
         },
         firstSessionSplashScrollbar: {
@@ -845,11 +559,9 @@ export async function runThemeDecorVerification({
           ...firstSessionSplashScrollbar,
         },
         lowFpsAutoDowngrade,
-        lightboxAndOpacity: {
-          ...lightboxCheck,
-          reducedMotionSceneOpacity: reducedMotionState.sceneOpacity,
-          liteSceneOpacity: lowFpsAutoDowngrade.downgraded.sceneOpacity,
-        },
+        lightboxAndOpacity,
+        wideShortAndConcentricCheck,
+        shoreGullsScrollAt430,
       },
     };
   } finally {

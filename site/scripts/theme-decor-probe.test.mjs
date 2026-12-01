@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { deflateSync } from "node:zlib";
+import { parseDeliveredThemesArg } from "./theme-decor-geometry.mjs";
 import { decodePngRgba, readPngRgbAt } from "./theme-decor-png.mjs";
 import {
   PRELOAD_20FPS_RAF_THROTTLE_SCRIPT,
@@ -48,6 +49,67 @@ test("decodePngRgba 与 readPngRgbAt：支持五种扫描线滤波器还原像�
   assert.deepEqual(readPngRgbAt(decoded, 0, 1), [0, 220, 0]);
   assert.deepEqual(readPngRgbAt(decoded, 1, 1), [10, 220, 10]);
   assert.deepEqual(readPngRgbAt(decoded, 0, 2), [0, 220, 0]);
+
+  // 2x3 RGB（colorType=2 无 alpha）：覆盖 filter=0（None）、filter=2（Up）与 filter=3（Average）
+  const ihdrRgb = Buffer.alloc(13);
+  ihdrRgb.writeUInt32BE(2, 0);
+  ihdrRgb.writeUInt32BE(3, 4);
+  ihdrRgb[8] = 8;
+  ihdrRgb[9] = 2;
+  const rawRgbScanlines = Buffer.from([
+    0, 40, 80, 120, 100, 160, 200,
+    2, 10, 20, 30, 50, 40, 55,
+    3, 5, 10, 15, 10, 20, 8,
+  ]);
+  const pngRgb = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    mkChunk("IHDR", ihdrRgb),
+    mkChunk("IDAT", deflateSync(rawRgbScanlines)),
+    mkChunk("IEND", Buffer.alloc(0)),
+  ]);
+  const decodedRgb = decodePngRgba(pngRgb);
+  assert.equal(decodedRgb.width, 2);
+  assert.equal(decodedRgb.height, 3);
+  assert.deepEqual(readPngRgbAt(decodedRgb, 0, 0), [40, 80, 120]);
+  assert.deepEqual(readPngRgbAt(decodedRgb, 1, 0), [100, 160, 200]);
+  assert.deepEqual(readPngRgbAt(decodedRgb, 0, 1), [50, 100, 150]);
+  assert.deepEqual(readPngRgbAt(decodedRgb, 1, 1), [150, 200, 255]);
+  assert.deepEqual(readPngRgbAt(decodedRgb, 0, 2), [30, 60, 90]);
+  assert.deepEqual(readPngRgbAt(decodedRgb, 1, 2), [100, 150, 180]);
+  // colorType=2 解码后每个像素的 alpha 通道均应补足为 255
+  for (let p = 0; p < decodedRgb.width * decodedRgb.height; p += 1) {
+    assert.equal(decodedRgb.rgba[p * 4 + 3], 255);
+  }
+});
+
+test("parseDeliveredThemesArg：省略返回 undefined，支持合法逗号列表，并拦截空值、重复传参与未知主题名", () => {
+  assert.equal(parseDeliveredThemesArg(["node", "verify-theme-decor.mjs", "--headless"]), undefined);
+  assert.deepEqual(
+    parseDeliveredThemesArg(["node", "verify-theme-decor.mjs", "--delivered-themes=midnight, shore"]),
+    ["midnight", "shore"],
+  );
+  assert.throws(
+    () => parseDeliveredThemesArg(["node", "verify-theme-decor.mjs", "--delivered-themes="]),
+    /不能为空/,
+  );
+  assert.throws(
+    () => parseDeliveredThemesArg(["node", "verify-theme-decor.mjs", "--delivered-themes= , "]),
+    /不能为空/,
+  );
+  assert.throws(
+    () =>
+      parseDeliveredThemesArg([
+        "node",
+        "verify-theme-decor.mjs",
+        "--delivered-themes=forest",
+        "--delivered-themes=shore",
+      ]),
+    /只能传一次/,
+  );
+  assert.throws(
+    () => parseDeliveredThemesArg(["node", "verify-theme-decor.mjs", "--delivered-themes=forest,mars"]),
+    /未知主题/,
+  );
 });
 
 test("install20FpsRafThrottle：同批注册多个回调逐一触发各自 item.cb，且回调内跨批入队并立即取消的 id 不会被误清空", () => {

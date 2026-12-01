@@ -638,14 +638,21 @@ describe("主题装饰挂载", () => {
     expect(globalLayer()).toBeNull();
     fireEvent.click(screen.getByText("to-awards"));
     // 旧查看器淡出期间
+    let leakedWhileViewerMounted = false;
     const observer = new MutationObserver(() => {
-      if (screen.queryByTestId("page-viewer")) expect(globalLayer()).toBeNull();
+      if (screen.queryByTestId("page-viewer") && globalLayer() !== null) {
+        leakedWhileViewerMounted = true;
+      }
     });
     observer.observe(document.body, { childList: true, subtree: true });
-    expect(screen.getByTestId("page-viewer")).toBeInTheDocument();
-    expect(globalLayer()).toBeNull();
-    await waitFor(() => expect(screen.getByTestId("page-awards")).toBeInTheDocument());
-    observer.disconnect();
+    try {
+      expect(screen.getByTestId("page-viewer")).toBeInTheDocument();
+      expect(globalLayer()).toBeNull();
+      await waitFor(() => expect(screen.getByTestId("page-awards")).toBeInTheDocument());
+    } finally {
+      observer.disconnect();
+    }
+    expect(leakedWhileViewerMounted).toBe(false);
     expect(globalLayer()).not.toBeNull();
   });
 

@@ -1,16 +1,72 @@
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AA,
   DECOR_CSS_PATH,
+  DECOR_REGIONS,
+  FOOTER_LAYERS,
+  THEMES,
   buildReport,
   compositeGroup,
   contrast,
   evaluate,
   loadChannelAlphaCaps,
+  loadThemeVars,
+  numberOf,
+  pageBackgroundsAt,
+  rgbOf,
 } from "../../scripts/decor-contrast.mjs";
 
 const decorCss = readFileSync(DECOR_CSS_PATH, "utf8");
+const decorTsx = readFileSync(resolve(__dirname, "../components/ThemeDecor.tsx"), "utf8");
+
+/** 提取指定场景组件函数体文本，并扫描其中实际使用的 surface 通道编号（decor-fill/stroke/stop-[1-4]） */
+function extractSceneSurfaceChannels(tsxSource: string, fnName: string): number[] {
+  const sigIdx = tsxSource.indexOf(`function ${fnName}(`);
+  if (sigIdx < 0) throw new Error(`ThemeDecor.tsx 中未找到场景函数 ${fnName}`);
+  const openBrace = tsxSource.indexOf("{", tsxSource.indexOf(")", sigIdx));
+  if (openBrace < 0) throw new Error(`${fnName} 缺少函数体起始花括号`);
+  let depth = 1;
+  let i = openBrace + 1;
+  while (i < tsxSource.length && depth > 0) {
+    if (tsxSource[i] === "{") depth += 1;
+    else if (tsxSource[i] === "}") depth -= 1;
+    i += 1;
+  }
+  const body = tsxSource.slice(openBrace, i);
+  const channels = new Set<number>();
+  for (const m of body.matchAll(/\bdecor-(?:fill|stroke|stop)-([1-4])\b/g)) {
+    channels.add(Number(m[1]));
+  }
+  return [...channels].sort((a, b) => a - b);
+}
+
+function findUncoveredSceneChannels(
+  tsxSource: string,
+  regionsMap = DECOR_REGIONS,
+  footerMap = FOOTER_LAYERS,
+): string[] {
+  const sceneFnByTheme: Record<string, string> = {
+    midnight: "MidnightScene",
+    forest: "ForestScene",
+    shore: "ShoreScene",
+  };
+  const missing: string[] = [];
+  for (const theme of THEMES) {
+    const used = extractSceneSurfaceChannels(tsxSource, sceneFnByTheme[theme]);
+    const covered = new Set<number>([
+      ...regionsMap[theme].flatMap((r) => r.layers),
+      ...(footerMap[theme] ?? []),
+    ]);
+    for (const ch of used) {
+      if (!covered.has(ch)) {
+        missing.push(`${theme} (${sceneFnByTheme[theme]}) 使用了通道 ${ch}，但未纳入 DECOR_REGIONS/FOOTER_LAYERS`);
+      }
+    }
+  }
+  return missing;
+}
 
 describe("主题装饰对比度门禁（decor-contrast）", () => {
   it("三主题全部取样点、全部图元覆盖组合下，正文 / 次级 / 链接 / 引用 / 页脚都满足分流判定", () => {
@@ -81,5 +137,71 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
       }
     }
     expect(violations).toEqual([]);
+  });
+
+  it("客观可辨识度门禁：三主题各取样点合成装饰色相对页面底色具备显著欧氏色差（dRGB >= 24）", () => {
+    const themes = loadThemeVars();
+    const caps = loadChannelAlphaCaps();
+    const violations: string[] = [];
+    let cornerAndBandCount = 0;
+
+    for (const theme of THEMES) {
+      const vars = themes[theme];
+      const groupOpacity = numberOf(vars, "decor-opacity");
+      for (const region of DECOR_REGIONS[theme]) {
+        const bgs = pageBackgroundsAt(vars, region.x, region.y);
+        const layerRgbs = region.layers.map((n) => ({
+          rgb: rgbOf(vars, `decor-${n}`),
+          alpha: caps[n as 1 | 2 | 3 | 4],
+        }));
+        const bgNoOrb = bgs[2];
+        const afterNoOrb = compositeGroup(bgNoOrb, layerRgbs, groupOpacity);
+        const dNoOrb = Math.hypot(
+          afterNoOrb[0] - bgNoOrb[0],
+          afterNoOrb[1] - bgNoOrb[1],
+          afterNoOrb[2] - bgNoOrb[2],
+        );
+
+        if (region.y <= 15 || region.y >= 90) {
+          cornerAndBandCount += 1;
+          if (dNoOrb < 24) {
+            violations.push(`${theme} ${region.id}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 24`);
+          }
+        } else {
+          const bgWithOrb = bgs[3];
+          const afterWithOrb = compositeGroup(bgWithOrb, layerRgbs, groupOpacity);
+          const dWithOrb = Math.hypot(
+            afterWithOrb[0] - bgWithOrb[0],
+            afterWithOrb[1] - bgWithOrb[1],
+            afterWithOrb[2] - bgWithOrb[2],
+          );
+          if (dWithOrb < 24) {
+            violations.push(`${theme} ${region.id}: 含光斑 bg-deep dRGB=${dWithOrb.toFixed(2)} < 24`);
+          }
+          if (dNoOrb < 15) {
+            violations.push(`${theme} ${region.id}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 15`);
+          }
+        }
+      }
+    }
+
+    expect(cornerAndBandCount).toBe(11);
+    expect(violations).toEqual([]);
+  });
+
+  it("场景通道自动对账：MidnightScene / ForestScene / ShoreScene 使用的全部 surface 通道均已纳入 DECOR_REGIONS 或 FOOTER_LAYERS", () => {
+    expect(extractSceneSurfaceChannels(decorTsx, "MidnightScene")).toEqual([1, 2]);
+    expect(extractSceneSurfaceChannels(decorTsx, "ForestScene")).toEqual([1, 2, 4]);
+    expect(extractSceneSurfaceChannels(decorTsx, "ShoreScene")).toEqual([1, 2, 3, 4]);
+    expect(findUncoveredSceneChannels(decorTsx)).toEqual([]);
+
+    // 反例自检：若某场景新增了未登记在构图表中的通道（如 MidnightScene 使用 decor-fill-3），必须报错
+    const mutatedTsx = decorTsx.replace(
+      'className="decor-fill-2" d={MOON_SURFACE_D}',
+      'className="decor-fill-3" d={MOON_SURFACE_D}',
+    );
+    expect(findUncoveredSceneChannels(mutatedTsx)).toEqual([
+      "midnight (MidnightScene) 使用了通道 3，但未纳入 DECOR_REGIONS/FOOTER_LAYERS",
+    ]);
   });
 });

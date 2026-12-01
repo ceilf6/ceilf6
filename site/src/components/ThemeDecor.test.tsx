@@ -7,7 +7,14 @@ import { findColorLiteralsInValue } from "../../scripts/css-rules.mjs";
 import { __resetFxQuality } from "../fx/quality";
 import { resetThemeStateForTests, setTheme } from "../theme/theme";
 import { PageTransition } from "./PageTransition";
-import { ACCENT_MIN_GUTTER_PX, computeGutter, ThemeDecor, type DecorPlacement } from "./ThemeDecor";
+import {
+  ACCENT_MIN_GUTTER_PX,
+  MIDNIGHT_CORE_MIN_GUTTER_PX,
+  SHORE_CORE_MIN_GUTTER_PX,
+  computeGutter,
+  ThemeDecor,
+  type DecorPlacement,
+} from "./ThemeDecor";
 
 const mockQuality = vi.hoisted(() => ({ value: "full" as "full" | "lite" }));
 vi.mock("../fx/quality", async (importOriginal) => {
@@ -22,8 +29,14 @@ function setClientWidth(width: number) {
   Object.defineProperty(document.documentElement, "clientWidth", { configurable: true, value: width });
 }
 
+function setInnerHeight(height: number) {
+  Object.defineProperty(window, "innerHeight", { configurable: true, value: height });
+}
+
 const root = (container: HTMLElement) => container.querySelector<HTMLElement>(".theme-decor")!;
 const accents = (container: HTMLElement) => container.querySelectorAll('[data-decor-kind="accent"]');
+const partNames = (container: HTMLElement) =>
+  [...container.querySelectorAll("[data-decor-part]")].map((el) => el.getAttribute("data-decor-part"));
 
 /** 取出 CSS 中某个选择器规则块的声明文本（只用于文本断言，jsdom 不计算样式） */
 function ruleBody(selector: string): string {
@@ -38,6 +51,7 @@ beforeEach(() => {
   __resetFxQuality();
   mockQuality.value = "full";
   setClientWidth(1440);
+  setInnerHeight(900);
 });
 
 afterEach(() => {
@@ -59,26 +73,124 @@ describe("ThemeDecor 根节点与场景", () => {
     expect(root(container)).toHaveAttribute("data-scene", "shore");
   });
 
-  it("森林场景包含专属图元，S2 阶段星夜与海滩为空场景", () => {
+  it("三套主题各自渲染完整专属 surface 与 accent 图元", () => {
+    setClientWidth(1440);
+    setInnerHeight(900);
     setTheme("forest");
     const { container, rerender } = render(<ThemeDecor placement="global" />);
-    const parts = [...container.querySelectorAll("[data-decor-part]")].map((el) => el.getAttribute("data-decor-part"));
-    expect(parts).toEqual(expect.arrayContaining(["forest-band", "forest-fern", "forest-pines", "forest-vine"]));
-    for (const theme of ["midnight", "shore"] as const) {
+    expect(partNames(container)).toEqual(
+      expect.arrayContaining(["forest-band", "forest-fern", "forest-pines", "forest-vine", "forest-firefly-1"]),
+    );
+
+    act(() => {
+      setTheme("shore");
+    });
+    rerender(<ThemeDecor placement="global" />);
+    expect(partNames(container)).toEqual(
+      expect.arrayContaining([
+        "shore-waves",
+        "shore-umbrella",
+        "shore-palm",
+        "shore-sun",
+        "shore-sun-core",
+        "shore-gulls",
+        "shore-glint-1",
+        "shore-glint-4",
+      ]),
+    );
+
+    act(() => {
+      setTheme("midnight");
+    });
+    rerender(<ThemeDecor placement="global" />);
+    expect(partNames(container)).toEqual(
+      expect.arrayContaining(["midnight-moon", "midnight-moon-core", "midnight-star-1", "midnight-star-10"]),
+    );
+  });
+
+  it("1920px 全量挂载下三套场景各自 SVG 节点数大于 0 且不超过 60 个", () => {
+    setClientWidth(1920);
+    setInnerHeight(1080);
+    const { container, rerender } = render(<ThemeDecor placement="global" />);
+    for (const theme of ["midnight", "forest", "shore"] as const) {
       act(() => {
         setTheme(theme);
       });
       rerender(<ThemeDecor placement="global" />);
-      expect(container.querySelectorAll("[data-decor-part]")).toHaveLength(0);
+      const scene = container.querySelector(".theme-decor-scene")!;
+      expect(scene.querySelectorAll("[data-decor-part]").length).toBeGreaterThan(0);
+      const count = scene.querySelectorAll("svg, svg *").length;
+      expect(count).toBeGreaterThan(1);
+      expect(count).toBeLessThanOrEqual(60);
     }
   });
 
-  it("每个场景的 SVG 节点不超过 60 个", () => {
-    setClientWidth(1920);
-    setTheme("forest");
+  it("海滩右上太阳包含关于 (80, 80) 严格中心对称且轴向极值为 [28, 132] 的旋转组，CSS 声明 fill-box 中心旋转", () => {
+    setTheme("shore");
     const { container } = render(<ThemeDecor placement="global" />);
-    const scene = container.querySelector(".theme-decor-scene")!;
-    expect(scene.querySelectorAll("svg, svg *").length).toBeLessThanOrEqual(60);
+    const spinGroup = container.querySelector('[data-decor-part="shore-sun"] g.decor-spin[data-decor-spin="true"]');
+    expect(spinGroup).not.toBeNull();
+    const pathD = spinGroup!.querySelector("path")?.getAttribute("d") ?? "";
+    expect(pathD.length).toBeGreaterThan(0);
+    // 提取路径命令中的所有点对（跳过弧命令 A rx ry xRot largeArc sweep 的前 5 个参数，取终点 x y）
+    const tokens = pathD.match(/[A-Za-z]|-?\d+(?:\.\d+)?/g) ?? [];
+    const xs: number[] = [];
+    const ys: number[] = [];
+    let i = 0;
+    let cmd = "";
+    while (i < tokens.length) {
+      if (/^[A-Za-z]$/.test(tokens[i])) {
+        cmd = tokens[i++];
+        continue;
+      }
+      if (cmd === "M" || cmd === "L") {
+        xs.push(Number(tokens[i]), );
+        ys.push(Number(tokens[i + 1]));
+        i += 2;
+      } else if (cmd === "Q") {
+        xs.push(Number(tokens[i]), Number(tokens[i + 2]));
+        ys.push(Number(tokens[i + 1]), Number(tokens[i + 3]));
+        i += 4;
+      } else if (cmd === "A") {
+        xs.push(Number(tokens[i + 5]));
+        ys.push(Number(tokens[i + 6]));
+        i += 7;
+      } else {
+        i += 1;
+      }
+    }
+    expect(Math.min(...xs)).toBe(28);
+    expect(Math.max(...xs)).toBe(132);
+    expect(Math.min(...ys)).toBe(28);
+    expect(Math.max(...ys)).toBe(132);
+
+    const spinRule = ruleBody(".decor-spin");
+    expect(spinRule).toMatch(/transform-box:\s*fill-box/);
+    expect(spinRule).toMatch(/transform-origin:\s*50%\s+50%/);
+    expect(spinRule).toMatch(/animation:\s*decorSpin\s+120s\s+linear\s+infinite/);
+  });
+
+  it("星夜 hero + curtain 双实例同文档挂载时无重复 [id]，且各自 url(#...) 引用闭环", () => {
+    setTheme("midnight");
+    const { container } = render(
+      <>
+        <ThemeDecor placement="hero" />
+        <ThemeDecor placement="curtain" />
+      </>,
+    );
+    const idEls = [...container.querySelectorAll("[id]")];
+    const ids = idEls.map((el) => el.id);
+    expect(ids.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(ids).size).toBe(ids.length);
+
+    const moons = [...container.querySelectorAll('[data-decor-part="midnight-moon"]')];
+    expect(moons).toHaveLength(2);
+    for (const moon of moons) {
+      const grad = moon.querySelector("radialGradient[id]");
+      const halo = moon.querySelector("circle[fill]");
+      expect(grad).not.toBeNull();
+      expect(halo?.getAttribute("fill")).toBe(`url(#${grad!.id})`);
+    }
   });
 });
 
@@ -202,6 +314,90 @@ describe("外侧留白与亮点", () => {
   it("CSS：global 与 curtain 的 z-index 为 -1，hero 为 1", () => {
     expect(CSS).toMatch(/\.theme-decor--global,\s*\.theme-decor--curtain\s*\{\s*z-index:\s*-1;/);
     expect(ruleBody(".theme-decor--hero")).toMatch(/z-index:\s*1;/);
+  });
+
+  it("同心光芯临界宽度：1328 仅挂竖带亮点；midnight-moon-core 在 1411/1412 翻转；shore-sun-core 在 1431/1432 翻转", () => {
+    expect(MIDNIGHT_CORE_MIN_GUTTER_PX).toBe(90);
+    expect(SHORE_CORE_MIN_GUTTER_PX).toBe(100);
+    expect(computeGutter(1411)).toBeLessThan(MIDNIGHT_CORE_MIN_GUTTER_PX);
+    expect(computeGutter(1412)).toBe(MIDNIGHT_CORE_MIN_GUTTER_PX);
+    expect(computeGutter(1431)).toBeLessThan(SHORE_CORE_MIN_GUTTER_PX);
+    expect(computeGutter(1432)).toBe(SHORE_CORE_MIN_GUTTER_PX);
+
+    setInnerHeight(900);
+
+    // 1328：星点与浪尖高光挂载，两枚同心 core 均不挂载
+    setClientWidth(1328);
+    setTheme("midnight");
+    const m1328 = render(<ThemeDecor placement="global" />);
+    expect(accents(m1328.container)).toHaveLength(10);
+    expect(m1328.container.querySelector('[data-decor-part="midnight-moon-core"]')).toBeNull();
+    m1328.unmount();
+
+    setTheme("shore");
+    const s1328 = render(<ThemeDecor placement="global" />);
+    expect(accents(s1328.container)).toHaveLength(4);
+    expect(s1328.container.querySelector('[data-decor-part="shore-sun-core"]')).toBeNull();
+    s1328.unmount();
+
+    // 1411 vs 1412：midnight-moon-core 翻转挂载
+    setTheme("midnight");
+    setClientWidth(1411);
+    const m1411 = render(<ThemeDecor placement="global" />);
+    expect(m1411.container.querySelector('[data-decor-part="midnight-moon-core"]')).toBeNull();
+    m1411.unmount();
+
+    setClientWidth(1412);
+    const m1412 = render(<ThemeDecor placement="global" />);
+    expect(m1412.container.querySelector('[data-decor-part="midnight-moon-core"]')).not.toBeNull();
+    expect(accents(m1412.container)).toHaveLength(11);
+    m1412.unmount();
+
+    // 1431 vs 1432：shore-sun-core 翻转挂载
+    setTheme("shore");
+    setClientWidth(1431);
+    const s1431 = render(<ThemeDecor placement="global" />);
+    expect(s1431.container.querySelector('[data-decor-part="shore-sun-core"]')).toBeNull();
+    s1431.unmount();
+
+    setClientWidth(1432);
+    const s1432 = render(<ThemeDecor placement="global" />);
+    expect(s1432.container.querySelector('[data-decor-part="shore-sun-core"]')).not.toBeNull();
+    expect(accents(s1432.container)).toHaveLength(5);
+    s1432.unmount();
+  });
+
+  it("1440×500 矮视口下卸载两枚同心 core 而保留竖带亮点，并响应 matchMedia (max-height: 540px) 动态变化", () => {
+    let changeHandler: (() => void) | undefined;
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-height: 540px)" ? window.innerHeight <= 540 : false,
+      media: query,
+      addEventListener: (_evt: string, cb: () => void) => {
+        if (query === "(max-height: 540px)") changeHandler = cb;
+      },
+      removeEventListener: () => {},
+    }));
+
+    setClientWidth(1440);
+    setInnerHeight(900);
+    setTheme("midnight");
+    const mView = render(<ThemeDecor placement="global" />);
+    expect(mView.container.querySelector('[data-decor-part="midnight-moon-core"]')).not.toBeNull();
+
+    setInnerHeight(500);
+    act(() => {
+      changeHandler?.();
+    });
+    expect(mView.container.querySelector('[data-decor-part="midnight-moon-core"]')).toBeNull();
+    expect(accents(mView.container)).toHaveLength(10);
+    mView.unmount();
+
+    setInnerHeight(500);
+    setTheme("shore");
+    const sView = render(<ThemeDecor placement="global" />);
+    expect(sView.container.querySelector('[data-decor-part="shore-sun-core"]')).toBeNull();
+    expect(accents(sView.container)).toHaveLength(4);
+    sView.unmount();
   });
 });
 
