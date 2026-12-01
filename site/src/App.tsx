@@ -11,6 +11,7 @@ import { AnimatePresence } from "framer-motion";
 import { SiteHeader } from "./components/SiteHeader";
 import { SplashScreen } from "./components/SplashScreen";
 import { SessionProvider } from "./session/SessionProvider";
+import { isViewerPath } from "./routePaths";
 import Home from "./pages/Home";
 import Awards from "./pages/Awards";
 import Blog from "./pages/Blog";
@@ -60,9 +61,7 @@ export default function App() {
   const latestNavRef = useRef({ navigationType, hash: location.hash });
   latestNavRef.current = { navigationType, hash: location.hash };
 
-  const normalizedPath = location.pathname.replace(/\/+$/, "").toLowerCase();
-  const hideSiteHeader =
-    normalizedPath === "/viewer" || normalizedPath === "/viewer.html";
+  const hideSiteHeader = isViewerPath(location.pathname);
 
   return (
     <SessionProvider>

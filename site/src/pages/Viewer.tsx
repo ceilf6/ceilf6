@@ -3,6 +3,7 @@ import { useLocation, useNavigate, useSearchParams } from "react-router";
 import { awards } from "../data/awards";
 import { useDynamicFavicon } from "../hooks/useDynamicFavicon";
 import { PageTransition } from "../components/PageTransition";
+import { resumeFxProbe, suspendFxProbe } from "../fx/quality";
 import "./Viewer.css";
 
 /** ?img=N 是对外契约（README 深链 0 基索引）：非纯数字或越界一律 -1 → 错误态 */
@@ -41,6 +42,12 @@ export default function Viewer() {
   const close = () => navigate(fromRef.current);
 
   useDynamicFavicon(award);
+
+  // 查看器解码大图会拖慢帧率：停留期间暂停全站动效帧率采样，离开后重新采样
+  useEffect(() => {
+    suspendFxProbe();
+    return () => resumeFxProbe();
+  }, []);
 
   useEffect(() => {
     document.title = award ? `王景宏 · 证书画廊 · ${award.alt}` : "王景宏 · 证书画廊";

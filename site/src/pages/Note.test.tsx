@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import Note from "./Note";
 
@@ -167,6 +167,29 @@ describe("Note 配图点击放大", () => {
     expect(dialog.querySelector("img")).toHaveAttribute("src", "/b.webp");
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("灯箱打开期间 <html> 带 is-lightbox-open,Esc 或点击关闭后移除", async () => {
+    const root = document.documentElement;
+    await ready();
+    expect(root).not.toHaveClass("is-lightbox-open");
+    fireEvent.click(screen.getByAltText("乙"));
+    expect(root).toHaveClass("is-lightbox-open");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(root).not.toHaveClass("is-lightbox-open");
+    fireEvent.click(screen.getByAltText("甲"));
+    expect(root).toHaveClass("is-lightbox-open");
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    expect(root).not.toHaveClass("is-lightbox-open");
+  });
+
+  it("灯箱打开时路由卸载也移除 is-lightbox-open", async () => {
+    const root = document.documentElement;
+    await ready();
+    fireEvent.click(screen.getByAltText("乙"));
+    expect(root).toHaveClass("is-lightbox-open");
+    cleanup();
+    expect(root).not.toHaveClass("is-lightbox-open");
   });
 
   it("点击遮罩任意处关闭;点击正文文字或链接内的图片不打开", async () => {
