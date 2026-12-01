@@ -147,6 +147,16 @@ class DeclarationTests(unittest.TestCase):
         # 混入正文的段落里，共同作者署名同样不算
         msg2 = "ci: x\n\n说明一句\nCo-Authored-By: Codex <noreply@openai.com>\n"
         self.assertEqual(sel(msg2).engine, "claude-code,codex,dsh")
+        # 即使末段同时含 Signed-off-by，混有普通说明文字时整段仍不得视为尾注块
+        msg3 = (
+            "ci: x\n\n说明文字混在同一末段\n"
+            "Signed-off-by: Dev <dev@example.com>\n"
+            "Repo-Guard-Engine: dsh\n"
+            "Co-Authored-By: Codex <noreply@openai.com>\n"
+        )
+        r3 = sel(msg3)
+        self.assertEqual(r3.engine, "claude-code,codex,dsh")
+        self.assertNotIn("显式声明", r3.reason)
 
     def test_pure_trailer_block_with_continuation_line_still_counts(self):
         msg = "ci: x\n\n正文段落\n\nRepo-Guard-Engine: dsh\nCo-Authored-By: Codex\n <noreply@openai.com>\n"
@@ -412,6 +422,13 @@ class WorkflowSnippetTests(unittest.TestCase):
 
     def test_workflow_passes_selected_head_sha_to_repo_guard_action(self):
         self.assertIn("head-sha: ${{ steps.engine.outputs.head_sha }}", self.workflow)
+
+    def test_workflow_concurrency_group_isolates_distinct_pr_commits(self):
+        # 防止延迟到达的旧提交事件通过共享 PR 级并发组取消当前 HEAD 的评审
+        self.assertIn(
+            "format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)",
+            self.workflow,
+        )
 
     def test_fallback_without_selector_fails_when_pr_head_cannot_be_read(self):
         script = self._step_script("Select review engine")

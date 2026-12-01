@@ -106,14 +106,38 @@ def _hermetic_git_env(ceiling: str) -> dict[str, str]:
     return env
 
 
+TRAILER_LINE_RE = re.compile(r"^[A-Za-z0-9-]+[ \t]*:.*")
+TRAILER_CONTINUATION_RE = re.compile(r"^[ \t]+\S.*")
+
+
+def _has_pure_trailer_last_paragraph(commit_message: str) -> bool:
+    """要求非标题末段每一行均为合法尾注键或缩进续行，防止 Signed-off-by 触发 git 混合正文宽松识别。"""
+    lines = commit_message.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return False
+    blank_idx = -1
+    for idx in range(len(lines) - 1, -1, -1):
+        if not lines[idx].strip():
+            blank_idx = idx
+            break
+    if blank_idx <= 0 or not any(line.strip() for line in lines[:blank_idx]):
+        return False
+    para = lines[blank_idx + 1 :]
+    if not para or not TRAILER_LINE_RE.match(para[0]):
+        return False
+    return all(TRAILER_LINE_RE.match(line) or TRAILER_CONTINUATION_RE.match(line) for line in para[1:])
+
+
 def trailer_block(commit_message: str) -> list[str]:
     """用 git 自身的规则解析提交尾注块，返回规范化后的 `Key: value` 行。
 
-    直接调用 `git interpret-trailers --parse --no-divider`：标题段不算尾注、多余空行、冒号前空白、
-    续行折叠、混有普通正文的末段等边界都与 git 完全一致，不再自行维护一套近似规则。
+    先核验非标题末段完全由尾注行与缩进续行组成（封堵末段同时含普通说明文字与 `Signed-off-by` 时被宽松提取），
+    再调用 `git interpret-trailers --parse --no-divider` 完成续行折叠与键名规范化。
     `--no-divider` 与 git 读取提交对象尾注时的行为一致：正文里的 Markdown 分隔线 `---` 不是补丁起点。
     """
-    if not (commit_message or "").strip():
+    if not (commit_message or "").strip() or not _has_pure_trailer_last_paragraph(commit_message):
         return []
     try:
         with tempfile.TemporaryDirectory() as tmp:

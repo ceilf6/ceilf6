@@ -9,11 +9,10 @@ on:
   issue_comment:
     types: [created]
 
-# 同一 PR 的新推送取消仍在运行的旧评审，避免旧提交选出的引擎去评审新提交。
-# 只有 pull_request 事件的首次运行进入按 PR 编号的分组；重跑（run_attempt > 1）、评论与 Issue 事件
-# 各自独立（按 run_id + run_attempt 分组），重跑旧提交不会取消当前 HEAD 的评审。
+# 按 PR 编号 + head SHA 去重同一提交的重复事件（如 opened / reopened / ready_for_review），
+# 不跨提交取消：避免旧推送事件延迟进入队列时误取消当前最新 HEAD 的评审；旧提交由下方新鲜度校验直接跳过。
 concurrency:
-  group: repo-guard-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.run_id, github.run_attempt) }}
+  group: repo-guard-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('{0}-{1}', github.run_id, github.run_attempt) }}
   cancel-in-progress: true
 
 permissions:
@@ -118,6 +117,9 @@ jobs:
           else
             echo "stale=false" >> "$GITHUB_OUTPUT"
           fi
+      # ceilf6/repo-guard@main（已合入 #33 / 504719aeb9）：action.yml:36-43,86-87 原生消费 workspace 与 head-sha；
+      # review-engine.mjs:118-163 中 claude-code/codex/dsh/agy 全部按 inputs.workspace 定位仓库根目录（api 走远端 Compare API），
+      # pr-reviewer.mjs:35-48,160 按 head-sha 拉取 compare diff、复核新鲜度并写入 review commit_id。
       - uses: ceilf6/repo-guard@main
         if: steps.fresh.outputs.stale != 'true'
         with:
