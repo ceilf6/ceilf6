@@ -158,6 +158,18 @@ class DeclarationTests(unittest.TestCase):
         self.assertEqual(r3.engine, "claude-code,codex,dsh")
         self.assertNotIn("显式声明", r3.reason)
 
+    def test_conflicts_last_paragraph_does_not_leak_earlier_body_declarations(self):
+        msg = (
+            "Merge branch 'main'\n\n"
+            "Repo-Guard-Engine: dsh\n"
+            "Co-Authored-By: Codex <noreply@openai.com>\n\n"
+            "Conflicts:\n"
+            "\t.github/workflows/repo-guard.yml\n"
+        )
+        r = sel(msg)
+        self.assertEqual(r.engine, "claude-code,codex,dsh")
+        self.assertNotIn("显式声明", r.reason)
+
     def test_pure_trailer_block_with_continuation_line_still_counts(self):
         msg = "ci: x\n\n正文段落\n\nRepo-Guard-Engine: dsh\nCo-Authored-By: Codex\n <noreply@openai.com>\n"
         self.assertEqual(sel(msg).engine, "dsh")
@@ -452,6 +464,66 @@ class WorkflowSnippetTests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(proc.returncode, 0)
+
+    def test_fallback_without_selector_validates_default_engine_and_agy_model(self):
+        script = self._step_script("Select review engine")
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            pr_dir = os.path.join(ws, "pr")
+            os.makedirs(pr_dir)
+            _git(pr_dir, "init", "-q")
+            _git(
+                pr_dir,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "chore: test",
+            )
+            expected_sha = subprocess.run(
+                ["git", "-C", pr_dir, "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+
+            def run_fallback(default_engine: str, default_agy_model: str, is_pr: str = "true"):
+                out_file = os.path.join(tmp, "fb_out.txt")
+                open(out_file, "w").close()
+                proc = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", script],
+                    cwd=ws,
+                    env={
+                        "PATH": os.environ.get("PATH", ""),
+                        "IS_PR": is_pr,
+                        "DEFAULT_ENGINE": default_engine,
+                        "DEFAULT_AGY_MODEL": default_agy_model,
+                        "REVIEW_TREE": "pr",
+                        "GITHUB_OUTPUT": out_file,
+                        "GITHUB_WORKSPACE": ws,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                with open(out_file, encoding="utf-8") as fh:
+                    return dict(line.split("=", 1) for line in fh.read().splitlines() if "=" in line)
+
+            for raw_engine, raw_model in (
+                ("Claude-Code, Codex , dsh", "Claude-Opus-5-5-High"),
+                ("bogus,rm -rf /", "$(whoami)"),
+                ("codex,codex", "bad model;rm"),
+                ("", ""),
+            ):
+                fb = run_fallback(raw_engine, raw_model)
+                expected = rge.select("", default_engine=raw_engine, default_agy_model=raw_model)
+                self.assertEqual(fb["engine"], expected.engine, (raw_engine, raw_model))
+                self.assertEqual(fb["agy_model"], expected.agy_model, (raw_engine, raw_model))
+                self.assertEqual(fb["head_sha"], expected_sha)
 
     def test_freshness_check_rejects_null_empty_or_malformed_api_head_sha(self):
         script = self._step_script("Check PR head is current")
