@@ -109,7 +109,14 @@ def trailer_block(commit_message: str) -> list[str]:
         return []
     if not all(TRAILER_LINE_RE.match(line) or line[:1] in (" ", "\t") for line in lines):
         return []
-    return lines
+    # 与 git 一致：续行折叠进上一条尾注的值（以一个空格连接）
+    folded: list[str] = []
+    for line in lines:
+        if line[:1] in (" ", "\t"):
+            folded[-1] = f"{folded[-1].rstrip()} {line.strip()}"
+        else:
+            folded.append(line)
+    return folded
 
 
 def trailer_values(regex: re.Pattern[str], commit_message: str) -> list[str]:

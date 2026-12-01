@@ -152,6 +152,15 @@ class DeclarationTests(unittest.TestCase):
         msg = "ci: x\n\n正文段落\n\nRepo-Guard-Engine: dsh\nCo-Authored-By: Codex\n <noreply@openai.com>\n"
         self.assertEqual(sel(msg).engine, "dsh")
 
+    def test_continuation_lines_fold_into_previous_trailer(self):
+        self.assertEqual(sel("ci: x\n\nRepo-Guard-Engine: codex,\n agy\n").engine, "codex,agy")
+        r = sel("ci: x\n\nRepo-Guard-Engine:\n codex,agy\n")
+        self.assertEqual(r.engine, "codex,agy")
+        self.assertIn("显式声明", r.reason)
+        # 换行的共同作者署名同样能推断出开发方
+        wrapped = "ci: x\n\nCo-Authored-By: Claude Opus 5.5\n <noreply@anthropic.com>\n"
+        self.assertEqual(sel(wrapped).engine, "codex,agy,dsh")
+
     def test_indented_declaration_is_not_a_trailer(self):
         self.assertEqual(sel("ci: x\n\n    Repo-Guard-Engine: dsh\n").engine, "claude-code,codex,dsh")
 
