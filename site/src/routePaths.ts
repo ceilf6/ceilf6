@@ -3,9 +3,18 @@
  * 旧站 .html 直链（/viewer.html、/index.html）与新路由按同一页面处理。
  */
 
-/** 去掉末尾斜杠并转小写；根路径归一化为空串 */
+/**
+ * 先按 React Router 的匹配语义解码百分号编码（如 /v%69ewer 与 /viewer 匹配同一路由），
+ * 再去掉末尾斜杠并转小写；根路径归一化为空串。非法编码保持原样。
+ */
 export function normalizePath(pathname: string): string {
-  return pathname.replace(/\/+$/, "").toLowerCase();
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    // 非法的百分号序列：React Router 同样按原串匹配
+  }
+  return decoded.replace(/\/+$/, "").toLowerCase();
 }
 
 /** 沉浸式证书查看器：/viewer 与旧直链 /viewer.html */
