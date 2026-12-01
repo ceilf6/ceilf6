@@ -6,6 +6,9 @@ import { NoteComments } from "../components/NoteComments";
 import { PageTransition } from "../components/PageTransition";
 import "./Note.css";
 
+/** 灯箱打开期间挂在 <html> 上的状态类（供全站固定定位的主题装饰据此隐藏） */
+const LIGHTBOX_OPEN_CLASS = "is-lightbox-open";
+
 /** 正文三态绑定当前 slug：切换札记的首帧即同步视为 loading，避免旧文闪烁与评论接口提前误发；
     原子部署后旧 index.html 拉新 hash chunk 404 时落错误态，不永久停留「加载中」 */
 type NoteBody =
@@ -58,12 +61,15 @@ export default function Note() {
       (el) => !el.contains(dialogRef.current) && !el.hasAttribute("inert"),
     );
     background.forEach((el) => el.setAttribute("inert", ""));
+    // 根元素状态类：灯箱期间隐藏全站固定定位的主题装饰（类名不以 .note-zoom 开头，避免落入灯箱锁定作用域）
+    document.documentElement.classList.add(LIGHTBOX_OPEN_CLASS);
     closeRef.current?.focus();
     const onKey = (e: globalThis.KeyboardEvent) => e.key === "Escape" && closeZoomRef.current();
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
       background.forEach((el) => el.removeAttribute("inert"));
+      document.documentElement.classList.remove(LIGHTBOX_OPEN_CLASS);
       // 解除 inert 后背景才可聚焦,回焦放在这里;切文章时原图已卸载则跳过
       const trigger = triggerRef.current;
       if (trigger?.isConnected) trigger.focus();

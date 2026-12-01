@@ -187,7 +187,7 @@ describe("全站顶栏挂载边界与会话同步", () => {
   it("/viewer、/viewer/ 与 /viewer.html 不渲染顶栏，其余路由固定渲染顶栏", () => {
     sessionStorage.setItem(SPLASH_KEY, "1");
 
-    for (const viewerPath of ["/viewer?img=1", "/viewer/?img=1", "/viewer.html?img=1"]) {
+    for (const viewerPath of ["/viewer?img=1", "/viewer/?img=1", "/viewer.html?img=1", "/v%69ewer?img=1"]) {
       const { unmount } = render(
         <MemoryRouter initialEntries={[viewerPath]}>
           <App />

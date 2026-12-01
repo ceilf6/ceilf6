@@ -6,7 +6,7 @@ import { IcpFooter } from "../components/IcpFooter";
 import { WaterfallGallery } from "../components/WaterfallGallery";
 import { Hero } from "../components/Hero";
 import { NotesPreview } from "../components/NotesPreview";
-import { startFxProbe } from "../fx/quality";
+import { useFxProbeStart } from "../fx/quality";
 import "./Home.css";
 
 /** 五幕长卷:Hero → 四卡 → 证书画廊 → 博客论坛 → 页脚。
@@ -19,10 +19,11 @@ export default function Home() {
     document.title = "王景宏 · 个人主页";
   }, []);
 
+  useFxProbeStart();
+
   useEffect(() => {
     const root = rootRef.current;
     if (!root) return;
-    const probe = setTimeout(() => startFxProbe(), 3000);
     let cancelled = false;
     let cleanup: (() => void) | undefined;
     import("../fx/scrollActs").then((m) => {
@@ -31,7 +32,6 @@ export default function Home() {
     return () => {
       cancelled = true;
       cleanup?.();
-      clearTimeout(probe);
     };
   }, []);
 

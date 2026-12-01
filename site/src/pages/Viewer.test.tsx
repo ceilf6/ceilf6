@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { BrowserRouter, MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { awards } from "../data/awards";
 import { WaterfallGallery } from "../components/WaterfallGallery";
 import Viewer from "./Viewer";
+import { __resetFxQuality, getFxQuality, startFxProbe } from "../fx/quality";
 
 const at = (search: string, state?: unknown) =>
   render(
@@ -152,5 +153,46 @@ describe("Viewer", () => {
     fireEvent.click(screen.getByAltText(awards[0].alt));
     expect(screen.getByTestId("home-probe")).toBeInTheDocument();
     unmount();
+  });
+});
+
+describe("Viewer 与帧率探针", () => {
+  let queue: FrameRequestCallback[] = [];
+  let now = 0;
+  const pump = (frameMs: number, n: number) => {
+    for (let i = 0; i < n; i++) {
+      now += frameMs;
+      const batch = queue;
+      queue = [];
+      batch.forEach((cb) => cb(now));
+    }
+  };
+
+  beforeEach(() => {
+    __resetFxQuality();
+    queue = [];
+    now = 0;
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      queue.push(cb);
+      return queue.length;
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    __resetFxQuality();
+  });
+
+  it("停留查看器期间的慢帧不计入采样，离开后重新完整采样", () => {
+    startFxProbe(1000, 40);
+    pump(16.7, 20); // 采样进行中
+    const view = at("?img=1");
+    pump(100, 40); // 查看器解码大图的慢帧：旧窗口已丢弃，不会降档
+    expect(getFxQuality()).toBe("full");
+    expect(queue).toHaveLength(0);
+    view.unmount();
+    expect(queue).toHaveLength(1); // 离开后重新排队采样
+    pump(16.7, 80);
+    expect(getFxQuality()).toBe("full");
   });
 });
