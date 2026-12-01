@@ -7,6 +7,7 @@ import { WaterfallGallery } from "../components/WaterfallGallery";
 import { Hero } from "../components/Hero";
 import { NotesPreview } from "../components/NotesPreview";
 import { useFxProbeStart } from "../fx/quality";
+import { ThemeDecor } from "../components/ThemeDecor";
 import "./Home.css";
 
 /** 五幕长卷:Hero → 四卡 → 证书画廊 → 博客论坛 → 页脚。
@@ -43,6 +44,8 @@ export default function Home() {
         </section>
         {/* 窗帘层:hero 钉住(sticky),后续幕作为不透明幕布从其上滑过,幕间背景断层从根上消失 */}
         <div className="acts-curtain">
+          {/* 与首幕那份锁定同一视口坐标；窗帘的 clip-path 把它裁在窗帘盒内 */}
+          <ThemeDecor placement="curtain" />
           <section className="act act-cards" data-act-reveal>
             <div className="readme-section">
               <h2>

@@ -33,6 +33,9 @@
   z-index: 1;
   background: var(--page-background);
   background-attachment: fixed; /* 与 body::before/html 的 viewport 锁定渐变逐像素一致,消除弹性位移接缝 */
+  /* 把窗帘内 position: fixed 的主题装饰裁在窗帘盒内,避免画到窗帘上缘之上的首幕;
+     clip-path 不会像 transform 那样成为 fixed 的包含块 */
+  clip-path: inset(0);
 }
 .act-cards { padding-bottom: 12px; }
 .act-gallery { padding-top: 8px; }

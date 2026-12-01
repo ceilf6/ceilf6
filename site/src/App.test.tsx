@@ -198,7 +198,7 @@ describe("全站顶栏挂载边界与会话同步", () => {
       unmount();
     }
 
-    for (const normalPath of ["/", "/blog", "/vlog", "/awards"]) {
+    for (const normalPath of ["/", "/blog", "/vlog", "/awards", "/viewer%2F?img=1"]) {
       const { unmount } = render(
         <MemoryRouter initialEntries={[normalPath]}>
           <App />
@@ -568,3 +568,100 @@ describe("全站顶栏挂载边界与会话同步", () => {
     expect(meCalls).toBe(4);
   });
 });
+
+describe("主题装饰挂载", () => {
+  const globalLayer = () => document.querySelector('.theme-decor[data-placement="global"]');
+  const layers = (placement: string) =>
+    document.querySelectorAll(`.theme-decor[data-placement="${placement}"]`);
+
+  function Nav() {
+    const navigate = useNavigate();
+    return (
+      <div>
+        <button onClick={() => navigate("/viewer?img=1")}>to-viewer</button>
+        <button onClick={() => navigate("/awards")}>to-awards</button>
+        <button onClick={() => navigate("/")}>to-home</button>
+      </div>
+    );
+  }
+
+  it("二级页渲染全局层；首页不渲染全局层，但首幕与窗帘各一份", async () => {
+    sessionStorage.setItem(SPLASH_KEY, "1");
+    for (const path of ["/blog", "/awards", "/vlog", "/blog/student"]) {
+      const { unmount } = render(
+        <MemoryRouter initialEntries={[path]}>
+          <App />
+        </MemoryRouter>,
+      );
+      expect(layers("global")).toHaveLength(1);
+      unmount();
+    }
+    for (const path of ["/", "/index.html"]) {
+      const { unmount } = render(
+        <MemoryRouter initialEntries={[path]}>
+          <App />
+        </MemoryRouter>,
+      );
+      await waitFor(() => expect(screen.getByTestId("page-home")).toBeInTheDocument());
+      expect(globalLayer()).toBeNull();
+      expect(layers("hero")).toHaveLength(1);
+      expect(layers("curtain")).toHaveLength(1);
+      unmount();
+    }
+  });
+
+  it("查看器（含 /viewer/ 与旧直链）从首次挂载起就不渲染任何装饰", () => {
+    sessionStorage.setItem(SPLASH_KEY, "1");
+    for (const path of ["/viewer?img=1", "/viewer/?img=1", "/viewer.html?img=1"]) {
+      const { unmount } = render(
+        <MemoryRouter initialEntries={[path]}>
+          <App />
+        </MemoryRouter>,
+      );
+      expect(document.querySelector(".theme-decor")).toBeNull();
+      expect(screen.getByTestId("page-viewer")).toBeInTheDocument();
+      unmount();
+    }
+  });
+
+  it("/awards 打开查看器再返回：旧查看器卸载前全局层始终缺席，之后恢复", async () => {
+    sessionStorage.setItem(SPLASH_KEY, "1");
+    render(
+      <MemoryRouter initialEntries={["/awards"]}>
+        <Nav />
+        <App />
+      </MemoryRouter>,
+    );
+    expect(globalLayer()).not.toBeNull();
+    fireEvent.click(screen.getByText("to-viewer"));
+    await waitFor(() => expect(screen.getByTestId("page-viewer")).toBeInTheDocument());
+    expect(globalLayer()).toBeNull();
+    fireEvent.click(screen.getByText("to-awards"));
+    // 旧查看器淡出期间
+    const observer = new MutationObserver(() => {
+      if (screen.queryByTestId("page-viewer")) expect(globalLayer()).toBeNull();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    expect(screen.getByTestId("page-viewer")).toBeInTheDocument();
+    expect(globalLayer()).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("page-awards")).toBeInTheDocument());
+    observer.disconnect();
+    expect(globalLayer()).not.toBeNull();
+  });
+
+  it("从二级页回首页：全局层陪旧页退场，退场完成后卸载", async () => {
+    sessionStorage.setItem(SPLASH_KEY, "1");
+    render(
+      <MemoryRouter initialEntries={["/awards"]}>
+        <Nav />
+        <App />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByText("to-home"));
+    expect(screen.getByTestId("page-awards")).toBeInTheDocument();
+    expect(globalLayer()).not.toBeNull();
+    await waitFor(() => expect(screen.getByTestId("page-home")).toBeInTheDocument());
+    expect(globalLayer()).toBeNull();
+  });
+});
+

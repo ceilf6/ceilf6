@@ -66,6 +66,7 @@ const RUNTIME_WRITTEN: Readonly<Record<string, string>> = {
   "--gx": "src/fx/tilt.ts",
   "--gy": "src/fx/tilt.ts",
   "--r": "scripts/markdown.mjs",
+  "--decor-gutter": "src/components/ThemeDecor.tsx",
 };
 
 /** 全局无宿主限定的伪元素选择器（含 :hover 等伪类后缀，会直接作用到灯箱内部节点及其滚动条/选区） */
@@ -94,6 +95,7 @@ const THEME_OVERRIDABLE_ROOT_COMPOSITES = new Set([
   "--placeholder-fg",
   "--page-background",
   "--page-orbs",
+  "--decor-opacity",
 ]);
 
 /**
