@@ -1,0 +1,220 @@
+/* 主题装饰层（ThemeDecor）
+ *
+ * 通道级 α 上限契约（方案 §4.2）：每个通道的最大不透明度写死在 .theme-decor 上，
+ * 对比度门禁（scripts/decor-contrast.mjs）从这里读取；图元只能取上限或其较小倍数。
+ *   --decor-a1 0.55  远景大面积
+ *   --decor-a2 0.70  中景
+ *   --decor-a3 0.80  点缀条纹
+ *   --decor-a4 0.70  茎干细线
+ * 颜色与透明度分开写：fill: rgb(var(--decor-N-rgb)) + fill-opacity: var(--decor-aN)。
+ * 组件 CSS 不写 [data-theme]：场景由 React 选择，颜色由 tokens.css 的主题块切换。
+ */
+.theme-decor {
+  --decor-a1: 0.55;
+  --decor-a2: 0.7;
+  --decor-a3: 0.8;
+  --decor-a4: 0.7;
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  contain: layout paint;
+  /* 外层只负责切换主题时的淡入，基础值恒为 1；主题强度由内层 .theme-decor-scene 承担 */
+  opacity: 1;
+}
+
+.theme-decor--global,
+.theme-decor--curtain {
+  z-index: -1;
+}
+
+.theme-decor--hero {
+  z-index: 1;
+}
+
+.theme-decor-scene {
+  position: absolute;
+  inset: 0;
+  opacity: var(--decor-opacity);
+}
+
+/* 页面过渡位移期间（入场未完成或正在退场）祖先带 transform，会改变 fixed 的定位基准，先隐藏 */
+.theme-decor.is-unsettled,
+.theme-decor.is-leaving {
+  visibility: hidden;
+}
+
+/* 配图灯箱打开期间隐藏装饰（Note.tsx 在 <html> 上挂 is-lightbox-open） */
+.is-lightbox-open .theme-decor {
+  visibility: hidden;
+}
+
+.theme-decor.is-entering {
+  animation: decorIn 240ms ease-out;
+}
+
+@keyframes decorIn {
+  from {
+    opacity: 0;
+  }
+}
+
+/* 低帧率降档：根节点与全部子孙都停止动画，保留静止构图 */
+.theme-decor--static,
+.theme-decor--static * {
+  animation: none !important;
+}
+
+/* ---------- 图元定位 ---------- */
+
+.decor-part {
+  position: absolute;
+  display: block;
+  overflow: visible;
+}
+
+.decor-empty {
+  width: 0;
+  height: 0;
+}
+
+/* 底边带：全宽，高度与页脚保留区共用 --decor-band-h */
+.decor-band {
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: var(--decor-band-h);
+}
+
+/* 左下 / 右下主体 */
+.decor-corner {
+  bottom: 0;
+  height: clamp(120px, 24vh, 320px);
+  width: auto;
+  max-width: 16vw;
+}
+
+.decor-corner--left {
+  left: 0;
+}
+
+.decor-corner--right {
+  right: 0;
+}
+
+/* 右上角主体（顶栏下方） */
+.decor-top {
+  top: 64px;
+  right: 0;
+  width: min(14vw, 160px);
+  height: auto;
+}
+
+/* 亮点：只出现在外侧留白带内，水平位置由 TSX 按 --decor-gutter 计算 */
+.decor-firefly {
+  width: 12px;
+  height: 12px;
+  animation: decorFloat 8s ease-in-out infinite alternate;
+}
+
+/* ---------- 着色 ---------- */
+
+.decor-fill-1 {
+  fill: rgb(var(--decor-1-rgb));
+  fill-opacity: var(--decor-a1);
+}
+
+.decor-fill-2 {
+  fill: rgb(var(--decor-2-rgb));
+  fill-opacity: var(--decor-a2);
+}
+
+.decor-fill-4 {
+  fill: rgb(var(--decor-4-rgb));
+  fill-opacity: var(--decor-a4);
+}
+
+/* 远景松树：同一通道取上限的较小倍数，形成前后层次 */
+.decor-faint {
+  fill-opacity: calc(var(--decor-a1) * 0.6);
+}
+
+.decor-stroke-4 {
+  fill: none;
+  stroke: rgb(var(--decor-4-rgb));
+  stroke-opacity: var(--decor-a4);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+
+.decor-glow {
+  fill: rgb(var(--decor-glow-rgb));
+}
+
+.decor-glow--halo {
+  fill-opacity: 0.25;
+}
+
+/* ---------- 动画（只动 transform 与 opacity） ---------- */
+
+.decor-sway {
+  transform-box: fill-box;
+  transform-origin: 0% 100%;
+  animation: decorSway 7s ease-in-out infinite alternate;
+}
+
+@keyframes decorSway {
+  from {
+    transform: rotate(-2deg);
+  }
+  to {
+    transform: rotate(2deg);
+  }
+}
+
+@keyframes decorFloat {
+  from {
+    transform: translateY(-8px);
+    opacity: 0.55;
+  }
+  to {
+    transform: translateY(8px);
+    opacity: 1;
+  }
+}
+
+/* ---------- 响应式降级（方案 §4.4） ---------- */
+
+@media (max-width: 900px) {
+  .decor-corner {
+    height: min(120px, 24vh);
+    max-width: 28vw;
+  }
+
+  .decor-top {
+    width: 72px;
+  }
+}
+
+/* <= 400px：每个场景只保留专属主体（森林为底边草叶带 + 左下蕨叶） */
+@media (max-width: 400px) {
+  .decor-hide-xs {
+    display: none;
+  }
+
+  .decor-corner {
+    height: min(96px, 24vh);
+  }
+}
+
+/* 矮视口（横屏手机等）：隐藏上角图元，角部主体收窄到居中面板之外 */
+@media (max-height: 540px) {
+  .decor-top {
+    display: none;
+  }
+
+  .decor-corner {
+    height: min(80px, 24vh);
+    max-width: min(9vw, 72px);
+  }
+}

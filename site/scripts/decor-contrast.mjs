@@ -1,0 +1,333 @@
+/**
+ * 主题装饰对比度门禁的计算核心（零依赖，供 src/styles/decor-contrast.test.ts 与命令行报告共用）。
+ *
+ * 思路：解析 tokens.css 得到各主题的通道色与页面背景渐变，在装饰所在区域的取样点上合成「页面底色」，
+ * 再把可能覆盖该点的装饰图元层逐一组合叠加，比较正文等前景色在加装饰前后的对比度。
+ *
+ * 命令行：node scripts/decor-contrast.mjs  → 打印各主题 × 取样点 × 前景的基线与最差值。
+ */
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SITE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+export const TOKENS_PATH = resolve(SITE_DIR, "src/styles/tokens.css");
+export const DECOR_CSS_PATH = resolve(SITE_DIR, "src/components/ThemeDecor.css");
+export const THEMES = Object.freeze(["midnight", "forest", "shore"]);
+export const AA = 4.5;
+
+// ---------- 颜色数学 ----------
+
+function srgbToLinear(c) {
+  const s = c / 255;
+  return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+}
+
+export function luminance([r, g, b]) {
+  return 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
+}
+
+export function contrast(a, b) {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** source-over：把带 α 的颜色盖到不透明底色上 */
+export function over(bottom, top, alpha) {
+  return bottom.map((c, i) => top[i] * alpha + c * (1 - alpha));
+}
+
+/**
+ * 装饰场景内的多层图元先在组内 source-over 合成（从远到近），再整体乘组透明度盖到底色上，
+ * 对应 .theme-decor-scene { opacity: var(--decor-opacity) } 的分组绘制。
+ * layers: [{ rgb, alpha }]，按从远到近排列。
+ */
+export function compositeGroup(base, layers, groupOpacity) {
+  if (layers.length === 0) return base;
+  let color = [0, 0, 0];
+  let alpha = 0;
+  for (const { rgb, alpha: a } of layers) {
+    const outA = a + alpha * (1 - a);
+    color = color.map((c, i) => (rgb[i] * a + c * alpha * (1 - a)) / outA);
+    alpha = outA;
+  }
+  return over(base, color, alpha * groupOpacity);
+}
+
+/** 非空子集（含全集），用来枚举可能覆盖同一点的图元组合 */
+export function nonEmptySubsets(items) {
+  const out = [];
+  for (let mask = 1; mask < 1 << items.length; mask++) {
+    out.push(items.filter((_, i) => mask & (1 << i)));
+  }
+  return out;
+}
+
+// ---------- tokens.css 解析 ----------
+
+function stripComments(css) {
+  return css.replace(/\/\*[\s\S]*?\*\//g, "");
+}
+
+function blockBody(css, selectorRe) {
+  const m = selectorRe.exec(css);
+  if (!m) return null;
+  let depth = 1;
+  let i = m.index + m[0].length;
+  const start = i;
+  while (i < css.length && depth > 0) {
+    if (css[i] === "{") depth++;
+    else if (css[i] === "}") depth--;
+    i++;
+  }
+  return css.slice(start, i - 1);
+}
+
+function parseDecls(body) {
+  const decls = new Map();
+  if (!body) return decls;
+  // 只取顶层声明（tokens.css 的主题块内没有嵌套规则）
+  for (const raw of body.split(/;(?![^(]*\))/)) {
+    const idx = raw.indexOf(":");
+    if (idx < 0) continue;
+    const prop = raw.slice(0, idx).trim();
+    if (!prop.startsWith("--")) continue;
+    decls.set(prop, raw.slice(idx + 1).trim().replace(/\s+/g, " "));
+  }
+  return decls;
+}
+
+/** 返回 { midnight: Map, forest: Map, shore: Map }，主题块覆盖 :root */
+export function loadThemeVars(tokensCss = readFileSync(TOKENS_PATH, "utf8")) {
+  const css = stripComments(tokensCss);
+  const root = parseDecls(blockBody(css, /(^|\n):root\s*\{/));
+  const out = { midnight: new Map(root) };
+  for (const theme of ["forest", "shore"]) {
+    const body = blockBody(css, new RegExp(`:root\\[data-theme="${theme}"\\]\\s*\\{`));
+    out[theme] = new Map([...root, ...parseDecls(body)]);
+  }
+  return out;
+}
+
+export function rgbOf(vars, name) {
+  const raw = vars.get(`--${name}-rgb`);
+  if (!raw) throw new Error(`未定义 --${name}-rgb`);
+  const parts = raw.split(",").map((s) => Number(s.trim()));
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+    throw new Error(`--${name}-rgb 不是 R, G, B 三元组: ${raw}`);
+  }
+  return parts;
+}
+
+export function numberOf(vars, name) {
+  const raw = vars.get(`--${name}`);
+  const n = Number(raw);
+  if (raw === undefined || !Number.isFinite(n)) throw new Error(`--${name} 不是数值: ${raw}`);
+  return n;
+}
+
+const RADIAL_RE =
+  /radial-gradient\(\s*([\d.]+)% ([\d.]+)% at ([\d.]+)% ([\d.]+)%,\s*rgba\(var\(--([a-z0-9-]+)-rgb\),\s*([\d.]+)\)\s+0%,\s*transparent\s+([\d.]+)%\s*\)/g;
+
+/** 解析 --page-background / --page-orbs 里的径向渐变层（CSS 中先写的在上层） */
+export function parseRadials(value) {
+  const layers = [];
+  for (const m of value.matchAll(RADIAL_RE)) {
+    layers.push({
+      rx: Number(m[1]),
+      ry: Number(m[2]),
+      cx: Number(m[3]),
+      cy: Number(m[4]),
+      channel: m[5],
+      alpha: Number(m[6]),
+      stop: Number(m[7]) / 100,
+    });
+  }
+  return layers;
+}
+
+/** 椭圆径向渐变在 (x%, y%) 处的 α；shift 为允许的中心平移量（同为百分比），取最靠近取样点的位置 */
+export function radialAlphaAt(layer, x, y, shift = 0) {
+  const dx = Math.max(0, Math.abs(x - layer.cx) - shift) / layer.rx;
+  const dy = Math.max(0, Math.abs(y - layer.cy) - shift) / layer.ry;
+  const d = Math.hypot(dx, dy);
+  if (d >= layer.stop) return 0;
+  return layer.alpha * (1 - d / layer.stop);
+}
+
+/**
+ * 页面在 (x%, y%) 处可能呈现的底色集合。
+ * - 线性底渐变随宽高比移动，保守取 void / deep / midnight 三个色标；
+ * - --page-background 的径向层按位置精确计算；
+ * - --page-orbs（body::after，inset -12%、floatOrbs 平移约 3%）按就近峰值保守计入；首页窗帘不透明、
+ *   看不到光斑，所以有、无光斑两种都返回，由调用方取最差。
+ */
+export function pageBackgroundsAt(vars, x, y) {
+  const bases = ["bg-void", "bg-deep", "bg-midnight"].map((n) => rgbOf(vars, n));
+  const radials = parseRadials(vars.get("--page-background") ?? "");
+  const orbs = parseRadials(vars.get("--page-orbs") ?? "");
+  // 光斑层坐标系是 inset -12% 的放大盒
+  const ox = ((x + 12) / 124) * 100;
+  const oy = ((y + 12) / 124) * 100;
+  const out = [];
+  for (const base of bases) {
+    let c = base;
+    for (const layer of [...radials].reverse()) {
+      c = over(c, rgbOf(vars, layer.channel), radialAlphaAt(layer, x, y));
+    }
+    out.push(c);
+    let withOrbs = c;
+    for (const layer of [...orbs].reverse()) {
+      withOrbs = over(withOrbs, rgbOf(vars, layer.channel), radialAlphaAt(layer, ox, oy, 4));
+    }
+    out.push(withOrbs);
+  }
+  return out;
+}
+
+// ---------- ThemeDecor.css 解析 ----------
+
+/** 从 ThemeDecor.css 的 .theme-decor 规则读出通道 α 上限 --decor-a1..a4 */
+export function loadChannelAlphaCaps(decorCss = readFileSync(DECOR_CSS_PATH, "utf8")) {
+  const css = stripComments(decorCss);
+  const body = blockBody(css, /(^|\n)\.theme-decor\s*\{/);
+  const decls = parseDecls(body);
+  const caps = {};
+  for (const n of [1, 2, 3, 4]) {
+    const v = Number(decls.get(`--decor-a${n}`));
+    if (!Number.isFinite(v) || v <= 0 || v > 1) {
+      throw new Error(`.theme-decor 必须声明 0 < --decor-a${n} <= 1，实际为 ${decls.get(`--decor-a${n}`)}`);
+    }
+    caps[n] = v;
+  }
+  return caps;
+}
+
+// ---------- 构图：各主题在各取样点可能叠加的图元层 ----------
+
+/**
+ * 取样点（视口百分比）与可能覆盖它的图元层（通道号，按从远到近）。
+ * 依据方案 §4.4 的构图；新增或调整图元时必须同步这里，门禁才覆盖得到。
+ * accent（--decor-glow-rgb）不进入对比度门禁，由几何检测保证不与文字重叠。
+ */
+export const DECOR_REGIONS = Object.freeze({
+  forest: [
+    { id: "底边中点", x: 50, y: 100, layers: [1] }, // 草叶带
+    { id: "左下", x: 8, y: 92, layers: [1, 2, 4] }, // 草叶带 + 蕨叶 + 叶柄
+    { id: "右下", x: 92, y: 92, layers: [1, 1, 4] }, // 草叶带 + 远近两层松树剪影 + 树干
+    { id: "左下光斑中心", x: 14, y: 72, layers: [2] }, // 蕨叶上部
+    { id: "右上", x: 90, y: 12, layers: [2, 4] }, // 垂藤叶 + 藤茎
+  ],
+  shore: [
+    { id: "底边中点", x: 50, y: 100, layers: [1, 2] }, // 远浪 + 近浪
+    { id: "左下", x: 8, y: 92, layers: [1, 2, 4, 3, 2] }, // 海浪 + 沙丘 + 伞面条纹两色
+    { id: "右下", x: 92, y: 92, layers: [1, 2, 4, 2] }, // 海浪 + 棕榈树干 + 棕榈叶
+    { id: "左下光斑中心", x: 14, y: 72, layers: [3, 2, 4] }, // 伞面 + 伞杆
+    { id: "右上", x: 90, y: 12, layers: [3] }, // 日面与射线
+    { id: "左上海鸥", x: 8, y: 6, layers: [4] }, // 海鸥细线
+  ],
+  midnight: [
+    { id: "右上", x: 90, y: 12, layers: [1, 2] }, // 月晕 + 月面
+    { id: "右下（矮视口新月）", x: 92, y: 92, layers: [1, 2] },
+  ],
+});
+
+/** 有底边带的主题才会在页脚处叠加装饰（星夜没有底边带） */
+export const FOOTER_LAYERS = Object.freeze({ forest: [1], shore: [1, 2], midnight: [] });
+
+// ---------- 前景 ----------
+
+/** 返回 [{ id, rgb, alpha }]：正文、次级、链接、引用（组透明度 0.9） */
+export function foregrounds(vars) {
+  return [
+    { id: "正文 --text-main", rgb: rgbOf(vars, "text-main"), alpha: 1 },
+    { id: "次级 --text-muted", rgb: rgbOf(vars, "text-muted"), alpha: 1 },
+    { id: "链接 --accent-gold", rgb: rgbOf(vars, "accent-gold"), alpha: 1 },
+    { id: "引用（--text-muted × 0.9）", rgb: rgbOf(vars, "text-muted"), alpha: 0.9 },
+  ];
+}
+
+function footerForeground(vars) {
+  const fg = vars.get("--footer-fg") ?? "";
+  const m = /var\(--(text-main|text-muted)\)/.exec(fg);
+  if (!m) throw new Error(`无法解析 --footer-fg: ${fg}`);
+  return { id: "页脚", rgb: rgbOf(vars, m[1]), alpha: numberOf(vars, "footer-opacity") };
+}
+
+function contrastOn(bg, fg) {
+  return contrast(over(bg, fg.rgb, fg.alpha), bg);
+}
+
+/**
+ * 对一个取样点的一个前景：在所有可能底色、所有图元覆盖组合下，返回最低的「基线」与最低的「加装饰后」对比度，
+ * 以及是否通过分流判定（基线 >= 4.5 时要求加装饰后 >= 4.5；否则要求不低于基线）。
+ * 判定逐个底色进行，保证比较的是同一位置、同一底色上有无装饰的差异。
+ */
+export function evaluate({ backgrounds, fg, layerRgbs, groupOpacity }) {
+  let worstBaseline = Infinity;
+  let worstAfter = Infinity;
+  let pass = true;
+  // 没有图元覆盖时，加装饰后与基线相同
+  const combos = layerRgbs.length ? nonEmptySubsets(layerRgbs) : [[]];
+  for (const bg of backgrounds) {
+    const baseline = contrastOn(bg, fg);
+    worstBaseline = Math.min(worstBaseline, baseline);
+    for (const combo of combos) {
+      const after = contrastOn(compositeGroup(bg, combo, groupOpacity), fg);
+      worstAfter = Math.min(worstAfter, after);
+      const ok = baseline >= AA ? after >= AA : after >= baseline - 1e-9;
+      if (!ok) pass = false;
+    }
+  }
+  return { baseline: worstBaseline, after: worstAfter, pass };
+}
+
+/** 生成整份报告：[{ theme, region, fg, baseline, after, pass }] */
+export function buildReport({ tokensCss, decorCss } = {}) {
+  const themes = loadThemeVars(tokensCss);
+  const caps = loadChannelAlphaCaps(decorCss);
+  const rows = [];
+  for (const theme of THEMES) {
+    const vars = themes[theme];
+    const groupOpacity = numberOf(vars, "decor-opacity");
+    const layerOf = (n) => ({ rgb: rgbOf(vars, `decor-${n}`), alpha: caps[n] });
+    for (const region of DECOR_REGIONS[theme]) {
+      const backgrounds = pageBackgroundsAt(vars, region.x, region.y);
+      const layerRgbs = region.layers.map(layerOf);
+      for (const fg of foregrounds(vars)) {
+        rows.push({ theme, region: region.id, fg: fg.id, ...evaluate({ backgrounds, fg, layerRgbs, groupOpacity }) });
+      }
+    }
+    const footerBgs = pageBackgroundsAt(vars, 50, 100);
+    rows.push({
+      theme,
+      region: "页脚",
+      fg: "页脚 --footer-fg × --footer-opacity",
+      ...evaluate({
+        backgrounds: footerBgs,
+        fg: footerForeground(vars),
+        layerRgbs: FOOTER_LAYERS[theme].map(layerOf),
+        groupOpacity,
+      }),
+    });
+  }
+  return rows;
+}
+
+const isDirectCli =
+  process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+
+if (isDirectCli) {
+  const rows = buildReport();
+  for (const r of rows) {
+    const flag = r.pass ? "  " : "✗ ";
+    console.log(
+      `${flag}${r.theme.padEnd(9)} ${r.region.padEnd(12)} ${r.fg.padEnd(34)} 基线 ${r.baseline.toFixed(2)}  加装饰最差 ${r.after.toFixed(2)}`,
+    );
+  }
+  const failed = rows.filter((r) => !r.pass);
+  if (failed.length) {
+    console.error(`\n${failed.length} 项未通过`);
+    process.exit(1);
+  }
+}

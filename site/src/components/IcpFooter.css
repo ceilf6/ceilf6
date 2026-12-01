@@ -2,7 +2,8 @@
 
 .icp-footer {
   text-align: center;
-  padding: 0 20px 18px;
+  /* 底部保留主题装饰底边带的高度,滚到页底时备案链接完整落在底边带之上 */
+  padding: 0 20px calc(18px + var(--decor-band-h));
   position: relative;
   z-index: 1;
 }

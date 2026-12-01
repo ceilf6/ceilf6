@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest";
 import { isHomePath, isViewerPath, normalizePath } from "./routePaths";
 
 describe("routePaths", () => {
-  it("normalizePath 解码百分号编码；非法编码保持原样", () => {
+  it("normalizePath 解码百分号编码；非法编码整串保持原样", () => {
     expect(normalizePath("/v%69ewer")).toBe("/viewer");
     expect(normalizePath("/bad%zz")).toBe("/bad%zz");
+    expect(normalizePath("/v%69ewer/bad%zz")).toBe("/v%69ewer/bad%zz");
     // 段内的 %2F 不是路径分隔符，不能被当作尾斜杠删掉
     expect(normalizePath("/viewer%2F")).toBe("/viewer%2f");
     expect(normalizePath("/%2F")).toBe("/%2f");
@@ -32,5 +33,23 @@ describe("routePaths", () => {
     for (const p of ["/blog", "/index", "/home", "/%2F"]) {
       expect(isHomePath(p)).toBe(false);
     }
+  });
+});
+
+describe("装饰相关路由判断", () => {
+  it("hasPageTransition：内容页有退场动画，重定向与未知路径没有", async () => {
+    const { hasPageTransition } = await import("./routePaths");
+    for (const p of ["/", "/awards", "/blog", "/vlog", "/viewer", "/viewer/", "/blog/student"]) {
+      expect(hasPageTransition(p)).toBe(true);
+    }
+    for (const p of ["/viewer.html", "/index.html", "/blog.html", "/vlog.html", "/notes/x", "/blog/a/b"]) {
+      expect(hasPageTransition(p)).toBe(false);
+    }
+  });
+
+  it("showsGlobalDecor：首页与查看器不显示二级页全局装饰层", async () => {
+    const { showsGlobalDecor } = await import("./routePaths");
+    for (const p of ["/blog", "/awards", "/vlog", "/blog/student"]) expect(showsGlobalDecor(p)).toBe(true);
+    for (const p of ["/", "/index.html", "/viewer", "/viewer.html"]) expect(showsGlobalDecor(p)).toBe(false);
   });
 });

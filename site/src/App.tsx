@@ -1,4 +1,4 @@
-import { Suspense, lazy, useRef } from "react";
+import { Suspense, lazy, useRef, useState } from "react";
 import {
   Navigate,
   Route,
@@ -11,7 +11,8 @@ import { AnimatePresence } from "framer-motion";
 import { SiteHeader } from "./components/SiteHeader";
 import { SplashScreen } from "./components/SplashScreen";
 import { SessionProvider } from "./session/SessionProvider";
-import { isViewerPath } from "./routePaths";
+import { hasPageTransition, isViewerPath, showsGlobalDecor } from "./routePaths";
+import { ThemeDecor } from "./components/ThemeDecor";
 import Home from "./pages/Home";
 import Awards from "./pages/Awards";
 import Blog from "./pages/Blog";
@@ -63,13 +64,25 @@ export default function App() {
 
   const hideSiteHeader = isViewerPath(location.pathname);
 
+  // 二级页全局装饰层按「已呈现」的路由显隐：旧页退场完成（onExitComplete）后才切到新路径，
+  // 从二级页回首页时装饰陪旧页退场，从查看器返回时旧查看器淡出期间保持缺席。
+  // 重定向路由没有退场动画，离开时立即同步。
+  const [presentedPath, setPresentedPath] = useState(location.pathname);
+  const latestPathRef = useRef(location.pathname);
+  latestPathRef.current = location.pathname;
+  if (presentedPath !== location.pathname && !hasPageTransition(presentedPath)) {
+    setPresentedPath(location.pathname);
+  }
+
   return (
     <SessionProvider>
       <SplashScreen />
+      {showsGlobalDecor(presentedPath) && <ThemeDecor placement="global" />}
       {!hideSiteHeader && <SiteHeader />}
       <AnimatePresence
         mode="wait"
         onExitComplete={() => {
+          setPresentedPath(latestPathRef.current);
           if (latestNavRef.current.navigationType !== "POP" && !latestNavRef.current.hash) {
             window.scrollTo(0, 0);
           }

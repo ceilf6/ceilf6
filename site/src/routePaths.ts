@@ -3,12 +3,15 @@
  * 旧站 .html 直链（/viewer.html、/index.html）与新路由按同一页面处理。
  */
 
-/** 解码单个路径段；段内解出的 `/` 重新编码为 %2F，非法编码保持原样 */
-function decodeSegment(segment: string): string {
+/** 按段解码百分号编码；段内解出的 `/` 重新编码为 %2F，任一段出现非法编码时与 React Router decodePath 一致整串保持原样 */
+function decodePathPreservingEncodedSlashes(pathname: string): string {
   try {
-    return decodeURIComponent(segment).replace(/\//g, "%2F");
+    return pathname
+      .split("/")
+      .map((segment) => decodeURIComponent(segment).replace(/\//g, "%2F"))
+      .join("/");
   } catch {
-    return segment;
+    return pathname;
   }
 }
 
@@ -18,7 +21,7 @@ function decodeSegment(segment: string): string {
  * 再去掉末尾斜杠并转小写；根路径归一化为空串。
  */
 export function normalizePath(pathname: string): string {
-  return pathname.split("/").map(decodeSegment).join("/").replace(/\/+$/, "").toLowerCase();
+  return decodePathPreservingEncodedSlashes(pathname).replace(/\/+$/, "").toLowerCase();
 }
 
 /** 沉浸式证书查看器：/viewer 与旧直链 /viewer.html */
@@ -31,4 +34,25 @@ export function isViewerPath(pathname: string): boolean {
 export function isHomePath(pathname: string): boolean {
   const p = normalizePath(pathname);
   return p === "" || p === "/index.html";
+}
+
+/**
+ * 由 PageTransition 包裹、切换时有退场动画的页面路由。其余路径（/viewer.html、/index.html、
+ * /blog.html、/vlog.html 及未知路径）是不挂 PageTransition 的重定向路由，离开时没有退场动画。
+ */
+export function hasPageTransition(pathname: string): boolean {
+  const p = normalizePath(pathname);
+  return (
+    p === "" ||
+    p === "/awards" ||
+    p === "/blog" ||
+    p === "/vlog" ||
+    p === "/viewer" ||
+    /^\/blog\/[^/]+$/.test(p)
+  );
+}
+
+/** 二级页全局装饰层是否显示：首页有自己的首幕与窗帘两份装饰，查看器不挂装饰 */
+export function showsGlobalDecor(pathname: string): boolean {
+  return !isHomePath(pathname) && !isViewerPath(pathname);
 }
