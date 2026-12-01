@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """为 Repo Guard 选择评审引擎链，保证评审与开发来自不同厂商。
 
-只读取 PR 最新提交信息的 git 尾注块（标题之后的最后一段），不解析 PR / Issue 正文的 Markdown。
+只读取 PR 最新提交信息的 git 尾注块（由 `git interpret-trailers --parse` 按 git 规则解析），
+不解析 PR / Issue 正文的 Markdown。
 优先级（高到低）：
 1. 显式声明：`Repo-Guard-Engine: codex,agy`，可选 `Repo-Guard-Agy-Model: <slug>`（同一键取最后一次出现，
    末次为空视为撤销）。已识别开发方时，链中与开发方同厂商的引擎会被剔除；全部被剔除则按推断处理。
@@ -90,33 +91,45 @@ def parse_engine_chain(raw: str) -> tuple[str, ...] | None:
     return tuple(items)
 
 
-# git 尾注行：行首为键（字母数字与连字符）加冒号；以空白开头的行是上一条尾注的续行
-TRAILER_LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*:")
+class TrailerParseError(RuntimeError):
+    """无法用 git 解析提交尾注。"""
+
+
+def _hermetic_git_env() -> dict[str, str]:
+    """隔离用户与系统级 git 配置（如 trailer.* 自定义分隔符），保证解析结果只取决于提交信息本身。"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG")}
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
 
 
 def trailer_block(commit_message: str) -> list[str]:
-    """返回提交信息的尾注块：标题之后的最后一个非空段落，且整段每行都是尾注或续行。
+    """用 git 自身的规则解析提交尾注块，返回规范化后的 `Key: value` 行。
 
-    只有标题的提交、或最后一段混有普通正文（例如文中举例的 `Repo-Guard-Engine: dsh`）时，
-    视为没有尾注块，与 git 对纯尾注段落的识别一致。
+    直接调用 `git interpret-trailers --parse`：标题段不算尾注、多余空行、冒号前空白、续行折叠、
+    混有普通正文的末段等边界都与 git 完全一致，不再自行维护一套近似规则。
     """
-    text = (commit_message or "").replace("\r\n", "\n").strip()
-    paragraphs = [p for p in re.split(r"\n[ \t]*\n", text) if p.strip()]
-    if len(paragraphs) < 2:
+    if not (commit_message or "").strip():
         return []
-    lines = paragraphs[-1].split("\n")
-    if not TRAILER_LINE_RE.match(lines[0]):
-        return []
-    if not all(TRAILER_LINE_RE.match(line) or line[:1] in (" ", "\t") for line in lines):
-        return []
-    # 与 git 一致：续行折叠进上一条尾注的值（以一个空格连接）
-    folded: list[str] = []
-    for line in lines:
-        if line[:1] in (" ", "\t"):
-            folded[-1] = f"{folded[-1].rstrip()} {line.strip()}"
-        else:
-            folded.append(line)
-    return folded
+    try:
+        proc = subprocess.run(
+            ["git", "interpret-trailers", "--parse"],
+            input=commit_message,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_hermetic_git_env(),
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise TrailerParseError(f"git interpret-trailers 执行失败: {exc}") from exc
+    if proc.returncode != 0:
+        raise TrailerParseError(
+            f"git interpret-trailers 退出码 {proc.returncode}: {proc.stderr.strip()[:300]}"
+        )
+    return [line for line in proc.stdout.split("\n") if line.strip()]
 
 
 def trailer_values(regex: re.Pattern[str], commit_message: str) -> list[str]:
@@ -315,11 +328,15 @@ def main() -> int:
             # PR 事件读不到提交时不能静默回退到可能同厂商的默认链，直接让选择步骤失败
             print(f"::error::{exc}", file=sys.stderr)
             return 1
-    result = select(
-        commit_message=commit_message,
-        default_engine=env.get("DEFAULT_ENGINE", ""),
-        default_agy_model=env.get("DEFAULT_AGY_MODEL", ""),
-    )
+    try:
+        result = select(
+            commit_message=commit_message,
+            default_engine=env.get("DEFAULT_ENGINE", ""),
+            default_agy_model=env.get("DEFAULT_AGY_MODEL", ""),
+        )
+    except TrailerParseError as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        return 1
     lines = [f"engine={result.engine}", f"agy_model={result.agy_model}", f"reason={result.reason}"]
     out_path = env.get("GITHUB_OUTPUT")
     if out_path:

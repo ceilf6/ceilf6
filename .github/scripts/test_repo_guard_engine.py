@@ -161,6 +161,28 @@ class DeclarationTests(unittest.TestCase):
         wrapped = "ci: x\n\nCo-Authored-By: Claude Opus 5.5\n <noreply@anthropic.com>\n"
         self.assertEqual(sel(wrapped).engine, "codex,agy,dsh")
 
+    def test_extra_blank_lines_and_space_before_colon_follow_git(self):
+        for msg in (
+            "ci: x\n\n\nCo-Authored-By: Claude <bot@anthropic.com>\n",
+            "ci: x\n\nCo-Authored-By : Claude <bot@anthropic.com>\n",
+        ):
+            r = sel(msg, default_engine="claude-code")
+            self.assertEqual(r.engine, "codex,agy,dsh", repr(msg))
+            self.assertEqual(r.agy_model, rge.CROSS_VENDOR_AGY_MODEL)
+
+    def test_user_git_config_does_not_change_parsing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "gitconfig")
+            with open(cfg, "w") as fh:
+                fh.write("[trailer]\n\tseparators = \"#\"\n")
+            with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": cfg}):
+                self.assertEqual(sel(CLAUDE_COMMIT).engine, "codex,agy,dsh")
+
+    def test_trailer_parse_failure_raises_instead_of_falling_back(self):
+        with mock.patch.dict(os.environ, {"PATH": ""}):
+            with self.assertRaises(rge.TrailerParseError):
+                sel(CLAUDE_COMMIT)
+
     def test_indented_declaration_is_not_a_trailer(self):
         self.assertEqual(sel("ci: x\n\n    Repo-Guard-Engine: dsh\n").engine, "claude-code,codex,dsh")
 
