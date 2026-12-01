@@ -147,6 +147,23 @@ describe("帧率探针单例：启动、暂停与恢复", () => {
     b.unmount();
   });
 
+  it("两处调用方都保持挂载、定时器都到期时，也只排入一个采样帧", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const Probe = () => {
+      useFxProbeStart(3000);
+      return null;
+    };
+    const a = render(<Probe />);
+    const b = render(<Probe />);
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(rafCalls).toBe(1);
+    expect(queue).toHaveLength(1);
+    a.unmount();
+    b.unmount();
+  });
+
   it("挂载不足延迟时长即卸载，探针不启动", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const Probe = () => {

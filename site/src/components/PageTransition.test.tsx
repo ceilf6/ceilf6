@@ -1,9 +1,20 @@
 import { render, screen, waitFor } from "@testing-library/react";
+import { AnimatePresence } from "framer-motion";
 import { describe, expect, it } from "vitest";
 import { PageTransition, usePageSettled } from "./PageTransition";
 
-function SettledProbe() {
-  return <span data-testid="settled">{String(usePageSettled())}</span>;
+function SettledProbe({ id = "" }: { id?: string }) {
+  return <span data-testid={`settled${id}`}>{String(usePageSettled())}</span>;
+}
+
+function Pages({ page }: { page: string }) {
+  return (
+    <AnimatePresence mode="wait">
+      <PageTransition key={page} testId={`page-${page}`}>
+        <SettledProbe id={`-${page}`} />
+      </PageTransition>
+    </AnimatePresence>
+  );
 }
 
 describe("PageTransition 就绪上下文", () => {
@@ -23,5 +34,20 @@ describe("PageTransition 就绪上下文", () => {
   it("不在 PageTransition 内时读到默认值 true", () => {
     render(<SettledProbe />);
     expect(screen.getByTestId("settled")).toHaveTextContent("true");
+  });
+
+  it("退场开始后旧页立即回到 false，直到旧页卸载、新页完成入场", async () => {
+    const view = render(<Pages page="a" />);
+    await waitFor(() => expect(screen.getByTestId("settled-a")).toHaveTextContent("true"), {
+      timeout: 2000,
+    });
+    view.rerender(<Pages page="b" />);
+    // 旧页仍在 DOM 中执行退场位移，此时必须为 false
+    expect(screen.getByTestId("page-a")).toBeInTheDocument();
+    expect(screen.getByTestId("settled-a")).toHaveTextContent("false");
+    await waitFor(() => expect(screen.queryByTestId("page-a")).toBeNull(), { timeout: 2000 });
+    await waitFor(() => expect(screen.getByTestId("settled-b")).toHaveTextContent("true"), {
+      timeout: 2000,
+    });
   });
 });
