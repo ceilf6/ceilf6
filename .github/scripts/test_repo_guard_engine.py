@@ -520,7 +520,7 @@ class WorkflowSnippetTests(unittest.TestCase):
                 ("", ""),
             ):
                 fb = run_fallback(raw_engine, raw_model)
-                expected = rge.select("", default_engine=raw_engine, default_agy_model=raw_model)
+                expected = rge.select(commit_message="", default_engine=raw_engine, default_agy_model=raw_model)
                 self.assertEqual(fb["engine"], expected.engine, (raw_engine, raw_model))
                 self.assertEqual(fb["agy_model"], expected.agy_model, (raw_engine, raw_model))
                 self.assertEqual(fb["head_sha"], expected_sha)
