@@ -392,5 +392,103 @@ class MainTests(unittest.TestCase):
         self.assertNotIn("api", out["engine"].split(","))
 
 
+class WorkflowSnippetTests(unittest.TestCase):
+    """直接加载并实跑 .github/workflows/repo-guard.yml 中的内联脚本片段，防止 shell 错误被掩盖。"""
+
+    @classmethod
+    def setUpClass(cls):
+        wf_path = os.path.join(os.path.dirname(__file__), "..", "workflows", "repo-guard.yml")
+        with open(wf_path, encoding="utf-8") as fh:
+            cls.workflow = fh.read()
+
+    def _step_script(self, step_name: str) -> str:
+        import re
+        m = re.search(
+            rf"- name: {re.escape(step_name)}\n(?:        (?!run:).*\n)*        run: \|\n((?:          .*\n)+)",
+            self.workflow,
+        )
+        self.assertIsNotNone(m, f"未在 repo-guard.yml 中找到步骤 {step_name}")
+        return "\n".join(line[10:] for line in m.group(1).splitlines())
+
+    def test_workflow_passes_selected_head_sha_to_repo_guard_action(self):
+        self.assertIn("head-sha: ${{ steps.engine.outputs.head_sha }}", self.workflow)
+
+    def test_fallback_without_selector_fails_when_pr_head_cannot_be_read(self):
+        script = self._step_script("Select review engine")
+        with tempfile.TemporaryDirectory() as ws:
+            os.makedirs(os.path.join(ws, "pr"))  # 非 git 仓库，git rev-parse HEAD 必失败
+            out_file = os.path.join(ws, "out.txt")
+            open(out_file, "w").close()
+            proc = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", script],
+                cwd=ws,
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "IS_PR": "true",
+                    "DEFAULT_ENGINE": "claude-code,codex,dsh",
+                    "DEFAULT_AGY_MODEL": "",
+                    "REVIEW_TREE": "pr",
+                    "GITHUB_OUTPUT": out_file,
+                    "GITHUB_WORKSPACE": ws,
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+
+    def test_freshness_check_rejects_null_empty_or_malformed_api_head_sha(self):
+        script = self._step_script("Check PR head is current")
+        valid_sha = "a" * 40
+        other_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = os.path.join(tmp, "bin")
+            os.makedirs(fake_bin)
+            curl_stub = os.path.join(fake_bin, "curl")
+            with open(curl_stub, "w", encoding="utf-8") as fh:
+                fh.write('#!/usr/bin/env bash\nprintf "%s" "$FAKE_API_JSON"\n')
+            os.chmod(curl_stub, 0o755)
+
+            def run_fresh(selected_sha: str, api_json: str):
+                out_file = os.path.join(tmp, "fresh_out.txt")
+                open(out_file, "w").close()
+                proc = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", script],
+                    cwd=tmp,
+                    env={
+                        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                        "GH_TOKEN": "tok",
+                        "PR_NUMBER": "91",
+                        "GITHUB_API_URL": "https://api.github.example",
+                        "GITHUB_REPOSITORY": "ceilf6/ceilf6",
+                        "SELECTED_HEAD_SHA": selected_sha,
+                        "GITHUB_OUTPUT": out_file,
+                        "FAKE_API_JSON": api_json,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                with open(out_file, encoding="utf-8") as fh:
+                    outputs = dict(line.split("=", 1) for line in fh.read().splitlines() if "=" in line)
+                return proc.returncode, outputs
+
+            for bad_json in ('{"head":{"sha":null}}', '{"head":{"sha":""}}', '{"head":{"sha":"not-a-sha"}}', '{}'):
+                rc, outputs = run_fresh(valid_sha, bad_json)
+                self.assertNotEqual(rc, 0, bad_json)
+                self.assertEqual(outputs, {}, bad_json)
+
+            for bad_selected in ("", "short", "g" * 40):
+                rc, outputs = run_fresh(bad_selected, f'{{"head":{{"sha":"{valid_sha}"}}}}')
+                self.assertNotEqual(rc, 0, bad_selected)
+                self.assertEqual(outputs, {}, bad_selected)
+
+            rc_same, out_same = run_fresh(valid_sha.upper(), f'{{"head":{{"sha":"{valid_sha}"}}}}')
+            self.assertEqual(rc_same, 0)
+            self.assertEqual(out_same, {"stale": "false"})
+
+            rc_diff, out_diff = run_fresh(valid_sha, f'{{"head":{{"sha":"{other_sha}"}}}}')
+            self.assertEqual(rc_diff, 0)
+            self.assertEqual(out_diff, {"stale": "true"})
+
+
 if __name__ == "__main__":
     unittest.main()

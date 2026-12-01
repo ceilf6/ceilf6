@@ -62,7 +62,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha || github.sha }}
           path: trusted
-          sparse-checkout: .github/scripts
           persist-credentials: false
       - name: Select review engine
         id: engine
@@ -77,10 +76,18 @@ jobs:
           if [ -f "$selector" ]; then
             python3 "$selector"
           else
-            # 可信版本尚无选择器（本功能合入前），沿用仓库变量
+            # 可信版本尚无选择器（本功能合入前），沿用仓库变量；独立赋值以确保 git 失败时步骤立即报错退出
+            head_sha=""
+            if [ "$IS_PR" = "true" ]; then
+              head_sha=$(env -u GIT_DIR -u GIT_WORK_TREE git -C pr rev-parse HEAD)
+              if [[ ! "$head_sha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+                echo "::error::读取评审树 HEAD SHA 格式非法"
+                exit 1
+              fi
+            fi
             echo "engine=$DEFAULT_ENGINE" >> "$GITHUB_OUTPUT"
             echo "agy_model=$DEFAULT_AGY_MODEL" >> "$GITHUB_OUTPUT"
-            echo "head_sha=$(env -u GIT_DIR -u GIT_WORK_TREE git -C pr rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
           fi
           rm -rf trusted
           # 旧版工作流直接检出在工作区根目录；改为 pr/ 子目录后清理根目录的历史残留
@@ -96,15 +103,15 @@ jobs:
           SELECTED_HEAD_SHA: ${{ steps.engine.outputs.head_sha }}
         run: |
           # 与选择引擎时读取的是同一提交（选择器清除 GIT_* 后按评审树定位）
-          checked_out="$SELECTED_HEAD_SHA"
-          if [ -z "$checked_out" ]; then
-            echo "::error::选择步骤没有输出评审树的 HEAD SHA"
+          checked_out=$(printf '%s' "$SELECTED_HEAD_SHA" | tr 'A-F' 'a-f')
+          if [[ ! "$checked_out" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::选择步骤输出的评审树 HEAD SHA 缺失或格式非法"
             exit 1
           fi
           current=$(curl -fsS --retry 3 --retry-all-errors --max-time 30 \
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])')
+            | python3 -c 'import json,re,sys; data=json.load(sys.stdin); sha=((data.get("head") or {}).get("sha") if isinstance(data, dict) else None); sha=sha.strip().lower() if isinstance(sha, str) else ""; re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha) or sys.exit("远端 PR head.sha 缺失或格式非法"); print(sha)')
           if [ "$current" != "$checked_out" ]; then
             echo "::notice::PR 当前 HEAD 已更新为 $current，跳过对过期提交 $checked_out 的评审"
             echo "stale=true" >> "$GITHUB_OUTPUT"
@@ -116,6 +123,7 @@ jobs:
         with:
           type: both
           engine: ${{ steps.engine.outputs.engine }}
+          head-sha: ${{ steps.engine.outputs.head_sha }}
           claude-model: ${{ vars.CLAUDE_CODE_MODEL }}
           agy-model: ${{ steps.engine.outputs.agy_model }}
           provider: ${{ vars.LLM_PROVIDER }}
