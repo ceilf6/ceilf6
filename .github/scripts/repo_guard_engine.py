@@ -300,22 +300,28 @@ class CommitReadError(RuntimeError):
     """PR 事件下无法读取评审树 HEAD 的提交信息。"""
 
 
-def read_head_commit_message(tree: str) -> str:
-    """用固定参数读取评审树 HEAD 的提交信息；git 异常或非零退出时抛出 CommitReadError。"""
+HEAD_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+
+
+def read_head_commit(tree: str) -> tuple[str, str]:
+    """一次读取评审树 HEAD 的 (SHA, 提交信息)；git 异常、非零退出或输出异常时抛出 CommitReadError。
+
+    清除全部 GIT_* 变量（含 GIT_DIR / GIT_WORK_TREE 等仓库定位变量），只按 -C 指定的评审树定位仓库；
+    固定 UTF-8 输出、关闭签名展示，并隔离用户与系统级配置，避免 i18n.logOutputEncoding、
+    log.showSignature 等配置改变输出导致漏读尾注（仓库本身的配置由可信的检出步骤生成）。
+    同一次读取得到的 SHA 作为输出供新鲜度检查使用，保证两者指向同一提交。
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     try:
         proc = subprocess.run(
-            # 固定 UTF-8 输出、关闭签名展示，并隔离用户与系统级配置，避免 i18n.logOutputEncoding、
-            # log.showSignature 等配置改变输出导致漏读尾注（仓库本身的配置由可信的检出步骤生成）
-            ["git", "-C", tree, "log", "-1", "--encoding=UTF-8", "--no-show-signature", "--format=%B", "HEAD"],
+            ["git", "-C", tree, "log", "-1", "--encoding=UTF-8", "--no-show-signature", "--format=%H%x00%B", "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            env={
-                **{k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG")},
-                "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_CONFIG_NOSYSTEM": "1",
-            },
+            env=env,
             timeout=30,
             check=False,
         )
@@ -323,7 +329,11 @@ def read_head_commit_message(tree: str) -> str:
         raise CommitReadError(f"读取 {tree} 的 HEAD 提交失败: {exc}") from exc
     if proc.returncode != 0:
         raise CommitReadError(f"读取 {tree} 的 HEAD 提交失败（git 退出码 {proc.returncode}）: {proc.stderr.strip()[:300]}")
-    return proc.stdout
+    sha, sep, message = proc.stdout.partition("\x00")
+    sha = sha.strip()
+    if not sep or not HEAD_SHA_RE.match(sha):
+        raise CommitReadError(f"读取 {tree} 的 HEAD 提交失败：输出格式异常")
+    return sha, message
 
 
 def main() -> int:
@@ -335,9 +345,10 @@ def main() -> int:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
     commit_message = ""
+    head_sha = ""
     if is_pr:
         try:
-            commit_message = read_head_commit_message(env.get("REVIEW_TREE", "."))
+            head_sha, commit_message = read_head_commit(env.get("REVIEW_TREE", "."))
         except CommitReadError as exc:
             # PR 事件读不到提交时不能静默回退到可能同厂商的默认链，直接让选择步骤失败
             print(f"::error::{exc}", file=sys.stderr)
@@ -351,7 +362,12 @@ def main() -> int:
     except TrailerParseError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
-    lines = [f"engine={result.engine}", f"agy_model={result.agy_model}", f"reason={result.reason}"]
+    lines = [
+        f"engine={result.engine}",
+        f"agy_model={result.agy_model}",
+        f"head_sha={head_sha}",
+        f"reason={result.reason}",
+    ]
     out_path = env.get("GITHUB_OUTPUT")
     if out_path:
         with open(out_path, "a", encoding="utf-8") as fh:

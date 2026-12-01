@@ -329,6 +329,26 @@ class MainTests(unittest.TestCase):
         self.assertEqual(out["engine"], "codex,agy,dsh")
         self.assertEqual(out["agy_model"], rge.CROSS_VENDOR_AGY_MODEL)
 
+    def test_inherited_git_dir_does_not_redirect_commit_read(self):
+        other = os.path.join(self.tmp.name, "other")
+        os.makedirs(other)
+        _git(other, "init", "-q")
+        _git(other, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "commit", "-q", "--allow-empty", "-m", "chore: 无署名")
+        expected = subprocess.run(["git", "-C", self.tree, "rev-parse", "HEAD"], capture_output=True, text=True,
+                                  check=True).stdout.strip()
+        with mock.patch.dict(os.environ, {"GIT_DIR": os.path.join(other, ".git"), "GIT_WORK_TREE": other}):
+            sha, message = rge.read_head_commit(self.tree)
+        self.assertEqual(sha, expected)
+        self.assertIn("anthropic.com", message)
+
+    def test_pr_event_outputs_head_sha_of_review_tree(self):
+        expected = subprocess.run(["git", "-C", self.tree, "rev-parse", "HEAD"], capture_output=True, text=True,
+                                  check=True).stdout.strip()
+        out = self._run("true")
+        self.assertEqual(out["head_sha"], expected)
+        self.assertEqual(self._run("false")["head_sha"], "")
+
     def test_non_pr_event_ignores_commit(self):
         self.assertEqual(self._run("false")["engine"], "claude-code,codex,dsh")
 
@@ -365,7 +385,7 @@ class MainTests(unittest.TestCase):
     def test_outputs_are_single_line_even_with_hostile_commit(self):
         self._commit("x\n\nRepo-Guard-Engine: codex\r\nRepo-Guard-Agy-Model: gemini-5\rengine=api\n")
         out = self._run("true")
-        self.assertEqual(set(out), {"engine", "agy_model", "reason"})
+        self.assertEqual(set(out), {"engine", "agy_model", "head_sha", "reason"})
         # 读取提交时单独的回车被当作换行，"engine=api" 成为独立的非尾注行，整段不再是尾注块：
         # 不会注入额外输出，也不会采纳该段的任何声明
         self.assertEqual(out["engine"], "claude-code,codex,dsh")

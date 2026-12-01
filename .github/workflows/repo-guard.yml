@@ -80,6 +80,7 @@ jobs:
             # 可信版本尚无选择器（本功能合入前），沿用仓库变量
             echo "engine=$DEFAULT_ENGINE" >> "$GITHUB_OUTPUT"
             echo "agy_model=$DEFAULT_AGY_MODEL" >> "$GITHUB_OUTPUT"
+            echo "head_sha=$(env -u GIT_DIR -u GIT_WORK_TREE git -C pr rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           fi
           rm -rf trusted
           # 旧版工作流直接检出在工作区根目录；改为 pr/ 子目录后清理根目录的历史残留
@@ -92,8 +93,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          SELECTED_HEAD_SHA: ${{ steps.engine.outputs.head_sha }}
         run: |
-          checked_out=$(git -C pr rev-parse HEAD)
+          # 与选择引擎时读取的是同一提交（选择器清除 GIT_* 后按评审树定位）
+          checked_out="$SELECTED_HEAD_SHA"
+          if [ -z "$checked_out" ]; then
+            echo "::error::选择步骤没有输出评审树的 HEAD SHA"
+            exit 1
+          fi
           current=$(curl -fsS --retry 3 --retry-all-errors --max-time 30 \
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
