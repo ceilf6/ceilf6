@@ -255,6 +255,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
     ${PAGE_GEOMETRY_HELPERS_SOURCE}
 
     const CLIP_OVERFLOWS = new Set(["hidden", "clip", "auto", "scroll"]);
+    const SVG_GRAPHIC_SELECTOR = "path, rect, circle, ellipse, polygon, polyline, line";
 
     const clipBoxToPart = (tb, partBox, clipsX, clipsY) => {
       const left = clipsX ? Math.max(partBox.left, tb.left) : tb.left;
@@ -265,12 +266,32 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
       return { left, top, right, bottom, width: right - left, height: bottom - top };
     };
 
+    const measureRawTargetBox = (el) => {
+      if (el.tagName && el.tagName.toLowerCase() === "svg") {
+        const rawShapes = [...el.querySelectorAll(SVG_GRAPHIC_SELECTOR)].filter(
+          (s) => !s.closest("defs"),
+        );
+        if (rawShapes.length > 0) {
+          const visRects = rawShapes
+            .filter((s) => isVisiblyRendered(s))
+            .map((s) => s.getBoundingClientRect());
+          return visRects.length > 0
+            ? unionRects(visRects)
+            : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        }
+      }
+      return el.getBoundingClientRect();
+    };
+
     const measureChildTargetInPart = (partEl, targetEl) => {
+      if (!isVisiblyRendered(targetEl)) {
+        return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      }
       const partBox = partEl.getBoundingClientRect();
       const partCs = getComputedStyle(partEl);
       const clipsX = CLIP_OVERFLOWS.has(partCs.overflowX);
       const clipsY = CLIP_OVERFLOWS.has(partCs.overflowY);
-      const clipped = clipBoxToPart(targetEl.getBoundingClientRect(), partBox, clipsX, clipsY);
+      const clipped = clipBoxToPart(measureRawTargetBox(targetEl), partBox, clipsX, clipsY);
       return clipped ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
     };
 
@@ -287,7 +308,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
         const childBoxes = [];
         for (const t of candidates) {
           if (t && typeof t.getBoundingClientRect === "function" && isVisiblyRendered(t)) {
-            const clipped = clipBoxToPart(t.getBoundingClientRect(), partBox, clipsX, clipsY);
+            const clipped = clipBoxToPart(measureRawTargetBox(t), partBox, clipsX, clipsY);
             if (clipped) childBoxes.push(clipped);
           }
         }
@@ -443,6 +464,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
         let baseRect;
         let spinBaseRects;
         let spinCenterDriftPx;
+        let bandLayerPhaseSpans;
         const phaseRects = [];
         try {
           if (display === "none") {
@@ -519,7 +541,9 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           } else if (infiniteAnims.length > 0) {
             baseRect = measureDecorPartRect(partEl, animTargets, rootPaintClipRect);
             const isContainerBand = isBand && partEl.tagName.toLowerCase() !== "svg";
-            for (const anim of infiniteAnims) {
+            if (isContainerBand) bandLayerPhaseSpans = [];
+            for (let animIdx = 0; animIdx < infiniteAnims.length; animIdx += 1) {
+              const anim = infiniteAnims[animIdx];
               const t = anim.effect.getTiming();
               const sampleTimes = computeAnimationSampleTimes({
                 duration: Number(t.duration),
@@ -527,13 +551,27 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
                 direction: t.direction || "normal",
               });
               const targetEl = anim.effect?.target;
+              const isBandChildSvg =
+                isContainerBand &&
+                targetEl &&
+                targetEl !== partEl &&
+                targetEl.tagName?.toLowerCase() === "svg";
+              const layerSpans = isBandChildSvg ? [] : null;
               anim.pause();
               for (const st of sampleTimes) {
                 anim.currentTime = st;
                 phaseRects.push(measureDecorPartRect(partEl, animTargets, rootPaintClipRect));
-                if (isContainerBand && targetEl && targetEl !== partEl && isVisiblyRendered(targetEl)) {
-                  phaseRects.push(measureChildTargetInPart(partEl, targetEl));
+                if (isContainerBand && targetEl && targetEl !== partEl) {
+                  const childRect = measureChildTargetInPart(partEl, targetEl);
+                  phaseRects.push(childRect);
+                  if (layerSpans) layerSpans.push(childRect);
                 }
+              }
+              if (layerSpans) {
+                bandLayerPhaseSpans.push({
+                  layer: targetEl.getAttribute("class") || `svg-${animIdx}`,
+                  phaseRects: layerSpans,
+                });
               }
             }
           } else {
@@ -566,6 +604,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           baseRect,
           ...(spinBaseRects !== undefined ? { spinBaseRects } : {}),
           ...(spinCenterDriftPx !== undefined ? { spinCenterDriftPx } : {}),
+          ...(bandLayerPhaseSpans !== undefined ? { bandLayerPhaseSpans } : {}),
           phaseRects,
           hitInsideDecor,
         });

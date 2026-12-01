@@ -438,6 +438,28 @@ export function evaluateViewportSample(sample, options = {}) {
         }
       }
     }
+
+    if (part.isBand && inViewportRects.length > 0 && Array.isArray(part.bandLayerPhaseSpans)) {
+      for (const layerEntry of part.bandLayerPhaseSpans) {
+        const layerName = layerEntry?.layer ?? "wave-layer";
+        const spans = Array.isArray(layerEntry?.phaseRects) ? layerEntry.phaseRects : [];
+        assert.ok(
+          spans.length > 0,
+          `${where} 底边带 ${part.name} 子层 (${layerName}) 缺少动画相位跨度采样`,
+        );
+        for (const span of spans) {
+          assert.ok(
+            span &&
+              span.width > 0 &&
+              span.height > 0 &&
+              span.left >= -eps &&
+              span.right <= sample.clientWidth + eps &&
+              span.width >= sample.clientWidth - eps * 2,
+            `${where} 底边带 ${part.name} 子层 (${layerName}) 相位绘制跨度 [${Number(span?.left ?? 0).toFixed(2)}, ${Number(span?.right ?? 0).toFixed(2)}]（宽 ${Number(span?.width ?? 0).toFixed(2)}）未铺满视口可用宽度 [0, ${sample.clientWidth}]`,
+          );
+        }
+      }
+    }
   }
 
   if (visibleAccentCount > 0) {

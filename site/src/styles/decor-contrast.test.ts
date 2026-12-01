@@ -68,6 +68,71 @@ function findUncoveredSceneChannels(
   return missing;
 }
 
+function findSingleChannelDiscernibilityViolations({
+  themes,
+  caps,
+  regionsMap = DECOR_REGIONS,
+}: {
+  themes: ReturnType<typeof loadThemeVars>;
+  caps: ReturnType<typeof loadChannelAlphaCaps>;
+  regionsMap?: typeof DECOR_REGIONS;
+}): string[] {
+  const sceneFnByTheme: Record<string, string> = {
+    midnight: "MidnightScene",
+    forest: "ForestScene",
+    shore: "ShoreScene",
+  };
+  const violations: string[] = [];
+  for (const theme of THEMES) {
+    const vars = themes[theme];
+    const groupOpacity = numberOf(vars, "decor-opacity");
+    const usedChannels = new Set(extractSceneSurfaceChannels(decorTsx, sceneFnByTheme[theme]));
+    for (const region of regionsMap[theme]) {
+      const bgs = pageBackgroundsAt(vars, region.x, region.y);
+      const bgNoOrb = bgs[2];
+      for (const n of new Set(region.layers)) {
+        usedChannels.delete(n);
+        const singleLayer = [{ rgb: rgbOf(vars, `decor-${n}`), alpha: caps[n as 1 | 2 | 3 | 4] }];
+        const afterNoOrb = compositeGroup(bgNoOrb, singleLayer, groupOpacity);
+        const dNoOrb = Math.hypot(
+          afterNoOrb[0] - bgNoOrb[0],
+          afterNoOrb[1] - bgNoOrb[1],
+          afterNoOrb[2] - bgNoOrb[2],
+        );
+        if (region.y <= 15 || region.y >= 90) {
+          if (dNoOrb < 24) {
+            violations.push(
+              `${theme} ${region.id} 单通道 decor-${n}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 24`,
+            );
+          }
+        } else {
+          const bgWithOrb = bgs[3];
+          const afterWithOrb = compositeGroup(bgWithOrb, singleLayer, groupOpacity);
+          const dWithOrb = Math.hypot(
+            afterWithOrb[0] - bgWithOrb[0],
+            afterWithOrb[1] - bgWithOrb[1],
+            afterWithOrb[2] - bgWithOrb[2],
+          );
+          if (dWithOrb < 24) {
+            violations.push(
+              `${theme} ${region.id} 单通道 decor-${n}: 含光斑 bg-deep dRGB=${dWithOrb.toFixed(2)} < 24`,
+            );
+          }
+          if (dNoOrb < 15) {
+            violations.push(
+              `${theme} ${region.id} 单通道 decor-${n}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 15`,
+            );
+          }
+        }
+      }
+    }
+    for (const unregioned of usedChannels) {
+      violations.push(`${theme} 使用了通道 decor-${unregioned}，但未出现在任何 DECOR_REGIONS 取样点中`);
+    }
+  }
+  return violations;
+}
+
 describe("主题装饰对比度门禁（decor-contrast）", () => {
   it("三主题全部取样点、全部图元覆盖组合下，正文 / 次级 / 链接 / 引用 / 页脚都满足分流判定", () => {
     const rows = buildReport();
@@ -187,6 +252,50 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
 
     expect(cornerAndBandCount).toBe(11);
     expect(violations).toEqual([]);
+  });
+
+  it("单通道独立可辨识度门禁与反例：逐个 surface 通道独立合成满足色差下限，拒绝单通道退化靠叠层蒙混过关", () => {
+    const themes = loadThemeVars();
+    const caps = loadChannelAlphaCaps();
+    expect(findSingleChannelDiscernibilityViolations({ themes, caps })).toEqual([]);
+
+    // 反例：构造通道 1 退化至接近底色（单通道 dRGB < 24），但通道 2 足够亮使 [1, 2] 叠层仍满足 dRGB >= 24
+    const bgNoOrb = pageBackgroundsAt(themes.midnight, 90, 12)[2];
+    const mutatedMidnight = new Map(themes.midnight);
+    mutatedMidnight.set(
+      "--decor-1-rgb",
+      bgNoOrb.map((v) => Math.round(v)).join(", "),
+    );
+    mutatedMidnight.set("--decor-2-rgb", "210, 225, 250");
+    const groupOpacity = numberOf(mutatedMidnight, "decor-opacity");
+    const ch1Only = compositeGroup(
+      bgNoOrb,
+      [{ rgb: rgbOf(mutatedMidnight, "decor-1"), alpha: caps[1] }],
+      groupOpacity,
+    );
+    const stacked12 = compositeGroup(
+      bgNoOrb,
+      [
+        { rgb: rgbOf(mutatedMidnight, "decor-1"), alpha: caps[1] },
+        { rgb: rgbOf(mutatedMidnight, "decor-2"), alpha: caps[2] },
+      ],
+      groupOpacity,
+    );
+    const dCh1 = Math.hypot(ch1Only[0] - bgNoOrb[0], ch1Only[1] - bgNoOrb[1], ch1Only[2] - bgNoOrb[2]);
+    const dStacked = Math.hypot(
+      stacked12[0] - bgNoOrb[0],
+      stacked12[1] - bgNoOrb[1],
+      stacked12[2] - bgNoOrb[2],
+    );
+    expect(dCh1).toBeLessThan(24);
+    expect(dStacked).toBeGreaterThanOrEqual(24);
+
+    const counterViolations = findSingleChannelDiscernibilityViolations({
+      themes: { ...themes, midnight: mutatedMidnight },
+      caps,
+    });
+    expect(counterViolations.length).toBeGreaterThan(0);
+    expect(counterViolations.every((msg) => msg.includes("midnight") && msg.includes("decor-1"))).toBe(true);
   });
 
   it("场景通道自动对账：MidnightScene / ForestScene / ShoreScene 使用的全部 surface 通道均已纳入 DECOR_REGIONS 或 FOOTER_LAYERS", () => {

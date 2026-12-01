@@ -7,6 +7,7 @@ import {
   evaluateViewportSample,
 } from "./verify-theme-decor.mjs";
 import { buildCollectViewportSampleExpression } from "./theme-decor-probe.mjs";
+import { assertLowFpsDowngradeResult } from "./theme-decor-special-checks.mjs";
 
 function makeRect(left, top, width, height) {
   return {
@@ -286,4 +287,66 @@ test("S3 静态交界与探针源码契约：星夜纯静态 surface 交界支�
   assert.match(probeExpr, /CLIP_OVERFLOWS/);
   assert.match(probeExpr, /spinCenterDriftPx/);
   assert.match(probeExpr, /spinBaseRects/);
+  assert.match(probeExpr, /bandLayerPhaseSpans/);
+});
+
+test("S3 防假通过反例 3：底边带整体并集满宽，但单层子海浪 SVG 在某相位出现半宽缺口（bandLayerPhaseSpans）必败", () => {
+  const sampleWithSingleLayerGap = makeBaseSample();
+  const fullBand = makeRect(0, 846, 1440, 54);
+  const halfBand = makeRect(0, 846, 720, 54);
+  sampleWithSingleLayerGap.parts[0] = {
+    ...sampleWithSingleLayerGap.parts[0],
+    baseRect: fullBand,
+    phaseRects: [fullBand, fullBand],
+    bandLayerPhaseSpans: [
+      {
+        layer: "decor-wave decor-wave--far",
+        phaseRects: [fullBand, fullBand, fullBand, fullBand],
+      },
+      {
+        layer: "decor-wave decor-wave--near",
+        phaseRects: [fullBand, makeRect(0, 846, 1080, 54), halfBand, makeRect(0, 846, 360, 54)],
+      },
+    ],
+  };
+  assert.throws(
+    () => evaluateViewportSample(sampleWithSingleLayerGap),
+    /shore-waves.*decor-wave--near.*(?:未铺满|可用宽度)/,
+  );
+});
+
+test("S3 防假通过反例 4：20fps 自动降档初态采样超时 (elapsedMs >= 4500) 或初态已 static 必须硬性报错而非静默跳过", () => {
+  assert.throws(
+    () =>
+      assertLowFpsDowngradeResult({
+        initial: { elapsedMs: 4600, hasStaticClass: true, runningAnimations: 0 },
+        downgraded: { hasStaticClass: true, runningAnimations: 0 },
+      }),
+    /elapsedMs|探针窗口/,
+  );
+
+  assert.throws(
+    () =>
+      assertLowFpsDowngradeResult({
+        initial: { elapsedMs: 120, hasStaticClass: true, runningAnimations: 6 },
+        downgraded: { hasStaticClass: true, runningAnimations: 0 },
+      }),
+    /theme-decor--static/,
+  );
+
+  assert.throws(
+    () =>
+      assertLowFpsDowngradeResult({
+        initial: { elapsedMs: 120, hasStaticClass: false, runningAnimations: 0 },
+        downgraded: { hasStaticClass: true, runningAnimations: 0 },
+      }),
+    /循环动画/,
+  );
+
+  assert.doesNotThrow(() =>
+    assertLowFpsDowngradeResult({
+      initial: { elapsedMs: 95, hasStaticClass: false, runningAnimations: 9 },
+      downgraded: { hasStaticClass: true, runningAnimations: 0 },
+    }),
+  );
 });

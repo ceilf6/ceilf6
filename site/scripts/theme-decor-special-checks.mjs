@@ -178,6 +178,43 @@ export async function runSeamPaintPixelCheck(
  * 在 `Page.navigate` 后立即轮询 `.theme-decor--global` 挂载并记录 `elapsedMs`，
  * 确保初始态 `hasStaticClass === false` 采样严格发生在 `3000ms + 2000ms = 5000ms` 探针窗口完成之前。
  */
+/**
+ * 纯校验函数：校验 ~20fps 自动降档首帧窗口（无条件要求 elapsedMs < maxInitialElapsedMs）与降档终态。
+ */
+export function assertLowFpsDowngradeResult({
+  initial,
+  downgraded,
+  maxInitialElapsedMs = 4500,
+} = {}) {
+  assert.ok(
+    typeof initial?.elapsedMs === "number" &&
+      Number.isFinite(initial.elapsedMs) &&
+      initial.elapsedMs >= 0 &&
+      initial.elapsedMs < maxInitialElapsedMs,
+    `20fps 自动降档初态采样超出探针窗口 (elapsedMs=${initial?.elapsedMs}ms, 上限 ${maxInitialElapsedMs}ms)，拒绝静默跳过初态断言`,
+  );
+  assert.equal(
+    initial.hasStaticClass,
+    false,
+    `探针采样窗口完成前 (elapsedMs=${initial.elapsedMs}ms < ${maxInitialElapsedMs}ms) 不应提前挂上 .theme-decor--static`,
+  );
+  assert.ok(
+    typeof initial.runningAnimations === "number" && initial.runningAnimations > 0,
+    `20fps 节流采样前 (elapsedMs=${initial.elapsedMs}ms) .theme-decor 应有运行中的循环动画 (实测 ${initial.runningAnimations})`,
+  );
+  assert.ok(downgraded && typeof downgraded === "object", "缺少 20fps 自动降档终态采样结果");
+  assert.equal(
+    downgraded.hasStaticClass,
+    true,
+    "20fps 自动降档后 .theme-decor 必须挂上 .theme-decor--static",
+  );
+  assert.equal(
+    downgraded.runningAnimations,
+    0,
+    `降档为 lite 后装饰子树不应仍有运行中动画 (实测 ${downgraded.runningAnimations})`,
+  );
+}
+
 export async function runLowFpsAutoDowngradeCheck(
   cdp,
   serverOrigin,
@@ -226,19 +263,6 @@ export async function runLowFpsAutoDowngradeCheck(
       { awaitPromise: true, timeoutMs: 8000, step: "special5:initialMount" },
     );
 
-    // 探针 3000ms 启动延迟 + ~2000ms 采样窗口 = ~5000ms；在窗口结束前挂载态绝不应提前变为 static
-    if (initialState.elapsedMs < 4500) {
-      assert.equal(
-        initialState.hasStaticClass,
-        false,
-        `探针采样窗口完成前 (elapsedMs=${initialState.elapsedMs}ms < 5000ms) 不应提前挂上 .theme-decor--static`,
-      );
-      assert.ok(
-        initialState.runningAnimations > 0,
-        `20fps 节流采样前 (elapsedMs=${initialState.elapsedMs}ms) .theme-decor 应有运行中的循环动画`,
-      );
-    }
-
     await waitForRouteReady(cdp, ROUTE_MATRIX[2]);
 
     const downgradedState = await evalInPage(
@@ -281,12 +305,7 @@ export async function runLowFpsAutoDowngradeCheck(
       { awaitPromise: true, timeoutMs: 12000, step: "special5:downgrade" },
     );
 
-    assert.equal(downgradedState.hasStaticClass, true);
-    assert.equal(
-      downgradedState.runningAnimations,
-      0,
-      `降档为 lite 后装饰子树不应仍有运行中动画 (实测 ${downgradedState.runningAnimations})`,
-    );
+    assertLowFpsDowngradeResult({ initial: initialState, downgraded: downgradedState });
     assert.ok(
       downgradedState.visibleSurfaces.length > 0,
       "降档为 lite 后可见 surface 主体必须依然保留可见",
@@ -666,6 +685,33 @@ export async function runS3ViewportAndGullsChecks(
       }),
     );
     evaluateViewportSample(gullsSample, { deliveredThemes });
+
+    // 真实浏览器防假通过反例：保持海浪 <svg> 200% 宽度外框不变，仅将其中一层浪形 <path> 截断为第一周期 [0, 1200]，
+    // 探针采集 bandLayerPhaseSpans 后 evaluateViewportSample 必须在动画移相下识别出绘制缺口并报错
+    const truncatedWaveSample = await evalInPage(
+      cdp,
+      `(() => {
+        const wavePath = document.querySelector('[data-decor-part="shore-waves"] svg path');
+        if (!wavePath) throw new Error("shore-waves 缺少子 svg path");
+        const origD = wavePath.getAttribute("d") || "";
+        try {
+          wavePath.setAttribute("d", "M0 60 L0 20 L1200 20 L1200 60 Z");
+          return ${buildCollectViewportSampleExpression({
+            label: "430x932 / shore / /blog/student#single-period-wave-negative",
+            route: "/blog/student",
+            theme: "shore",
+          })};
+        } finally {
+          wavePath.setAttribute("d", origD);
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(truncatedWaveSample, { deliveredThemes }),
+      /shore-waves.*(?:未铺满|可用宽度)/,
+      "当海浪 <svg> 外框仍为 200% 宽但内部 <path> 缺失第二周期时，真实浏览器门禁必须报错拦截",
+    );
+    shoreGullsScrollAt430.singlePeriodWaveDetectedAsFailure = true;
   }
 
   return { wideShortAndConcentricCheck, shoreGullsScrollAt430 };
