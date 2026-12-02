@@ -554,7 +554,12 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           const isStroke = cls.startsWith("decor-stroke-");
           const isStop = cls.startsWith("decor-stop-");
           const ecs = getComputedStyle(el);
-          if (ecs.display === "none" || ecs.visibility === "hidden") {
+          const elBox = !isStop ? el.getBoundingClientRect() : null;
+          if (
+            ecs.display === "none" ||
+            ecs.visibility === "hidden" ||
+            (!isStop && (!isVisiblyRendered(el) || (elBox.width <= 0 && elBox.height <= 0)))
+          ) {
             if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0] };
             continue;
           }
@@ -791,27 +796,24 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           }
 
           if (display !== "none" && isBand && partEl.tagName.toLowerCase() !== "svg") {
-            const childSvgs = [...partEl.querySelectorAll(":scope > svg")];
-            bandLayerPhaseSpans = childSvgs.map((svgEl, svgIdx) => {
+            bandLayerPhaseSpans = [...partEl.querySelectorAll(":scope > svg")].map((svgEl, svgIdx) => {
+              const layer = svgEl.getAttribute("class") || ("svg-" + svgIdx);
               const svgAnim = infiniteAnims.find((a) => a.effect?.target === svgEl);
-              if (svgAnim) {
-                const t = svgAnim.effect.getTiming();
-                const times = computeAnimationSampleTimes({
-                  duration: Number(t.duration),
-                  delay: Number(t.delay) || 0,
-                  direction: t.direction || "normal",
-                });
-                svgAnim.pause();
-                const spans = times.map((st) => {
-                  svgAnim.currentTime = st;
-                  return measureBandLayerSpan(partEl, svgEl, clientWidth);
-                });
-                return { layer: svgEl.getAttribute("class") || ("svg-" + svgIdx), phaseRects: spans };
+              if (!svgAnim) {
+                return { layer, animCount: 0, durationMs: 0, maxShiftPx: 0, phaseRects: [measureBandLayerSpan(partEl, svgEl, clientWidth)] };
               }
-              return {
-                layer: svgEl.getAttribute("class") || ("svg-" + svgIdx),
-                phaseRects: [measureBandLayerSpan(partEl, svgEl, clientWidth)],
-              };
+              const t = svgAnim.effect.getTiming();
+              const durationMs = Number(t.duration) || 0;
+              const times = computeAnimationSampleTimes({ duration: durationMs, delay: Number(t.delay) || 0, direction: t.direction || "normal" });
+              svgAnim.pause();
+              const rawLefts = [];
+              const phaseRects = times.map((st) => {
+                svgAnim.currentTime = st;
+                rawLefts.push(svgEl.getBoundingClientRect().left);
+                return measureBandLayerSpan(partEl, svgEl, clientWidth);
+              });
+              const maxShiftPx = rawLefts.length >= 2 ? Math.max(...rawLefts) - Math.min(...rawLefts) : 0;
+              return { layer, animCount: 1, durationMs, maxShiftPx, phaseRects };
             });
           }
         } finally {

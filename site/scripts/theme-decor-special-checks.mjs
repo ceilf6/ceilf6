@@ -23,7 +23,7 @@ import {
   buildCollectViewportSampleExpression,
   buildSetupSeamPaintTestExpression,
 } from "./theme-decor-probe.mjs";
-import { runShoreWaveIsolatedPixelCheck } from "./theme-decor-seam-probe.mjs";
+import { runShoreWaveNegativeChecks } from "./theme-decor-seam-probe.mjs";
 
 export async function runSingleSeamCondition(
   cdp,
@@ -576,6 +576,31 @@ export async function runS3ViewportAndGullsChecks(
     midnightTall.mediaQueryZeroMoonOpacityDetectedAsFailure = true;
     midnightTall.mediaQueryBgColorMoonDetectedAsFailure = true;
 
+    // 真实浏览器防假通过反例：运行时移除 midnight-moon 月面 <path> 的 decor-fill-2 类名（仅剩 decor-stop-1 月晕），必选通道契约必须拦截
+    const missingMoonFillClassSample = await evalInPage(
+      cdp,
+      `(() => {
+        const moonPath = document.querySelector('[data-decor-part="midnight-moon"] path.decor-fill-2');
+        if (!moonPath) throw new Error("midnight-moon 缺少 path.decor-fill-2");
+        moonPath.classList.remove("decor-fill-2");
+        try {
+          return ${buildCollectViewportSampleExpression({
+            label: "1440x900 / midnight / /blog#missing-moon-fill-class-negative",
+            route: "/blog",
+            theme: "midnight",
+          })};
+        } finally {
+          moonPath.classList.add("decor-fill-2");
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(missingMoonFillClassSample, { deliveredThemes }),
+      /midnight-moon.*缺失必选着色通道 decor-2/,
+      "当 midnight-moon 月面 <path> 运行时丢失 decor-fill-2 类名（仅剩月晕通道 1）时，门禁必须报错拦截",
+    );
+    midnightTall.missingMoonChannel2ClassDetectedAsFailure = true;
+
     await applyViewport(cdp, {
       name: "1440x500_cw",
       width: 1440,
@@ -777,127 +802,12 @@ export async function runS3ViewportAndGullsChecks(
     );
     evaluateViewportSample(gullsSample, { deliveredThemes });
 
-    // 真实浏览器防假通过反例 1：保持海浪 <svg> 200% 外框不变，仅将一层浪形 <path> 截断为单周期 [0, 1200]
-    const truncatedWaveSample = await evalInPage(
-      cdp,
-      `(() => {
-        const wavePath = document.querySelector('[data-decor-part="shore-waves"] svg path');
-        if (!wavePath) throw new Error("shore-waves 缺少子 svg path");
-        const origD = wavePath.getAttribute("d") || "";
-        try {
-          wavePath.setAttribute("d", "M0 60 L0 20 L1200 20 L1200 60 Z");
-          return ${buildCollectViewportSampleExpression({
-            label: "430x932 / shore / /blog/student#single-period-wave-negative",
-            route: "/blog/student",
-            theme: "shore",
-          })};
-        } finally {
-          wavePath.setAttribute("d", origD);
-        }
-      })()`,
-    );
-    assert.throws(
-      () => evaluateViewportSample(truncatedWaveSample, { deliveredThemes }),
-      /shore-waves.*(?:未铺满|可用宽度|内部断档)/,
-      "当海浪 <svg> 外框仍为 200% 宽但内部 <path> 缺失第二周期时，真实浏览器门禁必须报错拦截",
-    );
-    shoreGullsScrollAt430.singlePeriodWaveDetectedAsFailure = true;
-
-    // 真实浏览器防假通过反例 2：保留 [0, 2400] 左右外缘满宽包围盒，仅在稀疏列间隙处（x≈44..46px，约 2.86 CSS px 宽）留下贯穿窄断档
-    const narrowGapWaveSample = await evalInPage(
-      cdp,
-      `(() => {
-        const wavePath = document.querySelector('[data-decor-part="shore-waves"] svg.decor-wave--near path');
-        if (!wavePath) throw new Error("shore-waves 缺少近景 svg path");
-        const origD = wavePath.getAttribute("d") || "";
-        try {
-          wavePath.setAttribute("d", "M0 60 L0 20 L122 20 L122 60 Z M130 60 L130 20 L2400 20 L2400 60 Z");
-          return ${buildCollectViewportSampleExpression({
-            label: "430x932 / shore / /blog/student#narrow-gap-wave-negative",
-            route: "/blog/student",
-            theme: "shore",
-          })};
-        } finally {
-          wavePath.setAttribute("d", origD);
-        }
-      })()`,
-    );
-    assert.throws(
-      () => evaluateViewportSample(narrowGapWaveSample, { deliveredThemes }),
-      /shore-waves.*decor-wave--near.*内部断档/,
-      "当海浪路径保留 [0, 2400] 外缘包围盒但存在约 3px 宽的窄断档时，1 CSS px 步长采样必须报错拦截",
-    );
-    shoreGullsScrollAt430.internalGapWaveDetectedAsFailure = true;
-
-    // 真实浏览器防假通过反例 3：删除近景海浪层（保留满宽远景层），必须因缺层而报错拦截
-    const missingNearWaveSample = await evalInPage(
-      cdp,
-      `(() => {
-        const band = document.querySelector('[data-decor-part="shore-waves"]');
-        const nearSvg = band && band.querySelector("svg.decor-wave--near");
-        if (!band || !nearSvg) throw new Error("shore-waves 缺少 svg.decor-wave--near");
-        const nextSibling = nearSvg.nextSibling;
-        nearSvg.remove();
-        try {
-          return ${buildCollectViewportSampleExpression({
-            label: "430x932 / shore / /blog/student#missing-near-wave-negative",
-            route: "/blog/student",
-            theme: "shore",
-          })};
-        } finally {
-          band.insertBefore(nearSvg, nextSibling);
-        }
-      })()`,
-    );
-    assert.throws(
-      () => evaluateViewportSample(missingNearWaveSample, { deliveredThemes }),
-      /shore-waves.*(?:双层海浪|decor-wave--near)/,
-      "删除任一海浪子层时真实浏览器门禁必须报错拦截，不得靠另一层撑满蒙混过关",
-    );
-    shoreGullsScrollAt430.missingNearLayerDetectedAsFailure = true;
-
-    // 真实屏幕像素逐层校验：远/近两层海浪分别隔离并在四相位截取底边像素条，验证实际光栅化结果无断档
-    await runShoreWaveIsolatedPixelCheck(cdp, { evalInPage });
-    shoreGullsScrollAt430.isolatedWavePixelsVerified = true;
-
-    // 真实浏览器防假通过反例 4：保留完整 DOM、[0, 2400] 路径与 200% 外框，分别用 fill-opacity:0、rgba(0,0,0,0) 与子层 clip-path 裁剪制造断档
-    const clipGapCss =
-      '[data-decor-part="shore-waves"] svg.decor-wave--near { clip-path: polygon(0% 0%, 35% 0%, 35% 100%, 0% 100%, 0% 0%, 65% 0%, 65% 100%, 100% 100%, 100% 0%, 0% 0%) !important; }';
-    for (const [negTag, cssRule] of [
-      ["transparent-near", '[data-decor-part="shore-waves"] svg.decor-wave--near path { fill-opacity: 0 !important; }'],
-      ["rgba-zero-near", '[data-decor-part="shore-waves"] svg.decor-wave--near path { fill: rgba(0, 0, 0, 0) !important; }'],
-      ["clip-gap-near", clipGapCss],
-    ]) {
-      const negWaveSample = await evalInPage(
-        cdp,
-        `(() => {
-          const style = document.createElement("style");
-          style.textContent = ${JSON.stringify(cssRule)};
-          document.head.appendChild(style);
-          try {
-            return ${buildCollectViewportSampleExpression({
-              label: `430x932 / shore / /blog/student#${negTag}`,
-              route: "/blog/student",
-              theme: "shore",
-            })};
-          } finally {
-            style.remove();
-          }
-        })()`,
-      );
-      assert.throws(
-        () => evaluateViewportSample(negWaveSample, { deliveredThemes }),
-        /shore-waves.*decor-wave--near.*内部断档/,
-        `当近景海浪注入 (${negTag}) 导致实际绘制断档时，真实浏览器门禁必须报错拦截`,
-      );
-    }
-    await assert.rejects(
-      () => runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, clipGapCss),
-      /断档/,
-      "当子层 clip-path 在中间截出缺口（路径与外框仍满宽）时，单层截图取色也必须拦截断档",
-    );
-    shoreGullsScrollAt430.transparentNearWaveDetectedAsFailure = true;
-    shoreGullsScrollAt430.clipPathGapWaveDetectedAsFailure = true;
+    const waveCheckFlags = await runShoreWaveNegativeChecks(cdp, {
+      evalInPage,
+      buildCollectViewportSampleExpression,
+      deliveredThemes,
+    });
+    Object.assign(shoreGullsScrollAt430, waveCheckFlags);
   }
 
   return { wideShortAndConcentricCheck, shoreGullsScrollAt430 };

@@ -3,6 +3,7 @@
  * clip-path 像素裁剪定位，以及 1920×1080 首张 README 卡片标题对齐的浏览器探针表达式。
  */
 import assert from "node:assert/strict";
+import { computeAnimationSampleTimes, evaluateViewportSample } from "./theme-decor-geometry.mjs";
 import { decodePngRgba, readPngRgbAt } from "./theme-decor-png.mjs";
 import { PAGE_GEOMETRY_HELPERS_SOURCE, WAIT_TWO_FRAMES_EXPR } from "./theme-decor-probe.mjs";
 
@@ -299,12 +300,6 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
     const setupInfo = await evalInPage(
       cdp,
       `(() => {
-        const band = document.querySelector('.theme-decor--global [data-decor-part="shore-waves"]');
-        const svg = band && band.querySelector('svg.${layerClass}');
-        if (!band || !svg) throw new Error('缺少 shore-waves 或 svg.${layerClass}');
-        const anims = svg.getAnimations().filter((a) => a.effect?.getTiming?.().iterations === Infinity);
-        const dur = anims[0] ? Number(anims[0].effect.getTiming().duration) || 20000 : 20000;
-        for (const a of anims) a.pause();
         let style = document.getElementById("__decor-wave-isolated-px");
         if (!style) {
           style = document.createElement("style");
@@ -322,32 +317,52 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
           '[data-decor-part="shore-waves"] svg.${layerClass} path { fill: rgb(0, 220, 0) !important; fill-opacity: 1 !important; }',
           ${JSON.stringify(extraCss)},
         ].join("\\n");
-        return ${WAIT_TWO_FRAMES_EXPR}.then(() => ({
-          dur,
-          animCount: anims.length,
-          clientWidth: document.documentElement.clientWidth,
-          innerHeight: window.innerHeight,
-        }));
+        return ${WAIT_TWO_FRAMES_EXPR}.then(() => {
+          const band = document.querySelector('.theme-decor--global [data-decor-part="shore-waves"]');
+          const svg = band && band.querySelector('svg.${layerClass}');
+          if (!band || !svg) throw new Error('缺少 shore-waves 或 svg.${layerClass}');
+          const anims = svg.getAnimations().filter((a) => a.effect?.getTiming?.().iterations === Infinity);
+          const timing = anims[0] ? anims[0].effect.getTiming() : null;
+          for (const a of anims) a.pause();
+          return {
+            animCount: anims.length,
+            duration: timing ? Number(timing.duration) || 0 : 0,
+            delay: timing ? Number(timing.delay) || 0 : 0,
+            direction: timing ? timing.direction || "normal" : "normal",
+            clientWidth: document.documentElement.clientWidth,
+          };
+        });
       })()`,
       { awaitPromise: true },
     );
 
     try {
-      for (const frac of [0, 0.25, 0.5, 0.75]) {
-        await evalInPage(
+      assert.ok(
+        setupInfo.animCount > 0 && setupInfo.duration > 0,
+        `shore-waves 隔离层 (${layerClass}) 在正常动效模式下缺少循环位移动画`,
+      );
+      const sampleTimes = computeAnimationSampleTimes({
+        duration: setupInfo.duration,
+        delay: setupInfo.delay,
+        direction: setupInfo.direction,
+      });
+      const phaseLefts = [];
+      for (const st of sampleTimes) {
+        const curLeft = await evalInPage(
           cdp,
           `(() => {
             const svg = document.querySelector('.theme-decor--global [data-decor-part="shore-waves"] svg.${layerClass}');
             for (const a of svg.getAnimations()) {
               if (a.effect?.getTiming?.().iterations === Infinity) {
                 a.pause();
-                a.currentTime = ${setupInfo.dur * frac};
+                a.currentTime = ${st};
               }
             }
-            return ${WAIT_TWO_FRAMES_EXPR};
+            return ${WAIT_TWO_FRAMES_EXPR}.then(() => svg.getBoundingClientRect().left);
           })()`,
           { awaitPromise: true },
         );
+        phaseLefts.push(curLeft);
         const shot = await cdp.send("Page.captureScreenshot", { format: "png" }, 15000);
         const png = decodePngRgba(Buffer.from(shot.data, "base64"));
         const dpr = Math.max(1, Math.round(png.width / Math.max(1, setupInfo.clientWidth)));
@@ -356,10 +371,15 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
           const [r, g] = readPngRgbAt(png, x, sampleRow);
           assert.ok(
             g >= 140 && r <= 40,
-            `shore-waves 隔离层 (${layerClass}) 相位 ${frac} 真实屏幕像素在 x=${Math.round(x / dpr)}px 处出现断档 rgb=(${r},${g})`,
+            `shore-waves 隔离层 (${layerClass}) 时刻 ${st}ms 真实屏幕像素在 x=${Math.round(x / dpr)}px 处出现断档 rgb=(${r},${g})`,
           );
         }
       }
+      const maxShiftPx = Math.max(...phaseLefts) - Math.min(...phaseLefts);
+      assert.ok(
+        maxShiftPx >= Math.max(20, setupInfo.clientWidth * 0.4),
+        `shore-waves 隔离层 (${layerClass}) 四相位未产生有效横向位移 (maxShiftPx=${maxShiftPx.toFixed(2)})`,
+      );
     } finally {
       await evalInPage(
         cdp,
@@ -376,4 +396,167 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
       );
     }
   }
+}
+
+/**
+ * 430×932 海滩双层波浪真实浏览器正例像素光栅化与防假通过反例套件：
+ * 覆盖单周期截断、窄断档、缺子层、透明绘制、clip-path 中段挖空，以及远/近单层动画独立丢失。
+ */
+export async function runShoreWaveNegativeChecks(
+  cdp,
+  { evalInPage, buildCollectViewportSampleExpression, deliveredThemes },
+) {
+  const truncatedWaveSample = await evalInPage(
+    cdp,
+    `(() => {
+      const wavePath = document.querySelector('[data-decor-part="shore-waves"] svg path');
+      if (!wavePath) throw new Error("shore-waves 缺少子 svg path");
+      const origD = wavePath.getAttribute("d") || "";
+      try {
+        wavePath.setAttribute("d", "M0 60 L0 20 L1200 20 L1200 60 Z");
+        return ${buildCollectViewportSampleExpression({
+          label: "430x932 / shore / /blog/student#single-period-wave-negative",
+          route: "/blog/student",
+          theme: "shore",
+        })};
+      } finally {
+        wavePath.setAttribute("d", origD);
+      }
+    })()`,
+  );
+  assert.throws(
+    () => evaluateViewportSample(truncatedWaveSample, { deliveredThemes }),
+    /shore-waves.*(?:未铺满|可用宽度|内部断档)/,
+    "当海浪 <svg> 外框仍为 200% 宽但内部 <path> 缺失第二周期时，真实浏览器门禁必须报错拦截",
+  );
+
+  const narrowGapWaveSample = await evalInPage(
+    cdp,
+    `(() => {
+      const wavePath = document.querySelector('[data-decor-part="shore-waves"] svg.decor-wave--near path');
+      if (!wavePath) throw new Error("shore-waves 缺少近景 svg path");
+      const origD = wavePath.getAttribute("d") || "";
+      try {
+        wavePath.setAttribute("d", "M0 60 L0 20 L122 20 L122 60 Z M130 60 L130 20 L2400 20 L2400 60 Z");
+        return ${buildCollectViewportSampleExpression({
+          label: "430x932 / shore / /blog/student#narrow-gap-wave-negative",
+          route: "/blog/student",
+          theme: "shore",
+        })};
+      } finally {
+        wavePath.setAttribute("d", origD);
+      }
+    })()`,
+  );
+  assert.throws(
+    () => evaluateViewportSample(narrowGapWaveSample, { deliveredThemes }),
+    /shore-waves.*decor-wave--near.*内部断档/,
+    "当海浪路径保留 [0, 2400] 外缘包围盒但存在约 3px 宽的窄断档时，1 CSS px 步长采样必须报错拦截",
+  );
+
+  const missingNearWaveSample = await evalInPage(
+    cdp,
+    `(() => {
+      const band = document.querySelector('[data-decor-part="shore-waves"]');
+      const nearSvg = band && band.querySelector("svg.decor-wave--near");
+      if (!band || !nearSvg) throw new Error("shore-waves 缺少 svg.decor-wave--near");
+      const nextSibling = nearSvg.nextSibling;
+      nearSvg.remove();
+      try {
+        return ${buildCollectViewportSampleExpression({
+          label: "430x932 / shore / /blog/student#missing-near-wave-negative",
+          route: "/blog/student",
+          theme: "shore",
+        })};
+      } finally {
+        band.insertBefore(nearSvg, nextSibling);
+      }
+    })()`,
+  );
+  assert.throws(
+    () => evaluateViewportSample(missingNearWaveSample, { deliveredThemes }),
+    /shore-waves.*(?:双层海浪|decor-wave--near)/,
+    "删除任一海浪子层时真实浏览器门禁必须报错拦截",
+  );
+
+  await runShoreWaveIsolatedPixelCheck(cdp, { evalInPage });
+
+  const clipGapCss =
+    '[data-decor-part="shore-waves"] svg.decor-wave--near { clip-path: polygon(0% 0%, 35% 0%, 35% 100%, 0% 100%, 0% 0%, 65% 0%, 65% 100%, 100% 100%, 100% 0%, 0% 0%) !important; }';
+  for (const [negTag, cssRule] of [
+    ["transparent-near", '[data-decor-part="shore-waves"] svg.decor-wave--near path { fill-opacity: 0 !important; }'],
+    ["rgba-zero-near", '[data-decor-part="shore-waves"] svg.decor-wave--near path { fill: rgba(0, 0, 0, 0) !important; }'],
+    ["clip-gap-near", clipGapCss],
+  ]) {
+    const negWaveSample = await evalInPage(
+      cdp,
+      `(() => {
+        const style = document.createElement("style");
+        style.textContent = ${JSON.stringify(cssRule)};
+        document.head.appendChild(style);
+        try {
+          return ${buildCollectViewportSampleExpression({
+            label: `430x932 / shore / /blog/student#${negTag}`,
+            route: "/blog/student",
+            theme: "shore",
+          })};
+        } finally {
+          style.remove();
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(negWaveSample, { deliveredThemes }),
+      /shore-waves.*decor-wave--near.*内部断档/,
+      `当近景海浪注入 (${negTag}) 导致实际绘制断档时，真实浏览器门禁必须报错拦截`,
+    );
+  }
+  await assert.rejects(
+    () => runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, clipGapCss),
+    /断档/,
+    "当子层 clip-path 在中间截出缺口时，单层截图取色也必须拦截断档",
+  );
+
+  // 分别单独禁用远景层或近景层动画（另一层动画正常）：几何门禁与隔离像素门禁均必须拦截，不得静默退回单帧通过
+  for (const disabledLayer of ["decor-wave--far", "decor-wave--near"]) {
+    const disableRule = `[data-decor-part="shore-waves"] svg.${disabledLayer} { animation: none !important; }`;
+    const disabledLayerSample = await evalInPage(
+      cdp,
+      `(() => {
+        const style = document.createElement("style");
+        style.textContent = ${JSON.stringify(disableRule)};
+        document.head.appendChild(style);
+        try {
+          return ${buildCollectViewportSampleExpression({
+            label: `430x932 / shore / /blog/student#disabled-${disabledLayer}`,
+            route: "/blog/student",
+            theme: "shore",
+          })};
+        } finally {
+          style.remove();
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(disabledLayerSample, { deliveredThemes }),
+      new RegExp(`shore-waves.*${disabledLayer}.*(?:循环位移动画|横向位移)`),
+      `正常动效模式下单独禁用 ${disabledLayer} 位移动画时，evaluateViewportSample 必须拦截`,
+    );
+    await assert.rejects(
+      () => runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, disableRule),
+      new RegExp(`${disabledLayer}.*(?:循环位移动画|横向位移)`),
+      `正常动效模式下单独禁用 ${disabledLayer} 位移动画时，runShoreWaveIsolatedPixelCheck 必须拦截`,
+    );
+  }
+
+  return {
+    singlePeriodWaveDetectedAsFailure: true,
+    internalGapWaveDetectedAsFailure: true,
+    missingNearLayerDetectedAsFailure: true,
+    isolatedWavePixelsVerified: true,
+    transparentNearWaveDetectedAsFailure: true,
+    clipPathGapWaveDetectedAsFailure: true,
+    disabledFarWaveAnimDetectedAsFailure: true,
+    disabledNearWaveAnimDetectedAsFailure: true,
+  };
 }

@@ -12,17 +12,20 @@ import {
 } from "./decor-contrast.mjs";
 
 const CACHED_THEME_VARS = loadThemeVars();
-const PART_DISCERNIBILITY_REGION = Object.freeze({
-  "midnight-moon": (sample) => (sample.innerHeight <= 540 ? "右下（矮视口新月）" : "右上"),
-  "forest-band": () => "底边中点",
-  "forest-fern": () => "左下",
-  "forest-pines": () => "右下",
-  "forest-vine": () => "右上",
-  "shore-waves": () => "底边中点",
-  "shore-umbrella": () => "左下",
-  "shore-palm": () => "右下",
-  "shore-sun": () => "右上",
-  "shore-gulls": () => "左上海鸥",
+const PART_DISCERNIBILITY_SPEC = Object.freeze({
+  "midnight-moon": Object.freeze({
+    region: (sample) => (sample.innerHeight <= 540 ? "右下（矮视口新月）" : "右上"),
+    channels: Object.freeze([1, 2]),
+  }),
+  "forest-band": Object.freeze({ region: () => "底边中点", channels: Object.freeze([1]) }),
+  "forest-fern": Object.freeze({ region: () => "左下", channels: Object.freeze([2, 4]) }),
+  "forest-pines": Object.freeze({ region: () => "右下", channels: Object.freeze([1, 4]) }),
+  "forest-vine": Object.freeze({ region: () => "右上", channels: Object.freeze([2, 4]) }),
+  "shore-waves": Object.freeze({ region: () => "底边中点", channels: Object.freeze([1, 2]) }),
+  "shore-umbrella": Object.freeze({ region: () => "左下", channels: Object.freeze([2, 3, 4]) }),
+  "shore-palm": Object.freeze({ region: () => "右下", channels: Object.freeze([2, 4]) }),
+  "shore-sun": Object.freeze({ region: () => "右上", channels: Object.freeze([3]) }),
+  "shore-gulls": Object.freeze({ region: () => "左上海鸥", channels: Object.freeze([4]) }),
 });
 
 export const ALL_THEMES = Object.freeze(["midnight", "forest", "shore"]);
@@ -484,12 +487,13 @@ export function evaluateViewportSample(sample, options = {}) {
     }
 
     if (part.isBand && inViewportRects.length > 0) {
+      let matchedWaveLayers = null;
       if (part.name === "shore-waves") {
         assert.ok(
           Array.isArray(part.bandLayerPhaseSpans) && part.bandLayerPhaseSpans.length >= 2,
           `${where} 底边带 shore-waves 必须提交远、近双层海浪采样 bandLayerPhaseSpans`,
         );
-        for (const requiredClass of ["decor-wave--far", "decor-wave--near"]) {
+        matchedWaveLayers = ["decor-wave--far", "decor-wave--near"].map((requiredClass) => {
           const matched = part.bandLayerPhaseSpans.find((entry) =>
             String(entry?.layer ?? "")
               .split(/\s+/)
@@ -499,7 +503,8 @@ export function evaluateViewportSample(sample, options = {}) {
             matched && Array.isArray(matched.phaseRects) && matched.phaseRects.length > 0,
             `${where} 底边带 shore-waves 缺少必选海浪子层 (${requiredClass}) 的有效相位采样`,
           );
-        }
+          return { requiredClass, matched };
+        });
       }
       if (Array.isArray(part.bandLayerPhaseSpans)) {
         for (const layerEntry of part.bandLayerPhaseSpans) {
@@ -527,18 +532,54 @@ export function evaluateViewportSample(sample, options = {}) {
           }
         }
       }
+      if (matchedWaveLayers) {
+        const rootForBand = sample.roots.find((r) => r.placement === part.placement);
+        const staticBandMode =
+          options.allowStatic === true ||
+          Boolean(sample.reducedMotion) ||
+          Boolean(rootForBand?.hasStaticClass);
+        if (!staticBandMode) {
+          for (const { requiredClass, matched } of matchedWaveLayers) {
+            assert.ok(
+              (matched.animCount ?? 0) > 0 && matched.phaseRects.length >= 2,
+              `${where} 正常动效模式下底边带 shore-waves 子层 (${requiredClass}) 缺少循环位移动画与多相位采样`,
+            );
+            assert.ok(
+              typeof matched.maxShiftPx === "number" &&
+                matched.maxShiftPx >= Math.max(20, sample.clientWidth * 0.25),
+              `${where} 正常动效模式下底边带 shore-waves 子层 (${requiredClass}) 跨相位横向位移不足 (maxShiftPx=${matched.maxShiftPx})`,
+            );
+          }
+          const [farEntry, nearEntry] = matchedWaveLayers;
+          assert.ok(
+            farEntry.matched.durationMs > 0 &&
+              nearEntry.matched.durationMs > 0 &&
+              farEntry.matched.durationMs !== nearEntry.matched.durationMs,
+            `${where} 正常动效模式下 shore-waves 远近双层海浪必须具备不同周期视差动画 (${farEntry.matched.durationMs}ms vs ${nearEntry.matched.durationMs}ms)`,
+          );
+        }
+      }
     }
 
     if (part.kind === "surface" && inViewportRects.length > 0 && part.channelAlphas !== undefined) {
+      const spec = PART_DISCERNIBILITY_SPEC[part.name];
+      assert.ok(spec, `${where} 未知的 surface 主体 ${part.name} 缺少 PART_DISCERNIBILITY_SPEC 契约`);
+      for (const reqCh of spec.channels) {
+        assert.ok(
+          Object.hasOwn(part.channelAlphas, String(reqCh)),
+          `${where} 主体 ${part.name} 运行时缺失必选着色通道 decor-${reqCh}（实测通道: [${Object.keys(part.channelAlphas).join(", ")}]）`,
+        );
+      }
       const chKeys = Object.keys(part.channelAlphas);
       assert.ok(
         chKeys.length > 0,
         `${where} 可见 surface 主体 ${part.name} 未采集到任何有效着色通道透明度`,
       );
-      const regionId = PART_DISCERNIBILITY_REGION[part.name]?.(sample);
+      const regionId = spec.region(sample);
       const region = DECOR_REGIONS[sample.theme]?.find((r) => r.id === regionId);
       const vars = CACHED_THEME_VARS[sample.theme];
-      if (region && vars) {
+      assert.ok(region && vars, `${where} 主体 ${part.name} 缺少取样区域 (${regionId}) 或主题变量`);
+      {
         const rootEntry = sample.roots.find((r) => r.placement === part.placement);
         const groupOpacity =
           typeof rootEntry?.sceneOpacity === "number"
@@ -768,6 +809,16 @@ export function evaluateCurtainSeamAlignment(seamSample, options = {}) {
       totalAnimationsChecked > 0,
       `${where} 首幕与窗帘未检出任何运行态循环动画（可能意外触发了 static/减动降档或动画丢失）`,
     );
+    for (const pair of seamSample.pairs) {
+      const heroEmpty = pair.heroRect.width <= 0 || pair.heroRect.height <= 0;
+      if (!heroEmpty && pair.part === "shore-waves") {
+        assert.ok(
+          pair.animations.length >= 2 &&
+            pair.animations[0]?.hero?.duration !== pair.animations[1]?.hero?.duration,
+          `${where} 首幕/窗帘底边带 shore-waves 在正常动效模式下必须具备远近双层独立视差循环动画（实测 ${pair.animations.length} 个）`,
+        );
+      }
+    }
   }
 
   if (seamSample.bottomScrollBands) {

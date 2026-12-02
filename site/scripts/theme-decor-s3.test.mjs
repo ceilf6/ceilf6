@@ -28,8 +28,20 @@ function makeRect(left, top, width, height) {
 function makeWaveLayerSpans(bandRect) {
   const span = { ...bandRect, continuousFill: true };
   return [
-    { layer: "decor-wave decor-wave--far", phaseRects: [span, span] },
-    { layer: "decor-wave decor-wave--near", phaseRects: [span, span] },
+    {
+      layer: "decor-wave decor-wave--far",
+      animCount: 1,
+      durationMs: 26000,
+      maxShiftPx: bandRect.width * 0.75,
+      phaseRects: [span, span, span, span],
+    },
+    {
+      layer: "decor-wave decor-wave--near",
+      animCount: 1,
+      durationMs: 18000,
+      maxShiftPx: bandRect.width * 0.75,
+      phaseRects: [span, span, span, span],
+    },
   ];
 }
 
@@ -371,6 +383,64 @@ test("S3 防假通过反例 3：底边带整体并集满宽，但缺层、半宽
   const sampleMissingSpans = makeBaseSample();
   delete sampleMissingSpans.parts[0].bandLayerPhaseSpans;
   assert.throws(() => evaluateViewportSample(sampleMissingSpans), /shore-waves.*双层海浪/);
+
+  // 正常动效模式下远/近任一层缺少动画、横向位移不足或两层周期相同必须失败；减动或 allowStatic 下允许静态通过
+  const sampleStaticNearInNormalMode = makeBaseSample();
+  sampleStaticNearInNormalMode.parts[0] = {
+    ...sampleStaticNearInNormalMode.parts[0],
+    bandLayerPhaseSpans: [
+      { layer: "decor-wave decor-wave--far", animCount: 1, durationMs: 26000, maxShiftPx: 1080, phaseRects: [fullBand, fullBand] },
+      { layer: "decor-wave decor-wave--near", animCount: 0, durationMs: 0, maxShiftPx: 0, phaseRects: [fullBand] },
+    ],
+  };
+  assert.throws(
+    () => evaluateViewportSample(sampleStaticNearInNormalMode),
+    /shore-waves.*decor-wave--near.*循环位移动画/,
+  );
+  assert.doesNotThrow(() => evaluateViewportSample({ ...sampleStaticNearInNormalMode, reducedMotion: true }));
+  assert.doesNotThrow(() => evaluateViewportSample(sampleStaticNearInNormalMode, { allowStatic: true }));
+
+  const sampleZeroShiftFar = makeBaseSample();
+  sampleZeroShiftFar.parts[0] = {
+    ...sampleZeroShiftFar.parts[0],
+    bandLayerPhaseSpans: [
+      { layer: "decor-wave decor-wave--far", animCount: 1, durationMs: 26000, maxShiftPx: 0, phaseRects: [fullBand, fullBand] },
+      { layer: "decor-wave decor-wave--near", animCount: 1, durationMs: 18000, maxShiftPx: 1080, phaseRects: [fullBand, fullBand] },
+    ],
+  };
+  assert.throws(() => evaluateViewportSample(sampleZeroShiftFar), /shore-waves.*decor-wave--far.*横向位移/);
+
+  const sampleSameParallaxDuration = makeBaseSample();
+  sampleSameParallaxDuration.parts[0] = {
+    ...sampleSameParallaxDuration.parts[0],
+    bandLayerPhaseSpans: [
+      { layer: "decor-wave decor-wave--far", animCount: 1, durationMs: 20000, maxShiftPx: 1080, phaseRects: [fullBand, fullBand] },
+      { layer: "decor-wave decor-wave--near", animCount: 1, durationMs: 20000, maxShiftPx: 1080, phaseRects: [fullBand, fullBand] },
+    ],
+  };
+  assert.throws(() => evaluateViewportSample(sampleSameParallaxDuration), /不同周期视差动画/);
+
+  const singleWaveSeam = {
+    label: "1440x900 / shore / seam",
+    innerHeight: 900,
+    hasStaticDecor: false,
+    pairs: [
+      {
+        part: "shore-waves",
+        isBand: true,
+        heroRect: makeRect(0, 846, 1440, 54),
+        curtainRect: makeRect(0, 846, 1440, 54),
+        animations: [
+          {
+            name: "decorDrift",
+            hero: { startTime: 10, duration: 26000, delay: 0, direction: "normal" },
+            curtain: { startTime: 10.2, duration: 26000, delay: 0, direction: "normal" },
+          },
+        ],
+      },
+    ],
+  };
+  assert.throws(() => evaluateCurtainSeamAlignment(singleWaveSeam), /shore-waves.*双层独立视差/);
 });
 
 test("S3 防假通过反例 5：430px 左上海鸥滚动专项拒绝未产生交叠区或仅命中背景（非引用块）", () => {
@@ -494,6 +564,16 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
   };
   assert.throws(() => evaluateViewportSample(bgColoredMoonSample), /midnight-moon.*decor-2.*dRGB=.*< 24/);
 
+  // 运行时月面 <path> 丢失 decor-fill-2 类名（仅剩月晕通道 1）时，必选着色通道契约必须拦截
+  const missingMoonCh2Sample = {
+    ...zeroMoonSample,
+    parts: [
+      { ...zeroMoonSample.parts[0], channelAlphas: { 1: { alpha: 0.55, rgb: [2, 5, 14] } } },
+      zeroMoonSample.parts[1],
+    ],
+  };
+  assert.throws(() => evaluateViewportSample(missingMoonCh2Sample), /midnight-moon.*缺失必选着色通道 decor-2/);
+
   const guardedFiles = [
     "theme-decor-geometry.mjs",
     "theme-decor-probe.mjs",
@@ -503,6 +583,6 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
   ];
   for (const rel of guardedFiles) {
     const lines = readFileSync(resolve(import.meta.dirname, rel), "utf8").split("\n").length - 1;
-    assert.ok(lines < 950, `${rel} 行数 (${lines}) 必须严格小于 950`);
+    assert.ok(lines < 900, `${rel} 行数 (${lines}) 必须严格小于 900`);
   }
 });
