@@ -360,10 +360,24 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
           ? setupInfo.duration * 2
           : setupInfo.duration;
       const wrapTime = sampleTimes[0] + fullPeriodMs * 0.9999;
-      const crestYFrac = layerClass === "decor-wave--far" ? 23 / 60 : 35 / 60;
+      const profileYFracs = [0.18, 0.26, 0.34, 0.42, 0.5, 0.58, 0.66, 0.74, 0.82];
+      const sampleWaveMask = (pngImg, dprScale) => {
+        const mask = [];
+        for (const yf of profileYFracs) {
+          const row = Math.min(
+            pngImg.height - 1,
+            Math.max(0, Math.round((setupInfo.bandTop + setupInfo.bandHeight * yf) * dprScale)),
+          );
+          for (let x = dprScale * 2; x < pngImg.width - dprScale * 2; x += dprScale * 3) {
+            const [, g] = readPngRgbAt(pngImg, x, row);
+            mask.push(g >= 100);
+          }
+        }
+        return mask;
+      };
       const phaseLefts = [];
       let startBox = null;
-      let startCrestProfile = null;
+      let startWaveMask = null;
       for (const st of sampleTimes) {
         const curBox = await evalInPage(
           cdp,
@@ -395,16 +409,8 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
             `shore-waves 隔离层 (${layerClass}) 时刻 ${st}ms 真实屏幕像素在 x=${Math.round(x / dpr)}px 处出现断档 rgb=(${r},${g})`,
           );
         }
-        if (!startCrestProfile) {
-          const crestRow = Math.min(
-            png.height - 1,
-            Math.max(0, Math.round((setupInfo.bandTop + setupInfo.bandHeight * crestYFrac) * dpr)),
-          );
-          startCrestProfile = [];
-          for (let x = dpr * 2; x < png.width - dpr * 2; x += dpr * 4) {
-            const [, g] = readPngRgbAt(png, x, crestRow);
-            startCrestProfile.push(g >= 100);
-          }
+        if (!startWaveMask) {
+          startWaveMask = sampleWaveMask(png, dpr);
         }
       }
       const maxShiftPx = Math.max(...phaseLefts) - Math.min(...phaseLefts);
@@ -436,19 +442,15 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
       const wrapShot = await cdp.send("Page.captureScreenshot", { format: "png" }, 15000);
       const wrapPng = decodePngRgba(Buffer.from(wrapShot.data, "base64"));
       const dpr = Math.max(1, Math.round(wrapPng.width / Math.max(1, setupInfo.clientWidth)));
-      const crestRow = Math.min(
-        wrapPng.height - 1,
-        Math.max(0, Math.round((setupInfo.bandTop + setupInfo.bandHeight * crestYFrac) * dpr)),
-      );
+      const wrapWaveMask = sampleWaveMask(wrapPng, dpr);
       let mismatch = 0;
-      let idx = 0;
-      for (let x = dpr * 2; x < wrapPng.width - dpr * 2 && idx < startCrestProfile.length; x += dpr * 4, idx += 1) {
-        const [, g] = readPngRgbAt(wrapPng, x, crestRow);
-        if ((g >= 100) !== startCrestProfile[idx]) mismatch += 1;
+      const len = Math.min(startWaveMask.length, wrapWaveMask.length);
+      for (let i = 0; i < len; i += 1) {
+        if (wrapWaveMask[i] !== startWaveMask[i]) mismatch += 1;
       }
       assert.ok(
-        mismatch / Math.max(1, startCrestProfile.length) <= 0.08,
-        `shore-waves 隔离层 (${layerClass}) 循环终点像素波形与起点不一致 (mismatch=${mismatch}/${startCrestProfile.length})，存在周期回跳`,
+        mismatch / Math.max(1, len) <= 0.03,
+        `shore-waves 隔离层 (${layerClass}) 循环终点多行像素波形与起点不一致 (mismatch=${mismatch}/${len})，存在周期回跳`,
       );
     } finally {
       await evalInPage(
@@ -685,6 +687,33 @@ export async function runShoreWaveNegativeChecks(
     "正常动效模式下将近景海浪设为 animation-play-state: paused 时，runShoreWaveIsolatedPixelCheck 必须拦截",
   );
 
+  // 第二周期波幅不一致反例：保留 200% 外框、-50% 整周期平移与相同的 y=35 基线零交点，仅压平第二周期 [1200, 2400] 波幅
+  const mismatchedAmpD = [
+    "M0 35 C100 17 300 53 400 35 C500 17 700 53 800 35 C900 17 1100 53 1200 35",
+    "C1300 34 1500 36 1600 35 C1700 34 1900 36 2000 35 C2100 34 2300 36 2400 35 L2400 60 L0 60 Z",
+  ].join(" ");
+  const origNearD = await evalInPage(
+    cdp,
+    `(() => {
+      const p = document.querySelector('[data-decor-part="shore-waves"] svg.decor-wave--near path');
+      const prev = p.getAttribute("d") || "";
+      p.setAttribute("d", ${JSON.stringify(mismatchedAmpD)});
+      return prev;
+    })()`,
+  );
+  try {
+    await assert.rejects(
+      () => runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }),
+      /多行像素波形与起点不一致.*周期回跳/,
+      "当仅改变第二平铺周期波幅（基线交点与底边满宽不变）造成回跳时，多行像素探针必须拦截",
+    );
+  } finally {
+    await evalInPage(
+      cdp,
+      `document.querySelector('[data-decor-part="shore-waves"] svg.decor-wave--near path')?.setAttribute("d", ${JSON.stringify(origNearD)})`,
+    );
+  }
+
   return {
     singlePeriodWaveDetectedAsFailure: true,
     internalGapWaveDetectedAsFailure: true,
@@ -696,6 +725,7 @@ export async function runShoreWaveNegativeChecks(
     disabledNearWaveAnimDetectedAsFailure: true,
     pausedNearWaveAnimDetectedAsFailure: true,
     nonSeamlessWaveWrapDetectedAsFailure: true,
+    secondPeriodAmplitudeJumpDetectedAsFailure: true,
   };
 }
 
