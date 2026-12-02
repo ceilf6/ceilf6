@@ -544,6 +544,32 @@ export async function runS3ViewportAndGullsChecks(
     );
     assert.equal(midnightTall.starCount, 10);
 
+    // 真实浏览器防假通过反例：通过桌面 @media 规则将星夜月面设为透明（保留 SVG 外框与暗晕），getComputedStyle 色差门禁必须拦截
+    const mqZeroMoonSample = await evalInPage(
+      cdp,
+      `(() => {
+        const style = document.createElement("style");
+        style.id = "__decor-mq-zero-moon";
+        style.textContent = "@media (min-width: 900px) { .decor-moon-surface .decor-fill-2 { fill-opacity: 0; } }";
+        document.head.appendChild(style);
+        try {
+          return ${buildCollectViewportSampleExpression({
+            label: "1440x900 / midnight / /blog#mq-zero-moon-negative",
+            route: "/blog",
+            theme: "midnight",
+          })};
+        } finally {
+          style.remove();
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(mqZeroMoonSample, { deliveredThemes }),
+      /midnight-moon.*decor-2.*dRGB=0\.00 < 24/,
+      "当 @media 规则在桌面视口将星夜月面 fill-opacity 覆盖为 0 时，真实浏览器门禁必须报错拦截",
+    );
+    midnightTall.mediaQueryZeroMoonOpacityDetectedAsFailure = true;
+
     await applyViewport(cdp, {
       name: "1440x500_cw",
       width: 1440,

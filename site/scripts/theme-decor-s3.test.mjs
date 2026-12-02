@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   DEFAULT_DELIVERED_THEMES,
   XS_DEGRADATION_RULES,
@@ -434,4 +436,52 @@ test("S3 防假通过反例 4：20fps 自动降档初态采样超时 (elapsedMs 
       downgraded: { hasStaticClass: true, runningAnimations: 0 },
     }),
   );
+});
+
+test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如 @media 覆盖月面 fill-opacity=0）及模块化文件行数上限（< 950 行）", () => {
+  const zeroMoonSample = makeBaseSample({
+    label: "1440x900 / midnight / /blog",
+    theme: "midnight",
+    roots: [{ placement: "global", scene: "midnight", gutterCss: "104px", domPartCount: 2, sceneOpacity: 0.92 }],
+    parts: [
+      {
+        name: "midnight-moon",
+        kind: "surface",
+        placement: "global",
+        visibility: "visible",
+        display: "block",
+        isBand: false,
+        isSpin: false,
+        baseRect: makeRect(1316, 68, 112, 112),
+        channelAlphas: { 1: 0.55, 2: 0 },
+        phaseRects: [makeRect(1316, 68, 112, 112)],
+        hitInsideDecor: false,
+      },
+      {
+        name: "midnight-star-1",
+        kind: "accent",
+        placement: "global",
+        visibility: "visible",
+        display: "block",
+        isBand: false,
+        isSpin: false,
+        baseRect: makeRect(22, 580, 10, 10),
+        phaseRects: [makeRect(22, 580, 10, 10)],
+        hitInsideDecor: false,
+      },
+    ],
+  });
+  assert.throws(() => evaluateViewportSample(zeroMoonSample), /midnight-moon.*decor-2.*dRGB=0\.00 < 24/);
+
+  const guardedFiles = [
+    "theme-decor-geometry.mjs",
+    "theme-decor-probe.mjs",
+    "theme-decor-seam-probe.mjs",
+    "theme-decor-special-checks.mjs",
+    "verify-theme-decor.mjs",
+  ];
+  for (const rel of guardedFiles) {
+    const lines = readFileSync(resolve(import.meta.dirname, rel), "utf8").split("\n").length - 1;
+    assert.ok(lines < 950, `${rel} 行数 (${lines}) 必须严格小于 950`);
+  }
 });

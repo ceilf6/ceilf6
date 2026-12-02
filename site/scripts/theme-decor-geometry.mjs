@@ -2,6 +2,28 @@
  * 主题装饰层（ThemeDecor）纯几何、动画相位采样与视口/窗帘交界判定模块。
  */
 import assert from "node:assert/strict";
+import {
+  DECOR_REGIONS,
+  compositeGroup,
+  loadThemeVars,
+  numberOf,
+  pageBackgroundsAt,
+  rgbOf,
+} from "./decor-contrast.mjs";
+
+const CACHED_THEME_VARS = loadThemeVars();
+const PART_DISCERNIBILITY_REGION = Object.freeze({
+  "midnight-moon": (sample) => (sample.innerHeight <= 540 ? "右下（矮视口新月）" : "右上"),
+  "forest-band": () => "底边中点",
+  "forest-fern": () => "左下",
+  "forest-pines": () => "右下",
+  "forest-vine": () => "右上",
+  "shore-waves": () => "底边中点",
+  "shore-umbrella": () => "左下",
+  "shore-palm": () => "右下",
+  "shore-sun": () => "右上",
+  "shore-gulls": () => "左上海鸥",
+});
 
 export const ALL_THEMES = Object.freeze(["midnight", "forest", "shore"]);
 export const DEFAULT_DELIVERED_THEMES = Object.freeze(["midnight", "forest", "shore"]);
@@ -481,6 +503,44 @@ export function evaluateViewportSample(sample, options = {}) {
               `${where} 底边带 ${part.name} 子层 (${layerName}) 相位横向绘制存在内部断档（x=${span?.missingX ?? "?"}px 处未连续填充）`,
             );
           }
+        }
+      }
+    }
+
+    if (part.kind === "surface" && inViewportRects.length > 0 && part.channelAlphas !== undefined) {
+      const chKeys = Object.keys(part.channelAlphas);
+      assert.ok(
+        chKeys.length > 0,
+        `${where} 可见 surface 主体 ${part.name} 未采集到任何有效着色通道透明度`,
+      );
+      const regionId = PART_DISCERNIBILITY_REGION[part.name]?.(sample);
+      const region = DECOR_REGIONS[sample.theme]?.find((r) => r.id === regionId);
+      const vars = CACHED_THEME_VARS[sample.theme];
+      if (region && vars) {
+        const rootEntry = sample.roots.find((r) => r.placement === part.placement);
+        const groupOpacity =
+          typeof rootEntry?.sceneOpacity === "number"
+            ? rootEntry.sceneOpacity
+            : numberOf(vars, "decor-opacity");
+        const bgs = pageBackgroundsAt(vars, region.x, region.y);
+        const bgNoOrb = bgs[2];
+        for (const chKey of chKeys) {
+          const ch = Number(chKey);
+          const effAlpha = Number(part.channelAlphas[chKey] ?? 0);
+          const afterNoOrb = compositeGroup(
+            bgNoOrb,
+            [{ rgb: rgbOf(vars, `decor-${ch}`), alpha: effAlpha }],
+            groupOpacity,
+          );
+          const dNoOrb = Math.hypot(
+            afterNoOrb[0] - bgNoOrb[0],
+            afterNoOrb[1] - bgNoOrb[1],
+            afterNoOrb[2] - bgNoOrb[2],
+          );
+          assert.ok(
+            dNoOrb >= 24,
+            `${where} 主体 ${part.name} 通道 decor-${ch} 真实浏览器计算透明度 (${effAlpha.toFixed(2)} × ${groupOpacity.toFixed(2)}) 下色差 dRGB=${dNoOrb.toFixed(2)} < 24`,
+          );
         }
       }
     }

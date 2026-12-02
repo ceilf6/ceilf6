@@ -95,29 +95,111 @@ const REGION_CHANNEL_PARTS: Readonly<Record<string, Readonly<Record<string, Read
   },
 };
 
-function parseSimpleClassRules(cssText: string): Array<{ cls: string; decls: Map<string, string> }> {
-  const cleaned = cssText
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/@(?:keyframes|media)\b[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, "");
-  const rules: Array<{ cls: string; decls: Map<string, string> }> = [];
-  for (const m of cleaned.matchAll(/(?:^|\}|\n)\s*([^{}]+?)\s*\{([^{}]*)\}/g)) {
-    const decls = new Map<string, string>();
-    for (const part of m[2].split(";")) {
-      const idx = part.indexOf(":");
-      if (idx < 0) continue;
-      decls.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
-    }
-    for (const sel of m[1].split(",").map((s) => s.trim())) {
-      if (/^\.[A-Za-z0-9_-]+$/.test(sel)) {
-        rules.push({ cls: sel.slice(1), decls });
+interface ParsedCssRule {
+  selector: string;
+  specificity: [number, number, number];
+  order: number;
+  decls: Map<string, string>;
+}
+
+function selectorSpecificity(sel: string): [number, number, number] {
+  const withoutPseudoNot = sel.replace(/:where\([^)]*\)/g, "");
+  const ids = (withoutPseudoNot.match(/#[A-Za-z0-9_-]+/g) ?? []).length;
+  const classes =
+    (withoutPseudoNot.match(/\.[A-Za-z0-9_-]+/g) ?? []).length +
+    (withoutPseudoNot.match(/\[[^\]]+\]/g) ?? []).length +
+    (withoutPseudoNot.match(/:(?!:)[A-Za-z0-9_-]+/g) ?? []).length;
+  const stripped = withoutPseudoNot
+    .replace(/#[A-Za-z0-9_-]+|\.[A-Za-z0-9_-]+|\[[^\]]+\]|::?[A-Za-z0-9_-]+/g, " ")
+    .trim();
+  const tags = stripped
+    .split(/[\s>+~]+/)
+    .filter((tok) => tok && tok !== "*").length;
+  return [ids, classes, tags];
+}
+
+function matchesMediaQuery(query: string, vp: { width: number; height: number }): boolean {
+  const q = query.trim();
+  return q.split(",").some((branch) => {
+    const conds = [...branch.matchAll(/\(\s*(min-width|max-width|min-height|max-height|prefers-reduced-motion)\s*:\s*([^)]+)\)/g)];
+    if (conds.length === 0) return false;
+    return conds.every((c) => {
+      const feature = c[1];
+      const val = c[2].trim();
+      if (feature === "prefers-reduced-motion") return false;
+      const px = Number.parseFloat(val);
+      if (!Number.isFinite(px)) return false;
+      if (feature === "min-width") return vp.width >= px;
+      if (feature === "max-width") return vp.width <= px;
+      if (feature === "min-height") return vp.height >= px;
+      return vp.height <= px;
+    });
+  });
+}
+
+function parseScopedCssRules(
+  cssText: string,
+  viewport = { width: 1440, height: 900 },
+): ParsedCssRule[] {
+  const noComments = cssText.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules: ParsedCssRule[] = [];
+  let order = 0;
+
+  const pushRuleList = (blockCss: string) => {
+    for (const m of blockCss.matchAll(/(?:^|\}|\n)\s*([^{}@]+?)\s*\{([^{}]*)\}/g)) {
+      const decls = new Map<string, string>();
+      for (const part of m[2].split(";")) {
+        const idx = part.indexOf(":");
+        if (idx < 0) continue;
+        decls.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+      }
+      for (const sel of m[1].split(",").map((s) => s.trim()).filter(Boolean)) {
+        rules.push({
+          selector: sel,
+          specificity: selectorSpecificity(sel),
+          order: order++,
+          decls,
+        });
       }
     }
+  };
+
+  let cursor = 0;
+  while (cursor < noComments.length) {
+    const atIdx = noComments.indexOf("@", cursor);
+    if (atIdx < 0) {
+      pushRuleList(noComments.slice(cursor));
+      break;
+    }
+    pushRuleList(noComments.slice(cursor, atIdx));
+    const braceStart = noComments.indexOf("{", atIdx);
+    if (braceStart < 0) break;
+    const header = noComments.slice(atIdx, braceStart).trim();
+    let depth = 1;
+    let i = braceStart + 1;
+    while (i < noComments.length && depth > 0) {
+      if (noComments[i] === "{") depth += 1;
+      else if (noComments[i] === "}") depth -= 1;
+      i += 1;
+    }
+    const innerBody = noComments.slice(braceStart + 1, i - 1);
+    if (header.startsWith("@media") && matchesMediaQuery(header.slice(6), viewport)) {
+      pushRuleList(innerBody);
+    }
+    cursor = i;
   }
   return rules;
 }
 
+function compareRulePrecedence(a: ParsedCssRule, b: ParsedCssRule): number {
+  for (let i = 0; i < 3; i += 1) {
+    if (a.specificity[i] !== b.specificity[i]) return a.specificity[i] - b.specificity[i];
+  }
+  return a.order - b.order;
+}
+
 function evalAlphaExpr(raw: string, caps: ReturnType<typeof loadChannelAlphaCaps>): number {
-  const v = raw.trim();
+  const v = raw.replace(/\s*!important\s*$/i, "").trim();
   if (/^(?:\d+\.?\d*|\.\d+)$/.test(v)) return Number(v);
   const varMatch = /^var\(--decor-a([1-4])\)$/.exec(v);
   if (varMatch) return caps[Number(varMatch[1]) as 1 | 2 | 3 | 4];
@@ -126,22 +208,40 @@ function evalAlphaExpr(raw: string, caps: ReturnType<typeof loadChannelAlphaCaps
   throw new Error(`无法解析装饰透明度表达式: ${raw}`);
 }
 
+function resolveElementProp(
+  el: Element,
+  prop: string,
+  rules: ParsedCssRule[],
+): string | undefined {
+  let winningRule: ParsedCssRule | undefined;
+  for (const rule of rules) {
+    if (!rule.decls.has(prop)) continue;
+    let matched = false;
+    try {
+      matched = el.matches(rule.selector);
+    } catch {
+      matched = false;
+    }
+    if (matched && (!winningRule || compareRulePrecedence(rule, winningRule) >= 0)) {
+      winningRule = rule;
+    }
+  }
+  return winningRule?.decls.get(prop);
+}
+
 function resolveElementPropAlpha(
   el: Element,
   prop: string,
-  rules: Array<{ cls: string; decls: Map<string, string> }>,
+  rules: ParsedCssRule[],
   caps: ReturnType<typeof loadChannelAlphaCaps>,
   required = false,
 ): number {
   let raw: string | undefined;
-  // SVG 2 §6.5 层叠顺序：presentation attribute < 样式表类规则 < 内联 style
+  // SVG 2 §6.5 层叠顺序：presentation attribute < 样式表规则（含 @media 与组合选择器特异性） < 内联 style
   const attrVal = el.getAttribute(prop);
   if (attrVal !== null && attrVal.trim() !== "") raw = attrVal;
-  for (const rule of rules) {
-    if (el.classList.contains(rule.cls) && rule.decls.has(prop)) {
-      raw = rule.decls.get(prop);
-    }
-  }
+  const cssVal = resolveElementProp(el, prop, rules);
+  if (cssVal !== undefined) raw = cssVal;
   const inlineVal = (el as HTMLElement).style?.getPropertyValue?.(prop) ?? "";
   if (inlineVal.trim() !== "") raw = inlineVal;
   if (raw === undefined) {
@@ -151,15 +251,17 @@ function resolveElementPropAlpha(
   return evalAlphaExpr(raw, caps);
 }
 
-/** 扫描已挂载 DOM 树内各 surface 主体每个通道的有效绘制透明度（CSS 规则 × DOM 属性/内联样式 × 祖先 opacity） */
+/** 扫描已挂载 DOM 树内各可见 surface 主体每个通道的有效绘制透明度（含 @media、组合选择器、属性与内联样式） */
 function collectRenderedPartChannelAlphas(
   rootContainer: ParentNode,
   cssText: string,
   caps: ReturnType<typeof loadChannelAlphaCaps>,
+  viewport = { width: 1440, height: 900 },
 ): Map<string, Map<number, number>> {
-  const rules = parseSimpleClassRules(cssText);
+  const rules = parseScopedCssRules(cssText, viewport);
   const result = new Map<string, Map<number, number>>();
   for (const partEl of rootContainer.querySelectorAll('[data-decor-part][data-decor-kind="surface"]')) {
+    if (resolveElementProp(partEl, "display", rules)?.trim() === "none") continue;
     const partName = partEl.getAttribute("data-decor-part") ?? "";
     const chMap = new Map<number, number>();
     const candidates = [partEl, ...partEl.querySelectorAll("*")];
@@ -187,21 +289,39 @@ function collectRenderedPartChannelAlphas(
   return result;
 }
 
+const DISCERNIBILITY_VIEWPORTS = [
+  { width: 1440, height: 900 },
+  { width: 390, height: 844 },
+  { width: 1440, height: 500 },
+] as const;
+
 function renderAllThemesPartAlphas(
   cssText = decorCss,
   caps = loadChannelAlphaCaps(cssText),
   mutateDom?: (theme: ThemeId, container: HTMLElement) => void,
 ): Record<ThemeId, Map<string, Map<number, number>>> {
-  Object.defineProperty(document.documentElement, "clientWidth", { configurable: true, value: 1440 });
-  Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
   const byTheme = {} as Record<ThemeId, Map<string, Map<number, number>>>;
   try {
     for (const theme of THEMES as readonly ThemeId[]) {
-      setTheme(theme);
-      const view = render(createElement(ThemeDecor, { placement: "global" }));
-      mutateDom?.(theme, view.container);
-      byTheme[theme] = collectRenderedPartChannelAlphas(view.container, cssText, caps);
-      view.unmount();
+      const mergedParts = new Map<string, Map<number, number>>();
+      for (const vp of DISCERNIBILITY_VIEWPORTS) {
+        Object.defineProperty(document.documentElement, "clientWidth", { configurable: true, value: vp.width });
+        Object.defineProperty(window, "innerWidth", { configurable: true, value: vp.width });
+        Object.defineProperty(window, "innerHeight", { configurable: true, value: vp.height });
+        setTheme(theme);
+        const view = render(createElement(ThemeDecor, { placement: "global" }));
+        mutateDom?.(theme, view.container);
+        const vpAlphas = collectRenderedPartChannelAlphas(view.container, cssText, caps, vp);
+        for (const [partName, chMap] of vpAlphas) {
+          const acc = mergedParts.get(partName) ?? new Map<number, number>();
+          for (const [ch, alpha] of chMap) {
+            acc.set(ch, acc.has(ch) ? Math.min(acc.get(ch)!, alpha) : alpha);
+          }
+          mergedParts.set(partName, acc);
+        }
+        view.unmount();
+      }
+      byTheme[theme] = mergedParts;
     }
   } finally {
     resetThemeStateForTests();
@@ -492,11 +612,22 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
     expect(
       partDegradedViolations.some((msg) => msg.includes("shore 右上 单通道 decor-3") && msg.includes("effAlpha=0.00")),
     ).toBe(true);
+
+    // 反例 4：通过桌面 @media 规则与组合选择器将星夜月面 fill-opacity 覆盖为 0，必须被可辨识度门禁拦截
+    const mqZeroMoonCss = `${decorCss}\n@media (min-width: 900px) { .decor-moon-surface .decor-fill-2 { fill-opacity: 0; } }`;
+    const mqViolations = findSingleChannelDiscernibilityViolations({
+      themes,
+      cssText: mqZeroMoonCss,
+      caps,
+    });
+    expect(mqViolations.some((msg) => msg.includes("midnight 右上 单通道 decor-2") && msg.includes("effAlpha=0.00"))).toBe(
+      true,
+    );
   });
 
   it("场景通道自动对账与 .decor-stroke-3 样式契约：全部 surface 通道均纳入构图表，且通道 3 填充/描边均绑定 --decor-3-rgb 与 --decor-a3", () => {
-    const classRules = parseSimpleClassRules(decorCss);
-    const stroke3 = classRules.find((r) => r.cls === "decor-stroke-3")?.decls;
+    const classRules = parseScopedCssRules(decorCss);
+    const stroke3 = classRules.find((r) => r.selector === ".decor-stroke-3")?.decls;
     expect(stroke3?.get("stroke")).toBe("rgb(var(--decor-3-rgb))");
     expect(stroke3?.get("stroke-opacity")).toBe("var(--decor-a3)");
 
