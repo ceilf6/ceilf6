@@ -337,6 +337,8 @@ test("S3 静态交界与探针源码契约：星夜纯静态 surface 交界支�
     theme: "shore",
   });
   assert.match(probeExpr, /CLIP_OVERFLOWS/);
+  assert.match(probeExpr, /getScreenCTM/);
+  assert.match(probeExpr, /hasUnclippedPaintedPoint/);
   assert.match(probeExpr, /spinCenterDriftPx/);
   assert.match(probeExpr, /spinBaseRects/);
   assert.match(probeExpr, /bandLayerPhaseSpans/);
@@ -600,6 +602,7 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
 
   const guardedFiles = [
     "theme-decor-geometry.mjs",
+    "theme-decor-page-helpers.mjs",
     "theme-decor-probe.mjs",
     "theme-decor-seam-probe.mjs",
     "theme-decor-special-checks.mjs",

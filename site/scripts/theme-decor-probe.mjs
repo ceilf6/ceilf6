@@ -3,18 +3,13 @@
  * 统一维护页面侧公共几何工具片段（PAGE_GEOMETRY_HELPERS_SOURCE），消除多处注入重复。
  */
 import { clipDecorRectByCurtain, computeAnimationSampleTimes } from "./theme-decor-geometry.mjs";
+import {
+  PAGE_GEOMETRY_HELPERS_SOURCE,
+  PAGE_PAINT_HELPERS_SOURCE,
+  WAIT_TWO_FRAMES_EXPR,
+} from "./theme-decor-page-helpers.mjs";
 
-export const WAIT_TWO_FRAMES_EXPR = `new Promise((r) => {
-  let done = false;
-  const finish = () => {
-    if (!done) {
-      done = true;
-      r(true);
-    }
-  };
-  requestAnimationFrame(() => requestAnimationFrame(finish));
-  setTimeout(finish, 80);
-})`;
+export { PAGE_GEOMETRY_HELPERS_SOURCE, WAIT_TWO_FRAMES_EXPR };
 
 /**
  * 主矩阵与非降档专项预置脚本：
@@ -100,70 +95,6 @@ export const PRELOAD_20FPS_RAF_THROTTLE_SCRIPT = `(() => {
   } catch {}
   (${install20FpsRafThrottle.toString()})(window, { frameMs: 50 });
 })();`;
-
-/** 页面侧共享几何与动画辅助片段（单一定义源，供视口采样与窗帘交界采样共用） */
-export const PAGE_GEOMETRY_HELPERS_SOURCE = `
-  const toPlainRect = (r) => ({
-    left: r.left,
-    top: r.top,
-    right: r.right,
-    bottom: r.bottom,
-    width: r.width,
-    height: r.height,
-  });
-
-  const intersectRect = (a, b) => {
-    if (!a || !b) return null;
-    const left = Math.max(a.left, b.left);
-    const top = Math.max(a.top, b.top);
-    const right = Math.min(a.right, b.right);
-    const bottom = Math.min(a.bottom, b.bottom);
-    if (right <= left || bottom <= top) return null;
-    return { left, top, right, bottom, width: right - left, height: bottom - top };
-  };
-
-  const unionRects = (rects) => {
-    const nonEmpty = rects.filter((r) => r && r.width > 0 && r.height > 0);
-    if (nonEmpty.length === 0) {
-      return rects[0]
-        ? toPlainRect(rects[0])
-        : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
-    }
-    let left = Infinity;
-    let top = Infinity;
-    let right = -Infinity;
-    let bottom = -Infinity;
-    for (const r of nonEmpty) {
-      left = Math.min(left, r.left);
-      top = Math.min(top, r.top);
-      right = Math.max(right, r.right);
-      bottom = Math.max(bottom, r.bottom);
-    }
-    return { left, top, right, bottom, width: right - left, height: bottom - top };
-  };
-
-  const getInfiniteAnims = (el) =>
-    el
-      .getAnimations({ subtree: true })
-      .filter(
-        (a) =>
-          a.effect &&
-          typeof a.effect.getTiming === "function" &&
-          a.effect.getTiming().iterations === Infinity,
-      );
-
-  const isVisiblyRendered = (el) => {
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      const cs = getComputedStyle(cur);
-      if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) <= 0.01) {
-        return false;
-      }
-      cur = cur.parentElement;
-    }
-    return true;
-  };
-`;
 
 export function buildWaitForRouteReadyExpression(routeSpec, timeoutMs = 15000) {
   const specJson = JSON.stringify({ path: routeSpec.path, testId: routeSpec.testId });
@@ -253,9 +184,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
     const computeAnimationSampleTimes = ${computeAnimationSampleTimes.toString()};
     const clipDecorRectByCurtain = ${clipDecorRectByCurtain.toString()};
     ${PAGE_GEOMETRY_HELPERS_SOURCE}
-
-    const CLIP_OVERFLOWS = new Set(["hidden", "clip", "auto", "scroll"]);
-    const SVG_GRAPHIC_SELECTOR = "path, rect, circle, ellipse, polygon, polyline, line";
+    ${PAGE_PAINT_HELPERS_SOURCE}
 
     const clipBoxToPart = (tb, partBox, clipsX, clipsY) => {
       const left = clipsX ? Math.max(partBox.left, tb.left) : tb.left;
@@ -295,76 +224,6 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
       return clipped ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
     };
 
-    const evalCssClipLen = (tok, base, span) => {
-      const t = tok.trim();
-      if (t.endsWith("%")) return base + (Number.parseFloat(t) / 100) * span;
-      return base + Number.parseFloat(t);
-    };
-
-    const isPointInsideCssClipPath = (clipVal, box, px, py) => {
-      if (!clipVal || clipVal === "none") return true;
-      if (clipVal.startsWith("polygon(")) {
-        const inner = clipVal.slice(8, -1);
-        const rawItems = inner.split(",").map((s) => s.trim()).filter(Boolean);
-        let evenOdd = false;
-        let startIdx = 0;
-        if (rawItems[0] === "evenodd" || rawItems[0] === "nonzero") {
-          evenOdd = rawItems[0] === "evenodd";
-          startIdx = 1;
-        }
-        const pts = [];
-        for (let idx = startIdx; idx < rawItems.length; idx += 1) {
-          const xy = rawItems[idx].split(" ").filter(Boolean);
-          if (xy.length < 2) continue;
-          pts.push([evalCssClipLen(xy[0], box.left, box.width), evalCssClipLen(xy[1], box.top, box.height)]);
-        }
-        if (pts.length < 3) return false;
-        let inside = false;
-        let winding = 0;
-        for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-          const [xi, yi] = pts[i];
-          const [xj, yj] = pts[j];
-          if ((yi > py) !== (yj > py)) {
-            const xCross = ((xj - xi) * (py - yi)) / (yj - yi) + xi;
-            if (px < xCross) inside = !inside;
-            if (yi <= py && yj > py && (xj - xi) * (py - yi) - (px - xi) * (yj - yi) > 0) winding += 1;
-            else if (yi > py && yj <= py && (xj - xi) * (py - yi) - (px - xi) * (yj - yi) < 0) winding -= 1;
-          }
-        }
-        return evenOdd ? inside : winding !== 0;
-      }
-      if (clipVal.startsWith("inset(")) {
-        const vals = clipVal.slice(6, -1).split("round")[0].trim().split(" ").filter(Boolean);
-        if (vals.length === 0) return false;
-        const topIn = evalCssClipLen(vals[0], 0, box.height);
-        const rightIn = evalCssClipLen(vals[1] ?? vals[0], 0, box.width);
-        const bottomIn = evalCssClipLen(vals[2] ?? vals[0], 0, box.height);
-        const leftIn = evalCssClipLen(vals[3] ?? vals[1] ?? vals[0], 0, box.width);
-        return px >= box.left + leftIn && px <= box.right - rightIn && py >= box.top + topIn && py <= box.bottom - bottomIn;
-      }
-      return false;
-    };
-
-    const isPointVisibleUnderAncestors = (shapeEl, partEl, px, py) => {
-      let cur = shapeEl;
-      while (cur && cur.nodeType === 1) {
-        const acs = getComputedStyle(cur);
-        if (acs.clip && acs.clip !== "auto") return false;
-        if ((acs.maskImage && acs.maskImage !== "none") || (acs.webkitMaskImage && acs.webkitMaskImage !== "none")) {
-          return false;
-        }
-        const cbox = cur.getBoundingClientRect();
-        if (cur !== shapeEl) {
-          if (CLIP_OVERFLOWS.has(acs.overflowX) && (px < cbox.left || px > cbox.right)) return false;
-          if (CLIP_OVERFLOWS.has(acs.overflowY) && (py < cbox.top || py > cbox.bottom)) return false;
-        }
-        if (!isPointInsideCssClipPath(acs.clipPath, cbox, px, py)) return false;
-        if (cur === partEl) break;
-        cur = cur.parentElement;
-      }
-      return true;
-    };
-
     const measureBandLayerSpan = (partEl, svgEl, availWidth) => {
       const rect = measureChildTargetInPart(partEl, svgEl);
       if (!rect || rect.width <= 0 || rect.height <= 0 || availWidth <= 0) {
@@ -375,10 +234,6 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
       if (svgBox.width <= 0 || svgBox.height <= 0 || partBox.height <= 0) {
         return { ...rect, continuousFill: false, missingX: 0 };
       }
-      const vb =
-        svgEl.viewBox && svgEl.viewBox.baseVal && svgEl.viewBox.baseVal.width > 0
-          ? svgEl.viewBox.baseVal
-          : { x: 0, y: 0, width: svgBox.width, height: svgBox.height };
       const fillShapes = [...svgEl.querySelectorAll("path, rect, circle, ellipse, polygon")].filter(
         (s) => {
           if (s.closest("defs") || !isVisiblyRendered(s)) return false;
@@ -393,23 +248,33 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           return true;
         },
       );
-      if (fillShapes.length === 0) {
+      const shapeEntries = fillShapes
+        .map((s) => {
+          if (typeof s.isPointInFill !== "function" || typeof s.getScreenCTM !== "function") return null;
+          const ctm = s.getScreenCTM();
+          if (!ctm) return null;
+          try {
+            return { s, invCtm: ctm.inverse() };
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean);
+      if (shapeEntries.length === 0) {
         return { ...rect, continuousFill: false, missingX: 0 };
       }
       const sampleY = partBox.bottom - Math.max(1, Math.min(3, partBox.height * 0.08));
-      const v = vb.y + ((sampleY - svgBox.top) / svgBox.height) * vb.height;
       const cols = Math.max(2, Math.ceil(availWidth));
-      const pt = new DOMPoint(0, v);
+      const screenPt = new DOMPoint(0, sampleY);
       for (let col = 0; col < cols; col += 1) {
         const xScreen = Math.min(availWidth - 0.5, Math.max(0.5, col + 0.5));
         if (xScreen < svgBox.left || xScreen > svgBox.right) {
           return { ...rect, continuousFill: false, missingX: Math.round(xScreen) };
         }
-        pt.x = vb.x + ((xScreen - svgBox.left) / svgBox.width) * vb.width;
-        const hitFill = fillShapes.some(
-          (s) =>
-            typeof s.isPointInFill === "function" &&
-            s.isPointInFill(pt) &&
+        screenPt.x = xScreen;
+        const hitFill = shapeEntries.some(
+          ({ s, invCtm }) =>
+            s.isPointInFill(screenPt.matrixTransform(invCtm)) &&
             isPointVisibleUnderAncestors(s, partEl, xScreen, sampleY),
         );
         if (!hitFill) {
@@ -535,7 +400,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
       return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b] : null;
     };
 
-    const measurePartComputedChannelAlphas = (partEl) => {
+    const measurePartComputedChannelAlphas = (partEl, rootEl) => {
       const out = {};
       for (const el of [partEl, ...partEl.querySelectorAll("*")]) {
         for (const cls of el.classList) {
@@ -558,7 +423,10 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           if (
             ecs.display === "none" ||
             ecs.visibility === "hidden" ||
-            (!isStop && (!isVisiblyRendered(el) || (elBox.width <= 0 && elBox.height <= 0)))
+            (!isStop &&
+              (!isVisiblyRendered(el) ||
+                (elBox.width <= 0 && elBox.height <= 0) ||
+                !hasUnclippedPaintedPoint(el, rootEl, isStroke)))
           ) {
             if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0] };
             continue;
@@ -581,7 +449,11 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
             const gradRef = gradEl && gradEl.id ? "#" + gradEl.id : "";
             const users = gradRef
               ? [...partEl.querySelectorAll("path, circle, ellipse, rect, polygon")].filter(
-                  (u) => !u.closest("defs") && isVisiblyRendered(u) && getComputedStyle(u).fill.includes(gradRef),
+                  (u) =>
+                    !u.closest("defs") &&
+                    isVisiblyRendered(u) &&
+                    getComputedStyle(u).fill.includes(gradRef) &&
+                    hasUnclippedPaintedPoint(u, rootEl, false),
                 )
               : [];
             if (users.length === 0) {
@@ -836,7 +708,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
 
         const channelAlphas =
           kind === "surface" && visibility === "visible" && display !== "none"
-            ? measurePartComputedChannelAlphas(partEl)
+            ? measurePartComputedChannelAlphas(partEl, rootEl)
             : undefined;
 
         parts.push({

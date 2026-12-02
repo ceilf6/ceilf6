@@ -545,10 +545,11 @@ export async function runS3ViewportAndGullsChecks(
     );
     assert.equal(midnightTall.starCount, 10);
 
-    // 真实浏览器防假通过反例：通过 @media 覆盖月面透明度为 0 或将填充色改为取样点底色（保留类名、透明度与几何），门禁均必须拦截
+    // 真实浏览器防假通过反例：通过 @media 覆盖月面透明度为 0、填充色改为底色，或以 clip-path: inset(50%) 完全裁掉月面路径（保留月晕与类名），门禁均必须拦截
     for (const [negName, cssRule] of [
       ["mq-zero-moon", "@media (min-width: 900px) { .decor-moon-surface .decor-fill-2 { fill-opacity: 0; } }"],
       ["mq-bgcolor-moon", "@media (min-width: 900px) { .decor-moon-surface .decor-fill-2 { fill: rgb(48, 52, 101); } }"],
+      ["clipped-moon-path", ".decor-moon-surface path.decor-fill-2 { clip-path: inset(50%) !important; }"],
     ]) {
       const negSample = await evalInPage(
         cdp,
@@ -575,6 +576,7 @@ export async function runS3ViewportAndGullsChecks(
     }
     midnightTall.mediaQueryZeroMoonOpacityDetectedAsFailure = true;
     midnightTall.mediaQueryBgColorMoonDetectedAsFailure = true;
+    midnightTall.clippedMoonPathDetectedAsFailure = true;
 
     // 真实浏览器防假通过反例：运行时移除 midnight-moon 月面 <path> 的 decor-fill-2 类名（仅剩 decor-stop-1 月晕），必选通道契约必须拦截
     const missingMoonFillClassSample = await evalInPage(
@@ -706,6 +708,25 @@ export async function runS3ViewportAndGullsChecks(
       "当 .decor-spin 保留无限动画但去掉旋转变换（如纯透明度动画）时，真实浏览器门禁必须报错拦截",
     );
     shoreTall.opacityOnlySunAnimDetectedAsFailure = true;
+    const desktopTransformedWaveSample = await evalInPage(
+      cdp,
+      `(() => {
+        const style = document.createElement("style");
+        style.textContent = '@media (min-width: 900px) { [data-decor-part="shore-waves"] svg.decor-wave--near path { transform: skewY(-1.2deg); transform-origin: 0 100%; } }';
+        document.head.appendChild(style);
+        try {
+          return ${buildCollectViewportSampleExpression({ label: "1440x900 / shore / /blog#desktop-path-transform-gap", route: "/blog", theme: "shore" })};
+        } finally {
+          style.remove();
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(desktopTransformedWaveSample, { deliveredThemes }),
+      /shore-waves.*decor-wave--near.*内部断档/,
+      "桌面断点下海浪内部 <path> 斜切变换（外框仍满宽）导致底边屏幕绘制断档时，getScreenCTM().inverse() 门禁必须拦截",
+    );
+    shoreTall.desktopWavePathTransformGapDetectedAsFailure = true;
     await cdp.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
     });

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { computeAnimationSampleTimes, evaluateViewportSample } from "./theme-decor-geometry.mjs";
 import { decodePngRgba, readPngRgbAt } from "./theme-decor-png.mjs";
-import { PAGE_GEOMETRY_HELPERS_SOURCE, WAIT_TWO_FRAMES_EXPR } from "./theme-decor-probe.mjs";
+import { PAGE_GEOMETRY_HELPERS_SOURCE, WAIT_TWO_FRAMES_EXPR } from "./theme-decor-page-helpers.mjs";
 
 /** 构建窗帘交界处首幕与窗帘两份 surface 图元动画同步及包围盒对齐采样表达式。 */
 export function buildCollectCurtainSeamExpression({ label, tallHero = false }) {
