@@ -615,11 +615,12 @@ export function evaluateViewportSample(sample, options = {}) {
           const entry = part.channelAlphas[chKey];
           const isObj = typeof entry === "object" && entry !== null;
           const effAlpha = isObj ? Number(entry.alpha ?? 0) : Number(entry ?? 0);
-          if (isObj && effAlpha > 0) {
-            assert.ok(
-              Array.isArray(entry.rgb) && entry.rgb.length === 3,
-              `${where} 主体 ${part.name} 通道 decor-${ch} 缺少真实浏览器计算后的绘制 RGB`,
-            );
+          assert.ok(
+            !isObj || !entry.invalidPaint,
+            `${where} 主体 ${part.name} 通道 decor-${ch} 计算着色格式不受支持或无法解析: ${entry?.invalidPaint}`,
+          );
+          if (isObj) {
+            assert.ok(Array.isArray(entry.rgb) && entry.rgb.length === 3, `${where} 主体 ${part.name} 通道 decor-${ch} 缺少解析后的绘制 RGB`);
           }
           const paintRgb = isObj && Array.isArray(entry.rgb) ? entry.rgb : rgbOf(vars, `decor-${ch}`);
           const afterNoOrb = compositeGroup(bgNoOrb, [{ rgb: paintRgb, alpha: effAlpha }], groupOpacity);

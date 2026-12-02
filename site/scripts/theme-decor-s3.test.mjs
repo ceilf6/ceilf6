@@ -616,6 +616,22 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
   });
   assert.throws(() => evaluateViewportSample(hiddenDesktopPalmSample), /shore-palm.*不得被 display:none 隐藏/);
 
+  // 无法解析的着色字符串（invalidPaint）必须明确报错而非回退为黑色
+  const invalidPaintSample = {
+    ...zeroMoonSample,
+    parts: [
+      {
+        ...zeroMoonSample.parts[0],
+        channelAlphas: {
+          1: { alpha: 0.55, rgb: [2, 5, 14] },
+          2: { alpha: 0, rgb: null, invalidPaint: "url(#broken)" },
+        },
+      },
+      zeroMoonSample.parts[1],
+    ],
+  };
+  assert.throws(() => evaluateViewportSample(invalidPaintSample), /不受支持或无法解析.*url\(#broken\)/);
+
   const guardedFiles = [
     "theme-decor-geometry.mjs",
     "theme-decor-page-helpers.mjs",

@@ -337,6 +337,7 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
             delay: timing ? Number(timing.delay) || 0 : 0,
             direction: timing ? timing.direction || "normal" : "normal",
             clientWidth: document.documentElement.clientWidth,
+            innerWidth: window.innerWidth,
             bandTop: bandRect.top,
             bandHeight: bandRect.height,
           };
@@ -361,14 +362,14 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
           : setupInfo.duration;
       const wrapTime = sampleTimes[0] + fullPeriodMs * 0.9999;
       const profileYFracs = [0.18, 0.26, 0.34, 0.42, 0.5, 0.58, 0.66, 0.74, 0.82];
-      const sampleWaveMask = (pngImg, dprScale) => {
+      const sampleWaveMask = (pngImg, dprScale, contentRightPx) => {
         const mask = [];
         for (const yf of profileYFracs) {
           const row = Math.min(
             pngImg.height - 1,
             Math.max(0, Math.round((setupInfo.bandTop + setupInfo.bandHeight * yf) * dprScale)),
           );
-          for (let x = dprScale * 2; x < pngImg.width - dprScale * 2; x += dprScale * 3) {
+          for (let x = dprScale * 2; x < contentRightPx - dprScale * 2; x += dprScale * 3) {
             const [, g] = readPngRgbAt(pngImg, x, row);
             mask.push(g >= 100);
           }
@@ -400,9 +401,10 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
         phaseLefts.push(curBox.left);
         const shot = await cdp.send("Page.captureScreenshot", { format: "png" }, 15000);
         const png = decodePngRgba(Buffer.from(shot.data, "base64"));
-        const dpr = Math.max(1, Math.round(png.width / Math.max(1, setupInfo.clientWidth)));
+        const dpr = Math.max(1, Math.round(png.width / Math.max(1, setupInfo.innerWidth)));
+        const contentRightPx = Math.min(png.width, setupInfo.clientWidth * dpr);
         const sampleRow = Math.max(0, png.height - 2 * dpr);
-        for (let x = dpr; x < png.width - dpr; x += dpr) {
+        for (let x = dpr; x < contentRightPx - dpr; x += dpr) {
           const [r, g] = readPngRgbAt(png, x, sampleRow);
           assert.ok(
             g >= 140 && r <= 40,
@@ -410,7 +412,7 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
           );
         }
         if (!startWaveMask) {
-          startWaveMask = sampleWaveMask(png, dpr);
+          startWaveMask = sampleWaveMask(png, dpr, contentRightPx);
         }
       }
       const maxShiftPx = Math.max(...phaseLefts) - Math.min(...phaseLefts);
@@ -441,8 +443,9 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
       );
       const wrapShot = await cdp.send("Page.captureScreenshot", { format: "png" }, 15000);
       const wrapPng = decodePngRgba(Buffer.from(wrapShot.data, "base64"));
-      const dpr = Math.max(1, Math.round(wrapPng.width / Math.max(1, setupInfo.clientWidth)));
-      const wrapWaveMask = sampleWaveMask(wrapPng, dpr);
+      const dpr = Math.max(1, Math.round(wrapPng.width / Math.max(1, setupInfo.innerWidth)));
+      const contentRightPx = Math.min(wrapPng.width, setupInfo.clientWidth * dpr);
+      const wrapWaveMask = sampleWaveMask(wrapPng, dpr, contentRightPx);
       let mismatch = 0;
       const len = Math.min(startWaveMask.length, wrapWaveMask.length);
       for (let i = 0; i < len; i += 1) {
@@ -751,6 +754,11 @@ export async function runShoreDesktopNegativeChecks(
       /shore-gulls.*decor-4.*dRGB=0\.00 < 24/,
     ],
     [
+      "srgb-zero-alpha-gulls",
+      '[data-decor-part="shore-gulls"] path { stroke: color(srgb 0 0 0 / 0) !important; }',
+      /shore-gulls.*decor-4.*dRGB=0\.00 < 24/,
+    ],
+    [
       "desktop-path-transform-gap",
       '@media (min-width: 900px) { [data-decor-part="shore-waves"] svg.decor-wave--near path { transform: skewY(-1.2deg); transform-origin: 0 100%; } }',
       /shore-waves.*decor-wave--near.*内部断档/,
@@ -792,13 +800,31 @@ export async function runShoreDesktopNegativeChecks(
       `1440×900 桌面海滩浏览器反例 (${negTag}) 必须被门禁拦截`,
     );
   }
+  // 1440×900 桌面断点下同样执行远/近双层海浪隔离多行像素轮廓与整周期无缝回跳校验，并验证仅桌面生效的第二段波幅变异反例
+  await runShoreWaveIsolatedPixelCheck(cdp, { evalInPage });
+  const desktopOnlyAmpJumpCss = [
+    "@media (min-width: 900px) {",
+    '  [data-decor-part="shore-waves"] svg.decor-wave--near path {',
+    '    d: path("M0 35 C100 17 300 53 400 35 C500 17 700 53 800 35 C900 17 1100 53 1200 35 C1300 34 1500 36 1600 35 C1700 34 1900 36 2000 35 C2100 34 2300 36 2400 35 L2400 60 L0 60 Z") !important;',
+    "  }",
+    "}",
+  ].join("\n");
+  await assert.rejects(
+    () => runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, desktopOnlyAmpJumpCss),
+    /多行像素波形与起点不一致.*周期回跳/,
+    "1440×900 桌面断点下仅改变第二平铺周期波幅造成循环回跳时，桌面隔离像素探针必须拦截",
+  );
+
   return {
     disabledSunSpinDetectedAsFailure: true,
     pausedSunSpinDetectedAsFailure: true,
     opacityOnlySunAnimDetectedAsFailure: true,
     zeroStrokeWidthGullsDetectedAsFailure: true,
+    srgbZeroAlphaGullsDetectedAsFailure: true,
     desktopWavePathTransformGapDetectedAsFailure: true,
     desktopHiddenPalmDetectedAsFailure: true,
     offscreenUmbrellaCh3DetectedAsFailure: true,
+    desktopIsolatedWavePixelsVerified: true,
+    desktopSecondPeriodAmpJumpDetectedAsFailure: true,
   };
 }

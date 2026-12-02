@@ -82,6 +82,69 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
   const CLIP_OVERFLOWS = new Set(["hidden", "clip", "auto", "scroll"]);
   const SVG_GRAPHIC_SELECTOR = "path, rect, circle, ellipse, polygon, polyline, line";
 
+  let colorCanvasCtx = null;
+  const parseCssColorRgba = (val) => {
+    if (!val) return { invalid: String(val) };
+    const s = val.trim();
+    if (s === "none" || s === "transparent") return { rgb: [0, 0, 0], a: 0 };
+    if (s.startsWith("rgb(") || s.startsWith("rgba(")) {
+      const inner = s.slice(s.indexOf("(") + 1, -1).trim();
+      const slash = inner.split("/");
+      const nums = slash[0].replaceAll(",", " ").split(" ").filter(Boolean);
+      if (nums.length >= 3) {
+        const parseChan = (tok) =>
+          tok.endsWith("%") ? (Number.parseFloat(tok) / 100) * 255 : Number.parseFloat(tok);
+        const r = parseChan(nums[0]);
+        const g = parseChan(nums[1]);
+        const b = parseChan(nums[2]);
+        let a = 1;
+        const aTok = slash.length > 1 ? slash[1].trim() : nums[3];
+        if (aTok !== undefined) {
+          a = aTok.endsWith("%") ? Number.parseFloat(aTok) / 100 : Number.parseFloat(aTok);
+        }
+        if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+          return { rgb: [r, g, b], a: Math.max(0, Math.min(1, a)) };
+        }
+      }
+    }
+    if (s.startsWith("color(")) {
+      const inner = s.slice(6, -1).trim();
+      const slash = inner.split("/");
+      const toks = slash[0].split(" ").filter(Boolean);
+      if (toks[0] === "srgb" && toks.length >= 4) {
+        const parseUnit = (tok) =>
+          tok.endsWith("%") ? Number.parseFloat(tok) / 100 : Number.parseFloat(tok);
+        const r = Math.max(0, Math.min(1, parseUnit(toks[1]))) * 255;
+        const g = Math.max(0, Math.min(1, parseUnit(toks[2]))) * 255;
+        const b = Math.max(0, Math.min(1, parseUnit(toks[3]))) * 255;
+        let a = 1;
+        if (slash.length > 1) {
+          const aTok = slash[1].trim();
+          a = aTok.endsWith("%") ? Number.parseFloat(aTok) / 100 : Number.parseFloat(aTok);
+        }
+        if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+          return { rgb: [r, g, b], a: Math.max(0, Math.min(1, a)) };
+        }
+      }
+    }
+    if (typeof CSS !== "undefined" && CSS.supports && CSS.supports("color", s)) {
+      if (!colorCanvasCtx) {
+        const cv = document.createElement("canvas");
+        cv.width = 1;
+        cv.height = 1;
+        colorCanvasCtx = cv.getContext("2d", { willReadFrequently: true });
+      }
+      if (colorCanvasCtx) {
+        colorCanvasCtx.clearRect(0, 0, 1, 1);
+        colorCanvasCtx.fillStyle = s;
+        colorCanvasCtx.fillRect(0, 0, 1, 1);
+        const d = colorCanvasCtx.getImageData(0, 0, 1, 1).data;
+        return { rgb: [d[0], d[1], d[2]], a: d[3] / 255 };
+      }
+    }
+    return { invalid: s };
+  };
+
   const evalCssClipLen = (tok, base, span) => {
     const t = tok.trim();
     if (t.endsWith("%")) return base + (Number.parseFloat(t) / 100) * span;
