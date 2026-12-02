@@ -783,6 +783,33 @@ export async function runS3ViewportAndGullsChecks(
       "删除任一海浪子层时真实浏览器门禁必须报错拦截，不得靠另一层撑满蒙混过关",
     );
     shoreGullsScrollAt430.missingNearLayerDetectedAsFailure = true;
+
+    // 真实浏览器防假通过反例 4：保留近景海浪 DOM 与完整 [0, 2400] 几何轮廓，仅将其计算后 fill-opacity 降为 0，必须报错拦截
+    const transparentNearWaveSample = await evalInPage(
+      cdp,
+      `(() => {
+        const wavePath = document.querySelector('[data-decor-part="shore-waves"] svg.decor-wave--near path');
+        if (!wavePath) throw new Error("shore-waves 缺少近景 svg path");
+        const prevFillOpacity = wavePath.style.getPropertyValue("fill-opacity");
+        wavePath.style.setProperty("fill-opacity", "0");
+        try {
+          return ${buildCollectViewportSampleExpression({
+            label: "430x932 / shore / /blog/student#transparent-near-wave-negative",
+            route: "/blog/student",
+            theme: "shore",
+          })};
+        } finally {
+          if (prevFillOpacity) wavePath.style.setProperty("fill-opacity", prevFillOpacity);
+          else wavePath.style.removeProperty("fill-opacity");
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(transparentNearWaveSample, { deliveredThemes }),
+      /shore-waves.*decor-wave--near.*内部断档/,
+      "当近景海浪保留完整 DOM 与路径轮廓但计算后 fill-opacity 为 0 时，真实浏览器门禁必须报错拦截",
+    );
+    shoreGullsScrollAt430.transparentNearWaveDetectedAsFailure = true;
   }
 
   return { wideShortAndConcentricCheck, shoreGullsScrollAt430 };

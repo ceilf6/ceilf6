@@ -310,7 +310,13 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           ? svgEl.viewBox.baseVal
           : { x: 0, y: 0, width: svgBox.width, height: svgBox.height };
       const fillShapes = [...svgEl.querySelectorAll("path, rect, circle, ellipse, polygon")].filter(
-        (s) => !s.closest("defs") && isVisiblyRendered(s) && getComputedStyle(s).fill !== "none",
+        (s) => {
+          if (s.closest("defs") || !isVisiblyRendered(s)) return false;
+          const scs = getComputedStyle(s);
+          if (scs.fill === "none" || !(Number.parseFloat(scs.fillOpacity || "1") > 0.02)) return false;
+          const rgba = /rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([\d.]+)\s*\)/.exec(scs.fill);
+          return !rgba || Number.parseFloat(rgba[1]) > 0.02;
+        },
       );
       if (fillShapes.length === 0) {
         return { ...rect, continuousFill: false, missingX: 0 };

@@ -134,13 +134,14 @@ function resolveElementPropAlpha(
   required = false,
 ): number {
   let raw: string | undefined;
+  // SVG 2 §6.5 层叠顺序：presentation attribute < 样式表类规则 < 内联 style
+  const attrVal = el.getAttribute(prop);
+  if (attrVal !== null && attrVal.trim() !== "") raw = attrVal;
   for (const rule of rules) {
     if (el.classList.contains(rule.cls) && rule.decls.has(prop)) {
       raw = rule.decls.get(prop);
     }
   }
-  const attrVal = el.getAttribute(prop);
-  if (attrVal !== null && attrVal.trim() !== "") raw = attrVal;
   const inlineVal = (el as HTMLElement).style?.getPropertyValue?.(prop) ?? "";
   if (inlineVal.trim() !== "") raw = inlineVal;
   if (raw === undefined) {
@@ -464,11 +465,23 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
     });
     expect(cssDegradedViolations.some((msg) => msg.includes("decor-2") && msg.includes("effAlpha=0.00"))).toBe(true);
 
-    // 反例 3：保留全部 token 与 ThemeDecor.css 不变，仅将单个代表性主体 shore-sun 的图元 fill-opacity 降为 0（shore-umbrella 仍保持 0.8）
-    const singlePartDegradedAlphas = renderAllThemesPartAlphas(decorCss, caps, (theme, container) => {
+    // 层叠契约校验：SVG presentation attribute 优先级低于类规则 .decor-fill-3，不得误把 presentation attribute=0 当作实际生效值
+    const attrConflictAlphas = renderAllThemesPartAlphas(decorCss, caps, (theme, container) => {
       if (theme === "shore") {
         const sunPath = container.querySelector('[data-decor-part="shore-sun"] path.decor-fill-3');
         sunPath?.setAttribute("fill-opacity", "0");
+      }
+    });
+    expect(resolveRegionEffectiveAlpha(attrConflictAlphas, "shore", "右上", 3)).toBe(caps[3]);
+    expect(findSingleChannelDiscernibilityViolations({ themes, caps, partAlphasByTheme: attrConflictAlphas })).toEqual(
+      [],
+    );
+
+    // 反例 3：保留全部 token 与 ThemeDecor.css 不变，通过内联样式将单个代表性主体 shore-sun 的 fill-opacity 降为 0（shore-umbrella 仍保持 0.8）
+    const singlePartDegradedAlphas = renderAllThemesPartAlphas(decorCss, caps, (theme, container) => {
+      if (theme === "shore") {
+        const sunPath = container.querySelector<SVGPathElement>('[data-decor-part="shore-sun"] path.decor-fill-3');
+        sunPath?.style.setProperty("fill-opacity", "0");
       }
     });
     const partDegradedViolations = findSingleChannelDiscernibilityViolations({
