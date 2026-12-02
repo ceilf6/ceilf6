@@ -324,12 +324,15 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
           const anims = svg.getAnimations().filter((a) => a.effect?.getTiming?.().iterations === Infinity);
           const timing = anims[0] ? anims[0].effect.getTiming() : null;
           for (const a of anims) a.pause();
+          const bandRect = band.getBoundingClientRect();
           return {
             animCount: anims.length,
             duration: timing ? Number(timing.duration) || 0 : 0,
             delay: timing ? Number(timing.delay) || 0 : 0,
             direction: timing ? timing.direction || "normal" : "normal",
             clientWidth: document.documentElement.clientWidth,
+            bandTop: bandRect.top,
+            bandHeight: bandRect.height,
           };
         });
       })()`,
@@ -346,9 +349,17 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
         delay: setupInfo.delay,
         direction: setupInfo.direction,
       });
+      const fullPeriodMs =
+        setupInfo.direction === "alternate" || setupInfo.direction === "alternate-reverse"
+          ? setupInfo.duration * 2
+          : setupInfo.duration;
+      const wrapTime = sampleTimes[0] + fullPeriodMs * 0.9999;
+      const crestYFrac = layerClass === "decor-wave--far" ? 23 / 60 : 35 / 60;
       const phaseLefts = [];
+      let startBox = null;
+      let startCrestProfile = null;
       for (const st of sampleTimes) {
-        const curLeft = await evalInPage(
+        const curBox = await evalInPage(
           cdp,
           `(() => {
             const svg = document.querySelector('.theme-decor--global [data-decor-part="shore-waves"] svg.${layerClass}');
@@ -358,11 +369,15 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
                 a.currentTime = ${st};
               }
             }
-            return ${WAIT_TWO_FRAMES_EXPR}.then(() => svg.getBoundingClientRect().left);
+            return ${WAIT_TWO_FRAMES_EXPR}.then(() => {
+              const r = svg.getBoundingClientRect();
+              return { left: r.left, width: r.width };
+            });
           })()`,
           { awaitPromise: true },
         );
-        phaseLefts.push(curLeft);
+        if (!startBox) startBox = curBox;
+        phaseLefts.push(curBox.left);
         const shot = await cdp.send("Page.captureScreenshot", { format: "png" }, 15000);
         const png = decodePngRgba(Buffer.from(shot.data, "base64"));
         const dpr = Math.max(1, Math.round(png.width / Math.max(1, setupInfo.clientWidth)));
@@ -374,11 +389,60 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
             `shore-waves 隔离层 (${layerClass}) 时刻 ${st}ms 真实屏幕像素在 x=${Math.round(x / dpr)}px 处出现断档 rgb=(${r},${g})`,
           );
         }
+        if (!startCrestProfile) {
+          const crestRow = Math.min(
+            png.height - 1,
+            Math.max(0, Math.round((setupInfo.bandTop + setupInfo.bandHeight * crestYFrac) * dpr)),
+          );
+          startCrestProfile = [];
+          for (let x = dpr * 2; x < png.width - dpr * 2; x += dpr * 4) {
+            const [, g] = readPngRgbAt(png, x, crestRow);
+            startCrestProfile.push(g >= 100);
+          }
+        }
       }
       const maxShiftPx = Math.max(...phaseLefts) - Math.min(...phaseLefts);
       assert.ok(
         maxShiftPx >= Math.max(20, setupInfo.clientWidth * 0.4),
         `shore-waves 隔离层 (${layerClass}) 四相位未产生有效横向位移 (maxShiftPx=${maxShiftPx.toFixed(2)})`,
+      );
+      const wrapLeft = await evalInPage(
+        cdp,
+        `(() => {
+          const svg = document.querySelector('.theme-decor--global [data-decor-part="shore-waves"] svg.${layerClass}');
+          for (const a of svg.getAnimations()) {
+            if (a.effect?.getTiming?.().iterations === Infinity) {
+              a.pause();
+              a.currentTime = ${wrapTime};
+            }
+          }
+          return ${WAIT_TWO_FRAMES_EXPR}.then(() => svg.getBoundingClientRect().left);
+        })()`,
+        { awaitPromise: true },
+      );
+      const tilePeriodPx = startBox.width / 2;
+      const cycleShiftPx = Math.abs(startBox.left - wrapLeft);
+      assert.ok(
+        Math.abs(tilePeriodPx - setupInfo.clientWidth) <= 1.5 &&
+          Math.abs(cycleShiftPx - tilePeriodPx) <= 1.5,
+        `shore-waves 隔离层 (${layerClass}) 周期净位移 (${cycleShiftPx.toFixed(2)}px) 未对齐单周期平铺宽度 (${tilePeriodPx.toFixed(2)}px)，循环边界将发生波形跳变`,
+      );
+      const wrapShot = await cdp.send("Page.captureScreenshot", { format: "png" }, 15000);
+      const wrapPng = decodePngRgba(Buffer.from(wrapShot.data, "base64"));
+      const dpr = Math.max(1, Math.round(wrapPng.width / Math.max(1, setupInfo.clientWidth)));
+      const crestRow = Math.min(
+        wrapPng.height - 1,
+        Math.max(0, Math.round((setupInfo.bandTop + setupInfo.bandHeight * crestYFrac) * dpr)),
+      );
+      let mismatch = 0;
+      let idx = 0;
+      for (let x = dpr * 2; x < wrapPng.width - dpr * 2 && idx < startCrestProfile.length; x += dpr * 4, idx += 1) {
+        const [, g] = readPngRgbAt(wrapPng, x, crestRow);
+        if ((g >= 100) !== startCrestProfile[idx]) mismatch += 1;
+      }
+      assert.ok(
+        mismatch / Math.max(1, startCrestProfile.length) <= 0.08,
+        `shore-waves 隔离层 (${layerClass}) 循环终点像素波形与起点不一致 (mismatch=${mismatch}/${startCrestProfile.length})，存在周期回跳`,
       );
     } finally {
       await evalInPage(
@@ -549,6 +613,39 @@ export async function runShoreWaveNegativeChecks(
     );
   }
 
+  // 非整周期回跳反例：200% 宽图层终点改为 -40%（仍全宽填充且横向位移超过四分之一视口），几何与像素门禁均必须拦截波形跳变
+  const nonSeamlessRule = [
+    "@keyframes __nonSeamlessWave { from { transform: translateX(0); } to { transform: translateX(-40%); } }",
+    '[data-decor-part="shore-waves"] svg.decor-wave--near { animation: __nonSeamlessWave 18s linear infinite !important; }',
+  ].join("\n");
+  const nonSeamlessSample = await evalInPage(
+    cdp,
+    `(() => {
+      const style = document.createElement("style");
+      style.textContent = ${JSON.stringify(nonSeamlessRule)};
+      document.head.appendChild(style);
+      try {
+        return ${buildCollectViewportSampleExpression({
+          label: "430x932 / shore / /blog/student#non-seamless-40pct-wave",
+          route: "/blog/student",
+          theme: "shore",
+        })};
+      } finally {
+        style.remove();
+      }
+    })()`,
+  );
+  assert.throws(
+    () => evaluateViewportSample(nonSeamlessSample, { deliveredThemes }),
+    /shore-waves.*decor-wave--near.*(?:周期净位移|波形跳变)/,
+    "当海浪动画终点改为 -40% 造成循环边界非整周期回跳时，evaluateViewportSample 必须拦截",
+  );
+  await assert.rejects(
+    () => runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, nonSeamlessRule),
+    /(?:周期净位移|波形跳变|周期回跳)/,
+    "当海浪动画终点改为 -40% 造成循环边界非整周期回跳时，runShoreWaveIsolatedPixelCheck 必须拦截",
+  );
+
   return {
     singlePeriodWaveDetectedAsFailure: true,
     internalGapWaveDetectedAsFailure: true,
@@ -558,5 +655,6 @@ export async function runShoreWaveNegativeChecks(
     clipPathGapWaveDetectedAsFailure: true,
     disabledFarWaveAnimDetectedAsFailure: true,
     disabledNearWaveAnimDetectedAsFailure: true,
+    nonSeamlessWaveWrapDetectedAsFailure: true,
   };
 }

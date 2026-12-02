@@ -683,6 +683,29 @@ export async function runS3ViewportAndGullsChecks(
       /shore-sun.*旋转动画/,
       "正常动效模式下单独禁用 shore-sun 旋转动画时，真实浏览器门禁必须报错拦截",
     );
+    const opacityOnlySunSample = await evalInPage(
+      cdp,
+      `(() => {
+        const style = document.createElement("style");
+        style.textContent = "@keyframes __fakeSpinOpacity { from { opacity: 0.65; } to { opacity: 1; } } .decor-sun-surface .decor-spin { animation: __fakeSpinOpacity 6s linear infinite !important; }";
+        document.head.appendChild(style);
+        try {
+          return ${buildCollectViewportSampleExpression({
+            label: "1440x900 / shore / /blog#opacity-only-sun-spin-negative",
+            route: "/blog",
+            theme: "shore",
+          })};
+        } finally {
+          style.remove();
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(opacityOnlySunSample, { deliveredThemes }),
+      /shore-sun.*旋转角度/,
+      "当 .decor-spin 保留无限动画但去掉旋转变换（如纯透明度动画）时，真实浏览器门禁必须报错拦截",
+    );
+    shoreTall.opacityOnlySunAnimDetectedAsFailure = true;
     await cdp.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
     });

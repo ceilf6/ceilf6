@@ -33,6 +33,8 @@ function makeWaveLayerSpans(bandRect) {
       animCount: 1,
       durationMs: 26000,
       maxShiftPx: bandRect.width * 0.75,
+      tilePeriodPx: bandRect.width,
+      cycleShiftPx: bandRect.width,
       phaseRects: [span, span, span, span],
     },
     {
@@ -40,6 +42,8 @@ function makeWaveLayerSpans(bandRect) {
       animCount: 1,
       durationMs: 18000,
       maxShiftPx: bandRect.width * 0.75,
+      tilePeriodPx: bandRect.width,
+      cycleShiftPx: bandRect.width,
       phaseRects: [span, span, span, span],
     },
   ];
@@ -264,6 +268,7 @@ test("S3 防假通过反例 2：旋转图元（isSpin）四相位中心偏移 sp
     baseRect: safeSunRect,
     spinBaseRects: [safeSunRect],
     spinCenterDriftPx: 2.4,
+    spinAngleSpanDeg: 270,
     phaseRects: [safeSunRect],
     hitInsideDecor: false,
   });
@@ -276,6 +281,15 @@ test("S3 防假通过反例 2：旋转图元（isSpin）四相位中心偏移 sp
     ),
   };
   assert.doesNotThrow(() => evaluateViewportSample(symmetricSpin));
+
+  // 保留无限动画（spinCenterDriftPx === 0）但实际旋转角度推进为 0（如纯透明度动画）必须失败
+  const opacityOnlySpin = {
+    ...symmetricSpin,
+    parts: symmetricSpin.parts.map((p) =>
+      p.name === "shore-sun" ? { ...p, spinAngleSpanDeg: 0 } : p,
+    ),
+  };
+  assert.throws(() => evaluateViewportSample(opacityOnlySpin), /shore-sun.*旋转角度/);
 
   const secondSpinIntruding = {
     ...symmetricSpin,
@@ -389,7 +403,7 @@ test("S3 防假通过反例 3：底边带整体并集满宽，但缺层、半宽
   sampleStaticNearInNormalMode.parts[0] = {
     ...sampleStaticNearInNormalMode.parts[0],
     bandLayerPhaseSpans: [
-      { layer: "decor-wave decor-wave--far", animCount: 1, durationMs: 26000, maxShiftPx: 1080, phaseRects: [fullBand, fullBand] },
+      { layer: "decor-wave decor-wave--far", animCount: 1, durationMs: 26000, maxShiftPx: 1080, tilePeriodPx: 1440, cycleShiftPx: 1440, phaseRects: [fullBand, fullBand] },
       { layer: "decor-wave decor-wave--near", animCount: 0, durationMs: 0, maxShiftPx: 0, phaseRects: [fullBand] },
     ],
   };
@@ -404,8 +418,8 @@ test("S3 防假通过反例 3：底边带整体并集满宽，但缺层、半宽
   sampleZeroShiftFar.parts[0] = {
     ...sampleZeroShiftFar.parts[0],
     bandLayerPhaseSpans: [
-      { layer: "decor-wave decor-wave--far", animCount: 1, durationMs: 26000, maxShiftPx: 0, phaseRects: [fullBand, fullBand] },
-      { layer: "decor-wave decor-wave--near", animCount: 1, durationMs: 18000, maxShiftPx: 1080, phaseRects: [fullBand, fullBand] },
+      { layer: "decor-wave decor-wave--far", animCount: 1, durationMs: 26000, maxShiftPx: 0, tilePeriodPx: 1440, cycleShiftPx: 1440, phaseRects: [fullBand, fullBand] },
+      { layer: "decor-wave decor-wave--near", animCount: 1, durationMs: 18000, maxShiftPx: 1080, tilePeriodPx: 1440, cycleShiftPx: 1440, phaseRects: [fullBand, fullBand] },
     ],
   };
   assert.throws(() => evaluateViewportSample(sampleZeroShiftFar), /shore-waves.*decor-wave--far.*横向位移/);
@@ -414,11 +428,21 @@ test("S3 防假通过反例 3：底边带整体并集满宽，但缺层、半宽
   sampleSameParallaxDuration.parts[0] = {
     ...sampleSameParallaxDuration.parts[0],
     bandLayerPhaseSpans: [
-      { layer: "decor-wave decor-wave--far", animCount: 1, durationMs: 20000, maxShiftPx: 1080, phaseRects: [fullBand, fullBand] },
-      { layer: "decor-wave decor-wave--near", animCount: 1, durationMs: 20000, maxShiftPx: 1080, phaseRects: [fullBand, fullBand] },
+      { layer: "decor-wave decor-wave--far", animCount: 1, durationMs: 20000, maxShiftPx: 1080, tilePeriodPx: 1440, cycleShiftPx: 1440, phaseRects: [fullBand, fullBand] },
+      { layer: "decor-wave decor-wave--near", animCount: 1, durationMs: 20000, maxShiftPx: 1080, tilePeriodPx: 1440, cycleShiftPx: 1440, phaseRects: [fullBand, fullBand] },
     ],
   };
   assert.throws(() => evaluateViewportSample(sampleSameParallaxDuration), /不同周期视差动画/);
+
+  const sampleNonSeamlessWrap = makeBaseSample();
+  sampleNonSeamlessWrap.parts[0] = {
+    ...sampleNonSeamlessWrap.parts[0],
+    bandLayerPhaseSpans: [
+      { layer: "decor-wave decor-wave--far", animCount: 1, durationMs: 26000, maxShiftPx: 1080, tilePeriodPx: 1440, cycleShiftPx: 1440, phaseRects: [fullBand, fullBand] },
+      { layer: "decor-wave decor-wave--near", animCount: 1, durationMs: 18000, maxShiftPx: 864, tilePeriodPx: 1440, cycleShiftPx: 1152, phaseRects: [fullBand, fullBand] },
+    ],
+  };
+  assert.throws(() => evaluateViewportSample(sampleNonSeamlessWrap), /shore-waves.*decor-wave--near.*(?:周期净位移|波形跳变)/);
 
   const singleWaveSeam = {
     label: "1440x900 / shore / seam",

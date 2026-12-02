@@ -483,6 +483,10 @@ export function evaluateViewportSample(sample, options = {}) {
           typeof part.spinCenterDriftPx === "number" && (part.spinPhaseCount ?? 4) >= 4,
           `${where} 正常动效模式下可见旋转图元 ${part.name} 缺少实际旋转动画与四相位测量（spinCenterDriftPx=${part.spinCenterDriftPx}, spinPhaseCount=${part.spinPhaseCount}）`,
         );
+        assert.ok(
+          typeof part.spinAngleSpanDeg === "number" && part.spinAngleSpanDeg >= 180,
+          `${where} 正常动效模式下可见旋转图元 ${part.name} 四相位变换未产生有效整圈旋转角度推进（spinAngleSpanDeg=${part.spinAngleSpanDeg}）`,
+        );
       }
     }
 
@@ -548,6 +552,13 @@ export function evaluateViewportSample(sample, options = {}) {
               typeof matched.maxShiftPx === "number" &&
                 matched.maxShiftPx >= Math.max(20, sample.clientWidth * 0.25),
               `${where} 正常动效模式下底边带 shore-waves 子层 (${requiredClass}) 跨相位横向位移不足 (maxShiftPx=${matched.maxShiftPx})`,
+            );
+            assert.ok(
+              typeof matched.tilePeriodPx === "number" &&
+                typeof matched.cycleShiftPx === "number" &&
+                Math.abs(matched.tilePeriodPx - sample.clientWidth) <= 1.5 &&
+                Math.abs(matched.cycleShiftPx - matched.tilePeriodPx) <= 1.5,
+              `${where} 正常动效模式下底边带 shore-waves 子层 (${requiredClass}) 完整周期净位移 (${Number(matched.cycleShiftPx ?? 0).toFixed(2)}px) 未对齐单周期平铺宽度 (${Number(matched.tilePeriodPx ?? 0).toFixed(2)}px / 视口 ${sample.clientWidth}px)，循环边界将发生波形跳变`,
             );
           }
           const [farEntry, nearEntry] = matchedWaveLayers;
