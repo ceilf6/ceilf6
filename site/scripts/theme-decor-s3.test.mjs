@@ -274,6 +274,17 @@ test("S3 防假通过反例 2：旋转图元（isSpin）四相位中心偏移 sp
     ),
   };
   assert.throws(() => evaluateViewportSample(secondSpinIntruding), /site-header/);
+
+  // 正常动效模式下缺少旋转动画测量（spinCenterDriftPx === undefined）必须失败；减动或 allowStatic 下允许静态几何校验
+  const missingSpinAnim = {
+    ...symmetricSpin,
+    parts: symmetricSpin.parts.map((p) =>
+      p.name === "shore-sun" ? { ...p, spinCenterDriftPx: undefined, spinPhaseCount: undefined } : p,
+    ),
+  };
+  assert.throws(() => evaluateViewportSample(missingSpinAnim), /shore-sun.*旋转动画/);
+  assert.doesNotThrow(() => evaluateViewportSample({ ...missingSpinAnim, reducedMotion: true }));
+  assert.doesNotThrow(() => evaluateViewportSample(missingSpinAnim, { allowStatic: true }));
 });
 
 test("S3 静态交界与探针源码契约：星夜纯静态 surface 交界支持 expectAnimations:false，且探针包含 CLIP_OVERFLOWS 与 spinCenterDriftPx", () => {

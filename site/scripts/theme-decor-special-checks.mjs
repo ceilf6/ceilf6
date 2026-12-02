@@ -23,6 +23,7 @@ import {
   buildCollectViewportSampleExpression,
   buildSetupSeamPaintTestExpression,
 } from "./theme-decor-probe.mjs";
+import { runShoreWaveIsolatedPixelCheck } from "./theme-decor-seam-probe.mjs";
 
 export async function runSingleSeamCondition(
   cdp,
@@ -634,6 +635,46 @@ export async function runS3ViewportAndGullsChecks(
     );
     assert.equal(shoreTall.gulls?.display, "block");
 
+    // 真实浏览器回归校验：正常动效下禁用太阳旋转动画必须失败；减动模式下静态太阳几何校验通过
+    const disabledSunSpinSample = await evalInPage(
+      cdp,
+      `(() => {
+        const style = document.createElement("style");
+        style.textContent = ".decor-sun-surface .decor-spin { animation: none !important; }";
+        document.head.appendChild(style);
+        try {
+          return ${buildCollectViewportSampleExpression({
+            label: "1440x900 / shore / /blog#disabled-sun-spin-negative",
+            route: "/blog",
+            theme: "shore",
+          })};
+        } finally {
+          style.remove();
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(disabledSunSpinSample, { deliveredThemes }),
+      /shore-sun.*旋转动画/,
+      "正常动效模式下单独禁用 shore-sun 旋转动画时，真实浏览器门禁必须报错拦截",
+    );
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
+    const reducedShoreSample = await evalInPage(
+      cdp,
+      buildCollectViewportSampleExpression({
+        label: "1440x900 / shore / /blog#reduced-motion-sun",
+        route: "/blog",
+        theme: "shore",
+      }),
+    );
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+    evaluateViewportSample(reducedShoreSample, { deliveredThemes });
+    shoreTall.disabledSunSpinDetectedAsFailure = true;
+
     wideShortAndConcentricCheck = {
       midnightTall,
       midnightShort,
@@ -815,57 +856,48 @@ export async function runS3ViewportAndGullsChecks(
     );
     shoreGullsScrollAt430.missingNearLayerDetectedAsFailure = true;
 
-    // 真实浏览器防假通过反例 4：保留近景海浪 DOM 与完整 [0, 2400] 几何轮廓，仅将其计算后 fill-opacity 降为 0，必须报错拦截
-    const transparentNearWaveSample = await evalInPage(
-      cdp,
-      `(() => {
-        const wavePath = document.querySelector('[data-decor-part="shore-waves"] svg.decor-wave--near path');
-        if (!wavePath) throw new Error("shore-waves 缺少近景 svg path");
-        const prevFillOpacity = wavePath.style.getPropertyValue("fill-opacity");
-        wavePath.style.setProperty("fill-opacity", "0");
-        try {
-          return ${buildCollectViewportSampleExpression({
-            label: "430x932 / shore / /blog/student#transparent-near-wave-negative",
-            route: "/blog/student",
-            theme: "shore",
-          })};
-        } finally {
-          if (prevFillOpacity) wavePath.style.setProperty("fill-opacity", prevFillOpacity);
-          else wavePath.style.removeProperty("fill-opacity");
-        }
-      })()`,
-    );
-    assert.throws(
-      () => evaluateViewportSample(transparentNearWaveSample, { deliveredThemes }),
-      /shore-waves.*decor-wave--near.*内部断档/,
-      "当近景海浪保留完整 DOM 与路径轮廓但计算后 fill-opacity 为 0 时，真实浏览器门禁必须报错拦截",
-    );
+    // 真实屏幕像素逐层校验：远/近两层海浪分别隔离并在四相位截取底边像素条，验证实际光栅化结果无断档
+    await runShoreWaveIsolatedPixelCheck(cdp, { evalInPage });
+    shoreGullsScrollAt430.isolatedWavePixelsVerified = true;
 
-    const rgbaZeroNearWaveSample = await evalInPage(
-      cdp,
-      `(() => {
-        const wavePath = document.querySelector('[data-decor-part="shore-waves"] svg.decor-wave--near path');
-        if (!wavePath) throw new Error("shore-waves 缺少近景 svg path");
-        const prevFill = wavePath.style.getPropertyValue("fill");
-        wavePath.style.setProperty("fill", "rgba(0, 0, 0, 0)");
-        try {
-          return ${buildCollectViewportSampleExpression({
-            label: "430x932 / shore / /blog/student#rgba-zero-near-wave-negative",
-            route: "/blog/student",
-            theme: "shore",
-          })};
-        } finally {
-          if (prevFill) wavePath.style.setProperty("fill", prevFill);
-          else wavePath.style.removeProperty("fill");
-        }
-      })()`,
-    );
-    assert.throws(
-      () => evaluateViewportSample(rgbaZeroNearWaveSample, { deliveredThemes }),
-      /shore-waves.*decor-wave--near.*内部断档/,
-      "当近景海浪保留完整 DOM 与路径轮廓但计算后 fill 为 rgba(0,0,0,0) 时，真实浏览器门禁必须报错拦截",
+    // 真实浏览器防假通过反例 4：保留完整 DOM、[0, 2400] 路径与 200% 外框，分别用 fill-opacity:0、rgba(0,0,0,0) 与子层 clip-path 裁剪制造断档
+    const clipGapCss =
+      '[data-decor-part="shore-waves"] svg.decor-wave--near { clip-path: polygon(0% 0%, 35% 0%, 35% 100%, 0% 100%, 0% 0%, 65% 0%, 65% 100%, 100% 100%, 100% 0%, 0% 0%) !important; }';
+    for (const [negTag, cssRule] of [
+      ["transparent-near", '[data-decor-part="shore-waves"] svg.decor-wave--near path { fill-opacity: 0 !important; }'],
+      ["rgba-zero-near", '[data-decor-part="shore-waves"] svg.decor-wave--near path { fill: rgba(0, 0, 0, 0) !important; }'],
+      ["clip-gap-near", clipGapCss],
+    ]) {
+      const negWaveSample = await evalInPage(
+        cdp,
+        `(() => {
+          const style = document.createElement("style");
+          style.textContent = ${JSON.stringify(cssRule)};
+          document.head.appendChild(style);
+          try {
+            return ${buildCollectViewportSampleExpression({
+              label: `430x932 / shore / /blog/student#${negTag}`,
+              route: "/blog/student",
+              theme: "shore",
+            })};
+          } finally {
+            style.remove();
+          }
+        })()`,
+      );
+      assert.throws(
+        () => evaluateViewportSample(negWaveSample, { deliveredThemes }),
+        /shore-waves.*decor-wave--near.*内部断档/,
+        `当近景海浪注入 (${negTag}) 导致实际绘制断档时，真实浏览器门禁必须报错拦截`,
+      );
+    }
+    await assert.rejects(
+      () => runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, clipGapCss),
+      /断档/,
+      "当子层 clip-path 在中间截出缺口（路径与外框仍满宽）时，单层截图取色也必须拦截断档",
     );
     shoreGullsScrollAt430.transparentNearWaveDetectedAsFailure = true;
+    shoreGullsScrollAt430.clipPathGapWaveDetectedAsFailure = true;
   }
 
   return { wideShortAndConcentricCheck, shoreGullsScrollAt430 };

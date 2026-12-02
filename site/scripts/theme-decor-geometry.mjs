@@ -329,6 +329,14 @@ export function evaluateViewportSample(sample, options = {}) {
   for (const part of sample.parts) {
     if (part.visibility !== "visible" || part.display === "none") continue;
 
+    if (part.name === "shore-sun") {
+      assert.equal(
+        Boolean(part.isSpin),
+        true,
+        `${where} 海滩太阳 shore-sun 必须保持旋转图元标记 isSpin=true`,
+      );
+    }
+
     const rawCandidates = [];
     if (part.isSpin) {
       const spinBases =
@@ -458,6 +466,20 @@ export function evaluateViewportSample(sample, options = {}) {
             `${where} 底边带 ${part.name} 横向范围 [${rect.left.toFixed(2)}, ${rect.right.toFixed(2)}]（宽 ${rect.width.toFixed(2)}）未贴齐视口可用宽度 [0, ${sample.clientWidth}]`,
           );
         }
+      }
+    }
+
+    if (part.isSpin && inViewportRects.length > 0) {
+      const rootForPart = sample.roots.find((r) => r.placement === part.placement);
+      const staticMode =
+        options.allowStatic === true ||
+        Boolean(sample.reducedMotion) ||
+        Boolean(rootForPart?.hasStaticClass);
+      if (!staticMode) {
+        assert.ok(
+          typeof part.spinCenterDriftPx === "number" && (part.spinPhaseCount ?? 4) >= 4,
+          `${where} 正常动效模式下可见旋转图元 ${part.name} 缺少实际旋转动画与四相位测量（spinCenterDriftPx=${part.spinCenterDriftPx}, spinPhaseCount=${part.spinPhaseCount}）`,
+        );
       }
     }
 

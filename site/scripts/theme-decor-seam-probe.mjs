@@ -2,7 +2,9 @@
  * 首页首幕（.theme-decor--hero）与窗帘（.theme-decor--curtain）交界对齐、
  * clip-path 像素裁剪定位，以及 1920×1080 首张 README 卡片标题对齐的浏览器探针表达式。
  */
-import { PAGE_GEOMETRY_HELPERS_SOURCE } from "./theme-decor-probe.mjs";
+import assert from "node:assert/strict";
+import { decodePngRgba, readPngRgbAt } from "./theme-decor-png.mjs";
+import { PAGE_GEOMETRY_HELPERS_SOURCE, WAIT_TWO_FRAMES_EXPR } from "./theme-decor-probe.mjs";
 
 /** 构建窗帘交界处首幕与窗帘两份 surface 图元动画同步及包围盒对齐采样表达式。 */
 export function buildCollectCurtainSeamExpression({ label, tallHero = false }) {
@@ -283,4 +285,95 @@ export function buildReadmeCardTitleAlignExpression() {
     };
     poll();
   })`;
+}
+
+/**
+ * 隔离单层海浪（远景 / 近景）并在四个动画相位截取底边真实像素条，
+ * 验证经 CSS clip-path / overflow / transform 合成后的实际绘制像素全宽连续无断档。
+ */
+export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraCss = "") {
+  for (const [layerClass, otherClass] of [
+    ["decor-wave--far", "decor-wave--near"],
+    ["decor-wave--near", "decor-wave--far"],
+  ]) {
+    const setupInfo = await evalInPage(
+      cdp,
+      `(() => {
+        const band = document.querySelector('.theme-decor--global [data-decor-part="shore-waves"]');
+        const svg = band && band.querySelector('svg.${layerClass}');
+        if (!band || !svg) throw new Error('缺少 shore-waves 或 svg.${layerClass}');
+        const anims = svg.getAnimations().filter((a) => a.effect?.getTiming?.().iterations === Infinity);
+        const dur = anims[0] ? Number(anims[0].effect.getTiming().duration) || 20000 : 20000;
+        for (const a of anims) a.pause();
+        let style = document.getElementById("__decor-wave-isolated-px");
+        if (!style) {
+          style = document.createElement("style");
+          style.id = "__decor-wave-isolated-px";
+          document.head.appendChild(style);
+        }
+        style.textContent = [
+          "html { background: rgb(0, 0, 0) !important; background-image: none !important; }",
+          "body { background: transparent !important; background-image: none !important; }",
+          "body::before, body::after { display: none !important; }",
+          "#root > *:not(.theme-decor) { visibility: hidden !important; }",
+          ".theme-decor, .theme-decor-scene { opacity: 1 !important; }",
+          '.theme-decor [data-decor-part]:not([data-decor-part="shore-waves"]) { visibility: hidden !important; }',
+          '[data-decor-part="shore-waves"] svg.${otherClass} { visibility: hidden !important; }',
+          '[data-decor-part="shore-waves"] svg.${layerClass} path { fill: rgb(0, 220, 0) !important; fill-opacity: 1 !important; }',
+          ${JSON.stringify(extraCss)},
+        ].join("\\n");
+        return ${WAIT_TWO_FRAMES_EXPR}.then(() => ({
+          dur,
+          animCount: anims.length,
+          clientWidth: document.documentElement.clientWidth,
+          innerHeight: window.innerHeight,
+        }));
+      })()`,
+      { awaitPromise: true },
+    );
+
+    try {
+      for (const frac of [0, 0.25, 0.5, 0.75]) {
+        await evalInPage(
+          cdp,
+          `(() => {
+            const svg = document.querySelector('.theme-decor--global [data-decor-part="shore-waves"] svg.${layerClass}');
+            for (const a of svg.getAnimations()) {
+              if (a.effect?.getTiming?.().iterations === Infinity) {
+                a.pause();
+                a.currentTime = ${setupInfo.dur * frac};
+              }
+            }
+            return ${WAIT_TWO_FRAMES_EXPR};
+          })()`,
+          { awaitPromise: true },
+        );
+        const shot = await cdp.send("Page.captureScreenshot", { format: "png" }, 15000);
+        const png = decodePngRgba(Buffer.from(shot.data, "base64"));
+        const dpr = Math.max(1, Math.round(png.width / Math.max(1, setupInfo.clientWidth)));
+        const sampleRow = Math.max(0, png.height - 2 * dpr);
+        for (let x = dpr; x < png.width - dpr; x += dpr) {
+          const [r, g] = readPngRgbAt(png, x, sampleRow);
+          assert.ok(
+            g >= 140 && r <= 40,
+            `shore-waves 隔离层 (${layerClass}) 相位 ${frac} 真实屏幕像素在 x=${Math.round(x / dpr)}px 处出现断档 rgb=(${r},${g})`,
+          );
+        }
+      }
+    } finally {
+      await evalInPage(
+        cdp,
+        `(() => {
+          document.getElementById("__decor-wave-isolated-px")?.remove();
+          for (const root of document.querySelectorAll(".theme-decor")) {
+            for (const a of root.getAnimations({ subtree: true })) {
+              if (a.effect?.getTiming?.().iterations === Infinity) a.play();
+            }
+          }
+          return ${WAIT_TWO_FRAMES_EXPR};
+        })()`,
+        { awaitPromise: true },
+      );
+    }
+  }
 }
