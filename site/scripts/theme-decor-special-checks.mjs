@@ -809,6 +809,31 @@ export async function runS3ViewportAndGullsChecks(
       /shore-waves.*decor-wave--near.*内部断档/,
       "当近景海浪保留完整 DOM 与路径轮廓但计算后 fill-opacity 为 0 时，真实浏览器门禁必须报错拦截",
     );
+
+    const rgbaZeroNearWaveSample = await evalInPage(
+      cdp,
+      `(() => {
+        const wavePath = document.querySelector('[data-decor-part="shore-waves"] svg.decor-wave--near path');
+        if (!wavePath) throw new Error("shore-waves 缺少近景 svg path");
+        const prevFill = wavePath.style.getPropertyValue("fill");
+        wavePath.style.setProperty("fill", "rgba(0, 0, 0, 0)");
+        try {
+          return ${buildCollectViewportSampleExpression({
+            label: "430x932 / shore / /blog/student#rgba-zero-near-wave-negative",
+            route: "/blog/student",
+            theme: "shore",
+          })};
+        } finally {
+          if (prevFill) wavePath.style.setProperty("fill", prevFill);
+          else wavePath.style.removeProperty("fill");
+        }
+      })()`,
+    );
+    assert.throws(
+      () => evaluateViewportSample(rgbaZeroNearWaveSample, { deliveredThemes }),
+      /shore-waves.*decor-wave--near.*内部断档/,
+      "当近景海浪保留完整 DOM 与路径轮廓但计算后 fill 为 rgba(0,0,0,0) 时，真实浏览器门禁必须报错拦截",
+    );
     shoreGullsScrollAt430.transparentNearWaveDetectedAsFailure = true;
   }
 

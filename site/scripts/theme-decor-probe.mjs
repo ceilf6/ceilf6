@@ -313,9 +313,14 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
         (s) => {
           if (s.closest("defs") || !isVisiblyRendered(s)) return false;
           const scs = getComputedStyle(s);
-          if (scs.fill === "none" || !(Number.parseFloat(scs.fillOpacity || "1") > 0.02)) return false;
-          const rgba = /rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([\d.]+)\s*\)/.exec(scs.fill);
-          return !rgba || Number.parseFloat(rgba[1]) > 0.02;
+          if (scs.fill === "none" || scs.fill === "transparent" || !(Number.parseFloat(scs.fillOpacity || "1") > 0.02)) {
+            return false;
+          }
+          if (scs.fill.startsWith("rgba(")) {
+            const parts = scs.fill.slice(5, -1).split(",");
+            if (parts.length >= 4 && !(Number.parseFloat(parts[3]) > 0.02)) return false;
+          }
+          return true;
         },
       );
       if (fillShapes.length === 0) {
