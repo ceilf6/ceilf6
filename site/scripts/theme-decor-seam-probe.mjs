@@ -321,7 +321,13 @@ export async function runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, extraC
           const band = document.querySelector('.theme-decor--global [data-decor-part="shore-waves"]');
           const svg = band && band.querySelector('svg.${layerClass}');
           if (!band || !svg) throw new Error('缺少 shore-waves 或 svg.${layerClass}');
-          const anims = svg.getAnimations().filter((a) => a.effect?.getTiming?.().iterations === Infinity);
+          const svgAps = String(getComputedStyle(svg).animationPlayState || "");
+          const cssPaused = svgAps.split(",").some((s) => s.trim() === "paused");
+          const anims = cssPaused
+            ? []
+            : svg
+                .getAnimations()
+                .filter((a) => a.effect?.getTiming?.().iterations === Infinity && a.playState === "running");
           const timing = anims[0] ? anims[0].effect.getTiming() : null;
           for (const a of anims) a.pause();
           const bandRect = band.getBoundingClientRect();
@@ -646,6 +652,39 @@ export async function runShoreWaveNegativeChecks(
     "当海浪动画终点改为 -40% 造成循环边界非整周期回跳时，runShoreWaveIsolatedPixelCheck 必须拦截",
   );
 
+  // 单层暂停动画反例：animation-play-state: paused（动画对象仍在但处于暂停态），几何门禁与隔离像素门禁均必须拦截
+  const pausedNearRule = '[data-decor-part="shore-waves"] svg.decor-wave--near { animation-play-state: paused !important; }';
+  const pausedNearSample = await evalInPage(
+    cdp,
+    `(() => {
+      const style = document.createElement("style");
+      style.textContent = ${JSON.stringify(pausedNearRule)};
+      document.head.appendChild(style);
+      return ${WAIT_TWO_FRAMES_EXPR}.then(() => {
+        try {
+          return ${buildCollectViewportSampleExpression({
+            label: "430x932 / shore / /blog/student#paused-near-wave",
+            route: "/blog/student",
+            theme: "shore",
+          })};
+        } finally {
+          style.remove();
+        }
+      });
+    })()`,
+    { awaitPromise: true },
+  );
+  assert.throws(
+    () => evaluateViewportSample(pausedNearSample, { deliveredThemes }),
+    /shore-waves.*decor-wave--near.*(?:循环位移动画|横向位移)/,
+    "正常动效模式下将近景海浪设为 animation-play-state: paused 时，evaluateViewportSample 必须拦截",
+  );
+  await assert.rejects(
+    () => runShoreWaveIsolatedPixelCheck(cdp, { evalInPage }, pausedNearRule),
+    /decor-wave--near.*(?:循环位移动画|横向位移)/,
+    "正常动效模式下将近景海浪设为 animation-play-state: paused 时，runShoreWaveIsolatedPixelCheck 必须拦截",
+  );
+
   return {
     singlePeriodWaveDetectedAsFailure: true,
     internalGapWaveDetectedAsFailure: true,
@@ -655,6 +694,69 @@ export async function runShoreWaveNegativeChecks(
     clipPathGapWaveDetectedAsFailure: true,
     disabledFarWaveAnimDetectedAsFailure: true,
     disabledNearWaveAnimDetectedAsFailure: true,
+    pausedNearWaveAnimDetectedAsFailure: true,
     nonSeamlessWaveWrapDetectedAsFailure: true,
+  };
+}
+
+/**
+ * 1440×900 桌面海滩正反例回归校验：
+ * 覆盖太阳动画禁用/暂停/纯透明度无旋转、海鸥零宽描边（stroke-width: 0），以及桌面断点海浪路径斜切变换断档。
+ */
+export async function runShoreDesktopNegativeChecks(
+  cdp,
+  { evalInPage, buildCollectViewportSampleExpression, deliveredThemes },
+) {
+  for (const [negTag, cssRule, expectedRe] of [
+    ["disabled-sun-spin", ".decor-sun-surface .decor-spin { animation: none !important; }", /shore-sun.*旋转动画/],
+    ["paused-sun-spin", ".decor-sun-surface .decor-spin { animation-play-state: paused !important; }", /shore-sun.*旋转动画/],
+    [
+      "opacity-only-sun-spin",
+      "@keyframes __fakeSpinOpacity { from { opacity: 0.65; } to { opacity: 1; } } .decor-sun-surface .decor-spin { animation: __fakeSpinOpacity 6s linear infinite !important; }",
+      /shore-sun.*旋转角度/,
+    ],
+    [
+      "zero-stroke-gulls",
+      '[data-decor-part="shore-gulls"] path { stroke-width: 0 !important; }',
+      /shore-gulls.*decor-4.*dRGB=0\.00 < 24/,
+    ],
+    [
+      "desktop-path-transform-gap",
+      '@media (min-width: 900px) { [data-decor-part="shore-waves"] svg.decor-wave--near path { transform: skewY(-1.2deg); transform-origin: 0 100%; } }',
+      /shore-waves.*decor-wave--near.*内部断档/,
+    ],
+  ]) {
+    const negSample = await evalInPage(
+      cdp,
+      `(() => {
+        const style = document.createElement("style");
+        style.textContent = ${JSON.stringify(cssRule)};
+        document.head.appendChild(style);
+        return ${WAIT_TWO_FRAMES_EXPR}.then(() => {
+          try {
+            return ${buildCollectViewportSampleExpression({
+              label: `1440x900 / shore / /blog#${negTag}`,
+              route: "/blog",
+              theme: "shore",
+            })};
+          } finally {
+            style.remove();
+          }
+        });
+      })()`,
+      { awaitPromise: true },
+    );
+    assert.throws(
+      () => evaluateViewportSample(negSample, { deliveredThemes }),
+      expectedRe,
+      `1440×900 桌面海滩浏览器反例 (${negTag}) 必须被门禁拦截`,
+    );
+  }
+  return {
+    disabledSunSpinDetectedAsFailure: true,
+    pausedSunSpinDetectedAsFailure: true,
+    opacityOnlySunAnimDetectedAsFailure: true,
+    zeroStrokeWidthGullsDetectedAsFailure: true,
+    desktopWavePathTransformGapDetectedAsFailure: true,
   };
 }

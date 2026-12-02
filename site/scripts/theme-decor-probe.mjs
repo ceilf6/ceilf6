@@ -420,9 +420,11 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           const isStop = cls.startsWith("decor-stop-");
           const ecs = getComputedStyle(el);
           const elBox = !isStop ? el.getBoundingClientRect() : null;
+          const strokeW = isStroke ? Number.parseFloat(ecs.strokeWidth || "0") : 1;
           if (
             ecs.display === "none" ||
             ecs.visibility === "hidden" ||
+            (isStroke && !(strokeW > 0)) ||
             (!isStop &&
               (!isVisiblyRendered(el) ||
                 (elBox.width <= 0 && elBox.height <= 0) ||
@@ -549,12 +551,22 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           }
         }
 
+        const isAnimActivelyRunning = (a) => {
+          if (a.playState !== "running") return false;
+          const tgt = a.effect?.target;
+          if (tgt && tgt.nodeType === 1) {
+            const aps = String(getComputedStyle(tgt).animationPlayState || "");
+            if (aps.split(",").some((s) => s.trim() === "paused")) return false;
+          }
+          return true;
+        };
         const saved = infiniteAnims.map((a) => ({
           anim: a,
-          wasPlaying: a.playState === "running",
+          wasPlaying: isAnimActivelyRunning(a),
           currentTime: a.currentTime,
           startTime: a.startTime,
         }));
+        const wasPlayingSet = new Set(saved.filter((s) => s.wasPlaying).map((s) => s.anim));
 
         let baseRect;
         let spinBaseRects;
@@ -569,7 +581,9 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
             phaseRects.push(baseRect);
           } else if (isSpin) {
             const spinAnims = infiniteAnims.filter(
-              (a) => a.animationName === "decorSpin" || a.effect?.target?.classList?.contains("decor-spin"),
+              (a) =>
+                wasPlayingSet.has(a) &&
+                (a.animationName === "decorSpin" || a.effect?.target?.classList?.contains("decor-spin")),
             );
             const targetAnims = spinAnims.length > 0 ? spinAnims : infiniteAnims;
             const animSampleLists = targetAnims.map((anim) => {
@@ -666,7 +680,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           if (display !== "none" && isBand && partEl.tagName.toLowerCase() !== "svg") {
             bandLayerPhaseSpans = [...partEl.querySelectorAll(":scope > svg")].map((svgEl, svgIdx) => {
               const layer = svgEl.getAttribute("class") || ("svg-" + svgIdx);
-              const svgAnim = infiniteAnims.find((a) => a.effect?.target === svgEl);
+              const svgAnim = infiniteAnims.find((a) => a.effect?.target === svgEl && wasPlayingSet.has(a));
               if (!svgAnim) {
                 return { layer, animCount: 0, durationMs: 0, maxShiftPx: 0, phaseRects: [measureBandLayerSpan(partEl, svgEl, clientWidth)] };
               }

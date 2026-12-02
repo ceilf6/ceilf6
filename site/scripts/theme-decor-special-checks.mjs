@@ -23,7 +23,10 @@ import {
   buildCollectViewportSampleExpression,
   buildSetupSeamPaintTestExpression,
 } from "./theme-decor-probe.mjs";
-import { runShoreWaveNegativeChecks } from "./theme-decor-seam-probe.mjs";
+import {
+  runShoreDesktopNegativeChecks,
+  runShoreWaveNegativeChecks,
+} from "./theme-decor-seam-probe.mjs";
 
 export async function runSingleSeamCondition(
   cdp,
@@ -662,71 +665,11 @@ export async function runS3ViewportAndGullsChecks(
     );
     assert.equal(shoreTall.gulls?.display, "block");
 
-    // 真实浏览器回归校验：正常动效下禁用太阳旋转动画必须失败；减动模式下静态太阳几何校验通过
-    const disabledSunSpinSample = await evalInPage(
-      cdp,
-      `(() => {
-        const style = document.createElement("style");
-        style.textContent = ".decor-sun-surface .decor-spin { animation: none !important; }";
-        document.head.appendChild(style);
-        try {
-          return ${buildCollectViewportSampleExpression({
-            label: "1440x900 / shore / /blog#disabled-sun-spin-negative",
-            route: "/blog",
-            theme: "shore",
-          })};
-        } finally {
-          style.remove();
-        }
-      })()`,
-    );
-    assert.throws(
-      () => evaluateViewportSample(disabledSunSpinSample, { deliveredThemes }),
-      /shore-sun.*旋转动画/,
-      "正常动效模式下单独禁用 shore-sun 旋转动画时，真实浏览器门禁必须报错拦截",
-    );
-    const opacityOnlySunSample = await evalInPage(
-      cdp,
-      `(() => {
-        const style = document.createElement("style");
-        style.textContent = "@keyframes __fakeSpinOpacity { from { opacity: 0.65; } to { opacity: 1; } } .decor-sun-surface .decor-spin { animation: __fakeSpinOpacity 6s linear infinite !important; }";
-        document.head.appendChild(style);
-        try {
-          return ${buildCollectViewportSampleExpression({
-            label: "1440x900 / shore / /blog#opacity-only-sun-spin-negative",
-            route: "/blog",
-            theme: "shore",
-          })};
-        } finally {
-          style.remove();
-        }
-      })()`,
-    );
-    assert.throws(
-      () => evaluateViewportSample(opacityOnlySunSample, { deliveredThemes }),
-      /shore-sun.*旋转角度/,
-      "当 .decor-spin 保留无限动画但去掉旋转变换（如纯透明度动画）时，真实浏览器门禁必须报错拦截",
-    );
-    shoreTall.opacityOnlySunAnimDetectedAsFailure = true;
-    const desktopTransformedWaveSample = await evalInPage(
-      cdp,
-      `(() => {
-        const style = document.createElement("style");
-        style.textContent = '@media (min-width: 900px) { [data-decor-part="shore-waves"] svg.decor-wave--near path { transform: skewY(-1.2deg); transform-origin: 0 100%; } }';
-        document.head.appendChild(style);
-        try {
-          return ${buildCollectViewportSampleExpression({ label: "1440x900 / shore / /blog#desktop-path-transform-gap", route: "/blog", theme: "shore" })};
-        } finally {
-          style.remove();
-        }
-      })()`,
-    );
-    assert.throws(
-      () => evaluateViewportSample(desktopTransformedWaveSample, { deliveredThemes }),
-      /shore-waves.*decor-wave--near.*内部断档/,
-      "桌面断点下海浪内部 <path> 斜切变换（外框仍满宽）导致底边屏幕绘制断档时，getScreenCTM().inverse() 门禁必须拦截",
-    );
-    shoreTall.desktopWavePathTransformGapDetectedAsFailure = true;
+    const desktopNegFlags = await runShoreDesktopNegativeChecks(cdp, {
+      evalInPage,
+      buildCollectViewportSampleExpression,
+      deliveredThemes,
+    });
     await cdp.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
     });
@@ -742,7 +685,7 @@ export async function runS3ViewportAndGullsChecks(
       features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
     });
     evaluateViewportSample(reducedShoreSample, { deliveredThemes });
-    shoreTall.disabledSunSpinDetectedAsFailure = true;
+    Object.assign(shoreTall, desktopNegFlags);
 
     wideShortAndConcentricCheck = {
       midnightTall,
