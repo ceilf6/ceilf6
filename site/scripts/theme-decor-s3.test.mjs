@@ -473,6 +473,16 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
   });
   assert.throws(() => evaluateViewportSample(zeroMoonSample), /midnight-moon.*decor-2.*dRGB=0\.00 < 24/);
 
+  // 保留 0.7 透明度与完整几何，但真实计算填充色退化为页面底色 rgb(48,52,101) 时同样必败
+  const bgColoredMoonSample = {
+    ...zeroMoonSample,
+    parts: [
+      { ...zeroMoonSample.parts[0], channelAlphas: { 1: { alpha: 0.55, rgb: [2, 5, 14] }, 2: { alpha: 0.7, rgb: [48, 52, 101] } } },
+      zeroMoonSample.parts[1],
+    ],
+  };
+  assert.throws(() => evaluateViewportSample(bgColoredMoonSample), /midnight-moon.*decor-2.*dRGB=.*< 24/);
+
   const guardedFiles = [
     "theme-decor-geometry.mjs",
     "theme-decor-probe.mjs",

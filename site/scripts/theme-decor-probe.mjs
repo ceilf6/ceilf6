@@ -451,6 +451,17 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
       }
     }
 
+    const parseCssRgbTriplet = (val) => {
+      if (!val || (!val.startsWith("rgb(") && !val.startsWith("rgba("))) return null;
+      const open = val.indexOf("(");
+      const ps = val.slice(open + 1, -1).split(",");
+      if (ps.length < 3) return null;
+      const r = Number.parseFloat(ps[0]);
+      const g = Number.parseFloat(ps[1]);
+      const b = Number.parseFloat(ps[2]);
+      return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b] : null;
+    };
+
     const measurePartComputedChannelAlphas = (partEl) => {
       const out = {};
       for (const el of [partEl, ...partEl.querySelectorAll("*")]) {
@@ -471,14 +482,15 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           const isStop = cls.startsWith("decor-stop-");
           const ecs = getComputedStyle(el);
           if (ecs.display === "none" || ecs.visibility === "hidden") {
-            if (!(ch in out)) out[ch] = 0;
+            if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0] };
             continue;
           }
           const paintVal = isStroke ? ecs.stroke : isStop ? ecs.stopColor : ecs.fill;
           if (paintVal === "none" || paintVal === "transparent") {
-            if (!(ch in out)) out[ch] = 0;
+            if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0] };
             continue;
           }
+          const rgb = parseCssRgbTriplet(paintVal);
           let paintAlpha = Number.parseFloat(
             (isStroke ? ecs.strokeOpacity : isStop ? ecs.stopOpacity : ecs.fillOpacity) || "1",
           );
@@ -486,13 +498,42 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
             const ps = paintVal.slice(5, -1).split(",");
             if (ps.length >= 4) paintAlpha *= Number.parseFloat(ps[3]);
           }
-          let cur = el;
-          while (cur && cur.nodeType === 1) {
-            paintAlpha *= Number.parseFloat(getComputedStyle(cur).opacity || "1");
-            if (cur === partEl) break;
-            cur = cur.parentElement;
+          if (isStop) {
+            const gradEl = el.closest("radialGradient, linearGradient");
+            const gradRef = gradEl && gradEl.id ? "#" + gradEl.id : "";
+            const users = gradRef
+              ? [...partEl.querySelectorAll("path, circle, ellipse, rect, polygon")].filter(
+                  (u) => !u.closest("defs") && isVisiblyRendered(u) && getComputedStyle(u).fill.includes(gradRef),
+                )
+              : [];
+            if (users.length === 0) {
+              paintAlpha = 0;
+            } else {
+              let bestUserAlpha = 0;
+              for (const u of users) {
+                let ua = Number.parseFloat(getComputedStyle(u).fillOpacity || "1");
+                let cur = u;
+                while (cur && cur.nodeType === 1) {
+                  ua *= Number.parseFloat(getComputedStyle(cur).opacity || "1");
+                  if (cur === partEl) break;
+                  cur = cur.parentElement;
+                }
+                if (ua > bestUserAlpha) bestUserAlpha = ua;
+              }
+              paintAlpha *= bestUserAlpha;
+            }
+          } else {
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              paintAlpha *= Number.parseFloat(getComputedStyle(cur).opacity || "1");
+              if (cur === partEl) break;
+              cur = cur.parentElement;
+            }
           }
-          out[ch] = Math.max(out[ch] ?? 0, paintAlpha);
+          const prev = out[ch];
+          if (!prev || paintAlpha > prev.alpha) {
+            out[ch] = { alpha: paintAlpha, rgb: rgb ?? [0, 0, 0] };
+          }
         }
       }
       return out;

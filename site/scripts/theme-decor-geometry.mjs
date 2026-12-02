@@ -526,10 +526,19 @@ export function evaluateViewportSample(sample, options = {}) {
         const bgNoOrb = bgs[2];
         for (const chKey of chKeys) {
           const ch = Number(chKey);
-          const effAlpha = Number(part.channelAlphas[chKey] ?? 0);
+          const entry = part.channelAlphas[chKey];
+          const isObj = typeof entry === "object" && entry !== null;
+          const effAlpha = isObj ? Number(entry.alpha ?? 0) : Number(entry ?? 0);
+          if (isObj && effAlpha > 0) {
+            assert.ok(
+              Array.isArray(entry.rgb) && entry.rgb.length === 3,
+              `${where} 主体 ${part.name} 通道 decor-${ch} 缺少真实浏览器计算后的绘制 RGB`,
+            );
+          }
+          const paintRgb = isObj && Array.isArray(entry.rgb) ? entry.rgb : rgbOf(vars, `decor-${ch}`);
           const afterNoOrb = compositeGroup(
             bgNoOrb,
-            [{ rgb: rgbOf(vars, `decor-${ch}`), alpha: effAlpha }],
+            [{ rgb: paintRgb, alpha: effAlpha }],
             groupOpacity,
           );
           const dNoOrb = Math.hypot(
@@ -539,8 +548,25 @@ export function evaluateViewportSample(sample, options = {}) {
           );
           assert.ok(
             dNoOrb >= 24,
-            `${where} 主体 ${part.name} 通道 decor-${ch} 真实浏览器计算透明度 (${effAlpha.toFixed(2)} × ${groupOpacity.toFixed(2)}) 下色差 dRGB=${dNoOrb.toFixed(2)} < 24`,
+            `${where} 主体 ${part.name} 通道 decor-${ch} 真实浏览器计算着色 rgb(${paintRgb.map((v) => Math.round(v)).join(",")}) × (${effAlpha.toFixed(2)} × ${groupOpacity.toFixed(2)}) 下色差 dRGB=${dNoOrb.toFixed(2)} < 24`,
           );
+          if (region.y > 15 && region.y < 90) {
+            const bgWithOrb = bgs[3];
+            const afterWithOrb = compositeGroup(
+              bgWithOrb,
+              [{ rgb: paintRgb, alpha: effAlpha }],
+              groupOpacity,
+            );
+            const dWithOrb = Math.hypot(
+              afterWithOrb[0] - bgWithOrb[0],
+              afterWithOrb[1] - bgWithOrb[1],
+              afterWithOrb[2] - bgWithOrb[2],
+            );
+            assert.ok(
+              dWithOrb >= 24,
+              `${where} 主体 ${part.name} 通道 decor-${ch} 含光斑计算着色下色差 dRGB=${dWithOrb.toFixed(2)} < 24`,
+            );
+          }
         }
       }
     }
