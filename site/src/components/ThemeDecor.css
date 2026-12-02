@@ -222,6 +222,14 @@
   stop-opacity: calc(var(--decor-a1) * 0);
 }
 
+.decor-stroke-3 {
+  fill: none;
+  stroke: rgb(var(--decor-3-rgb));
+  stroke-opacity: var(--decor-a3);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+
 .decor-stroke-4 {
   fill: none;
   stroke: rgb(var(--decor-4-rgb));

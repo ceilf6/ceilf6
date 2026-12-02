@@ -48,7 +48,7 @@ export function compositeGroup(base, layers, groupOpacity) {
   let alpha = 0;
   for (const { rgb, alpha: a } of layers) {
     const outA = a + alpha * (1 - a);
-    color = color.map((c, i) => (rgb[i] * a + c * alpha * (1 - a)) / outA);
+    color = outA === 0 ? [0, 0, 0] : color.map((c, i) => (rgb[i] * a + c * alpha * (1 - a)) / outA);
     alpha = outA;
   }
   return over(base, color, alpha * groupOpacity);

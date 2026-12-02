@@ -250,6 +250,7 @@ const UMBRELLA_STRIPE_A_D =
   "M87 76 Q36 62 7 99 Q26 96 43 106 Q58 76 87 76 Z M87 76 Q83 92 79 114 Q98 111 115 122 Q108 87 87 76 Z";
 const UMBRELLA_STRIPE_B_D =
   "M87 76 Q58 76 43 106 Q62 103 79 114 Q83 92 87 76 Z M87 76 Q108 87 115 122 Q134 118 151 129 Q134 83 87 76 Z";
+const UMBRELLA_RIB_D = "M87 76 Q58 76 43 106 M87 76 Q83 92 79 114 M87 76 Q108 87 115 122";
 
 /** 右下棕榈树（viewBox 220×260）：向内倾斜树干 + 5 片羽状裂叶 */
 const PALM_TRUNK_D = "M186 260 Q160 176 112 88 L121 85 Q172 174 206 260 Z";
@@ -492,6 +493,7 @@ function ShoreScene({ accents, gutter, isShortViewport }: SceneProps): ReactElem
         <path className="decor-stroke-4" d={UMBRELLA_POLE_D} />
         <path className="decor-fill-3" d={UMBRELLA_STRIPE_A_D} />
         <path className="decor-fill-2" d={UMBRELLA_STRIPE_B_D} />
+        <path className="decor-stroke-3" d={UMBRELLA_RIB_D} />
       </svg>
       <svg
         className="decor-part decor-corner decor-corner--right decor-hide-xs"

@@ -1,5 +1,7 @@
+import { render } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { createElement } from "react";
 import { describe, expect, it } from "vitest";
 import {
   AA,
@@ -17,6 +19,8 @@ import {
   pageBackgroundsAt,
   rgbOf,
 } from "../../scripts/decor-contrast.mjs";
+import { ThemeDecor } from "../components/ThemeDecor";
+import { resetThemeStateForTests, setTheme, type ThemeId } from "../theme/theme";
 
 const decorCss = readFileSync(DECOR_CSS_PATH, "utf8");
 const decorTsx = readFileSync(resolve(__dirname, "../components/ThemeDecor.tsx"), "utf8");
@@ -68,13 +72,167 @@ function findUncoveredSceneChannels(
   return missing;
 }
 
+/** 各取样点各通道对应的代表性挂载主体（[data-decor-part]），从真实渲染 DOM + CSS 规则读取实际有效绘制透明度 */
+const REGION_CHANNEL_PARTS: Readonly<Record<string, Readonly<Record<string, Readonly<Record<number, string>>>>>> = {
+  midnight: {
+    右上: { 1: "midnight-moon", 2: "midnight-moon" },
+    "右下（矮视口新月）": { 1: "midnight-moon", 2: "midnight-moon" },
+  },
+  forest: {
+    底边中点: { 1: "forest-band" },
+    左下: { 1: "forest-band", 2: "forest-fern", 4: "forest-fern" },
+    右下: { 1: "forest-pines", 4: "forest-pines" },
+    左下光斑中心: { 2: "forest-fern" },
+    右上: { 2: "forest-vine", 4: "forest-vine" },
+  },
+  shore: {
+    底边中点: { 1: "shore-waves", 2: "shore-waves" },
+    左下: { 1: "shore-waves", 2: "shore-umbrella", 3: "shore-umbrella", 4: "shore-umbrella" },
+    右下: { 1: "shore-waves", 2: "shore-palm", 4: "shore-palm" },
+    左下光斑中心: { 2: "shore-umbrella", 3: "shore-umbrella", 4: "shore-umbrella" },
+    右上: { 3: "shore-sun" },
+    左上海鸥: { 4: "shore-gulls" },
+  },
+};
+
+function parseSimpleClassRules(cssText: string): Array<{ cls: string; decls: Map<string, string> }> {
+  const cleaned = cssText
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/@(?:keyframes|media)\b[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, "");
+  const rules: Array<{ cls: string; decls: Map<string, string> }> = [];
+  for (const m of cleaned.matchAll(/(?:^|\}|\n)\s*([^{}]+?)\s*\{([^{}]*)\}/g)) {
+    const decls = new Map<string, string>();
+    for (const part of m[2].split(";")) {
+      const idx = part.indexOf(":");
+      if (idx < 0) continue;
+      decls.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+    }
+    for (const sel of m[1].split(",").map((s) => s.trim())) {
+      if (/^\.[A-Za-z0-9_-]+$/.test(sel)) {
+        rules.push({ cls: sel.slice(1), decls });
+      }
+    }
+  }
+  return rules;
+}
+
+function evalAlphaExpr(raw: string, caps: ReturnType<typeof loadChannelAlphaCaps>): number {
+  const v = raw.trim();
+  if (/^(?:\d+\.?\d*|\.\d+)$/.test(v)) return Number(v);
+  const varMatch = /^var\(--decor-a([1-4])\)$/.exec(v);
+  if (varMatch) return caps[Number(varMatch[1]) as 1 | 2 | 3 | 4];
+  const calcMatch = /^calc\(\s*var\(--decor-a([1-4])\)\s*\*\s*(\d+\.?\d*|\.\d+)\s*\)$/.exec(v);
+  if (calcMatch) return caps[Number(calcMatch[1]) as 1 | 2 | 3 | 4] * Number(calcMatch[2]);
+  throw new Error(`无法解析装饰透明度表达式: ${raw}`);
+}
+
+function resolveElementPropAlpha(
+  el: Element,
+  prop: string,
+  rules: Array<{ cls: string; decls: Map<string, string> }>,
+  caps: ReturnType<typeof loadChannelAlphaCaps>,
+  required = false,
+): number {
+  let raw: string | undefined;
+  for (const rule of rules) {
+    if (el.classList.contains(rule.cls) && rule.decls.has(prop)) {
+      raw = rule.decls.get(prop);
+    }
+  }
+  const attrVal = el.getAttribute(prop);
+  if (attrVal !== null && attrVal.trim() !== "") raw = attrVal;
+  const inlineVal = (el as HTMLElement).style?.getPropertyValue?.(prop) ?? "";
+  if (inlineVal.trim() !== "") raw = inlineVal;
+  if (raw === undefined) {
+    if (required) throw new Error(`元素 .${[...el.classList].join(".")} 缺少显式 ${prop} 声明`);
+    return 1;
+  }
+  return evalAlphaExpr(raw, caps);
+}
+
+/** 扫描已挂载 DOM 树内各 surface 主体每个通道的有效绘制透明度（CSS 规则 × DOM 属性/内联样式 × 祖先 opacity） */
+function collectRenderedPartChannelAlphas(
+  rootContainer: ParentNode,
+  cssText: string,
+  caps: ReturnType<typeof loadChannelAlphaCaps>,
+): Map<string, Map<number, number>> {
+  const rules = parseSimpleClassRules(cssText);
+  const result = new Map<string, Map<number, number>>();
+  for (const partEl of rootContainer.querySelectorAll('[data-decor-part][data-decor-kind="surface"]')) {
+    const partName = partEl.getAttribute("data-decor-part") ?? "";
+    const chMap = new Map<number, number>();
+    const candidates = [partEl, ...partEl.querySelectorAll("*")];
+    for (const el of candidates) {
+      for (const cls of el.classList) {
+        const m = /^decor-(fill|stroke|stop)-([1-4])$/.exec(cls);
+        if (!m) continue;
+        const kindProp = `${m[1]}-opacity`;
+        const ch = Number(m[2]) as 1 | 2 | 3 | 4;
+        let alpha = resolveElementPropAlpha(el, kindProp, rules, caps, true);
+        let cur: Element | null = el;
+        while (cur) {
+          alpha *= resolveElementPropAlpha(cur, "opacity", rules, caps, false);
+          if (cur === partEl) break;
+          cur = cur.parentElement;
+        }
+        if (alpha > caps[ch] + 1e-9) {
+          throw new Error(`${partName} 通道 ${ch} 有效透明度 ${alpha} 超出上限 --decor-a${ch}=${caps[ch]}`);
+        }
+        chMap.set(ch, Math.max(chMap.get(ch) ?? 0, alpha));
+      }
+    }
+    result.set(partName, chMap);
+  }
+  return result;
+}
+
+function renderAllThemesPartAlphas(
+  cssText = decorCss,
+  caps = loadChannelAlphaCaps(cssText),
+  mutateDom?: (theme: ThemeId, container: HTMLElement) => void,
+): Record<ThemeId, Map<string, Map<number, number>>> {
+  Object.defineProperty(document.documentElement, "clientWidth", { configurable: true, value: 1440 });
+  Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
+  const byTheme = {} as Record<ThemeId, Map<string, Map<number, number>>>;
+  try {
+    for (const theme of THEMES as readonly ThemeId[]) {
+      setTheme(theme);
+      const view = render(createElement(ThemeDecor, { placement: "global" }));
+      mutateDom?.(theme, view.container);
+      byTheme[theme] = collectRenderedPartChannelAlphas(view.container, cssText, caps);
+      view.unmount();
+    }
+  } finally {
+    resetThemeStateForTests();
+  }
+  return byTheme;
+}
+
+function resolveRegionEffectiveAlpha(
+  partAlphasByTheme: Record<ThemeId, Map<string, Map<number, number>>>,
+  theme: ThemeId,
+  regionId: string,
+  channel: number,
+): number {
+  const partName = REGION_CHANNEL_PARTS[theme]?.[regionId]?.[channel];
+  if (!partName) {
+    throw new Error(`REGION_CHANNEL_PARTS 缺少 ${theme} / ${regionId} / decor-${channel} 代表性主体映射`);
+  }
+  const alpha = partAlphasByTheme[theme]?.get(partName)?.get(channel);
+  return alpha ?? 0;
+}
+
 function findSingleChannelDiscernibilityViolations({
   themes,
-  caps,
+  cssText = decorCss,
+  caps = loadChannelAlphaCaps(cssText),
+  partAlphasByTheme = renderAllThemesPartAlphas(cssText, caps),
   regionsMap = DECOR_REGIONS,
 }: {
   themes: ReturnType<typeof loadThemeVars>;
-  caps: ReturnType<typeof loadChannelAlphaCaps>;
+  cssText?: string;
+  caps?: ReturnType<typeof loadChannelAlphaCaps>;
+  partAlphasByTheme?: Record<ThemeId, Map<string, Map<number, number>>>;
   regionsMap?: typeof DECOR_REGIONS;
 }): string[] {
   const sceneFnByTheme: Record<string, string> = {
@@ -83,7 +241,7 @@ function findSingleChannelDiscernibilityViolations({
     shore: "ShoreScene",
   };
   const violations: string[] = [];
-  for (const theme of THEMES) {
+  for (const theme of THEMES as readonly ThemeId[]) {
     const vars = themes[theme];
     const groupOpacity = numberOf(vars, "decor-opacity");
     const usedChannels = new Set(extractSceneSurfaceChannels(decorTsx, sceneFnByTheme[theme]));
@@ -92,16 +250,17 @@ function findSingleChannelDiscernibilityViolations({
       const bgNoOrb = bgs[2];
       for (const n of new Set(region.layers)) {
         usedChannels.delete(n);
-        const singleLayer = [{ rgb: rgbOf(vars, `decor-${n}`), alpha: caps[n as 1 | 2 | 3 | 4] }];
+        const effAlpha = resolveRegionEffectiveAlpha(partAlphasByTheme, theme, region.id, n);
+        const singleLayer = [{ rgb: rgbOf(vars, `decor-${n}`), alpha: effAlpha }];
         const afterNoOrb = compositeGroup(bgNoOrb, singleLayer, groupOpacity);
         const dNoOrb = Math.hypot(
           afterNoOrb[0] - bgNoOrb[0],
           afterNoOrb[1] - bgNoOrb[1],
           afterNoOrb[2] - bgNoOrb[2],
         );
-        if (dNoOrb < 24) {
+        if (!(dNoOrb >= 24)) {
           violations.push(
-            `${theme} ${region.id} 单通道 decor-${n}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 24`,
+            `${theme} ${region.id} 单通道 decor-${n} (effAlpha=${effAlpha.toFixed(2)}): 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 24`,
           );
         }
         if (region.y > 15 && region.y < 90) {
@@ -112,9 +271,9 @@ function findSingleChannelDiscernibilityViolations({
             afterWithOrb[1] - bgWithOrb[1],
             afterWithOrb[2] - bgWithOrb[2],
           );
-          if (dWithOrb < 24) {
+          if (!(dWithOrb >= 24)) {
             violations.push(
-              `${theme} ${region.id} 单通道 decor-${n}: 含光斑 bg-deep dRGB=${dWithOrb.toFixed(2)} < 24`,
+              `${theme} ${region.id} 单通道 decor-${n} (effAlpha=${effAlpha.toFixed(2)}): 含光斑 bg-deep dRGB=${dWithOrb.toFixed(2)} < 24`,
             );
           }
         }
@@ -198,20 +357,21 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
     expect(violations).toEqual([]);
   });
 
-  it("客观可辨识度门禁：三主题各取样点合成装饰色相对页面底色具备显著欧氏色差（dRGB >= 24）", () => {
+  it("客观可辨识度门禁：三主题各取样点按代表性主体有效绘制透明度合成装饰色相对页面底色具备显著欧氏色差（dRGB >= 24）", () => {
     const themes = loadThemeVars();
     const caps = loadChannelAlphaCaps();
+    const partAlphasByTheme = renderAllThemesPartAlphas(decorCss, caps);
     const violations: string[] = [];
     let cornerAndBandCount = 0;
 
-    for (const theme of THEMES) {
+    for (const theme of THEMES as readonly ThemeId[]) {
       const vars = themes[theme];
       const groupOpacity = numberOf(vars, "decor-opacity");
       for (const region of DECOR_REGIONS[theme]) {
         const bgs = pageBackgroundsAt(vars, region.x, region.y);
         const layerRgbs = region.layers.map((n) => ({
           rgb: rgbOf(vars, `decor-${n}`),
-          alpha: caps[n as 1 | 2 | 3 | 4],
+          alpha: resolveRegionEffectiveAlpha(partAlphasByTheme, theme, region.id, n),
         }));
         const bgNoOrb = bgs[2];
         const afterNoOrb = compositeGroup(bgNoOrb, layerRgbs, groupOpacity);
@@ -224,7 +384,7 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
         if (region.y <= 15 || region.y >= 90) {
           cornerAndBandCount += 1;
         }
-        if (dNoOrb < 24) {
+        if (!(dNoOrb >= 24)) {
           violations.push(`${theme} ${region.id}: 无光斑 bg-deep dRGB=${dNoOrb.toFixed(2)} < 24`);
         }
         if (region.y > 15 && region.y < 90) {
@@ -235,7 +395,7 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
             afterWithOrb[1] - bgWithOrb[1],
             afterWithOrb[2] - bgWithOrb[2],
           );
-          if (dWithOrb < 24) {
+          if (!(dWithOrb >= 24)) {
             violations.push(`${theme} ${region.id}: 含光斑 bg-deep dRGB=${dWithOrb.toFixed(2)} < 24`);
           }
         }
@@ -246,12 +406,13 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
     expect(violations).toEqual([]);
   });
 
-  it("单通道独立可辨识度门禁与反例：逐个 surface 通道独立合成满足色差下限，拒绝单通道退化靠叠层蒙混过关", () => {
+  it("单通道独立可辨识度门禁与反例：逐个主体通道读取有效绘制透明度满足色差下限，拦截叠层掩盖与实际绘制透明度退化", () => {
     const themes = loadThemeVars();
     const caps = loadChannelAlphaCaps();
-    expect(findSingleChannelDiscernibilityViolations({ themes, caps })).toEqual([]);
+    const partAlphasByTheme = renderAllThemesPartAlphas(decorCss, caps);
+    expect(findSingleChannelDiscernibilityViolations({ themes, caps, partAlphasByTheme })).toEqual([]);
 
-    // 反例：构造通道 1 退化至接近底色（单通道 dRGB < 24），但通道 2 足够亮使 [1, 2] 叠层仍满足 dRGB >= 24
+    // 反例 1：构造通道 1 颜色退化至接近底色（单通道 dRGB < 24），但通道 2 足够亮使 [1, 2] 叠层仍满足 dRGB >= 24
     const bgNoOrb = pageBackgroundsAt(themes.midnight, 90, 12)[2];
     const mutatedMidnight = new Map(themes.midnight);
     mutatedMidnight.set(
@@ -285,12 +446,47 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
     const counterViolations = findSingleChannelDiscernibilityViolations({
       themes: { ...themes, midnight: mutatedMidnight },
       caps,
+      partAlphasByTheme,
     });
     expect(counterViolations.length).toBeGreaterThan(0);
     expect(counterViolations.every((msg) => msg.includes("midnight") && msg.includes("decor-1"))).toBe(true);
+
+    // 反例 2：保留全部颜色 token 与 .theme-decor 上限 --decor-a2 不变，仅将 CSS 规则 .decor-fill-2 的 fill-opacity 降为 0
+    const degradedCss = decorCss.replace(
+      /(\.decor-fill-2\s*\{[\s\S]*?fill-opacity:\s*)var\(--decor-a2\)/,
+      "$1calc(var(--decor-a2) * 0)",
+    );
+    expect(loadChannelAlphaCaps(degradedCss)).toEqual(caps);
+    const cssDegradedViolations = findSingleChannelDiscernibilityViolations({
+      themes,
+      cssText: degradedCss,
+      caps,
+    });
+    expect(cssDegradedViolations.some((msg) => msg.includes("decor-2") && msg.includes("effAlpha=0.00"))).toBe(true);
+
+    // 反例 3：保留全部 token 与 ThemeDecor.css 不变，仅将单个代表性主体 shore-sun 的图元 fill-opacity 降为 0（shore-umbrella 仍保持 0.8）
+    const singlePartDegradedAlphas = renderAllThemesPartAlphas(decorCss, caps, (theme, container) => {
+      if (theme === "shore") {
+        const sunPath = container.querySelector('[data-decor-part="shore-sun"] path.decor-fill-3');
+        sunPath?.setAttribute("fill-opacity", "0");
+      }
+    });
+    const partDegradedViolations = findSingleChannelDiscernibilityViolations({
+      themes,
+      caps,
+      partAlphasByTheme: singlePartDegradedAlphas,
+    });
+    expect(
+      partDegradedViolations.some((msg) => msg.includes("shore 右上 单通道 decor-3") && msg.includes("effAlpha=0.00")),
+    ).toBe(true);
   });
 
-  it("场景通道自动对账：MidnightScene / ForestScene / ShoreScene 使用的全部 surface 通道均已纳入 DECOR_REGIONS 或 FOOTER_LAYERS", () => {
+  it("场景通道自动对账与 .decor-stroke-3 样式契约：全部 surface 通道均纳入构图表，且通道 3 填充/描边均绑定 --decor-3-rgb 与 --decor-a3", () => {
+    const classRules = parseSimpleClassRules(decorCss);
+    const stroke3 = classRules.find((r) => r.cls === "decor-stroke-3")?.decls;
+    expect(stroke3?.get("stroke")).toBe("rgb(var(--decor-3-rgb))");
+    expect(stroke3?.get("stroke-opacity")).toBe("var(--decor-a3)");
+
     expect(extractSceneSurfaceChannels(decorTsx, "MidnightScene")).toEqual([1, 2]);
     expect(extractSceneSurfaceChannels(decorTsx, "ForestScene")).toEqual([1, 2, 4]);
     expect(extractSceneSurfaceChannels(decorTsx, "ShoreScene")).toEqual([1, 2, 3, 4]);

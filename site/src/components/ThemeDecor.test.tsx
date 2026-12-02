@@ -168,6 +168,11 @@ describe("ThemeDecor 根节点与场景", () => {
     expect(spinRule).toMatch(/transform-box:\s*fill-box/);
     expect(spinRule).toMatch(/transform-origin:\s*50%\s+50%/);
     expect(spinRule).toMatch(/animation:\s*decorSpin\s+120s\s+linear\s+infinite/);
+
+    const stroke3Rule = ruleBody(".decor-stroke-3");
+    expect(stroke3Rule).toMatch(/stroke:\s*rgb\(var\(--decor-3-rgb\)\)/);
+    expect(stroke3Rule).toMatch(/stroke-opacity:\s*var\(--decor-a3\)/);
+    expect(container.querySelector('[data-decor-part="shore-umbrella"] .decor-stroke-3')).not.toBeNull();
   });
 
   it("星夜 hero + curtain 双实例同文档挂载时无重复 [id]，且各自 url(#...) 引用闭环", () => {
