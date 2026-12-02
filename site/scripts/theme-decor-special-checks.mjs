@@ -534,6 +534,9 @@ export async function runS3ViewportAndGullsChecks(
             sun: rectOf('[data-decor-part="shore-sun"]'),
             sunCore: rectOf('[data-decor-part="shore-sun-core"]'),
             gulls: rectOf('[data-decor-part="shore-gulls"]'),
+            palm: rectOf('[data-decor-part="shore-palm"]'),
+            umbrella: rectOf('[data-decor-part="shore-umbrella"]'),
+            waves: rectOf('[data-decor-part="shore-waves"]'),
             glintCount: document.querySelectorAll('[data-decor-part^="shore-glint-"]').length,
           };
         })()`,
@@ -664,6 +667,14 @@ export async function runS3ViewportAndGullsChecks(
       `1440×900 海滩太阳与光芯不同心: sun=(${shoreTall.sun.cx},${shoreTall.sun.cy}) core=(${shoreTall.sunCore.cx},${shoreTall.sunCore.cy})`,
     );
     assert.equal(shoreTall.gulls?.display, "block");
+    assert.ok(
+      shoreTall.palm &&
+        shoreTall.palm.display === "block" &&
+        shoreTall.palm.visibility === "visible" &&
+        shoreTall.palm.width > 0 &&
+        shoreTall.palm.height > 0,
+      `1440×900 海滩右下棕榈树 shore-palm 必须可见且尺寸有效: ${JSON.stringify(shoreTall.palm)}`,
+    );
 
     const desktopNegFlags = await runShoreDesktopNegativeChecks(cdp, {
       evalInPage,

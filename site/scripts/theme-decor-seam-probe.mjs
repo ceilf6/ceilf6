@@ -755,6 +755,16 @@ export async function runShoreDesktopNegativeChecks(
       '@media (min-width: 900px) { [data-decor-part="shore-waves"] svg.decor-wave--near path { transform: skewY(-1.2deg); transform-origin: 0 100%; } }',
       /shore-waves.*decor-wave--near.*内部断档/,
     ],
+    [
+      "desktop-hidden-palm",
+      '@media (min-width: 900px) { [data-decor-part="shore-palm"] { display: none !important; } }',
+      /shore-palm.*(?:不得.*隐藏|必交付主体)/,
+    ],
+    [
+      "offscreen-umbrella-ch3",
+      '[data-decor-part="shore-umbrella"] .decor-fill-3, [data-decor-part="shore-umbrella"] .decor-stroke-3 { transform: translateX(-600px) !important; }',
+      /shore-umbrella.*decor-3.*dRGB=0\.00 < 24/,
+    ],
   ]) {
     const negSample = await evalInPage(
       cdp,
@@ -788,5 +798,7 @@ export async function runShoreDesktopNegativeChecks(
     opacityOnlySunAnimDetectedAsFailure: true,
     zeroStrokeWidthGullsDetectedAsFailure: true,
     desktopWavePathTransformGapDetectedAsFailure: true,
+    desktopHiddenPalmDetectedAsFailure: true,
+    offscreenUmbrellaCh3DetectedAsFailure: true,
   };
 }

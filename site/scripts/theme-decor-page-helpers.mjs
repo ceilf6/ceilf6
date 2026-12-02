@@ -157,8 +157,11 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
     return true;
   };
 
-  const hasUnclippedPaintedPoint = (shapeEl, stopAtEl, isStroke) => {
-    if (!shapeEl || typeof shapeEl.getScreenCTM !== "function") return false;
+  const isPointInVisibleBox = (vb, px, py) =>
+    Boolean(vb && px > vb.left && px < vb.right && py > vb.top && py < vb.bottom);
+
+  const hasUnclippedPaintedPoint = (shapeEl, stopAtEl, isStroke, visibleBox) => {
+    if (!shapeEl || !visibleBox || typeof shapeEl.getScreenCTM !== "function") return false;
     const ctm = shapeEl.getScreenCTM();
     if (!ctm) return false;
     if (isStroke) {
@@ -168,12 +171,16 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
         for (let k = 1; k <= 7; k += 1) {
           const lp = shapeEl.getPointAtLength((total * k) / 8);
           const sp = new DOMPoint(lp.x, lp.y).matrixTransform(ctm);
-          if (isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) return true;
+          if (isPointInVisibleBox(visibleBox, sp.x, sp.y) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) {
+            return true;
+          }
         }
         return false;
       }
       const r = shapeEl.getBoundingClientRect();
-      return r.width + r.height > 0 && isPointVisibleUnderAncestors(shapeEl, stopAtEl, r.left + r.width / 2, r.top + r.height / 2);
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      return r.width + r.height > 0 && isPointInVisibleBox(visibleBox, cx, cy) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, cx, cy);
     }
     if (typeof shapeEl.getBBox !== "function" || typeof shapeEl.isPointInFill !== "function") return false;
     const bbox = shapeEl.getBBox();
@@ -185,7 +192,9 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
         lp.x = bbox.x + bbox.width * ((ix + 0.5) / 11);
         if (!shapeEl.isPointInFill(lp)) continue;
         const sp = lp.matrixTransform(ctm);
-        if (isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) return true;
+        if (isPointInVisibleBox(visibleBox, sp.x, sp.y) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) {
+          return true;
+        }
       }
     }
     if (typeof shapeEl.getTotalLength === "function" && typeof shapeEl.getPointAtLength === "function") {
@@ -199,7 +208,9 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
           lp.y = bp.y + dy;
           if (!shapeEl.isPointInFill(lp)) continue;
           const sp = lp.matrixTransform(ctm);
-          if (isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) return true;
+          if (isPointInVisibleBox(visibleBox, sp.x, sp.y) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) {
+            return true;
+          }
         }
       }
     }

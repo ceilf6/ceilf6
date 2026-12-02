@@ -30,6 +30,11 @@ const PART_DISCERNIBILITY_SPEC = Object.freeze({
 
 export const ALL_THEMES = Object.freeze(["midnight", "forest", "shore"]);
 export const DEFAULT_DELIVERED_THEMES = Object.freeze(["midnight", "forest", "shore"]);
+const FULL_VIEWPORT_SURFACE_PARTS = Object.freeze({
+  midnight: Object.freeze(["midnight-moon"]),
+  forest: Object.freeze(["forest-band", "forest-fern", "forest-pines", "forest-vine"]),
+  shore: Object.freeze(["shore-waves", "shore-umbrella", "shore-palm", "shore-sun", "shore-gulls"]),
+});
 
 /** <= 400px 窄屏降级表（主方案 §4.4）：已交付场景必须保留专属主体并隐藏次要图元 */
 export const XS_DEGRADATION_RULES = Object.freeze({
@@ -330,6 +335,13 @@ export function evaluateViewportSample(sample, options = {}) {
   const innerWidth = Number(sample.innerWidth);
 
   for (const part of sample.parts) {
+    if (isDelivered && part.kind === "surface" && sample.innerWidth > 400 && sample.innerHeight > 540) {
+      assert.notEqual(
+        part.display,
+        "none",
+        `${where} 标准视口 (>400×540) 下必交付 surface 主体 ${part.name} 不得被 display:none 隐藏`,
+      );
+    }
     if (part.visibility !== "visible" || part.display === "none") continue;
 
     if (part.name === "shore-sun") {
@@ -610,32 +622,16 @@ export function evaluateViewportSample(sample, options = {}) {
             );
           }
           const paintRgb = isObj && Array.isArray(entry.rgb) ? entry.rgb : rgbOf(vars, `decor-${ch}`);
-          const afterNoOrb = compositeGroup(
-            bgNoOrb,
-            [{ rgb: paintRgb, alpha: effAlpha }],
-            groupOpacity,
-          );
-          const dNoOrb = Math.hypot(
-            afterNoOrb[0] - bgNoOrb[0],
-            afterNoOrb[1] - bgNoOrb[1],
-            afterNoOrb[2] - bgNoOrb[2],
-          );
+          const afterNoOrb = compositeGroup(bgNoOrb, [{ rgb: paintRgb, alpha: effAlpha }], groupOpacity);
+          const dNoOrb = Math.hypot(afterNoOrb[0] - bgNoOrb[0], afterNoOrb[1] - bgNoOrb[1], afterNoOrb[2] - bgNoOrb[2]);
           assert.ok(
             dNoOrb >= 24,
             `${where} 主体 ${part.name} 通道 decor-${ch} 真实浏览器计算着色 rgb(${paintRgb.map((v) => Math.round(v)).join(",")}) × (${effAlpha.toFixed(2)} × ${groupOpacity.toFixed(2)}) 下色差 dRGB=${dNoOrb.toFixed(2)} < 24`,
           );
           if (region.y > 15 && region.y < 90) {
             const bgWithOrb = bgs[3];
-            const afterWithOrb = compositeGroup(
-              bgWithOrb,
-              [{ rgb: paintRgb, alpha: effAlpha }],
-              groupOpacity,
-            );
-            const dWithOrb = Math.hypot(
-              afterWithOrb[0] - bgWithOrb[0],
-              afterWithOrb[1] - bgWithOrb[1],
-              afterWithOrb[2] - bgWithOrb[2],
-            );
+            const afterWithOrb = compositeGroup(bgWithOrb, [{ rgb: paintRgb, alpha: effAlpha }], groupOpacity);
+            const dWithOrb = Math.hypot(afterWithOrb[0] - bgWithOrb[0], afterWithOrb[1] - bgWithOrb[1], afterWithOrb[2] - bgWithOrb[2]);
             assert.ok(
               dWithOrb >= 24,
               `${where} 主体 ${part.name} 通道 decor-${ch} 含光斑计算着色下色差 dRGB=${dWithOrb.toFixed(2)} < 24`,
@@ -653,11 +649,24 @@ export function evaluateViewportSample(sample, options = {}) {
     );
   }
 
-  // 双层非空断言 (b)：整页裁剪后的可见图元集合（首页为 hero ∪ curtain，二级页为 global）至少 1 个可见且宽高 > 0
   assert.ok(
     visiblePartCount > 0,
     `${where} 整页经窗帘与视口裁剪后不存在可见宽高 > 0 的可见图元（可能为空或 0×0 矩形）`,
   );
+
+  if (
+    isDelivered &&
+    sample.innerWidth > 400 &&
+    sample.innerHeight > 540 &&
+    sample.svgTextRectCount !== undefined
+  ) {
+    for (const reqPart of FULL_VIEWPORT_SURFACE_PARTS[sample.theme] ?? []) {
+      assert.ok(
+        visiblePartNames.has(reqPart),
+        `${where} 标准视口 (>400×540) 必须呈现必交付主体 ${reqPart}，实测可见集合: [${[...visiblePartNames].join(", ")}]`,
+      );
+    }
+  }
 
   // <= 400px 窄屏降级表核验（主体高度同时覆盖 baseRect 与全部 phaseRects 包络极值）
   if (sample.innerWidth <= 400 && Object.hasOwn(XS_DEGRADATION_RULES, sample.theme)) {

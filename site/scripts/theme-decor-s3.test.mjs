@@ -600,6 +600,22 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
   };
   assert.throws(() => evaluateViewportSample(missingMoonCh2Sample), /midnight-moon.*缺失必选着色通道 decor-2/);
 
+  // 标准桌面视口 (>400×540) 下隐藏 shore-palm (display: none) 必须失败
+  const hiddenDesktopPalmSample = makeBaseSample();
+  hiddenDesktopPalmSample.parts.push({
+    name: "shore-palm",
+    kind: "surface",
+    placement: "global",
+    visibility: "visible",
+    display: "none",
+    isBand: false,
+    isSpin: false,
+    baseRect: makeRect(0, 0, 0, 0),
+    phaseRects: [makeRect(0, 0, 0, 0)],
+    hitInsideDecor: false,
+  });
+  assert.throws(() => evaluateViewportSample(hiddenDesktopPalmSample), /shore-palm.*不得被 display:none 隐藏/);
+
   const guardedFiles = [
     "theme-decor-geometry.mjs",
     "theme-decor-page-helpers.mjs",

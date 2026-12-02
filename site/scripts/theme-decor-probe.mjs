@@ -400,7 +400,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
       return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b] : null;
     };
 
-    const measurePartComputedChannelAlphas = (partEl, rootEl) => {
+    const measurePartComputedChannelAlphas = (partEl, rootEl, visibleBox) => {
       const out = {};
       for (const el of [partEl, ...partEl.querySelectorAll("*")]) {
         for (const cls of el.classList) {
@@ -428,7 +428,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
             (!isStop &&
               (!isVisiblyRendered(el) ||
                 (elBox.width <= 0 && elBox.height <= 0) ||
-                !hasUnclippedPaintedPoint(el, rootEl, isStroke)))
+                !hasUnclippedPaintedPoint(el, rootEl, isStroke, visibleBox)))
           ) {
             if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0] };
             continue;
@@ -455,7 +455,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
                     !u.closest("defs") &&
                     isVisiblyRendered(u) &&
                     getComputedStyle(u).fill.includes(gradRef) &&
-                    hasUnclippedPaintedPoint(u, rootEl, false),
+                    hasUnclippedPaintedPoint(u, rootEl, false, visibleBox),
                 )
               : [];
             if (users.length === 0) {
@@ -720,9 +720,15 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           }
         }
 
+        const visibleBox = clipDecorRectByCurtain(
+          { left: 0, top: 0, right: clientWidth, bottom: innerHeight, width: clientWidth, height: innerHeight },
+          placement,
+          curtainTop,
+          innerHeight,
+        );
         const channelAlphas =
-          kind === "surface" && visibility === "visible" && display !== "none"
-            ? measurePartComputedChannelAlphas(partEl, rootEl)
+          kind === "surface" && visibility === "visible" && display !== "none" && visibleBox
+            ? measurePartComputedChannelAlphas(partEl, rootEl, visibleBox)
             : undefined;
 
         parts.push({
