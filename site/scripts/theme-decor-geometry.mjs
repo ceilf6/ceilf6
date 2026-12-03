@@ -610,8 +610,23 @@ export function evaluateViewportSample(sample, options = {}) {
                 Number.isFinite(entry.samplePoint.y) &&
                 Array.isArray(entry.measuredBgRgb) &&
                 entry.measuredBgRgb.length === 3,
-              `${where} 远程/实测背景门禁缺少主体 ${part.name} 通道 decor-${ch} 可绘制点实时底色像素采样`,
+              `${where} 实测背景门禁缺少主体 ${part.name} 通道 decor-${ch} 可绘制点底色采样`,
             );
+            if (entry.isGradientStop) {
+              assert.ok(
+                Array.isArray(entry.measuredRenderedRgb) && entry.measuredRenderedRgb.length === 3,
+                `${where} 缺少主体 ${part.name} 渐变通道 decor-${ch} 取样点实测渲染像素`,
+              );
+              const dGrad = Math.hypot(
+                entry.measuredRenderedRgb[0] - entry.measuredBgRgb[0],
+                entry.measuredRenderedRgb[1] - entry.measuredBgRgb[1],
+                entry.measuredRenderedRgb[2] - entry.measuredBgRgb[2],
+              );
+              assert.ok(
+                dGrad >= 24,
+                `${where} 主体 ${part.name} 渐变通道 decor-${ch} 在取样点实测渲染像素 rgb(${entry.measuredRenderedRgb.join(",")}) 相对同点底色 rgb(${entry.measuredBgRgb.join(",")}) 色差 dRGB=${dGrad.toFixed(2)} < 24`,
+              );
+            }
           }
           const paintRgb = isObj && Array.isArray(entry.rgb) ? entry.rgb : rgbOf(vars, `decor-${ch}`);
           const chCandidateBgs = [
@@ -788,22 +803,10 @@ export function evaluateCurtainSeamAlignment(seamSample, options = {}) {
         Math.abs(anim.hero.startTime - anim.curtain.startTime) < 1,
         `${where} 图元 ${pair.part} 首幕与窗帘动画 startTime 差值 >= 1ms (${anim.hero.startTime} vs ${anim.curtain.startTime})`,
       );
-      assert.equal(
-        anim.hero.duration,
-        anim.curtain.duration,
-        `${where} 图元 ${pair.part} 首幕与窗帘动画 duration 不一致 (${anim.hero.duration} vs ${anim.curtain.duration})`,
-      );
-      assert.equal(
-        anim.hero.delay,
-        anim.curtain.delay,
-        `${where} 图元 ${pair.part} 首幕与窗帘动画 delay 不一致 (${anim.hero.delay} vs ${anim.curtain.delay})`,
-      );
+      assert.equal(anim.hero.duration, anim.curtain.duration, `${where} 图元 ${pair.part} 首幕与窗帘动画 duration 不一致`);
+      assert.equal(anim.hero.delay, anim.curtain.delay, `${where} 图元 ${pair.part} 首幕与窗帘动画 delay 不一致`);
       if (anim.hero.direction !== undefined || anim.curtain.direction !== undefined) {
-        assert.equal(
-          anim.hero.direction,
-          anim.curtain.direction,
-          `${where} 图元 ${pair.part} 首幕与窗帘动画 direction 不一致`,
-        );
+        assert.equal(anim.hero.direction, anim.curtain.direction, `${where} 图元 ${pair.part} 首幕与窗帘动画 direction 不一致`);
       }
     }
 

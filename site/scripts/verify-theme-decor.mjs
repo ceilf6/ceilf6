@@ -401,17 +401,15 @@ async function scanRouteThemeViewportMatrix(
             }),
             { step: label },
           );
-          if (verifyRemoteNav) {
-            sample.measuredRegionBgRgbs = await captureLiveRegionBackgroundRgbs(
-              cdp,
-              evalInPage,
-              sample,
-              DECOR_REGIONS[themeId] ?? [],
-              decodePngRgba,
-              readPngRgbAt,
-            );
-          }
-          evaluateSampleFn(sample, { deliveredThemes, requireLiveBg: verifyRemoteNav });
+          sample.measuredRegionBgRgbs = await captureLiveRegionBackgroundRgbs(
+            cdp,
+            evalInPage,
+            sample,
+            DECOR_REGIONS[themeId] ?? [],
+            decodePngRgba,
+            readPngRgbAt,
+          );
+          evaluateSampleFn(sample, { deliveredThemes, requireLiveBg: true });
           if (verifyRemoteNav) {
             const stepMeta = await assertRemoteDocumentState(cdp, baseOrigin, routeSpec.path, label);
             observedPageExceptions += stepMeta.errorCount;
@@ -567,24 +565,21 @@ export async function runThemeDecorVerification({
       "viewportNames 仅用于配合 targetUrl 指定远程部署验收视口；本地构建门禁固定扫描全量 11 视口矩阵",
     );
   }
-  if (!existsSync(join(distDir, "index.html"))) {
+  const existsFn = _deps.existsSync ?? existsSync;
+  const startServerFn = _deps.startStaticDistServer ?? startStaticDistServer;
+  const launchFn = _deps.launchChromeWithCdp ?? launchChromeWithCdp;
+  const connectFn = _deps.connectCdp ?? connectCdp;
+  const evaluateSampleFn = _deps.evaluateViewportSample ?? evaluateViewportSample;
+  if (!existsFn(join(distDir, "index.html"))) {
     throw new Error(`未找到构建产物 ${distDir}/index.html，请先运行 npm run build`);
   }
 
-  const pageOps = {
-    evalInPage,
-    applyViewport,
-    navigateTo,
-    reloadPage,
-    waitForRouteReady,
-    applyScrollPosition,
-  };
-
-  const server = await startStaticDistServer(distDir);
+  const pageOps = { evalInPage, applyViewport, navigateTo, reloadPage, waitForRouteReady, applyScrollPosition };
+  const server = await startServerFn(distDir);
   let chrome;
   try {
-    chrome = await launchChromeWithCdp({ headless });
-    const cdp = await connectCdp(chrome.wsUrl, chrome.onExit);
+    chrome = await launchFn({ headless });
+    const cdp = await connectFn(chrome.wsUrl, chrome.onExit);
     await cdp.send("Network.enable");
     await cdp.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
@@ -603,6 +598,7 @@ export async function runThemeDecorVerification({
         viewports: VIEWPORT_MATRIX,
         deliveredThemes,
         initialViewport: VIEWPORT_MATRIX[1],
+        evaluateSampleFn,
       },
     );
 

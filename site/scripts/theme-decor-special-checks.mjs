@@ -1,11 +1,6 @@
-/**
- * 主题装饰层（ThemeDecor）浏览器专项检查子流程：
- * - 窗帘交界相位对齐与动态像素裁剪；
- * - 森林 + 海滩双主题配图灯箱遮挡隐藏与三态内层透明度一致性；
- * - 1440×500 vs 1440×900 宽矮视口降级、月面右下迁移与同心光芯零偏移校验；
- * - 430×932 海滩 `/blog/student` 左上海鸥滚动穿透核对。
- */
+/** 主题装饰层（ThemeDecor）浏览器专项检查子流程。 */
 import assert from "node:assert/strict";
+import { DECOR_REGIONS } from "./decor-contrast.mjs";
 import { assertThemeSwitched, buildThemeSwitchExpression } from "./aurora-theme-switch.mjs";
 import { decodePngRgba, readPngRgbAt } from "./theme-decor-png.mjs";
 import {
@@ -18,6 +13,8 @@ import {
 import {
   PAGE_GEOMETRY_HELPERS_SOURCE,
   PAGE_PAINT_HELPERS_SOURCE,
+  runLocalShortViewportBgCamouflageCheck,
+  runTransparentMidnightHaloNegativeCheck,
 } from "./theme-decor-page-helpers.mjs";
 import {
   PRELOAD_20FPS_RAF_THROTTLE_SCRIPT,
@@ -624,19 +621,20 @@ export async function runS3ViewportAndGullsChecks(
       "当 midnight-moon 月面 <path> 运行时丢失 decor-fill-2 类名（仅剩月晕通道 1）时，门禁必须报错拦截",
     );
     midnightTall.missingMoonChannel2ClassDetectedAsFailure = true;
-
-    await applyViewport(cdp, {
-      name: "1440x500_cw",
-      width: 1440,
-      height: 500,
-      mobile: false,
-      targetClientWidth: 1440,
+    midnightTall.transparentHaloStopsDetectedAsFailure = await runTransparentMidnightHaloNegativeCheck(cdp, {
+      evalInPage,
+      buildCollectViewportSampleExpression,
+      evaluateViewportSample,
+      regions: DECOR_REGIONS.midnight,
+      decodePngRgba,
+      readPngRgbAt,
+      deliveredThemes,
     });
+
+    await applyViewport(cdp, { name: "1440x500_cw", width: 1440, height: 500, mobile: false, targetClientWidth: 1440 });
     const midnightShort = await readMoonAndSunState();
     assert.ok(
-      midnightShort.moon &&
-        midnightShort.moon.display === "block" &&
-        midnightShort.moon.visibility === "visible",
+      midnightShort.moon && midnightShort.moon.display === "block" && midnightShort.moon.visibility === "visible",
       "1440×500 星夜月面必须保持可见",
     );
     assert.ok(
@@ -649,14 +647,19 @@ export async function runS3ViewportAndGullsChecks(
     );
     assert.equal(midnightShort.moonCore, null, "1440×500 矮视口下 midnight-moon-core 必须卸载");
     assert.equal(midnightShort.starCount, 10, "1440×500 宽矮视口下左右留白星点应保留");
+    midnightShort.localShortSpotCamouflageDetectedAsFailure = await runLocalShortViewportBgCamouflageCheck(cdp, {
+      evalInPage,
+      buildCollectViewportSampleExpression,
+      evaluateViewportSample,
+      regions: DECOR_REGIONS.midnight,
+      decodePngRgba,
+      readPngRgbAt,
+      deliveredThemes,
+    });
 
     const switchToShore = await cdp.send(
       "Runtime.evaluate",
-      {
-        expression: buildThemeSwitchExpression("shore"),
-        awaitPromise: true,
-        returnByValue: true,
-      },
+      { expression: buildThemeSwitchExpression("shore"), awaitPromise: true, returnByValue: true },
       10000,
     );
     assertThemeSwitched(switchToShore, "shore", "/blog");
@@ -668,58 +671,30 @@ export async function runS3ViewportAndGullsChecks(
     assert.equal(shoreShort.sunCore, null, "1440×500 海滩 shore-sun-core 必须卸载");
     assert.equal(shoreShort.glintCount, 4, "1440×500 宽矮视口下海滩竖带浪尖高光应保留");
 
-    await applyViewport(cdp, {
-      name: "1440x900_cw",
-      width: 1440,
-      height: 900,
-      mobile: false,
-      targetClientWidth: 1440,
-    });
+    await applyViewport(cdp, { name: "1440x900_cw", width: 1440, height: 900, mobile: false, targetClientWidth: 1440 });
     const shoreTall = await readMoonAndSunState();
     assert.ok(shoreTall.sun && shoreTall.sunCore, "1440×900 海滩应同时挂载太阳与同心光芯");
     assert.ok(
-      Math.abs(shoreTall.sun.cx - shoreTall.sunCore.cx) < 0.5 &&
-        Math.abs(shoreTall.sun.cy - shoreTall.sunCore.cy) < 0.5,
+      Math.abs(shoreTall.sun.cx - shoreTall.sunCore.cx) < 0.5 && Math.abs(shoreTall.sun.cy - shoreTall.sunCore.cy) < 0.5,
       `1440×900 海滩太阳与光芯不同心: sun=(${shoreTall.sun.cx},${shoreTall.sun.cy}) core=(${shoreTall.sunCore.cx},${shoreTall.sunCore.cy})`,
     );
     assert.equal(shoreTall.gulls?.display, "block");
     assert.ok(
-      shoreTall.palm &&
-        shoreTall.palm.display === "block" &&
-        shoreTall.palm.visibility === "visible" &&
-        shoreTall.palm.width > 0 &&
-        shoreTall.palm.height > 0,
+      shoreTall.palm && shoreTall.palm.display === "block" && shoreTall.palm.visibility === "visible" && shoreTall.palm.width > 0 && shoreTall.palm.height > 0,
       `1440×900 海滩右下棕榈树 shore-palm 必须可见且尺寸有效: ${JSON.stringify(shoreTall.palm)}`,
     );
 
-    const desktopNegFlags = await runShoreDesktopNegativeChecks(cdp, {
-      evalInPage,
-      buildCollectViewportSampleExpression,
-      deliveredThemes,
-    });
-    await cdp.send("Emulation.setEmulatedMedia", {
-      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
-    });
+    const desktopNegFlags = await runShoreDesktopNegativeChecks(cdp, { evalInPage, buildCollectViewportSampleExpression, deliveredThemes });
+    await cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     const reducedShoreSample = await evalInPage(
       cdp,
-      buildCollectViewportSampleExpression({
-        label: "1440x900 / shore / /blog#reduced-motion-sun",
-        route: "/blog",
-        theme: "shore",
-      }),
+      buildCollectViewportSampleExpression({ label: "1440x900 / shore / /blog#reduced-motion-sun", route: "/blog", theme: "shore" }),
     );
-    await cdp.send("Emulation.setEmulatedMedia", {
-      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
-    });
+    await cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
     evaluateViewportSample(reducedShoreSample, { deliveredThemes });
     Object.assign(shoreTall, desktopNegFlags);
 
-    wideShortAndConcentricCheck = {
-      midnightTall,
-      midnightShort,
-      shoreShort,
-      shoreTall,
-    };
+    wideShortAndConcentricCheck = { midnightTall, midnightShort, shoreShort, shoreTall };
   }
 
   let shoreGullsScrollAt430 = null;

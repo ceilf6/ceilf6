@@ -247,9 +247,10 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
       const sbox = shapeEl.getBBox();
       if (!(sbox.width > 0 || sbox.height > 0)) return null;
       const slp = new DOMPoint(0, 0);
-      for (let iy = 0; iy < 11; iy += 1) {
+      const gridOrder = [5, 4, 6, 3, 7, 2, 8, 1, 9, 0, 10];
+      for (const iy of gridOrder) {
         slp.y = sbox.y + (sbox.height > 0 ? sbox.height * ((iy + 0.5) / 11) : 0);
-        for (let ix = 0; ix < 11; ix += 1) {
+        for (const ix of gridOrder) {
           slp.x = sbox.x + (sbox.width > 0 ? sbox.width * ((ix + 0.5) / 11) : 0);
           if (!shapeEl.isPointInStroke(slp)) continue;
           const sp = slp.matrixTransform(ctm);
@@ -264,9 +265,10 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
     const bbox = shapeEl.getBBox();
     if (!(bbox.width > 0 && bbox.height > 0)) return null;
     const lp = new DOMPoint(0, 0);
-    for (let iy = 0; iy < 11; iy += 1) {
+    const fillGridOrder = [5, 4, 6, 3, 7, 2, 8, 1, 9, 0, 10];
+    for (const iy of fillGridOrder) {
       lp.y = bbox.y + bbox.height * ((iy + 0.5) / 11);
-      for (let ix = 0; ix < 11; ix += 1) {
+      for (const ix of fillGridOrder) {
         lp.x = bbox.x + bbox.width * ((ix + 0.5) / 11);
         if (!shapeEl.isPointInFill(lp)) continue;
         const sp = lp.matrixTransform(ctm);
@@ -428,22 +430,25 @@ export async function captureLiveRegionBackgroundRgbs(
   );
   let shot;
   try {
-    shot = await cdp.send("Page.captureScreenshot", { format: "png" }, 15000);
+    shot = await cdp.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true }, 15000);
   } finally {
     await evalInPage(cdp, `document.getElementById("__wjh-pure-bg-probe")?.remove();`);
   }
   const png = decodePngRgba(Buffer.from(shot.data, "base64"));
   const dprX = vpInfo.innerWidth > 0 ? png.width / vpInfo.innerWidth : 1;
   const dprY = vpInfo.innerHeight > 0 ? png.height / vpInfo.innerHeight : 1;
-  const sampleRgbAtCssPoint = (xCss, yCss) => {
-    const px = Math.min(png.width - 1, Math.max(0, Math.round(xCss * dprX)));
-    const py = Math.min(png.height - 1, Math.max(0, Math.round(yCss * dprY)));
-    return readPngRgbAt(png, px, py);
+  const samplePngAtCssPoint = (img, xCss, yCss) => {
+    const px = Math.min(img.width - 1, Math.max(0, Math.round(xCss * (vpInfo.innerWidth > 0 ? img.width / vpInfo.innerWidth : 1))));
+    const py = Math.min(img.height - 1, Math.max(0, Math.round(yCss * (vpInfo.innerHeight > 0 ? img.height / vpInfo.innerHeight : 1))));
+    return readPngRgbAt(img, px, py);
   };
   const out = {};
   for (const r of regions) {
-    out[r.id] = sampleRgbAtCssPoint((r.x / 100) * vpInfo.clientWidth, (r.y / 100) * vpInfo.innerHeight);
+    const px = Math.min(png.width - 1, Math.max(0, Math.round((r.x / 100) * vpInfo.clientWidth * dprX)));
+    const py = Math.min(png.height - 1, Math.max(0, Math.round((r.y / 100) * vpInfo.innerHeight * dprY)));
+    out[r.id] = readPngRgbAt(png, px, py);
   }
+  const gradEntries = [];
   for (const part of sample?.parts ?? []) {
     if (part.kind !== "surface" || !part.channelAlphas || typeof part.channelAlphas !== "object") {
       continue;
@@ -451,9 +456,162 @@ export async function captureLiveRegionBackgroundRgbs(
     for (const entry of Object.values(part.channelAlphas)) {
       const pt = entry?.samplePoint;
       if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
-        entry.measuredBgRgb = sampleRgbAtCssPoint(pt.x, pt.y);
+        entry.measuredBgRgb = samplePngAtCssPoint(png, pt.x, pt.y);
+        if (entry.isGradientStop) gradEntries.push(entry);
       }
     }
   }
+  if (gradEntries.length > 0) {
+    await evalInPage(
+      cdp,
+      `(() => {
+        for (const el of document.querySelectorAll(".theme-decor [data-decor-part] *")) {
+          if (!el.closest("defs") && String(getComputedStyle(el).fill || "").startsWith("url(")) {
+            el.setAttribute("data-wjh-grad-only", "1");
+          }
+        }
+        const s = document.createElement("style");
+        s.id = "__wjh-grad-only-probe";
+        s.textContent = [
+          "html::after, .site-header, .hero-bg > canvas, .hero-content, .acts-curtain > *:not(.theme-decor), .page-shell > *:not(.long-scroll), .theme-decor [data-decor-kind=\\"accent\\"], .theme-decor [data-decor-part] *:not(defs):not(defs *):not([data-wjh-grad-only=\\"1\\"]) { visibility: hidden !important; }",
+          ".theme-decor [data-wjh-grad-only=\\"1\\"] { visibility: visible !important; }"
+        ].join("\\n");
+        document.head.appendChild(s);
+        return ${WAIT_TWO_FRAMES_EXPR};
+      })()`,
+      { awaitPromise: true },
+    );
+    let gradShot;
+    try {
+      gradShot = await cdp.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true }, 15000);
+    } finally {
+      await evalInPage(
+        cdp,
+        `(() => {
+          document.getElementById("__wjh-grad-only-probe")?.remove();
+          for (const el of document.querySelectorAll("[data-wjh-grad-only]")) el.removeAttribute("data-wjh-grad-only");
+        })()`,
+      );
+    }
+    const pngGrad = decodePngRgba(Buffer.from(gradShot.data, "base64"));
+    for (const entry of gradEntries) {
+      entry.measuredRenderedRgb = samplePngAtCssPoint(pngGrad, entry.samplePoint.x, entry.samplePoint.y);
+    }
+  }
   return out;
+}
+
+/**
+ * 1440×900 星夜透明渐变回归反例（保留月晕圆、url(#...) 引用与 decor-stop-1 类名，仅将所有 stop 偏移改为 0% 使末位透明 stop 覆盖整段渐变）。
+ */
+export async function runTransparentMidnightHaloNegativeCheck(
+  cdp,
+  { evalInPage, buildCollectViewportSampleExpression, evaluateViewportSample, regions, decodePngRgba, readPngRgbAt, deliveredThemes },
+) {
+  const savedOffsets = await evalInPage(
+    cdp,
+    `(() => {
+      const stops = [...document.querySelectorAll('[data-decor-part="midnight-moon"] radialGradient stop')];
+      const prev = stops.map((s) => s.getAttribute("offset") || "");
+      for (const s of stops) s.setAttribute("offset", "0%");
+      return ${WAIT_TWO_FRAMES_EXPR}.then(() => prev);
+    })()`,
+    { awaitPromise: true },
+  );
+  let negSample;
+  try {
+    negSample = await evalInPage(
+      cdp,
+      buildCollectViewportSampleExpression({
+        label: "1440x900 / midnight / /blog#transparent-halo-stops",
+        route: "/blog",
+        theme: "midnight",
+      }),
+    );
+    negSample.measuredRegionBgRgbs = await captureLiveRegionBackgroundRgbs(
+      cdp,
+      evalInPage,
+      negSample,
+      regions,
+      decodePngRgba,
+      readPngRgbAt,
+    );
+  } finally {
+    await evalInPage(
+      cdp,
+      `(() => {
+        const stops = [...document.querySelectorAll('[data-decor-part="midnight-moon"] radialGradient stop')];
+        const prev = ${JSON.stringify(savedOffsets)};
+        stops.forEach((s, i) => s.setAttribute("offset", prev[i] ?? "0%"));
+      })()`,
+    );
+  }
+  if (!((negSample.parts.find((p) => p.name === "midnight-moon")?.channelAlphas?.[1]?.alpha ?? 0) > 0.5)) {
+    throw new Error("透明月晕反例前置不成立：decor-stop-1 计算透明度未被保留");
+  }
+  let caught = null;
+  try {
+    evaluateViewportSample(negSample, { deliveredThemes, requireLiveBg: true });
+  } catch (err) {
+    caught = err;
+  }
+  if (!caught || !/midnight-moon.*渐变通道 decor-1.*实测渲染像素.*dRGB=.*< 24/.test(String(caught.message))) {
+    throw new Error(`当星夜月晕 stop 偏移使最终渐变透明时，门禁未按实测像素差拦截: ${caught?.message ?? "no error"}`);
+  }
+  return true;
+}
+
+/**
+ * 1440×500 本地矩阵专属矮视口局部底色回归反例：仅在右下 midnight-moon 实际绘制点下方注入局部近黑圆斑，保持固定区域坐标 (92%, 92%) 正常底色。
+ */
+export async function runLocalShortViewportBgCamouflageCheck(
+  cdp,
+  { evalInPage, buildCollectViewportSampleExpression, evaluateViewportSample, regions, decodePngRgba, readPngRgbAt, deliveredThemes },
+) {
+  await evalInPage(
+    cdp,
+    `(() => {
+      const s = document.createElement("style");
+      s.id = "__wjh-neg-local-spot";
+      s.textContent = "body::before { background: radial-gradient(circle 34px at calc(100% - 44px) calc(100% - 42px), rgb(2, 4, 10) 0%, rgb(2, 4, 10) 100%, transparent 100%), var(--page-background) !important; }";
+      document.head.appendChild(s);
+      return ${WAIT_TWO_FRAMES_EXPR};
+    })()`,
+    { awaitPromise: true },
+  );
+  let negSample;
+  try {
+    negSample = await evalInPage(
+      cdp,
+      buildCollectViewportSampleExpression({
+        label: "1440x500 / midnight / /blog#local-short-spot-camouflage",
+        route: "/blog",
+        theme: "midnight",
+      }),
+    );
+    negSample.measuredRegionBgRgbs = await captureLiveRegionBackgroundRgbs(
+      cdp,
+      evalInPage,
+      negSample,
+      regions,
+      decodePngRgba,
+      readPngRgbAt,
+    );
+  } finally {
+    await evalInPage(cdp, `document.getElementById("__wjh-neg-local-spot")?.remove();`);
+  }
+  const fixedBg = negSample.measuredRegionBgRgbs["右下（矮视口新月）"];
+  if (!fixedBg || fixedBg[2] < 40) {
+    throw new Error(`1440×500 局部底色反例意外污染了固定区域坐标 (92%, 92%): ${JSON.stringify(fixedBg)}`);
+  }
+  let caught = null;
+  try {
+    evaluateViewportSample(negSample, { deliveredThemes, requireLiveBg: true });
+  } catch (err) {
+    caught = err;
+  }
+  if (!caught || !/1440x500.*midnight-moon.*dRGB=.*< 24/.test(String(caught.message))) {
+    throw new Error(`1440×500 本地视口仅篡改主体可绘制点下方底色时未被拦截: ${caught?.message ?? "no error"}`);
+  }
+  return true;
 }

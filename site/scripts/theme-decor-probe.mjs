@@ -490,6 +490,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
               alpha: paintAlpha,
               rgb: parsedPaint.rgb,
               samplePoint: paintAlpha > 0 ? samplePoint : null,
+              ...(isStop ? { isGradientStop: true } : {}),
             };
           }
         }
