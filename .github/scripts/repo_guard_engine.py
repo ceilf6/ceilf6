@@ -38,11 +38,11 @@ CROSS_VENDOR_AGY_MODEL = "gemini-4-carbon-high"
 ENGINE_VENDORS = {"claude-code": "anthropic", "codex": "openai"}
 UNKNOWN_VENDOR_ENGINES = frozenset({"api"})
 
-# 开发方厂商 -> 不含该厂商的引擎链
+# 开发方厂商 -> 不含该厂商的引擎链（统一按 codex -> claude-code -> agy -> dsh 优先级排序）
 CROSS_VENDOR_CHAINS = {
     "anthropic": ("codex", "agy", "dsh"),
     "openai": ("claude-code", "agy", "dsh"),
-    "google": ("claude-code", "codex", "dsh"),
+    "google": ("codex", "claude-code", "dsh"),
 }
 
 # 尾注行：键在行首，字段两侧空白限定在同一行内
@@ -213,7 +213,7 @@ def infer_author_vendors(trailers: list[str]) -> frozenset[str]:
 
 def cross_vendor_chain(authors: frozenset[str]) -> tuple[str, ...]:
     """各开发方跨厂商链的交集，保持优先顺序；多家合写时只留下与所有开发方都不同厂商的引擎。"""
-    order = ("claude-code", "codex", "agy", "dsh")
+    order = ("codex", "claude-code", "agy", "dsh")
     return tuple(e for e in order if all(e in CROSS_VENDOR_CHAINS[v] for v in authors))
 
 
