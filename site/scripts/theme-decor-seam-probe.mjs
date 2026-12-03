@@ -94,6 +94,7 @@ export function buildCollectCurtainSeamExpression({ label, tallHero = false }) {
       };
     });
 
+    const seamClientWidth = document.documentElement.clientWidth;
     const actHeroHeight = document.querySelector(".act-hero")?.getBoundingClientRect().height ?? 0;
 
     window.scrollTo(0, document.documentElement.scrollHeight);
@@ -115,6 +116,7 @@ export function buildCollectCurtainSeamExpression({ label, tallHero = false }) {
       documentTheme: document.documentElement.dataset.theme || "midnight",
       heroScene: heroRoot.getAttribute("data-scene"),
       curtainScene: curtainRoot.getAttribute("data-scene"),
+      clientWidth: seamClientWidth,
       innerHeight: window.innerHeight,
       actHeroHeight,
       expectTallHero: ${JSON.stringify(tallHero)},
@@ -780,6 +782,16 @@ export async function runShoreDesktopNegativeChecks(
       "offscreen-umbrella-ch3",
       '[data-decor-part="shore-umbrella"] .decor-fill-3, [data-decor-part="shore-umbrella"] .decor-stroke-3 { transform: translateX(-600px) !important; }',
       /shore-umbrella.*decor-3.*dRGB=0\.00 < 24/,
+    ],
+    [
+      "hidden-umbrella-rib-stroke3",
+      '[data-decor-part="shore-umbrella"] .decor-stroke-3 { stroke-opacity: 0 !important; }',
+      /shore-umbrella.*decor-stroke-3.*dRGB=0\.00 < 24/,
+    ],
+    [
+      "hidden-umbrella-pole-stroke4",
+      '[data-decor-part="shore-umbrella"] .decor-stroke-4 { stroke-width: 0 !important; }',
+      /shore-umbrella.*decor-stroke-4.*dRGB=0\.00 < 24/,
     ],
     [
       "page-bg-token-override-sun",

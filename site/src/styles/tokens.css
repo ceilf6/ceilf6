@@ -242,7 +242,7 @@
   --loader-fg: var(--text-muted);
   --comment-meta-fg: var(--text-main);
   --placeholder-fg: var(--text-muted);
-  --decor-opacity: 0.9;
+  --decor-opacity: 0.95;
   --page-background:
     radial-gradient(
       120% 130% at 8% 6%,

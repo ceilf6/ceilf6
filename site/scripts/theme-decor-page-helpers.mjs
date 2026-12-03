@@ -453,7 +453,11 @@ export async function captureLiveRegionBackgroundRgbs(
     if (part.kind !== "surface" || !part.channelAlphas || typeof part.channelAlphas !== "object") {
       continue;
     }
-    for (const entry of Object.values(part.channelAlphas)) {
+    const entries = [
+      ...Object.values(part.channelAlphas),
+      ...(part.paintModes && typeof part.paintModes === "object" ? Object.values(part.paintModes) : []),
+    ];
+    for (const entry of entries) {
       const pt = entry?.samplePoint;
       if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
         entry.measuredBgRgb = samplePngAtCssPoint(png, pt.x, pt.y);
@@ -555,7 +559,7 @@ export async function runTransparentMidnightHaloNegativeCheck(
   } catch (err) {
     caught = err;
   }
-  if (!caught || !/midnight-moon.*渐变通道 decor-1.*实测渲染像素.*dRGB=.*< 24/.test(String(caught.message))) {
+  if (!caught || !/midnight-moon.*渐变.*decor-1.*实测渲染像素.*dRGB=.*< 24/.test(String(caught.message))) {
     throw new Error(`当星夜月晕 stop 偏移使最终渐变透明时，门禁未按实测像素差拦截: ${caught?.message ?? "no error"}`);
   }
   return true;

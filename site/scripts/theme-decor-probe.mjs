@@ -388,6 +388,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
 
     const measurePartComputedChannelAlphas = (partEl, rootEl, visibleBox) => {
       const out = {};
+      const modes = {};
       for (const el of [partEl, ...partEl.querySelectorAll("*")]) {
         for (const cls of el.classList) {
           if (
@@ -404,6 +405,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           const ch = Number(cls.slice(-1));
           const isStroke = cls.startsWith("decor-stroke-");
           const isStop = cls.startsWith("decor-stop-");
+          const modeKey = cls.slice("decor-".length);
           const ecs = getComputedStyle(el);
           const elBox = !isStop ? el.getBoundingClientRect() : null;
           const strokeW = isStroke ? Number.parseFloat(ecs.strokeWidth || "0") : 1;
@@ -418,20 +420,24 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
               : null;
           if (!isStop && !paintedPt) {
             if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0], samplePoint: null };
+            if (!(modeKey in modes)) modes[modeKey] = { alpha: 0, rgb: [0, 0, 0], samplePoint: null };
             continue;
           }
           if (isStop && (ecs.display === "none" || ecs.visibility === "hidden")) {
             if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0], samplePoint: null };
+            if (!(modeKey in modes)) modes[modeKey] = { alpha: 0, rgb: [0, 0, 0], samplePoint: null };
             continue;
           }
           const paintVal = isStroke ? ecs.stroke : isStop ? ecs.stopColor : ecs.fill;
           const parsedPaint = parseCssColorRgba(paintVal);
           if (parsedPaint.invalid) {
             out[ch] = { alpha: 0, rgb: null, invalidPaint: parsedPaint.invalid, samplePoint: null };
+            modes[modeKey] = { alpha: 0, rgb: null, invalidPaint: parsedPaint.invalid, samplePoint: null };
             continue;
           }
           if (parsedPaint.a <= 0) {
             if (!(ch in out)) out[ch] = { alpha: 0, rgb: parsedPaint.rgb, samplePoint: null };
+            if (!(modeKey in modes)) modes[modeKey] = { alpha: 0, rgb: parsedPaint.rgb, samplePoint: null };
             continue;
           }
           let paintAlpha =
@@ -484,18 +490,19 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
               cur = cur.parentElement;
             }
           }
+          const rec = {
+            alpha: paintAlpha,
+            rgb: parsedPaint.rgb,
+            samplePoint: paintAlpha > 0 ? samplePoint : null,
+            ...(isStop ? { isGradientStop: true } : {}),
+          };
           const prev = out[ch];
-          if (!prev || (!prev.invalidPaint && paintAlpha > prev.alpha)) {
-            out[ch] = {
-              alpha: paintAlpha,
-              rgb: parsedPaint.rgb,
-              samplePoint: paintAlpha > 0 ? samplePoint : null,
-              ...(isStop ? { isGradientStop: true } : {}),
-            };
-          }
+          if (!prev || (!prev.invalidPaint && paintAlpha > prev.alpha)) out[ch] = { ...rec };
+          const prevMode = modes[modeKey];
+          if (!prevMode || (!prevMode.invalidPaint && paintAlpha > prevMode.alpha)) modes[modeKey] = { ...rec };
         }
       }
-      return out;
+      return { channelAlphas: out, paintModes: modes };
     };
 
     const roots = [];
@@ -733,10 +740,12 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           curtainTop,
           innerHeight,
         );
-        const channelAlphas =
+        const paintMetrics =
           kind === "surface" && visibility === "visible" && display !== "none" && visibleBox
             ? measurePartComputedChannelAlphas(partEl, rootEl, visibleBox)
             : undefined;
+        const channelAlphas = paintMetrics?.channelAlphas;
+        const paintModes = paintMetrics?.paintModes;
 
         parts.push({
           name,
@@ -753,6 +762,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           ...(spinAngleSpanDeg !== undefined ? { spinAngleSpanDeg } : {}),
           ...(bandLayerPhaseSpans !== undefined ? { bandLayerPhaseSpans } : {}),
           ...(channelAlphas !== undefined ? { channelAlphas } : {}),
+          ...(paintModes !== undefined ? { paintModes } : {}),
           phaseRects,
           hitInsideDecor,
         });

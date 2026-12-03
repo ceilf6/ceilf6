@@ -232,7 +232,7 @@ async function applyViewport(cdp, vp, step = "") {
     deviceScaleFactor: 1,
     mobile: vp.mobile,
   });
-  await evalInPage(cdp, WAIT_TWO_FRAMES_EXPR, {
+  await evalInPage(cdp, `${WAIT_TWO_FRAMES_EXPR}.then(() => ${WAIT_TWO_FRAMES_EXPR})`, {
     awaitPromise: true,
     step: step || `applyViewport(${vp.name})`,
   });
@@ -497,11 +497,9 @@ async function runRemoteThemeDecorAcceptance({
         const key = `${vp.name}_${themeId}`;
         const seamLabel = `${vp.name} / ${themeId} / seam`;
         curtainSeam[key] = await runSeamFn(cdp, baseOrigin, pageOps, {
+          ...vp,
           label: seamLabel,
           theme: themeId,
-          width: vp.width,
-          height: vp.height,
-          mobile: vp.mobile,
           tallHero: false,
           onDocumentLoaded: async (subLabel) => {
             const subMeta = await assertRemoteDocumentState(cdp, baseOrigin, "/", subLabel);

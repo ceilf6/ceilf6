@@ -16,16 +16,21 @@ const PART_DISCERNIBILITY_SPEC = Object.freeze({
   "midnight-moon": Object.freeze({
     region: (sample) => (sample.innerHeight <= 540 ? "右下（矮视口新月）" : "右上"),
     channels: Object.freeze([1, 2]),
+    modes: Object.freeze(["stop-1", "fill-2"]),
   }),
-  "forest-band": Object.freeze({ region: () => "底边中点", channels: Object.freeze([1]) }),
-  "forest-fern": Object.freeze({ region: () => "左下", channels: Object.freeze([2, 4]) }),
-  "forest-pines": Object.freeze({ region: () => "右下", channels: Object.freeze([1, 4]) }),
-  "forest-vine": Object.freeze({ region: () => "右上", channels: Object.freeze([2, 4]) }),
-  "shore-waves": Object.freeze({ region: () => "底边中点", channels: Object.freeze([1, 2]) }),
-  "shore-umbrella": Object.freeze({ region: () => "左下", channels: Object.freeze([2, 3, 4]) }),
-  "shore-palm": Object.freeze({ region: () => "右下", channels: Object.freeze([2, 4]) }),
-  "shore-sun": Object.freeze({ region: () => "右上", channels: Object.freeze([3]) }),
-  "shore-gulls": Object.freeze({ region: () => "左上海鸥", channels: Object.freeze([4]) }),
+  "forest-band": Object.freeze({ region: () => "底边中点", channels: Object.freeze([1]), modes: Object.freeze(["fill-1"]) }),
+  "forest-fern": Object.freeze({ region: () => "左下", channels: Object.freeze([2, 4]), modes: Object.freeze(["fill-2", "stroke-4"]) }),
+  "forest-pines": Object.freeze({ region: () => "右下", channels: Object.freeze([1, 4]), modes: Object.freeze(["fill-1", "fill-4"]) }),
+  "forest-vine": Object.freeze({ region: () => "右上", channels: Object.freeze([2, 4]), modes: Object.freeze(["fill-2", "stroke-4"]) }),
+  "shore-waves": Object.freeze({ region: () => "底边中点", channels: Object.freeze([1, 2]), modes: Object.freeze(["fill-1", "fill-2"]) }),
+  "shore-umbrella": Object.freeze({
+    region: () => "左下",
+    channels: Object.freeze([2, 3, 4]),
+    modes: Object.freeze(["fill-2", "fill-3", "stroke-3", "fill-4", "stroke-4"]),
+  }),
+  "shore-palm": Object.freeze({ region: () => "右下", channels: Object.freeze([2, 4]), modes: Object.freeze(["fill-2", "fill-4"]) }),
+  "shore-sun": Object.freeze({ region: () => "右上", channels: Object.freeze([3]), modes: Object.freeze(["fill-3"]) }),
+  "shore-gulls": Object.freeze({ region: () => "左上海鸥", channels: Object.freeze([4]), modes: Object.freeze(["stroke-4"]) }),
 });
 
 export const ALL_THEMES = Object.freeze(["midnight", "forest", "shore"]);
@@ -590,58 +595,41 @@ export function evaluateViewportSample(sample, options = {}) {
           ...(Array.isArray(sample.measuredRegionBgRgbs?.[regionId]) ? [sample.measuredRegionBgRgbs[regionId]] : []),
         ];
         const bgNoOrb = bgs[2];
-        for (const chKey of chKeys) {
-          const ch = Number(chKey);
-          const entry = part.channelAlphas[chKey];
+        const assertPaintDiscernible = (tag, ch, entry) => {
           const isObj = typeof entry === "object" && entry !== null;
           const effAlpha = isObj ? Number(entry.alpha ?? 0) : Number(entry ?? 0);
-          assert.ok(
-            !isObj || !entry.invalidPaint,
-            `${where} 主体 ${part.name} 通道 decor-${ch} 计算着色格式不受支持或无法解析: ${entry?.invalidPaint}`,
-          );
+          assert.ok(!isObj || !entry.invalidPaint, `${where} 主体 ${part.name} ${tag} 计算着色格式不受支持或无法解析: ${entry?.invalidPaint}`);
           if (isObj) {
-            assert.ok(Array.isArray(entry.rgb) && entry.rgb.length === 3, `${where} 主体 ${part.name} 通道 decor-${ch} 缺少解析后的绘制 RGB`);
+            assert.ok(Array.isArray(entry.rgb) && entry.rgb.length === 3, `${where} 主体 ${part.name} ${tag} 缺少解析后的绘制 RGB`);
           }
           if (options.requireLiveBg === true && effAlpha > 0) {
             assert.ok(
-              isObj &&
-                entry.samplePoint &&
-                Number.isFinite(entry.samplePoint.x) &&
-                Number.isFinite(entry.samplePoint.y) &&
-                Array.isArray(entry.measuredBgRgb) &&
-                entry.measuredBgRgb.length === 3,
-              `${where} 实测背景门禁缺少主体 ${part.name} 通道 decor-${ch} 可绘制点底色采样`,
+              isObj && entry.samplePoint && Number.isFinite(entry.samplePoint.x) && Number.isFinite(entry.samplePoint.y) && Array.isArray(entry.measuredBgRgb) && entry.measuredBgRgb.length === 3,
+              `${where} 实测背景门禁缺少主体 ${part.name} ${tag} 可绘制点底色采样`,
             );
             if (entry.isGradientStop) {
-              assert.ok(
-                Array.isArray(entry.measuredRenderedRgb) && entry.measuredRenderedRgb.length === 3,
-                `${where} 缺少主体 ${part.name} 渐变通道 decor-${ch} 取样点实测渲染像素`,
-              );
-              const dGrad = Math.hypot(
-                entry.measuredRenderedRgb[0] - entry.measuredBgRgb[0],
-                entry.measuredRenderedRgb[1] - entry.measuredBgRgb[1],
-                entry.measuredRenderedRgb[2] - entry.measuredBgRgb[2],
-              );
-              assert.ok(
-                dGrad >= 24,
-                `${where} 主体 ${part.name} 渐变通道 decor-${ch} 在取样点实测渲染像素 rgb(${entry.measuredRenderedRgb.join(",")}) 相对同点底色 rgb(${entry.measuredBgRgb.join(",")}) 色差 dRGB=${dGrad.toFixed(2)} < 24`,
-              );
+              assert.ok(Array.isArray(entry.measuredRenderedRgb) && entry.measuredRenderedRgb.length === 3, `${where} 缺少主体 ${part.name} 渐变 ${tag} 取样点实测渲染像素`);
+              const dGrad = Math.hypot(entry.measuredRenderedRgb[0] - entry.measuredBgRgb[0], entry.measuredRenderedRgb[1] - entry.measuredBgRgb[1], entry.measuredRenderedRgb[2] - entry.measuredBgRgb[2]);
+              assert.ok(dGrad >= 24, `${where} 主体 ${part.name} 渐变 ${tag} 在取样点实测渲染像素 rgb(${entry.measuredRenderedRgb.join(",")}) 相对同点底色 rgb(${entry.measuredBgRgb.join(",")}) 色差 dRGB=${dGrad.toFixed(2)} < 24`);
             }
           }
           const paintRgb = isObj && Array.isArray(entry.rgb) ? entry.rgb : rgbOf(vars, `decor-${ch}`);
-          const chCandidateBgs = [
-            bgNoOrb,
-            ...(region.y > 15 && region.y < 90 ? [bgs[3]] : []),
-            ...extraBgs,
-            ...(isObj && Array.isArray(entry.measuredBgRgb) ? [entry.measuredBgRgb] : []),
-          ];
+          const chCandidateBgs = [bgNoOrb, ...(region.y > 15 && region.y < 90 ? [bgs[3]] : []), ...extraBgs, ...(isObj && Array.isArray(entry.measuredBgRgb) ? [entry.measuredBgRgb] : [])];
           for (const candidateBg of chCandidateBgs) {
             const afterBg = compositeGroup(candidateBg, [{ rgb: paintRgb, alpha: effAlpha }], groupOpacity);
             const dBg = Math.hypot(afterBg[0] - candidateBg[0], afterBg[1] - candidateBg[1], afterBg[2] - candidateBg[2]);
-            assert.ok(
-              dBg >= 24,
-              `${where} 主体 ${part.name} 通道 decor-${ch} 真实浏览器计算着色 rgb(${paintRgb.map((v) => Math.round(v)).join(",")}) × (${effAlpha.toFixed(2)} × ${groupOpacity.toFixed(2)}) 相对底色 rgb(${candidateBg.map((v) => Math.round(v)).join(",")}) 色差 dRGB=${dBg.toFixed(2)} < 24`,
-            );
+            assert.ok(dBg >= 24, `${where} 主体 ${part.name} ${tag} 真实浏览器计算着色 rgb(${paintRgb.map((v) => Math.round(v)).join(",")}) × (${effAlpha.toFixed(2)} × ${groupOpacity.toFixed(2)}) 相对底色 rgb(${candidateBg.map((v) => Math.round(v)).join(",")}) 色差 dRGB=${dBg.toFixed(2)} < 24`);
+          }
+        };
+        for (const chKey of chKeys) {
+          assertPaintDiscernible(`通道 decor-${Number(chKey)}`, Number(chKey), part.channelAlphas[chKey]);
+        }
+        if (part.paintModes && typeof part.paintModes === "object") {
+          for (const reqMode of spec.modes ?? []) {
+            assert.ok(Object.hasOwn(part.paintModes, reqMode), `${where} 主体 ${part.name} 运行时缺失必选绘制方式 decor-${reqMode}`);
+          }
+          for (const [modeKey, modeEntry] of Object.entries(part.paintModes)) {
+            assertPaintDiscernible(`绘制方式 decor-${modeKey}`, Number(modeKey.slice(-1)), modeEntry);
           }
         }
       }
@@ -759,6 +747,13 @@ export function evaluateCurtainSeamAlignment(seamSample, options = {}) {
       seamSample.heroScene,
       seamSample.curtainScene,
       `${where} 首幕 (${seamSample.heroScene}) 与窗帘 (${seamSample.curtainScene}) data-scene 不一致`,
+    );
+  }
+  if (typeof options.expectedClientWidth === "number") {
+    assert.equal(
+      seamSample.clientWidth,
+      options.expectedClientWidth,
+      `${where} 窗帘交界实测 clientWidth (${seamSample.clientWidth}) 与目标内容宽度 (${options.expectedClientWidth}) 不一致`,
     );
   }
   if (options.expectedTheme) {

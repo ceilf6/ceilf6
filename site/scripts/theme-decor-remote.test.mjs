@@ -124,10 +124,11 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
     bgPixelRgb = [48, 52, 101],
     bgPixelAt = null,
     transparentGradient = false,
+    scrollbarWidth = 0,
   } = {}) => {
     let curUrl = `${hrefHost}/`;
     let curTheme = "midnight";
-    let curVp = { width: 1440, height: 900 };
+    let curVp = { width: 1440, height: 900, mobile: false };
     let isGradOnlyProbe = false;
     const switchedThemes = [];
     let activeErrors = [];
@@ -166,7 +167,7 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
             return {};
           }
           if (method === "Emulation.setDeviceMetricsOverride") {
-            curVp = { width: params.width, height: params.height };
+            curVp = { width: params.width, height: params.height, mobile: Boolean(params.mobile) };
             return {};
           }
           if (method === "Runtime.evaluate") {
@@ -206,8 +207,9 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
             if (expr === 'document.documentElement.dataset.theme || "midnight"') {
               return { result: { value: curTheme } };
             }
+            const effectiveClientWidth = curVp.width - (curVp.mobile ? 0 : scrollbarWidth);
             if (expr === "document.documentElement.clientWidth") {
-              return { result: { value: curVp.width } };
+              return { result: { value: effectiveClientWidth } };
             }
             if (expr.includes("curtainSurfaces.length")) {
               const renderedTheme = seamThemeOverride ?? curTheme;
@@ -219,6 +221,7 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
                     documentTheme: renderedTheme,
                     heroScene: renderedTheme,
                     curtainScene: renderedTheme,
+                    clientWidth: effectiveClientWidth,
                     innerHeight: curVp.height,
                     actHeroHeight: curVp.height,
                     expectTallHero: false,
@@ -264,7 +267,7 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
             if (expr.includes("__wjh-pure-bg-probe") && expr.includes("clientWidth")) {
               return {
                 result: {
-                  value: { innerWidth: curVp.width, innerHeight: curVp.height, clientWidth: curVp.width },
+                  value: { innerWidth: curVp.width, innerHeight: curVp.height, clientWidth: effectiveClientWidth },
                 },
               };
             }
@@ -272,7 +275,7 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
               const isXs = curVp.width <= 400;
               const isShort = curVp.height <= 540;
               const moonSize = isXs ? 44 : isShort ? 60 : 108;
-              const moonLeft = curVp.width - moonSize - 8;
+              const moonLeft = effectiveClientWidth - moonSize - 8;
               const moonTop = isShort ? curVp.height - moonSize - 12 : 68;
               const moonSamplePt = { x: moonLeft + moonSize / 2, y: moonTop + moonSize / 2 };
               return {
@@ -283,12 +286,12 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
                     theme: curTheme,
                     innerWidth: curVp.width,
                     innerHeight: curVp.height,
-                    clientWidth: curVp.width,
-                    gutter: Math.max(0, Math.floor((curVp.width - 1200) / 2 - 16)),
+                    clientWidth: effectiveClientWidth,
+                    gutter: Math.max(0, Math.floor((effectiveClientWidth - 1200) / 2 - 16)),
                     decorBandHeight: 54,
                     curtainTop: null,
                     reducedMotion: false,
-                    siteHeaderRect: makeRect(0, 0, curVp.width, 56),
+                    siteHeaderRect: makeRect(0, 0, effectiveClientWidth, 56),
                     heroContentRect: null,
                     liveBgMeta: {
                       themeVars: {
@@ -308,7 +311,7 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
                       {
                         placement: "global",
                         scene: curTheme,
-                        gutterCss: `${Math.max(0, Math.floor((curVp.width - 1200) / 2 - 16))}px`,
+                        gutterCss: `${Math.max(0, Math.floor((effectiveClientWidth - 1200) / 2 - 16))}px`,
                         domPartCount: 2,
                         sceneOpacity: 0.92,
                       },
@@ -335,7 +338,7 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
                         phaseRects: [makeRect(moonLeft, moonTop, moonSize, moonSize)],
                         hitInsideDecor: false,
                       },
-                      ...(curVp.width >= 1328
+                      ...(effectiveClientWidth >= 1328
                         ? [
                             {
                               name: "midnight-star-1",
@@ -557,6 +560,74 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
           evaluateViewportSample,
         },
       }),
-    /midnight-moon.*渐变通道 decor-1 在取样点实测渲染像素.*dRGB=0\.00 < 24/,
+    /midnight-moon.*渐变.*decor-1 在取样点实测渲染像素.*dRGB=0\.00 < 24/,
+  );
+
+  // 9) 公网 _cw 视口（含 10px 占布局宽度滚动条）：主矩阵与窗帘交界专项均补偿并断言实测 clientWidth === 1328
+  const cwSeenWidths = [];
+  const mockCwScrollbar = createMockRemoteCdp({ scrollbarWidth: 10 });
+  const cwReport = await runThemeDecorVerification({
+    distDir: "/no",
+    targetUrl: "https://www.wangjinghong.com",
+    viewportNames: ["1328x800_cw", "390x844"],
+    deliveredThemes: ["midnight"],
+    _deps: {
+      launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
+      connectCdp: async () => mockCwScrollbar.cdp,
+      evaluateViewportSample: (sample, opts) => {
+        if (sample.innerHeight === 800) cwSeenWidths.push(sample.clientWidth);
+        return evaluateViewportSample(sample, opts);
+      },
+    },
+  });
+  assert.ok(cwSeenWidths.length > 0 && cwSeenWidths.every((w) => w === 1328));
+  assert.equal(cwReport.curtainSeam["1328x800_cw_midnight"].clientWidth, 1328);
+
+  // 10) 共用通道填充与描边独立校验反例：shore-umbrella 的 fill-3 达标但 stroke-3 透明度退化为 0 时，evaluateViewportSample 必须拒绝
+  assert.throws(
+    () =>
+      evaluateViewportSample({
+        label: "1024x768 / shore / /blog#rib-stroke-zero",
+        route: "/blog",
+        theme: "shore",
+        innerWidth: 1024,
+        innerHeight: 768,
+        clientWidth: 1024,
+        gutter: 0,
+        decorBandHeight: 46,
+        curtainTop: null,
+        reducedMotion: true,
+        siteHeaderRect: makeRect(0, 0, 1024, 56),
+        heroContentRect: null,
+        textRects: [makeRect(320, 120, 400, 28)],
+        roots: [{ placement: "global", scene: "shore", gutterCss: "0px", domPartCount: 1, sceneOpacity: 0.9 }],
+        parts: [
+          {
+            name: "shore-umbrella",
+            kind: "surface",
+            placement: "global",
+            visibility: "visible",
+            display: "block",
+            isBand: false,
+            isSpin: false,
+            baseRect: makeRect(0, 568, 150, 200),
+            phaseRects: [makeRect(0, 568, 150, 200)],
+            hitInsideDecor: false,
+            channelAlphas: {
+              2: { alpha: 0.7, rgb: [186, 252, 244] },
+              3: { alpha: 0.8, rgb: [255, 248, 186] },
+              4: { alpha: 0.7, rgb: [255, 255, 255] },
+            },
+            paintModes: {
+              "fill-2": { alpha: 0.7, rgb: [186, 252, 244] },
+              "fill-3": { alpha: 0.8, rgb: [255, 248, 186] },
+              "stroke-3": { alpha: 0, rgb: [255, 248, 186] },
+              "fill-4": { alpha: 0.7, rgb: [255, 255, 255] },
+              "stroke-4": { alpha: 0.7, rgb: [255, 255, 255] },
+            },
+          },
+        ],
+      }),
+    /shore-umbrella.*decor-stroke-3.*dRGB=0\.00 < 24/,
   );
 });

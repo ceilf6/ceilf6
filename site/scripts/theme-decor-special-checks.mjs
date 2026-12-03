@@ -33,7 +33,7 @@ export async function runSingleSeamCondition(
   cdp,
   serverOrigin,
   { evalInPage, applyViewport, navigateTo, reloadPage, waitForRouteReady, applyScrollPosition },
-  { label, theme = "forest", width, height, mobile, tallHero = false, onDocumentLoaded },
+  { label, theme = "forest", width, height, mobile, targetClientWidth, tallHero = false, onDocumentLoaded },
 ) {
   await applyViewport(cdp, { name: label, width, height, mobile });
   await navigateTo(cdp, `${serverOrigin}/`);
@@ -49,6 +49,9 @@ export async function runSingleSeamCondition(
   await waitForRouteReady(cdp, ROUTE_MATRIX[0]);
   if (typeof onDocumentLoaded === "function") {
     await onDocumentLoaded(`${label}#reloadNav`);
+  }
+  if (typeof targetClientWidth === "number") {
+    await applyViewport(cdp, { name: label, width, height, mobile, targetClientWidth });
   }
 
   if (tallHero) {
@@ -74,11 +77,13 @@ export async function runSingleSeamCondition(
 
   evaluateCurtainSeamAlignment(seamSample, {
     expectedTheme: theme,
+    expectedClientWidth: targetClientWidth,
     expectAnimations: theme !== "midnight",
   });
   return {
     label,
     theme,
+    clientWidth: seamSample.clientWidth,
     heroScene: seamSample.heroScene,
     curtainScene: seamSample.curtainScene,
     innerHeight: seamSample.innerHeight,
