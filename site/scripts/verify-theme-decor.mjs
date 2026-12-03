@@ -39,10 +39,12 @@ import {
 } from "./theme-decor-geometry.mjs";
 import {
   PRELOAD_CLASSIC_SCROLLBAR_SCRIPT,
+  PRELOAD_PAGE_ERROR_RECORDER_SCRIPT,
   PRELOAD_SKIP_SPLASH_SCRIPT,
   WAIT_TWO_FRAMES_EXPR,
   buildApplyScrollExpression,
   buildCollectViewportSampleExpression,
+  buildFirstSessionSplashPollExpression,
   buildReadmeCardTitleAlignExpression,
   buildWaitForRouteReadyExpression,
   install20FpsRafThrottle,
@@ -280,18 +282,47 @@ async function applyScrollPosition(cdp, scrollMode, step = "") {
   });
 }
 
-const PRELOAD_PAGE_ERROR_RECORDER_SCRIPT = `(() => {
-  window.__wjhDecorPageErrors = [];
-  window.addEventListener("error", (e) => {
-    const msg = String((e && (e.message || e.error)) || "window.error");
-    if (msg.includes("ResizeObserver loop")) return;
-    window.__wjhDecorPageErrors.push(msg);
-  });
-  window.addEventListener("unhandledrejection", (e) => {
-    const r = e && e.reason;
-    window.__wjhDecorPageErrors.push(String((r && r.message) || r || "unhandledrejection"));
-  });
-})();`;
+async function assertRemoteDocumentState(cdp, baseOrigin, routePath, stepLabel) {
+  const expectedUrl = new URL(`${baseOrigin}${routePath}`);
+  const navMeta = await evalInPage(
+    cdp,
+    `(() => {
+      const nav = performance.getEntriesByType("navigation")[0];
+      return {
+        href: window.location.href,
+        status: nav && typeof nav.responseStatus === "number" ? Math.round(nav.responseStatus) : 200,
+        errors: Array.isArray(window.__wjhDecorPageErrors) ? [...window.__wjhDecorPageErrors] : [],
+      };
+    })()`,
+    { step: stepLabel },
+  );
+  let actualUrl;
+  try {
+    actualUrl = new URL(navMeta.href);
+  } catch {
+    throw new Error(`[${stepLabel}] 远程验收当前页面地址非法: ${JSON.stringify(navMeta.href)}`);
+  }
+  assert.equal(
+    actualUrl.origin,
+    expectedUrl.origin,
+    `[${stepLabel}] 远程验收导航后实际站点 (${actualUrl.origin}) 偏离指定目标站点 (${expectedUrl.origin})`,
+  );
+  assert.equal(
+    actualUrl.pathname,
+    expectedUrl.pathname,
+    `[${stepLabel}] 远程验收实际路由路径 (${actualUrl.pathname}) 与预期路径 (${expectedUrl.pathname}) 不一致`,
+  );
+  assert.ok(
+    navMeta.status >= 200 && navMeta.status < 400,
+    `[${stepLabel}] 远程验收路由 ${expectedUrl.href} 返回异常 HTTP 状态码 ${navMeta.status}`,
+  );
+  assert.equal(
+    navMeta.errors.length,
+    0,
+    `[${stepLabel}] 页面出现未捕获异常: ${JSON.stringify(navMeta.errors)}`,
+  );
+  return { origin: actualUrl.origin, href: actualUrl.href, errorCount: navMeta.errors.length };
+}
 
 async function scanRouteThemeViewportMatrix(
   cdp,
@@ -306,6 +337,7 @@ async function scanRouteThemeViewportMatrix(
   },
 ) {
   let totalSamplesChecked = 0;
+  let observedPageExceptions = 0;
   const threshold1327vs1328 = {};
   const verifiedOrigins = new Set();
   const verifiedUrls = new Set();
@@ -323,33 +355,15 @@ async function scanRouteThemeViewportMatrix(
     await waitForRouteReady(cdp, routeSpec);
 
     if (verifyRemoteNav) {
-      const navMeta = await evalInPage(
+      const navMeta = await assertRemoteDocumentState(
         cdp,
-        `(() => {
-          const nav = performance.getEntriesByType("navigation")[0];
-          return {
-            href: window.location.href,
-            origin: window.location.origin,
-            status: nav && typeof nav.responseStatus === "number" ? Math.round(nav.responseStatus) : 200,
-            errors: Array.isArray(window.__wjhDecorPageErrors) ? [...window.__wjhDecorPageErrors] : [],
-          };
-        })()`,
-      );
-      assert.ok(
-        navMeta.href.startsWith(baseOrigin),
-        `远程验收导航后实际地址 (${navMeta.href}) 偏离指定目标地址 (${baseOrigin})`,
-      );
-      assert.ok(
-        navMeta.status >= 200 && navMeta.status < 400,
-        `远程验收路由 ${baseOrigin}${routeSpec.path} 返回异常 HTTP 状态码 ${navMeta.status}`,
-      );
-      assert.equal(
-        navMeta.errors.length,
-        0,
-        `远程验收路由 ${navMeta.href} 出现未捕获异常: ${JSON.stringify(navMeta.errors)}`,
+        baseOrigin,
+        routeSpec.path,
+        `nav:${routeSpec.path}`,
       );
       verifiedOrigins.add(navMeta.origin);
       verifiedUrls.add(navMeta.href);
+      observedPageExceptions += navMeta.errorCount;
     }
 
     for (const themeId of themes) {
@@ -388,15 +402,8 @@ async function scanRouteThemeViewportMatrix(
           );
           evaluateSampleFn(sample, { deliveredThemes });
           if (verifyRemoteNav) {
-            const pageErrors = await evalInPage(
-              cdp,
-              `Array.isArray(window.__wjhDecorPageErrors) ? [...window.__wjhDecorPageErrors] : []`,
-            );
-            assert.equal(
-              pageErrors.length,
-              0,
-              `[${label}] 页面出现未捕获异常: ${JSON.stringify(pageErrors)}`,
-            );
+            const stepMeta = await assertRemoteDocumentState(cdp, baseOrigin, routeSpec.path, label);
+            observedPageExceptions += stepMeta.errorCount;
           }
           totalSamplesChecked += 1;
 
@@ -418,7 +425,13 @@ async function scanRouteThemeViewportMatrix(
     }
   }
 
-  return { totalSamplesChecked, threshold1327vs1328, verifiedOrigins, verifiedUrls };
+  return {
+    totalSamplesChecked,
+    observedPageExceptions,
+    threshold1327vs1328,
+    verifiedOrigins,
+    verifiedUrls,
+  };
 }
 
 async function runRemoteThemeDecorAcceptance({
@@ -459,27 +472,33 @@ async function runRemoteThemeDecorAcceptance({
       source: PRELOAD_PAGE_ERROR_RECORDER_SCRIPT,
     });
 
-    const { totalSamplesChecked, verifiedOrigins, verifiedUrls } =
-      await scanRouteThemeViewportMatrix(cdp, baseOrigin, {
-        themes: deliveredThemes,
-        viewports: selectedViewports,
-        deliveredThemes,
-        evaluateSampleFn,
-        verifyRemoteNav: true,
-      });
+    const matrixRes = await scanRouteThemeViewportMatrix(cdp, baseOrigin, {
+      themes: deliveredThemes,
+      viewports: selectedViewports,
+      deliveredThemes,
+      evaluateSampleFn,
+      verifyRemoteNav: true,
+    });
+    let { observedPageExceptions } = matrixRes;
+    const { totalSamplesChecked, verifiedOrigins, verifiedUrls } = matrixRes;
 
     const curtainSeam = {};
     for (const themeId of deliveredThemes) {
       for (const vp of selectedViewports) {
         const key = `${vp.name}_${themeId}`;
+        const seamLabel = `${vp.name} / ${themeId} / seam`;
         curtainSeam[key] = await runSeamFn(cdp, baseOrigin, pageOps, {
-          label: `${vp.name} / ${themeId} / seam`,
+          label: seamLabel,
           theme: themeId,
           width: vp.width,
           height: vp.height,
           mobile: vp.mobile,
           tallHero: false,
         });
+        const seamMeta = await assertRemoteDocumentState(cdp, baseOrigin, "/", seamLabel);
+        verifiedOrigins.add(seamMeta.origin);
+        verifiedUrls.add(seamMeta.href);
+        observedPageExceptions += seamMeta.errorCount;
       }
     }
 
@@ -500,7 +519,7 @@ async function runRemoteThemeDecorAcceptance({
       viewports: selectedViewports.map((v) => v.name),
       deliveredThemes: [...deliveredThemes],
       totalSamplesChecked,
-      pageExceptionCount: 0,
+      pageExceptionCount: observedPageExceptions,
       curtainSeam,
     };
   } finally {
@@ -732,61 +751,10 @@ export async function runThemeDecorVerification({
       );
       await navigateTo(cdp, `${server.origin}/`);
 
-      firstSessionSplashScrollbar = await evalInPage(
-        cdp,
-        `new Promise((resolveSplash, rejectSplash) => {
-          let duringSplash = null;
-          const deadline = performance.now() + 12000;
-          const pollDuring = () => {
-            const splashEl = document.querySelector('[data-testid="splash"]');
-            const heroRoot = document.querySelector('.theme-decor--hero');
-            if (splashEl && heroRoot && document.documentElement.style.overflow === 'hidden') {
-              const cw = document.documentElement.clientWidth;
-              const accents = heroRoot.querySelectorAll('[data-decor-kind="accent"]').length;
-              if (cw >= 1328 && accents > 0) {
-                duringSplash = { clientWidth: cw, heroAccentCount: accents };
-                pollAfter();
-                return;
-              }
-            }
-            if (performance.now() > deadline) {
-              rejectSplash(new Error('未能在开屏期间观测到 clientWidth >= 1328 且存在亮点'));
-              return;
-            }
-            setTimeout(pollDuring, 25);
-          };
-
-          const pollAfter = () => {
-            const splashEl = document.querySelector('[data-testid="splash"]');
-            if (!splashEl && document.documentElement.style.overflow !== 'hidden') {
-              let done = false;
-              const finishAfter = () => {
-                if (done) return;
-                done = true;
-                const heroRoot = document.querySelector('.theme-decor--hero');
-                const afterSplash = {
-                  clientWidth: document.documentElement.clientWidth,
-                  heroAccentCount: heroRoot
-                    ? heroRoot.querySelectorAll('[data-decor-kind="accent"]').length
-                    : -1,
-                };
-                resolveSplash({ duringSplash, afterSplash });
-              };
-              requestAnimationFrame(() => requestAnimationFrame(finishAfter));
-              setTimeout(finishAfter, 100);
-              return;
-            }
-            if (performance.now() > deadline) {
-              rejectSplash(new Error('等待开屏退场结束超时'));
-              return;
-            }
-            setTimeout(pollAfter, 50);
-          };
-
-          pollDuring();
-        })`,
-        { awaitPromise: true, timeoutMs: 15000 },
-      );
+      firstSessionSplashScrollbar = await evalInPage(cdp, buildFirstSessionSplashPollExpression(), {
+        awaitPromise: true,
+        timeoutMs: 15000,
+      });
 
       assert.ok(
         firstSessionSplashScrollbar.duringSplash.clientWidth >= 1328 &&

@@ -732,13 +732,22 @@ test("公网双视口验收入口契约：CLI 参数校验、无需本地 dist/ 
   assert.match(badCli.stderr, /http: 或 https:/);
 
   // 远程验收编排：即使 distDir 不存在也能直接访问指定地址，复用主题切换、路由就绪、几何与窗帘交界断言
-  const createMockRemoteCdp = ({ status = 200, hrefHost = "https://www.wangjinghong.com", pageErrors = [] } = {}) => {
+  const createMockRemoteCdp = ({
+    status = 200,
+    hrefHost = "https://www.wangjinghong.com",
+    overridePath = null,
+    pageErrors = [],
+  } = {}) => {
     let curUrl = `${hrefHost}/`;
     let curTheme = "midnight";
     let curVp = { width: 1440, height: 900 };
     const switchedThemes = [];
+    const activeErrors = [...pageErrors];
     return {
       switchedThemes,
+      pushError(msg) {
+        activeErrors.push(msg);
+      },
       cdp: {
         async onceEvent() {
           return {};
@@ -748,7 +757,9 @@ test("公网双视口验收入口契约：CLI 参数校验、无需本地 dist/ 
             return { identifier: "mock-script" };
           }
           if (method === "Page.navigate") {
-            curUrl = `${hrefHost}${new URL(params.url).pathname}`;
+            const reqPath = new URL(params.url).pathname;
+            const nextPath = typeof overridePath === "function" ? overridePath(reqPath) : reqPath;
+            curUrl = `${hrefHost}${nextPath}`;
             return {};
           }
           if (method === "Emulation.setDeviceMetricsOverride") {
@@ -775,13 +786,10 @@ test("公网双视口验收入口契约：CLI 参数校验、无需本地 dist/ 
                     href: curUrl,
                     origin: new URL(curUrl).origin,
                     status,
-                    errors: pageErrors,
+                    errors: [...activeErrors],
                   },
                 },
               };
-            }
-            if (expr.includes("__wjhDecorPageErrors")) {
-              return { result: { value: pageErrors } };
             }
             if (expr === "document.documentElement.dataset.theme || \"midnight\"") {
               return { result: { value: curTheme } };
@@ -810,6 +818,17 @@ test("公网双视口验收入口契约：CLI 参数校验、无需本地 dist/ 
     };
   };
 
+  const mockDepsFor = (mockObj, onSeam = async () => {}) => ({
+    launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
+    connectCdp: async () => mockObj.cdp,
+    evaluateViewportSample: (sample) => evaluatedSamples.push(sample),
+    runSingleSeamCondition: async (cdp, origin, ops, opts) => {
+      await ops.navigateTo(cdp, `${origin}/`);
+      await onSeam(opts);
+      return { ok: true };
+    },
+  });
+
   const evaluatedSamples = [];
   const seamCalls = [];
   const mock = createMockRemoteCdp();
@@ -817,15 +836,9 @@ test("公网双视口验收入口契约：CLI 参数校验、无需本地 dist/ 
     distDir: "/nonexistent-dist-should-not-be-checked",
     targetUrl: "https://www.wangjinghong.com/",
     headless: true,
-    _deps: {
-      launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
-      connectCdp: async () => mock.cdp,
-      evaluateViewportSample: (sample) => evaluatedSamples.push(sample),
-      runSingleSeamCondition: async (_cdp, origin, _ops, opts) => {
-        seamCalls.push({ origin, theme: opts.theme, width: opts.width, height: opts.height });
-        return { ok: true };
-      },
-    },
+    _deps: mockDepsFor(mock, async (opts) => {
+      seamCalls.push({ theme: opts.theme, width: opts.width, height: opts.height });
+    }),
   });
 
   assert.equal(remoteReport.ok, true);
@@ -834,42 +847,53 @@ test("公网双视口验收入口契约：CLI 参数校验、无需本地 dist/ 
   assert.deepEqual(remoteReport.verifiedOrigins, ["https://www.wangjinghong.com"]);
   assert.deepEqual(remoteReport.viewports, ["1440x900", "390x844"]);
   assert.deepEqual(remoteReport.deliveredThemes, ["midnight", "forest", "shore"]);
-  // 5 路由共 8 个滚动采样位 × 3 主题 × 2 视口 = 48 个几何断言样本，加 3×2=6 组首页窗帘交界核验
   assert.equal(remoteReport.totalSamplesChecked, 48);
+  assert.equal(remoteReport.pageExceptionCount, 0);
   assert.equal(evaluatedSamples.length, 48);
   assert.equal(seamCalls.length, 6);
   assert.ok(mock.switchedThemes.includes("forest") && mock.switchedThemes.includes("shore"));
 
-  // HTTP >= 400 或跨域重定向偏离目标地址时必须拒绝假通过
+  // HTTP >= 400、同前缀欺骗域名重定向、同源错误路由、以及仅在窗帘交界专项期间发生的未捕获异常均必须失败
   const mock502 = createMockRemoteCdp({ status: 502 });
   await assert.rejects(
-    () =>
-      runThemeDecorVerification({
-        distDir: "/nonexistent",
-        targetUrl: "https://www.wangjinghong.com",
-        _deps: {
-          launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
-          connectCdp: async () => mock502.cdp,
-          evaluateViewportSample: () => {},
-          runSingleSeamCondition: async () => ({ ok: true }),
-        },
-      }),
+    () => runThemeDecorVerification({ distDir: "/no", targetUrl: "https://www.wangjinghong.com", _deps: mockDepsFor(mock502) }),
     /异常 HTTP 状态码 502/,
   );
 
-  const mockRedirected = createMockRemoteCdp({ hrefHost: "https://evil-redirect.example" });
+  const mockSamePrefixDomain = createMockRemoteCdp({ hrefHost: "https://www.wangjinghong.com.example.org" });
   await assert.rejects(
     () =>
       runThemeDecorVerification({
-        distDir: "/nonexistent",
+        distDir: "/no",
         targetUrl: "https://www.wangjinghong.com",
-        _deps: {
-          launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
-          connectCdp: async () => mockRedirected.cdp,
-          evaluateViewportSample: () => {},
-          runSingleSeamCondition: async () => ({ ok: true }),
-        },
+        _deps: mockDepsFor(mockSamePrefixDomain),
       }),
-    /偏离指定目标地址/,
+    /偏离指定目标站点/,
+  );
+
+  const mockWrongPathname = createMockRemoteCdp({
+    overridePath: (reqPath) => (reqPath === "/blog/student" ? "/blog" : reqPath),
+  });
+  await assert.rejects(
+    () =>
+      runThemeDecorVerification({
+        distDir: "/no",
+        targetUrl: "https://www.wangjinghong.com",
+        _deps: mockDepsFor(mockWrongPathname),
+      }),
+    /实际路由路径 \(\/blog\) 与预期路径 \(\/blog\/student\) 不一致/,
+  );
+
+  const mockSeamOnlyError = createMockRemoteCdp();
+  await assert.rejects(
+    () =>
+      runThemeDecorVerification({
+        distDir: "/no",
+        targetUrl: "https://www.wangjinghong.com",
+        _deps: mockDepsFor(mockSeamOnlyError, async () => {
+          mockSeamOnlyError.pushError("Uncaught TypeError: seam crash");
+        }),
+      }),
+    /seam.*页面出现未捕获异常.*seam crash/,
   );
 });

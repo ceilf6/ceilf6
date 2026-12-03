@@ -765,6 +765,73 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
   })()`;
 }
 
+export const PRELOAD_PAGE_ERROR_RECORDER_SCRIPT = `(() => {
+  window.__wjhDecorPageErrors = [];
+  window.addEventListener("error", (e) => {
+    const msg = String((e && (e.message || e.error)) || "window.error");
+    if (msg.includes("ResizeObserver loop")) return;
+    window.__wjhDecorPageErrors.push(msg);
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    const r = e && e.reason;
+    window.__wjhDecorPageErrors.push(String((r && r.message) || r || "unhandledrejection"));
+  });
+})();`;
+
+export function buildFirstSessionSplashPollExpression() {
+  return `new Promise((resolveSplash, rejectSplash) => {
+    let duringSplash = null;
+    const deadline = performance.now() + 12000;
+    const pollDuring = () => {
+      const splashEl = document.querySelector('[data-testid="splash"]');
+      const heroRoot = document.querySelector('.theme-decor--hero');
+      if (splashEl && heroRoot && document.documentElement.style.overflow === 'hidden') {
+        const cw = document.documentElement.clientWidth;
+        const accents = heroRoot.querySelectorAll('[data-decor-kind="accent"]').length;
+        if (cw >= 1328 && accents > 0) {
+          duringSplash = { clientWidth: cw, heroAccentCount: accents };
+          pollAfter();
+          return;
+        }
+      }
+      if (performance.now() > deadline) {
+        rejectSplash(new Error('未能在开屏期间观测到 clientWidth >= 1328 且存在亮点'));
+        return;
+      }
+      setTimeout(pollDuring, 25);
+    };
+
+    const pollAfter = () => {
+      const splashEl = document.querySelector('[data-testid="splash"]');
+      if (!splashEl && document.documentElement.style.overflow !== 'hidden') {
+        let done = false;
+        const finishAfter = () => {
+          if (done) return;
+          done = true;
+          const heroRoot = document.querySelector('.theme-decor--hero');
+          const afterSplash = {
+            clientWidth: document.documentElement.clientWidth,
+            heroAccentCount: heroRoot
+              ? heroRoot.querySelectorAll('[data-decor-kind="accent"]').length
+              : -1,
+          };
+          resolveSplash({ duringSplash, afterSplash });
+        };
+        requestAnimationFrame(() => requestAnimationFrame(finishAfter));
+        setTimeout(finishAfter, 100);
+        return;
+      }
+      if (performance.now() > deadline) {
+        rejectSplash(new Error('等待开屏退场结束超时'));
+        return;
+      }
+      setTimeout(pollAfter, 50);
+    };
+
+    pollDuring();
+  })`;
+}
+
 export {
   buildCollectCurtainSeamExpression,
   buildReadmeCardTitleAlignExpression,
