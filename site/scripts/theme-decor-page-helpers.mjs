@@ -228,22 +228,37 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
     const ctm = shapeEl.getScreenCTM();
     if (!ctm) return false;
     if (isStroke) {
+      if (typeof shapeEl.isPointInStroke !== "function") return false;
       if (typeof shapeEl.getTotalLength === "function" && typeof shapeEl.getPointAtLength === "function") {
         const total = shapeEl.getTotalLength();
         if (!(total > 0)) return false;
-        for (let k = 1; k <= 7; k += 1) {
-          const lp = shapeEl.getPointAtLength((total * k) / 8);
-          const sp = new DOMPoint(lp.x, lp.y).matrixTransform(ctm);
+        for (let k = 1; k < 24; k += 1) {
+          const lp = shapeEl.getPointAtLength((total * k) / 24);
+          const pt = new DOMPoint(lp.x, lp.y);
+          if (!shapeEl.isPointInStroke(pt)) continue;
+          const sp = pt.matrixTransform(ctm);
           if (isPointInVisibleBox(visibleBox, sp.x, sp.y) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) {
             return true;
           }
         }
         return false;
       }
-      const r = shapeEl.getBoundingClientRect();
-      const cx = r.left + r.width / 2;
-      const cy = r.top + r.height / 2;
-      return r.width + r.height > 0 && isPointInVisibleBox(visibleBox, cx, cy) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, cx, cy);
+      if (typeof shapeEl.getBBox !== "function") return false;
+      const sbox = shapeEl.getBBox();
+      if (!(sbox.width > 0 || sbox.height > 0)) return false;
+      const slp = new DOMPoint(0, 0);
+      for (let iy = 0; iy < 11; iy += 1) {
+        slp.y = sbox.y + (sbox.height > 0 ? sbox.height * ((iy + 0.5) / 11) : 0);
+        for (let ix = 0; ix < 11; ix += 1) {
+          slp.x = sbox.x + (sbox.width > 0 ? sbox.width * ((ix + 0.5) / 11) : 0);
+          if (!shapeEl.isPointInStroke(slp)) continue;
+          const sp = slp.matrixTransform(ctm);
+          if (isPointInVisibleBox(visibleBox, sp.x, sp.y) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) {
+            return true;
+          }
+        }
+      }
+      return false;
     }
     if (typeof shapeEl.getBBox !== "function" || typeof shapeEl.isPointInFill !== "function") return false;
     const bbox = shapeEl.getBBox();
@@ -275,6 +290,25 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
             return true;
           }
         }
+      }
+    }
+    return false;
+  };
+
+  const hasVisiblePaintedStrokeInPart = (partEl, stopAtEl, visibleBox) => {
+    if (!partEl || !visibleBox) return false;
+    for (const el of [partEl, ...partEl.querySelectorAll(SVG_GRAPHIC_SELECTOR)]) {
+      const ecs = getComputedStyle(el);
+      const sw = Number.parseFloat(ecs.strokeWidth || "0");
+      if (ecs.display === "none" || ecs.visibility === "hidden" || !(sw > 0) || !isVisiblyRendered(el)) {
+        continue;
+      }
+      const parsed = parseCssColorRgba(ecs.stroke);
+      if (parsed.invalid || parsed.a <= 0) continue;
+      const effAlpha = parsed.a * Number.parseFloat(ecs.strokeOpacity || "1");
+      if (!(effAlpha > 0.01)) continue;
+      if (hasUnclippedPaintedPoint(el, stopAtEl, true, visibleBox)) {
+        return true;
       }
     }
     return false;

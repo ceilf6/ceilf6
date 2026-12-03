@@ -196,6 +196,9 @@ python3 -m unittest discover -s deploy/tests -t .
 # 4. 真实浏览器极光 WebGL 对比度门禁与主题装饰几何/对齐/交互门禁（需先 npm run build 且本机装有 Chrome/Chromium）
 node scripts/verify-aurora-contrast.mjs --headless
 node scripts/verify-theme-decor.mjs --headless
+
+# 5. 部署后对目标地址执行三主题双视口（默认 1440x900,390x844）真实浏览器公网验收（无需本地 dist/，支持 --viewports= 自定义）
+node scripts/verify-theme-decor.mjs --headless --url=https://www.wangjinghong.com
 ```
 
 ---

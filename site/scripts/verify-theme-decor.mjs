@@ -82,6 +82,115 @@ const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = resolve(SCRIPTS_DIR, "..");
 const DIST_DIR = resolve(SITE_DIR, "dist");
 
+export const DEFAULT_PUBLIC_VIEWPORT_NAMES = Object.freeze(["1440x900", "390x844"]);
+
+export function normalizeTargetBaseUrl(rawUrl) {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) {
+    throw new Error("--url= 不能为空");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`无效的目标地址 --url=${JSON.stringify(rawUrl)}，须为完整 http(s) URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`--url= 仅支持 http: 或 https: 协议，收到 ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("--url= 不得内嵌账号凭据");
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error("--url= 不得包含查询参数或 hash，请传入站点根地址");
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${cleanPath}`;
+}
+
+export function resolveSelectedViewports(viewportNames, { minCount = 1 } = {}) {
+  if (!Array.isArray(viewportNames) || viewportNames.length < minCount) {
+    throw new Error(`验收视口列表至少需要 ${minCount} 个视口，当前 ${viewportNames?.length ?? 0} 个`);
+  }
+  const byName = new Map(VIEWPORT_MATRIX.map((v) => [v.name, v]));
+  const seen = new Set();
+  const out = [];
+  for (const raw of viewportNames) {
+    const name = String(raw ?? "").trim();
+    if (!name) continue;
+    if (seen.has(name)) {
+      throw new Error(`--viewports= 包含重复视口 ${JSON.stringify(name)}`);
+    }
+    const spec = byName.get(name);
+    if (!spec) {
+      throw new Error(
+        `未知视口 ${JSON.stringify(name)}，可选值: ${VIEWPORT_MATRIX.map((v) => v.name).join(", ")}`,
+      );
+    }
+    seen.add(name);
+    out.push(spec);
+  }
+  if (out.length < minCount) {
+    throw new Error(`验收视口列表至少需要 ${minCount} 个有效视口，当前 ${out.length} 个`);
+  }
+  return out;
+}
+
+export function parseThemeDecorCliArgs(argv) {
+  const userArgs = argv[0]?.startsWith("--") ? argv : argv.slice(2);
+  let headless = false;
+  const urlArgs = [];
+  const vpArgs = [];
+  for (const arg of userArgs) {
+    if (arg === "--headless") {
+      headless = true;
+    } else if (arg.startsWith("--url=")) {
+      urlArgs.push(arg.slice("--url=".length));
+    } else if (arg.startsWith("--viewports=")) {
+      vpArgs.push(arg.slice("--viewports=".length));
+    } else if (arg.startsWith("--delivered-themes=")) {
+      // 由 parseDeliveredThemesArg 统一解析校验
+    } else {
+      throw new Error(
+        `未知命令行参数 ${JSON.stringify(arg)}（支持 --headless、--url=<http(s)://...>、--viewports=<v1,v2,...>、--delivered-themes=<t1,t2,...>）`,
+      );
+    }
+  }
+  if (urlArgs.length > 1) {
+    throw new Error("--url= 只能传一次");
+  }
+  if (vpArgs.length > 1) {
+    throw new Error("--viewports= 只能传一次");
+  }
+  const deliveredThemes = parseDeliveredThemesArg(userArgs);
+  const targetUrl = urlArgs.length === 1 ? normalizeTargetBaseUrl(urlArgs[0]) : undefined;
+  if (vpArgs.length === 1 && !targetUrl) {
+    throw new Error(
+      "--viewports= 仅用于配合 --url= 指定远程部署验收视口；本地构建门禁固定扫描全量 11 视口矩阵",
+    );
+  }
+  let viewportNames;
+  if (vpArgs.length === 1) {
+    const rawNames = vpArgs[0]
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (rawNames.length === 0) {
+      throw new Error("--viewports= 不能为空");
+    }
+    resolveSelectedViewports(rawNames, { minCount: 2 });
+    viewportNames = rawNames;
+  } else if (targetUrl) {
+    viewportNames = [...DEFAULT_PUBLIC_VIEWPORT_NAMES];
+  }
+  return {
+    headless,
+    ...(targetUrl ? { targetUrl } : {}),
+    ...(viewportNames ? { viewportNames } : {}),
+    ...(deliveredThemes ? { deliveredThemes } : {}),
+  };
+}
+
 async function evalInPage(cdp, expression, { awaitPromise = false, timeoutMs = 20000, step = "" } = {}) {
   let res;
   try {
@@ -171,12 +280,257 @@ async function applyScrollPosition(cdp, scrollMode, step = "") {
   });
 }
 
-export async function runThemeDecorVerification({
-  distDir = DIST_DIR,
+const PRELOAD_PAGE_ERROR_RECORDER_SCRIPT = `(() => {
+  window.__wjhDecorPageErrors = [];
+  window.addEventListener("error", (e) => {
+    const msg = String((e && (e.message || e.error)) || "window.error");
+    if (msg.includes("ResizeObserver loop")) return;
+    window.__wjhDecorPageErrors.push(msg);
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    const r = e && e.reason;
+    window.__wjhDecorPageErrors.push(String((r && r.message) || r || "unhandledrejection"));
+  });
+})();`;
+
+async function scanRouteThemeViewportMatrix(
+  cdp,
+  baseOrigin,
+  {
+    themes,
+    viewports,
+    deliveredThemes,
+    initialViewport = viewports[0],
+    evaluateSampleFn = evaluateViewportSample,
+    verifyRemoteNav = false,
+  },
+) {
+  let totalSamplesChecked = 0;
+  const threshold1327vs1328 = {};
+  const verifiedOrigins = new Set();
+  const verifiedUrls = new Set();
+
+  for (const routeSpec of ROUTE_MATRIX) {
+    await applyViewport(cdp, initialViewport);
+    await cdp.send("Network.clearBrowserCookies");
+    const firstTheme = themes[0];
+    await navigateTo(cdp, `${baseOrigin}${routeSpec.path}`);
+    await evalInPage(
+      cdp,
+      `window.localStorage.setItem("wjh-theme", ${JSON.stringify(firstTheme)}); document.cookie = "wjh_theme=${firstTheme};path=/";`,
+    );
+    await reloadPage(cdp);
+    await waitForRouteReady(cdp, routeSpec);
+
+    if (verifyRemoteNav) {
+      const navMeta = await evalInPage(
+        cdp,
+        `(() => {
+          const nav = performance.getEntriesByType("navigation")[0];
+          return {
+            href: window.location.href,
+            origin: window.location.origin,
+            status: nav && typeof nav.responseStatus === "number" ? Math.round(nav.responseStatus) : 200,
+            errors: Array.isArray(window.__wjhDecorPageErrors) ? [...window.__wjhDecorPageErrors] : [],
+          };
+        })()`,
+      );
+      assert.ok(
+        navMeta.href.startsWith(baseOrigin),
+        `远程验收导航后实际地址 (${navMeta.href}) 偏离指定目标地址 (${baseOrigin})`,
+      );
+      assert.ok(
+        navMeta.status >= 200 && navMeta.status < 400,
+        `远程验收路由 ${baseOrigin}${routeSpec.path} 返回异常 HTTP 状态码 ${navMeta.status}`,
+      );
+      assert.equal(
+        navMeta.errors.length,
+        0,
+        `远程验收路由 ${navMeta.href} 出现未捕获异常: ${JSON.stringify(navMeta.errors)}`,
+      );
+      verifiedOrigins.add(navMeta.origin);
+      verifiedUrls.add(navMeta.href);
+    }
+
+    for (const themeId of themes) {
+      const currentTheme = await evalInPage(
+        cdp,
+        `document.documentElement.dataset.theme || "midnight"`,
+      );
+      if (currentTheme !== themeId) {
+        const switchRes = await cdp.send(
+          "Runtime.evaluate",
+          {
+            expression: buildThemeSwitchExpression(themeId),
+            awaitPromise: true,
+            returnByValue: true,
+          },
+          10000,
+        );
+        assertThemeSwitched(switchRes, themeId, routeSpec.path);
+        await waitForRouteReady(cdp, routeSpec);
+      }
+
+      for (const vp of viewports) {
+        const emulatedWidth = await applyViewport(cdp, vp);
+        for (const scrollMode of routeSpec.scrolls) {
+          await applyScrollPosition(cdp, scrollMode);
+          await waitForRouteReady(cdp, routeSpec);
+          const label = `${vp.name} / ${themeId} / ${routeSpec.path}#${scrollMode}`;
+          const sample = await evalInPage(
+            cdp,
+            buildCollectViewportSampleExpression({
+              label,
+              route: routeSpec.path,
+              theme: themeId,
+            }),
+            { step: label },
+          );
+          evaluateSampleFn(sample, { deliveredThemes });
+          if (verifyRemoteNav) {
+            const pageErrors = await evalInPage(
+              cdp,
+              `Array.isArray(window.__wjhDecorPageErrors) ? [...window.__wjhDecorPageErrors] : []`,
+            );
+            assert.equal(
+              pageErrors.length,
+              0,
+              `[${label}] 页面出现未捕获异常: ${JSON.stringify(pageErrors)}`,
+            );
+          }
+          totalSamplesChecked += 1;
+
+          if (
+            (vp.targetClientWidth === 1327 || vp.targetClientWidth === 1328) &&
+            scrollMode === "top" &&
+            (routeSpec.path === "/" || routeSpec.path === "/blog")
+          ) {
+            const key = `${routeSpec.path}_${vp.targetClientWidth}_${themeId}`;
+            threshold1327vs1328[key] = {
+              emulatedWidth,
+              clientWidth: sample.clientWidth,
+              gutterCss: sample.roots[0]?.gutterCss ?? null,
+              accentCount: sample.parts.filter((p) => p.kind === "accent").length,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  return { totalSamplesChecked, threshold1327vs1328, verifiedOrigins, verifiedUrls };
+}
+
+async function runRemoteThemeDecorAcceptance({
+  targetUrl,
+  viewportNames = DEFAULT_PUBLIC_VIEWPORT_NAMES,
   headless = false,
   deliveredThemes = DEFAULT_DELIVERED_THEMES,
+  _deps = {},
+}) {
+  const baseOrigin = normalizeTargetBaseUrl(targetUrl);
+  const selectedViewports = resolveSelectedViewports(viewportNames, { minCount: 2 });
+  const launchChromeFn = _deps.launchChromeWithCdp ?? launchChromeWithCdp;
+  const connectCdpFn = _deps.connectCdp ?? connectCdp;
+  const evaluateSampleFn = _deps.evaluateViewportSample ?? evaluateViewportSample;
+  const runSeamFn = _deps.runSingleSeamCondition ?? runSingleSeamCondition;
+
+  const pageOps = {
+    evalInPage,
+    applyViewport,
+    navigateTo,
+    reloadPage,
+    waitForRouteReady,
+    applyScrollPosition,
+  };
+
+  let chrome;
+  try {
+    chrome = await launchChromeFn({ headless });
+    const cdp = await connectCdpFn(chrome.wsUrl, chrome.onExit);
+    await cdp.send("Network.enable");
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+    const skipSplashScript = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: PRELOAD_SKIP_SPLASH_SCRIPT,
+    });
+    const errorRecorderScript = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: PRELOAD_PAGE_ERROR_RECORDER_SCRIPT,
+    });
+
+    const { totalSamplesChecked, verifiedOrigins, verifiedUrls } =
+      await scanRouteThemeViewportMatrix(cdp, baseOrigin, {
+        themes: deliveredThemes,
+        viewports: selectedViewports,
+        deliveredThemes,
+        evaluateSampleFn,
+        verifyRemoteNav: true,
+      });
+
+    const curtainSeam = {};
+    for (const themeId of deliveredThemes) {
+      for (const vp of selectedViewports) {
+        const key = `${vp.name}_${themeId}`;
+        curtainSeam[key] = await runSeamFn(cdp, baseOrigin, pageOps, {
+          label: `${vp.name} / ${themeId} / seam`,
+          theme: themeId,
+          width: vp.width,
+          height: vp.height,
+          mobile: vp.mobile,
+          tallHero: false,
+        });
+      }
+    }
+
+    await cdp.send("Page.removeScriptToEvaluateOnNewDocument", {
+      identifier: errorRecorderScript.identifier,
+    });
+    await cdp.send("Page.removeScriptToEvaluateOnNewDocument", {
+      identifier: skipSplashScript.identifier,
+    });
+    cdp.close();
+
+    return {
+      ok: true,
+      mode: "remote",
+      targetUrl: baseOrigin,
+      verifiedOrigins: [...verifiedOrigins],
+      verifiedUrls: [...verifiedUrls],
+      viewports: selectedViewports.map((v) => v.name),
+      deliveredThemes: [...deliveredThemes],
+      totalSamplesChecked,
+      pageExceptionCount: 0,
+      curtainSeam,
+    };
+  } finally {
+    if (chrome) await chrome.cleanup();
+  }
+}
+
+export async function runThemeDecorVerification({
+  distDir = DIST_DIR,
+  targetUrl,
+  viewportNames,
+  headless = false,
+  deliveredThemes = DEFAULT_DELIVERED_THEMES,
+  _deps = {},
 } = {}) {
   validateDeliveredThemes(deliveredThemes);
+  if (targetUrl !== undefined) {
+    return runRemoteThemeDecorAcceptance({
+      targetUrl,
+      viewportNames,
+      headless,
+      deliveredThemes,
+      _deps,
+    });
+  }
+  if (viewportNames !== undefined) {
+    throw new Error(
+      "viewportNames 仅用于配合 targetUrl 指定远程部署验收视口；本地构建门禁固定扫描全量 11 视口矩阵",
+    );
+  }
   if (!existsSync(join(distDir, "index.html"))) {
     throw new Error(`未找到构建产物 ${distDir}/index.html，请先运行 npm run build`);
   }
@@ -205,75 +559,16 @@ export async function runThemeDecorVerification({
     });
 
     // ---------- 1. 主矩阵扫描（5 路由 × 3 主题 × 11 视口） ----------
-    let totalSamplesChecked = 0;
-    const threshold1327vs1328 = {};
-
-    for (const routeSpec of ROUTE_MATRIX) {
-      await applyViewport(cdp, VIEWPORT_MATRIX[1]);
-      await cdp.send("Network.clearBrowserCookies");
-      await navigateTo(cdp, `${server.origin}${routeSpec.path}`);
-      await evalInPage(
-        cdp,
-        `window.localStorage.setItem("wjh-theme", "midnight"); document.cookie = "wjh_theme=midnight;path=/";`,
-      );
-      await reloadPage(cdp);
-      await waitForRouteReady(cdp, routeSpec);
-
-      for (const themeId of ALL_THEMES) {
-        const currentTheme = await evalInPage(
-          cdp,
-          `document.documentElement.dataset.theme || "midnight"`,
-        );
-        if (currentTheme !== themeId) {
-          const switchRes = await cdp.send(
-            "Runtime.evaluate",
-            {
-              expression: buildThemeSwitchExpression(themeId),
-              awaitPromise: true,
-              returnByValue: true,
-            },
-            10000,
-          );
-          assertThemeSwitched(switchRes, themeId, routeSpec.path);
-          await waitForRouteReady(cdp, routeSpec);
-        }
-
-        for (const vp of VIEWPORT_MATRIX) {
-          const emulatedWidth = await applyViewport(cdp, vp);
-          for (const scrollMode of routeSpec.scrolls) {
-            await applyScrollPosition(cdp, scrollMode);
-            await waitForRouteReady(cdp, routeSpec);
-
-            const label = `${vp.name} / ${themeId} / ${routeSpec.path}#${scrollMode}`;
-            const sample = await evalInPage(
-              cdp,
-              buildCollectViewportSampleExpression({
-                label,
-                route: routeSpec.path,
-                theme: themeId,
-              }),
-              { step: label },
-            );
-            evaluateViewportSample(sample, { deliveredThemes });
-            totalSamplesChecked += 1;
-
-            if (
-              (vp.targetClientWidth === 1327 || vp.targetClientWidth === 1328) &&
-              scrollMode === "top" &&
-              (routeSpec.path === "/" || routeSpec.path === "/blog")
-            ) {
-              const key = `${routeSpec.path}_${vp.targetClientWidth}_${themeId}`;
-              threshold1327vs1328[key] = {
-                emulatedWidth,
-                clientWidth: sample.clientWidth,
-                gutterCss: sample.roots[0]?.gutterCss ?? null,
-                accentCount: sample.parts.filter((p) => p.kind === "accent").length,
-              };
-            }
-          }
-        }
-      }
-    }
+    const { totalSamplesChecked, threshold1327vs1328 } = await scanRouteThemeViewportMatrix(
+      cdp,
+      server.origin,
+      {
+        themes: ALL_THEMES,
+        viewports: VIEWPORT_MATRIX,
+        deliveredThemes,
+        initialViewport: VIEWPORT_MATRIX[1],
+      },
+    );
 
     for (const themeId of ALL_THEMES) {
       for (const p of ["/", "/blog"]) {
@@ -536,6 +831,8 @@ export async function runThemeDecorVerification({
 
     return {
       ok: true,
+      mode: "local",
+      targetUrl: server.origin,
       deliveredThemes: [...deliveredThemes],
       totalSamplesChecked,
       specialChecks: {
@@ -574,17 +871,14 @@ const isDirectCli =
   process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isDirectCli) {
-  let deliveredThemes;
+  let cliOptions;
   try {
-    deliveredThemes = parseDeliveredThemesArg(process.argv);
+    cliOptions = parseThemeDecorCliArgs(process.argv);
   } catch (err) {
     console.error(err.message);
     process.exit(2);
   }
-  runThemeDecorVerification({
-    headless: process.argv.includes("--headless"),
-    ...(deliveredThemes ? { deliveredThemes } : {}),
-  })
+  runThemeDecorVerification(cliOptions)
     .then((report) => {
       console.log(JSON.stringify(report, null, 2));
     })

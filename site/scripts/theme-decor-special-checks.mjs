@@ -16,6 +16,10 @@ import {
   evaluateViewportSample,
 } from "./theme-decor-geometry.mjs";
 import {
+  PAGE_GEOMETRY_HELPERS_SOURCE,
+  PAGE_PAINT_HELPERS_SOURCE,
+} from "./theme-decor-page-helpers.mjs";
+import {
   PRELOAD_20FPS_RAF_THROTTLE_SCRIPT,
   PRELOAD_SKIP_SPLASH_SCRIPT,
   WAIT_TWO_FRAMES_EXPR,
@@ -720,6 +724,8 @@ export async function runS3ViewportAndGullsChecks(
     shoreGullsScrollAt430 = await evalInPage(
       cdp,
       `(() => {
+        ${PAGE_GEOMETRY_HELPERS_SOURCE}
+        ${PAGE_PAINT_HELPERS_SOURCE}
         const gulls = document.querySelector('[data-decor-part="shore-gulls"]');
         const blockquote = document.querySelector(".note-body blockquote");
         if (!gulls || !blockquote) {
@@ -737,6 +743,8 @@ export async function runS3ViewportAndGullsChecks(
           const probeX = oRight > oLeft ? (oLeft + oRight) / 2 : (gCur.left + gCur.right) / 2;
           const probeY = oBottom > oTop ? (oTop + oBottom) / 2 : (gCur.top + gCur.bottom) / 2;
           const hit = document.elementFromPoint(probeX, probeY);
+          const gullRoot = gulls.closest(".theme-decor") || gulls;
+          const vpBox = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
           return {
             gullsRect: {
               left: gCur.left,
@@ -764,16 +772,35 @@ export async function runS3ViewportAndGullsChecks(
             hitTag: hit ? hit.tagName.toLowerCase() : null,
             hitInsideDecor: !hit || Boolean(hit.closest(".theme-decor")),
             hitInsideBlockquote: Boolean(hit && hit.closest("blockquote")),
+            gullsHasPaintedStroke: hasVisiblePaintedStrokeInPart(gulls, gullRoot, vpBox),
           };
         };
         const beforeScroll = measureGullsOverlapHit();
         const targetY = (gRect.top + gRect.bottom) / 2;
         const curBqCenter = (bqRect.top + bqRect.bottom) / 2;
         window.scrollTo(0, Math.max(0, window.scrollY + (curBqCenter - targetY)));
-        return ${WAIT_TWO_FRAMES_EXPR}.then(() => ({
-          beforeScroll,
-          afterScroll: measureGullsOverlapHit(),
-        }));
+        return ${WAIT_TWO_FRAMES_EXPR}.then(() => {
+          const afterScroll = measureGullsOverlapHit();
+          const style = document.createElement("style");
+          style.textContent = '[data-decor-part="shore-gulls"] path { stroke-dasharray: 0 10000 !important; stroke-linecap: butt !important; }';
+          document.head.appendChild(style);
+          return ${WAIT_TWO_FRAMES_EXPR}.then(() => {
+            try {
+              return {
+                beforeScroll,
+                afterScroll,
+                zeroDashOverlap: measureGullsOverlapHit(),
+                zeroDashSample: ${buildCollectViewportSampleExpression({
+                  label: "430x932 / shore / /blog/student#zero-dash-gulls",
+                  route: "/blog/student",
+                  theme: "shore",
+                })},
+              };
+            } finally {
+              style.remove();
+            }
+          });
+        });
       })()`,
       { awaitPromise: true, step: "special7:shoreGulls430" },
     );
@@ -784,10 +811,21 @@ export async function runS3ViewportAndGullsChecks(
       /交叠区|引用块/,
       "引用块未滚入左上海鸥交叠区时必须判定失败",
     );
+    assert.throws(
+      () => assertShoreGullsScrollCheck(shoreGullsScrollAt430.zeroDashOverlap),
+      /海鸥描边未实际绘制/,
+      "430×932 海鸥通过 stroke-dasharray 消除描边时，穿透专项必须拦截",
+    );
+    assert.throws(
+      () => evaluateViewportSample(shoreGullsScrollAt430.zeroDashSample, { deliveredThemes }),
+      /shore-gulls.*decor-4.*dRGB=0\.00 < 24/,
+      "430×932 海鸥通过 stroke-dasharray 消除描边时，主矩阵可辨识度门禁必须拒绝 decor-4",
+    );
     assertShoreGullsScrollCheck(shoreGullsScrollAt430.afterScroll);
     shoreGullsScrollAt430 = {
       ...shoreGullsScrollAt430.afterScroll,
       unscrolledNonOverlapDetectedAsFailure: true,
+      zeroDashGullsDetectedAsFailureAt430: true,
     };
 
     const gullsSample = await evalInPage(
@@ -835,5 +873,10 @@ export function assertShoreGullsScrollCheck(result) {
     result.hitInsideBlockquote,
     true,
     `430×932 左上海鸥与引用块交叠区命中元素必须属于引用块（实测 hitTag=${result.hitTag}）`,
+  );
+  assert.equal(
+    result.gullsHasPaintedStroke,
+    true,
+    "430×932 左上海鸥描边未实际绘制（gullsHasPaintedStroke !== true），不得将无描边空框视为穿透通过",
   );
 }

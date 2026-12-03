@@ -759,6 +759,11 @@ export async function runShoreDesktopNegativeChecks(
       /shore-gulls.*decor-4.*dRGB=0\.00 < 24/,
     ],
     [
+      "zero-dash-gulls",
+      '[data-decor-part="shore-gulls"] path { stroke-dasharray: 0 10000 !important; stroke-linecap: butt !important; }',
+      /shore-gulls.*decor-4.*dRGB=0\.00 < 24/,
+    ],
+    [
       "desktop-path-transform-gap",
       '@media (min-width: 900px) { [data-decor-part="shore-waves"] svg.decor-wave--near path { transform: skewY(-1.2deg); transform-origin: 0 100%; } }',
       /shore-waves.*decor-wave--near.*内部断档/,
@@ -821,6 +826,7 @@ export async function runShoreDesktopNegativeChecks(
     opacityOnlySunAnimDetectedAsFailure: true,
     zeroStrokeWidthGullsDetectedAsFailure: true,
     srgbZeroAlphaGullsDetectedAsFailure: true,
+    zeroDashGullsDetectedAsFailure: true,
     desktopWavePathTransformGapDetectedAsFailure: true,
     desktopHiddenPalmDetectedAsFailure: true,
     offscreenUmbrellaCh3DetectedAsFailure: true,
