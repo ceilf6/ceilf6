@@ -499,26 +499,26 @@ describe("SiteHeader 全站单行顶栏", () => {
     const group = within(themePanel).getByRole("radiogroup", { name: "站点主题" });
     const radios = within(group).getAllByRole("radio");
     expect(radios.map((r) => r.getAttribute("aria-label"))).toEqual([
-      "星夜",
-      "森林",
       "海滩",
+      "森林",
+      "星夜",
     ]);
     expect(radios.map((r) => r.getAttribute("data-theme-id"))).toEqual([
-      "midnight",
-      "forest",
       "shore",
+      "forest",
+      "midnight",
     ]);
     // 每项都有 aria-hidden 的主题图标；旧圆点已移除
     radios.forEach((r, i) => {
       const icon = r.querySelector(".site-theme-option-icon svg");
       expect(icon).not.toBeNull();
       expect(icon).toHaveAttribute("aria-hidden", "true");
-      expect(icon).toHaveAttribute("data-icon", ["midnight", "forest", "shore"][i]);
+      expect(icon).toHaveAttribute("data-icon", ["shore", "forest", "midnight"][i]);
     });
     expect(themePanel.querySelector(".site-theme-radio-dot")).toBeNull();
-    expect(radios[0]).toHaveAttribute("aria-checked", "true");
+    expect(radios[0]).toHaveAttribute("aria-checked", "false");
     expect(radios[1]).toHaveAttribute("aria-checked", "false");
-    expect(radios[2]).toHaveAttribute("aria-checked", "false");
+    expect(radios[2]).toHaveAttribute("aria-checked", "true");
     // 选中不只靠颜色：只有 aria-checked="true" 的一项带勾号；触发按钮图标跟随当前主题
     const checkedIds = () =>
       radios.filter((r) => r.querySelector("[data-check]")).map((r) => r.dataset.themeId);
@@ -526,9 +526,18 @@ describe("SiteHeader 全站单行顶栏", () => {
     const triggerIcon = () => themeTrigger.querySelector("svg")?.getAttribute("data-icon");
     expect(triggerIcon()).toBe("midnight");
 
-    // Tab 进入当前选中的 radio，方向键依次切换到「森林」与「海滩」，localStorage 与 Cookie 同步写入
+    // Tab 进入当前选中的「星夜」，方向键循环切换到「海滩」再到「森林」，localStorage 与 Cookie 同步写入
     await user.tab();
+    expect(document.activeElement).toBe(radios[2]);
+    await user.keyboard("{ArrowDown}");
     expect(document.activeElement).toBe(radios[0]);
+    expect(radios[0]).toHaveAttribute("aria-checked", "true");
+    expect(document.documentElement.dataset.theme).toBe("shore");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("shore");
+    expect(readThemeCookie()).toBe("shore");
+    expect(checkedIds()).toEqual(["shore"]);
+    expect(triggerIcon()).toBe("shore");
+
     await user.keyboard("{ArrowDown}");
     expect(document.activeElement).toBe(radios[1]);
     expect(radios[1]).toHaveAttribute("aria-checked", "true");
@@ -537,15 +546,6 @@ describe("SiteHeader 全站单行顶栏", () => {
     expect(readThemeCookie()).toBe("forest");
     expect(checkedIds()).toEqual(["forest"]);
     expect(triggerIcon()).toBe("forest");
-
-    await user.keyboard("{ArrowDown}");
-    expect(document.activeElement).toBe(radios[2]);
-    expect(radios[2]).toHaveAttribute("aria-checked", "true");
-    expect(document.documentElement.dataset.theme).toBe("shore");
-    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("shore");
-    expect(readThemeCookie()).toBe("shore");
-    expect(checkedIds()).toEqual(["shore"]);
-    expect(triggerIcon()).toBe("shore");
 
     // Esc 关闭主题浮层并归还焦点给切换主题按钮
     await user.keyboard("{Escape}");
