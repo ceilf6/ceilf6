@@ -407,26 +407,31 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           const ecs = getComputedStyle(el);
           const elBox = !isStop ? el.getBoundingClientRect() : null;
           const strokeW = isStroke ? Number.parseFloat(ecs.strokeWidth || "0") : 1;
-          if (
-            ecs.display === "none" ||
-            ecs.visibility === "hidden" ||
-            (isStroke && !(strokeW > 0)) ||
-            (!isStop &&
-              (!isVisiblyRendered(el) ||
-                (elBox.width <= 0 && elBox.height <= 0) ||
-                !hasUnclippedPaintedPoint(el, rootEl, isStroke, visibleBox)))
-          ) {
-            if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0] };
+          const paintedPt =
+            !isStop &&
+            ecs.display !== "none" &&
+            ecs.visibility !== "hidden" &&
+            (!isStroke || strokeW > 0) &&
+            isVisiblyRendered(el) &&
+            (elBox.width > 0 || elBox.height > 0)
+              ? findUnclippedPaintedPoint(el, rootEl, isStroke, visibleBox)
+              : null;
+          if (!isStop && !paintedPt) {
+            if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0], samplePoint: null };
+            continue;
+          }
+          if (isStop && (ecs.display === "none" || ecs.visibility === "hidden")) {
+            if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0], samplePoint: null };
             continue;
           }
           const paintVal = isStroke ? ecs.stroke : isStop ? ecs.stopColor : ecs.fill;
           const parsedPaint = parseCssColorRgba(paintVal);
           if (parsedPaint.invalid) {
-            out[ch] = { alpha: 0, rgb: null, invalidPaint: parsedPaint.invalid };
+            out[ch] = { alpha: 0, rgb: null, invalidPaint: parsedPaint.invalid, samplePoint: null };
             continue;
           }
           if (parsedPaint.a <= 0) {
-            if (!(ch in out)) out[ch] = { alpha: 0, rgb: parsedPaint.rgb };
+            if (!(ch in out)) out[ch] = { alpha: 0, rgb: parsedPaint.rgb, samplePoint: null };
             continue;
           }
           let paintAlpha =
@@ -434,23 +439,28 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
             Number.parseFloat(
               (isStroke ? ecs.strokeOpacity : isStop ? ecs.stopOpacity : ecs.fillOpacity) || "1",
             );
+          let samplePoint = paintedPt;
           if (isStop) {
             const gradEl = el.closest("radialGradient, linearGradient");
             const gradRef = gradEl && gradEl.id ? "#" + gradEl.id : "";
-            const users = gradRef
-              ? [...partEl.querySelectorAll("path, circle, ellipse, rect, polygon")].filter(
-                  (u) =>
-                    !u.closest("defs") &&
-                    isVisiblyRendered(u) &&
-                    getComputedStyle(u).fill.includes(gradRef) &&
-                    hasUnclippedPaintedPoint(u, rootEl, false, visibleBox),
-                )
+            const userEntries = gradRef
+              ? [...partEl.querySelectorAll("path, circle, ellipse, rect, polygon")]
+                  .filter(
+                    (u) =>
+                      !u.closest("defs") &&
+                      isVisiblyRendered(u) &&
+                      getComputedStyle(u).fill.includes(gradRef),
+                  )
+                  .map((u) => ({ u, pt: findUnclippedPaintedPoint(u, rootEl, false, visibleBox) }))
+                  .filter((item) => Boolean(item.pt))
               : [];
-            if (users.length === 0) {
+            if (userEntries.length === 0) {
               paintAlpha = 0;
+              samplePoint = null;
             } else {
               let bestUserAlpha = 0;
-              for (const u of users) {
+              let bestPt = userEntries[0].pt;
+              for (const { u, pt } of userEntries) {
                 let ua = Number.parseFloat(getComputedStyle(u).fillOpacity || "1");
                 let cur = u;
                 while (cur && cur.nodeType === 1) {
@@ -458,9 +468,13 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
                   if (cur === partEl) break;
                   cur = cur.parentElement;
                 }
-                if (ua > bestUserAlpha) bestUserAlpha = ua;
+                if (ua > bestUserAlpha) {
+                  bestUserAlpha = ua;
+                  bestPt = pt;
+                }
               }
               paintAlpha *= bestUserAlpha;
+              samplePoint = bestPt;
             }
           } else {
             let cur = el;
@@ -472,7 +486,11 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           }
           const prev = out[ch];
           if (!prev || (!prev.invalidPaint && paintAlpha > prev.alpha)) {
-            out[ch] = { alpha: paintAlpha, rgb: parsedPaint.rgb };
+            out[ch] = {
+              alpha: paintAlpha,
+              rgb: parsedPaint.rgb,
+              samplePoint: paintAlpha > 0 ? samplePoint : null,
+            };
           }
         }
       }

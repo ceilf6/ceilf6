@@ -358,18 +358,47 @@ describe("外侧留白与亮点", () => {
     expect(accents(m1412.container)).toHaveLength(11);
     m1412.unmount();
 
-    // 1431 vs 1432：shore-sun-core 翻转挂载
+    // 430×932（无外侧留白）：shore-sun（surface）在 global/hero/curtain 均常驻挂载并按窄屏规则收窄至 72px，shore-sun-core（accent）不挂载
     setTheme("shore");
-    setClientWidth(1431);
-    const s1431 = render(<ThemeDecor placement="global" />);
-    expect(s1431.container.querySelector('[data-decor-part="shore-sun-core"]')).toBeNull();
-    s1431.unmount();
+    setClientWidth(430);
+    setInnerHeight(932);
+    for (const placement of ["global", "hero", "curtain"] as const) {
+      const s430 = render(<ThemeDecor placement={placement} />);
+      expect(s430.container.querySelector('[data-decor-part="shore-sun"]')).not.toBeNull();
+      expect(s430.container.querySelector('[data-decor-part="shore-sun-core"]')).toBeNull();
+      s430.unmount();
+    }
+    expect(CSS).toMatch(/@media\s*\(max-width:\s*900px\)[\s\S]*?\.decor-sun-surface\s*\{[^}]*width:\s*72px;/);
+
+    setInnerHeight(900);
+    // 1430（gutter=99px）/ 1431（gutter=99.5px）vs 1432（gutter=100px）：shore-sun 始终挂载，shore-sun-core 仅在非窗帘且 gutter >= 100px 时翻转挂载
+    setTheme("shore");
+    expect(computeGutter(1430)).toBe(99);
+    expect(computeGutter(1431)).toBe(99.5);
+    for (const cw of [1430, 1431]) {
+      setClientWidth(cw);
+      for (const placement of ["global", "hero", "curtain"] as const) {
+        const below = render(<ThemeDecor placement={placement} />);
+        expect(below.container.querySelector('[data-decor-part="shore-sun"]')).not.toBeNull();
+        expect(below.container.querySelector('[data-decor-part="shore-sun-core"]')).toBeNull();
+        below.unmount();
+      }
+    }
 
     setClientWidth(1432);
-    const s1432 = render(<ThemeDecor placement="global" />);
-    expect(s1432.container.querySelector('[data-decor-part="shore-sun-core"]')).not.toBeNull();
-    expect(accents(s1432.container)).toHaveLength(5);
-    s1432.unmount();
+    expect(computeGutter(1432)).toBe(100);
+    for (const placement of ["global", "hero"] as const) {
+      const s1432 = render(<ThemeDecor placement={placement} />);
+      expect(s1432.container.querySelector('[data-decor-part="shore-sun"]')).not.toBeNull();
+      expect(s1432.container.querySelector('[data-decor-part="shore-sun-core"]')).not.toBeNull();
+      expect(accents(s1432.container)).toHaveLength(5);
+      s1432.unmount();
+    }
+    const s1432Curtain = render(<ThemeDecor placement="curtain" />);
+    expect(s1432Curtain.container.querySelector('[data-decor-part="shore-sun"]')).not.toBeNull();
+    expect(s1432Curtain.container.querySelector('[data-decor-part="shore-sun-core"]')).toBeNull();
+    expect(accents(s1432Curtain.container)).toHaveLength(0);
+    s1432Curtain.unmount();
   });
 
   it("1440×500 矮视口下卸载两枚同心 core 而保留竖带亮点，并响应 matchMedia (max-height: 540px) 动态变化", () => {

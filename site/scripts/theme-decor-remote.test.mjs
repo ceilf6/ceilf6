@@ -14,18 +14,31 @@ function makeRect(left, top, width, height) {
   return { left, top, width, height, right: left + width, bottom: top + height };
 }
 
-function make1x1PngBase64([r, g, b]) {
+function makePngBase64(width, height, pixelAt) {
   const chunk = (type, data) => {
     const len = Buffer.alloc(4);
     len.writeUInt32BE(data.length, 0);
     return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)]);
   };
   const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(1, 0);
-  ihdr.writeUInt32BE(1, 4);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8;
   ihdr[9] = 6;
-  const raw = Buffer.from([0, r, g, b, 255]);
+  const stride = 1 + width * 4;
+  const raw = Buffer.alloc(height * stride);
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * stride;
+    raw[rowOff] = 0;
+    for (let x = 0; x < width; x += 1) {
+      const [r, g, b] = pixelAt(x, y);
+      const off = rowOff + 1 + x * 4;
+      raw[off] = r;
+      raw[off + 1] = g;
+      raw[off + 2] = b;
+      raw[off + 3] = 255;
+    }
+  }
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk("IHDR", ihdr),
@@ -34,7 +47,7 @@ function make1x1PngBase64([r, g, b]) {
   ]).toString("base64");
 }
 
-test("公网双视口验收入口契约：CLI 参数校验、首访与重载双阶段核对、实时底色对比及异常拒绝", async () => {
+test("公网双视口验收入口契约：CLI 参数校验、首访与重载双阶段核对、可绘制点实时底色对比及异常拒绝", async () => {
   assert.deepEqual(parseThemeDecorCliArgs(["node", "verify-theme-decor.mjs", "--headless"]), {
     headless: true,
   });
@@ -109,6 +122,7 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
     firstNavOnlyError = null,
     seamThemeOverride = null,
     bgPixelRgb = [48, 52, 101],
+    bgPixelAt = null,
   } = {}) => {
     let curUrl = `${hrefHost}/`;
     let curTheme = "midnight";
@@ -129,7 +143,10 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
             return { identifier: "mock-script" };
           }
           if (method === "Page.captureScreenshot") {
-            return { data: make1x1PngBase64(bgPixelRgb) };
+            if (typeof bgPixelAt === "function") {
+              return { data: makePngBase64(100, 100, bgPixelAt) };
+            }
+            return { data: makePngBase64(1, 1, () => bgPixelRgb) };
           }
           if (method === "Page.navigate") {
             const reqPath = new URL(params.url).pathname;
@@ -238,6 +255,7 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
               };
             }
             if (expr.includes("computeAnimationSampleTimes")) {
+              const moonSamplePt = { x: curVp.width - 28, y: 156 };
               return {
                 result: {
                   value: {
@@ -287,8 +305,8 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
                         isSpin: false,
                         baseRect: makeRect(curVp.width - 120, 68, 108, 108),
                         channelAlphas: {
-                          1: { alpha: 0.55, rgb: [2, 5, 14] },
-                          2: { alpha: 0.7, rgb: [1, 3, 10] },
+                          1: { alpha: 0.55, rgb: [2, 5, 14], samplePoint: moonSamplePt },
+                          2: { alpha: 0.7, rgb: [1, 3, 10], samplePoint: moonSamplePt },
                         },
                         phaseRects: [makeRect(curVp.width - 120, 68, 108, 108)],
                         hitInsideDecor: false,
@@ -335,6 +353,8 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
       evaluateViewportSample: (sample, opts) => {
         assert.equal(opts.requireLiveBg, true);
         assert.ok(sample.measuredRegionBgRgbs);
+        assert.deepEqual(sample.parts[0].channelAlphas[1].measuredBgRgb, [48, 52, 101]);
+        assert.deepEqual(sample.parts[0].channelAlphas[2].measuredBgRgb, [48, 52, 101]);
         evaluatedSamples.push(sample);
       },
     },
@@ -451,8 +471,13 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
     /请求主题 \(midnight\) 下采到其他主题图元: forest-fern/,
   );
 
-  // 6) 远程部署页仅覆盖实际渲染底色像素（保留本地 tokens.css 与装饰着色不变）导致主体与底色同色时，真实 evaluateViewportSample 必败
-  const mockRemoteBgCamouflage = createMockRemoteCdp({ bgPixelRgb: [2, 4, 10] });
+  // 6) 公网模式局部底色回归反例：固定区域表坐标 (90%, 12%) 保持高对比深紫蓝 [48, 52, 101]，
+  //    仅在 midnight-moon 实际可绘制点 samplePoint 所在局部区域 (x >= 92%, y >= 15%) 将底色改为近黑 [2, 4, 10]，
+  //    真实 evaluateViewportSample 必须检出局部同色回归并拒绝！
+  const seenLocalizedRegionBgs = [];
+  const mockLocalizedCamouflage = createMockRemoteCdp({
+    bgPixelAt: (px, py) => (px >= 92 && py >= 15 ? [2, 4, 10] : [48, 52, 101]),
+  });
   await assert.rejects(
     () =>
       runThemeDecorVerification({
@@ -461,10 +486,14 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
         deliveredThemes: ["midnight"],
         _deps: {
           launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
-          connectCdp: async () => mockRemoteBgCamouflage.cdp,
-          evaluateViewportSample,
+          connectCdp: async () => mockLocalizedCamouflage.cdp,
+          evaluateViewportSample: (sample, opts) => {
+            seenLocalizedRegionBgs.push(sample.measuredRegionBgRgbs["右上"]);
+            return evaluateViewportSample(sample, opts);
+          },
         },
       }),
     /midnight-moon.*decor-1.*相对底色 rgb\(2,4,10\) 色差 dRGB=.*< 24/,
   );
+  assert.deepEqual(seenLocalizedRegionBgs[0], [48, 52, 101]);
 });

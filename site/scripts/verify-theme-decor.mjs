@@ -405,6 +405,7 @@ async function scanRouteThemeViewportMatrix(
             sample.measuredRegionBgRgbs = await captureLiveRegionBackgroundRgbs(
               cdp,
               evalInPage,
+              sample,
               DECOR_REGIONS[themeId] ?? [],
               decodePngRgba,
               readPngRgbAt,

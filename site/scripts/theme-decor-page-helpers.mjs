@@ -400,11 +400,13 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
 `;
 
 /**
- * 隐藏前景内容与装饰层，截取目标页面真实渲染底色，并读取各 DECOR_REGIONS 取样坐标像素。
+ * 隐藏前景内容、噪点遮罩与装饰层，截取当前视口与滚动位置下目标页面真实渲染底色，
+ * 同时读取 DECOR_REGIONS 区域表坐标以及样本内各可见主体通道实际可绘制点（samplePoint）的像素底色。
  */
 export async function captureLiveRegionBackgroundRgbs(
   cdp,
   evalInPage,
+  sample,
   regions,
   decodePngRgba,
   readPngRgbAt,
@@ -414,7 +416,7 @@ export async function captureLiveRegionBackgroundRgbs(
     `(() => {
       const s = document.createElement("style");
       s.id = "__wjh-pure-bg-probe";
-      s.textContent = ".theme-decor, .site-header, .act-hero > *, .acts-curtain > *, #root > *:not(.home-scroll) { visibility: hidden !important; }";
+      s.textContent = "html::after, .theme-decor, .site-header, .hero-bg > canvas, .hero-content, .acts-curtain > *, .page-shell > *:not(.long-scroll) { visibility: hidden !important; }";
       document.head.appendChild(s);
       return ${WAIT_TWO_FRAMES_EXPR}.then(() => ({
         innerWidth: window.innerWidth,
@@ -433,11 +435,25 @@ export async function captureLiveRegionBackgroundRgbs(
   const png = decodePngRgba(Buffer.from(shot.data, "base64"));
   const dprX = vpInfo.innerWidth > 0 ? png.width / vpInfo.innerWidth : 1;
   const dprY = vpInfo.innerHeight > 0 ? png.height / vpInfo.innerHeight : 1;
+  const sampleRgbAtCssPoint = (xCss, yCss) => {
+    const px = Math.min(png.width - 1, Math.max(0, Math.round(xCss * dprX)));
+    const py = Math.min(png.height - 1, Math.max(0, Math.round(yCss * dprY)));
+    return readPngRgbAt(png, px, py);
+  };
   const out = {};
   for (const r of regions) {
-    const px = Math.min(png.width - 1, Math.max(0, Math.round((r.x / 100) * vpInfo.clientWidth * dprX)));
-    const py = Math.min(png.height - 1, Math.max(0, Math.round((r.y / 100) * vpInfo.innerHeight * dprY)));
-    out[r.id] = readPngRgbAt(png, px, py);
+    out[r.id] = sampleRgbAtCssPoint((r.x / 100) * vpInfo.clientWidth, (r.y / 100) * vpInfo.innerHeight);
+  }
+  for (const part of sample?.parts ?? []) {
+    if (part.kind !== "surface" || !part.channelAlphas || typeof part.channelAlphas !== "object") {
+      continue;
+    }
+    for (const entry of Object.values(part.channelAlphas)) {
+      const pt = entry?.samplePoint;
+      if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+        entry.measuredBgRgb = sampleRgbAtCssPoint(pt.x, pt.y);
+      }
+    }
   }
   return out;
 }

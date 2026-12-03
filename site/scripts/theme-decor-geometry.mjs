@@ -180,15 +180,7 @@ export function clipDecorRectByCurtain(rect, placement, curtainTop, innerHeight)
   const width = right - left;
   const height = clippedBottom - clippedTop;
   if (width <= 0 || height <= 0) return null;
-
-  return {
-    left,
-    top: clippedTop,
-    right,
-    bottom: clippedBottom,
-    width,
-    height,
-  };
+  return { left, top: clippedTop, right, bottom: clippedBottom, width, height };
 }
 
 /** 按中心到四角距离 r = hypot(w/2, h/2) 计算整圈旋转图元扫过的圆外接正方形包围盒。 */
@@ -610,8 +602,25 @@ export function evaluateViewportSample(sample, options = {}) {
           if (isObj) {
             assert.ok(Array.isArray(entry.rgb) && entry.rgb.length === 3, `${where} 主体 ${part.name} 通道 decor-${ch} 缺少解析后的绘制 RGB`);
           }
+          if (options.requireLiveBg === true && effAlpha > 0) {
+            assert.ok(
+              isObj &&
+                entry.samplePoint &&
+                Number.isFinite(entry.samplePoint.x) &&
+                Number.isFinite(entry.samplePoint.y) &&
+                Array.isArray(entry.measuredBgRgb) &&
+                entry.measuredBgRgb.length === 3,
+              `${where} 远程/实测背景门禁缺少主体 ${part.name} 通道 decor-${ch} 可绘制点实时底色像素采样`,
+            );
+          }
           const paintRgb = isObj && Array.isArray(entry.rgb) ? entry.rgb : rgbOf(vars, `decor-${ch}`);
-          for (const candidateBg of [bgNoOrb, ...(region.y > 15 && region.y < 90 ? [bgs[3]] : []), ...extraBgs]) {
+          const chCandidateBgs = [
+            bgNoOrb,
+            ...(region.y > 15 && region.y < 90 ? [bgs[3]] : []),
+            ...extraBgs,
+            ...(isObj && Array.isArray(entry.measuredBgRgb) ? [entry.measuredBgRgb] : []),
+          ];
+          for (const candidateBg of chCandidateBgs) {
             const afterBg = compositeGroup(candidateBg, [{ rgb: paintRgb, alpha: effAlpha }], groupOpacity);
             const dBg = Math.hypot(afterBg[0] - candidateBg[0], afterBg[1] - candidateBg[1], afterBg[2] - candidateBg[2]);
             assert.ok(
@@ -861,38 +870,21 @@ function maxRgbChannelDiff(a, b) {
   return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
 }
 
-/**
- * 验证在首幕/窗帘同名图元注入异色纯色测试样式后，窗帘交界线上方像素来自首幕图元，下方像素来自窗帘图元。
- */
+/** 验证首幕/窗帘异色测试下，窗帘交界线上方像素来自首幕图元，下方像素来自窗帘图元。 */
 export function evaluateSeamPaintPixels(pixelSample, { tolerance = 35 } = {}) {
   assert.ok(pixelSample && typeof pixelSample === "object", "缺少像素裁剪样本");
-  const {
-    curtainTop,
-    aboveY,
-    belowY,
-    expectedHeroRgb,
-    expectedCurtainRgb,
-    aboveRgb,
-    belowRgb,
-  } = pixelSample;
+  const { curtainTop, aboveY, belowY, expectedHeroRgb, expectedCurtainRgb, aboveRgb, belowRgb } = pixelSample;
   assert.ok(
     aboveY < curtainTop && belowY > curtainTop,
     `采样纵坐标必须跨过窗帘交界线: aboveY=${aboveY}, curtainTop=${curtainTop}, belowY=${belowY}`,
   );
+  assert.ok(maxRgbChannelDiff(expectedHeroRgb, expectedCurtainRgb) > tolerance * 2, "测试填充色区分度不足");
   assert.ok(
-    maxRgbChannelDiff(expectedHeroRgb, expectedCurtainRgb) > tolerance * 2,
-    "测试填充色区分度不足",
-  );
-
-  const aboveDiff = maxRgbChannelDiff(aboveRgb, expectedHeroRgb);
-  assert.ok(
-    aboveDiff <= tolerance,
+    maxRgbChannelDiff(aboveRgb, expectedHeroRgb) <= tolerance,
     `窗帘交界线上方像素 (${JSON.stringify(aboveRgb)}) 未命中首幕测试色 (${JSON.stringify(expectedHeroRgb)})，疑似 .acts-curtain clip-path 失效漏色`,
   );
-
-  const belowDiff = maxRgbChannelDiff(belowRgb, expectedCurtainRgb);
   assert.ok(
-    belowDiff <= tolerance,
+    maxRgbChannelDiff(belowRgb, expectedCurtainRgb) <= tolerance,
     `窗帘交界线下方像素 (${JSON.stringify(belowRgb)}) 未命中窗帘测试色 (${JSON.stringify(expectedCurtainRgb)})`,
   );
 }

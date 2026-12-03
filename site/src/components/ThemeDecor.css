@@ -322,6 +322,7 @@
     width: 72px;
   }
 
+  /* shore-sun 为常驻 surface 主体（>400px 且非矮视口显示，<=900px 收窄至 72px）；仅同心光芯 shore-sun-core（accent）受 gutter >= 100px 约束 */
   .decor-sun-surface {
     top: 68px;
     right: 8px;
