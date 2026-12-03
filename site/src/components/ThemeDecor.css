@@ -73,17 +73,34 @@
   overflow: visible;
 }
 
-.decor-empty {
-  width: 0;
-  height: 0;
-}
-
 /* 底边带：全宽，高度与页脚保留区共用 --decor-band-h */
 .decor-band {
   left: 0;
   bottom: 0;
   width: 100%;
   height: var(--decor-band-h);
+}
+
+/* 海滩双层视差波浪容器：显式裁剪 200% 宽平移层 */
+.decor-band--clip {
+  overflow: hidden;
+}
+
+.decor-wave {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 200%;
+  height: 100%;
+  display: block;
+}
+
+.decor-wave--far {
+  animation: decorDrift 26s linear infinite;
+}
+
+.decor-wave--near {
+  animation: decorDrift 18s linear infinite;
 }
 
 /* 左下 / 右下主体 */
@@ -102,7 +119,7 @@
   right: 0;
 }
 
-/* 右上角主体（顶栏下方） */
+/* 右上角森林垂藤（顶栏下方） */
 .decor-top {
   top: 64px;
   right: 0;
@@ -110,11 +127,61 @@
   height: auto;
 }
 
+/* 海滩右上太阳（surface）与严格同心光芯（accent） */
+.decor-sun-surface {
+  top: 68px;
+  right: 12px;
+  width: min(12vw, 132px);
+  height: auto;
+}
+
+.decor-sun-core {
+  top: 120px;
+  right: 64px;
+  width: 28px;
+  height: 28px;
+}
+
+/* 海滩左上海鸥（surface） */
+.decor-top-left {
+  top: 72px;
+  left: 24px;
+  width: min(10vw, 96px);
+  height: auto;
+}
+
+/* 星夜常驻蚀月剪影（surface，独立四档规则）与严格同心亮月牙芯（accent） */
+.decor-moon-surface {
+  top: 68px;
+  right: 12px;
+  width: min(12vw, 112px);
+  height: auto;
+}
+
+.decor-moon-core {
+  top: 110px;
+  right: 54px;
+  width: 28px;
+  height: 28px;
+}
+
 /* 亮点：只出现在外侧留白带内，水平位置由 TSX 按 --decor-gutter 计算 */
 .decor-firefly {
   width: 12px;
   height: 12px;
   animation: decorFloat 8s ease-in-out infinite alternate;
+}
+
+.decor-glint {
+  width: 12px;
+  height: 12px;
+  animation: decorTwinkle 6s ease-in-out infinite alternate;
+}
+
+.decor-star {
+  width: 10px;
+  height: 10px;
+  animation: decorTwinkle 6s ease-in-out infinite alternate;
 }
 
 /* ---------- 着色 ---------- */
@@ -129,6 +196,11 @@
   fill-opacity: var(--decor-a2);
 }
 
+.decor-fill-3 {
+  fill: rgb(var(--decor-3-rgb));
+  fill-opacity: var(--decor-a3);
+}
+
 .decor-fill-4 {
   fill: rgb(var(--decor-4-rgb));
   fill-opacity: var(--decor-a4);
@@ -137,6 +209,25 @@
 /* 远景松树：同一通道取上限的较小倍数，形成前后层次 */
 .decor-faint {
   fill-opacity: calc(var(--decor-a1) * 0.6);
+}
+
+/* 星夜蚀月暗晕径向渐变停靠点（严格遵循 --decor-a1 上限契约） */
+.decor-stop-1 {
+  stop-color: rgb(var(--decor-1-rgb));
+  stop-opacity: var(--decor-a1);
+}
+
+.decor-stop-1-fade {
+  stop-color: rgb(var(--decor-1-rgb));
+  stop-opacity: calc(var(--decor-a1) * 0);
+}
+
+.decor-stroke-3 {
+  fill: none;
+  stroke: rgb(var(--decor-3-rgb));
+  stroke-opacity: var(--decor-a3);
+  stroke-width: 1.8;
+  stroke-linecap: round;
 }
 
 .decor-stroke-4 {
@@ -163,12 +254,39 @@
   animation: decorSway 7s ease-in-out infinite alternate;
 }
 
+.decor-palm-sway {
+  transform-box: fill-box;
+  transform-origin: 50% 85%;
+  animation: decorSway 8s ease-in-out infinite alternate;
+}
+
+.decor-spin {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: decorSpin 120s linear infinite;
+}
+
 @keyframes decorSway {
   from {
     transform: rotate(-2deg);
   }
   to {
     transform: rotate(2deg);
+  }
+}
+
+@keyframes decorDrift {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+@keyframes decorSpin {
+  to {
+    transform: rotate(360deg);
   }
 }
 
@@ -179,6 +297,15 @@
   }
   to {
     transform: translateY(8px);
+    opacity: 1;
+  }
+}
+
+@keyframes decorTwinkle {
+  from {
+    opacity: 0.35;
+  }
+  to {
     opacity: 1;
   }
 }
@@ -194,9 +321,27 @@
   .decor-top {
     width: 72px;
   }
+
+  /* shore-sun 为常驻 surface 主体（>400px 且非矮视口显示，<=900px 收窄至 72px）；仅同心光芯 shore-sun-core（accent）受 gutter >= 100px 约束 */
+  .decor-sun-surface {
+    top: 68px;
+    right: 8px;
+    width: 72px;
+    height: auto;
+  }
+
+  .decor-top-left {
+    left: 12px;
+    width: 64px;
+  }
+
+  .decor-moon-surface {
+    right: 8px;
+    width: 68px;
+  }
 }
 
-/* <= 400px：每个场景只保留专属主体（森林为底边草叶带 + 左下蕨叶） */
+/* <= 400px：每个场景只保留专属主体（森林草叶+蕨叶、海滩海浪+遮阳伞、星夜小新月 <= 48px） */
 @media (max-width: 400px) {
   .decor-hide-xs {
     display: none;
@@ -205,16 +350,33 @@
   .decor-corner {
     height: min(96px, 24vh);
   }
+
+  .decor-moon-surface {
+    top: 64px;
+    right: 8px;
+    width: 44px;
+  }
 }
 
-/* 矮视口（横屏手机等）：隐藏上角图元，角部主体收窄到居中面板之外 */
+/* 矮视口（横屏手机等）：隐藏上角图元，角部主体收窄；星夜月面移至右下角防止退化为空场景 */
 @media (max-height: 540px) {
-  .decor-top {
+  .decor-top,
+  .decor-sun-surface,
+  .decor-top-left {
     display: none;
   }
 
   .decor-corner {
     height: min(80px, 24vh);
     max-width: min(9vw, 72px);
+  }
+
+  .decor-moon-surface {
+    top: auto;
+    bottom: 12px;
+    right: 12px;
+    width: min(9vw, 64px);
+    max-height: 72px;
+    display: block;
   }
 }

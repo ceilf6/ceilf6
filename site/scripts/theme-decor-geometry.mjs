@@ -2,9 +2,44 @@
  * 主题装饰层（ThemeDecor）纯几何、动画相位采样与视口/窗帘交界判定模块。
  */
 import assert from "node:assert/strict";
+import {
+  DECOR_REGIONS,
+  compositeGroup,
+  loadThemeVars,
+  numberOf,
+  pageBackgroundsAt,
+  rgbOf,
+} from "./decor-contrast.mjs";
+
+const CACHED_THEME_VARS = loadThemeVars();
+const PART_DISCERNIBILITY_SPEC = Object.freeze({
+  "midnight-moon": Object.freeze({
+    region: (sample) => (sample.innerHeight <= 540 ? "右下（矮视口新月）" : "右上"),
+    channels: Object.freeze([1, 2]),
+    modes: Object.freeze(["stop-1", "fill-2"]),
+  }),
+  "forest-band": Object.freeze({ region: () => "底边中点", channels: Object.freeze([1]), modes: Object.freeze(["fill-1"]) }),
+  "forest-fern": Object.freeze({ region: () => "左下", channels: Object.freeze([2, 4]), modes: Object.freeze(["fill-2", "stroke-4"]) }),
+  "forest-pines": Object.freeze({ region: () => "右下", channels: Object.freeze([1, 4]), modes: Object.freeze(["fill-1", "fill-4"]) }),
+  "forest-vine": Object.freeze({ region: () => "右上", channels: Object.freeze([2, 4]), modes: Object.freeze(["fill-2", "stroke-4"]) }),
+  "shore-waves": Object.freeze({ region: () => "底边中点", channels: Object.freeze([1, 2]), modes: Object.freeze(["fill-1", "fill-2"]) }),
+  "shore-umbrella": Object.freeze({
+    region: () => "左下",
+    channels: Object.freeze([2, 3, 4]),
+    modes: Object.freeze(["fill-2", "fill-3", "stroke-3", "fill-4", "stroke-4"]),
+  }),
+  "shore-palm": Object.freeze({ region: () => "右下", channels: Object.freeze([2, 4]), modes: Object.freeze(["fill-2", "fill-4"]) }),
+  "shore-sun": Object.freeze({ region: () => "右上", channels: Object.freeze([3]), modes: Object.freeze(["fill-3"]) }),
+  "shore-gulls": Object.freeze({ region: () => "左上海鸥", channels: Object.freeze([4]), modes: Object.freeze(["stroke-4"]) }),
+});
 
 export const ALL_THEMES = Object.freeze(["midnight", "forest", "shore"]);
-export const DEFAULT_DELIVERED_THEMES = Object.freeze(["forest"]);
+export const DEFAULT_DELIVERED_THEMES = Object.freeze(["midnight", "forest", "shore"]);
+const FULL_VIEWPORT_SURFACE_PARTS = Object.freeze({
+  midnight: Object.freeze(["midnight-moon"]),
+  forest: Object.freeze(["forest-band", "forest-fern", "forest-pines", "forest-vine"]),
+  shore: Object.freeze(["shore-waves", "shore-umbrella", "shore-palm", "shore-sun", "shore-gulls"]),
+});
 
 /** <= 400px 窄屏降级表（主方案 §4.4）：已交付场景必须保留专属主体并隐藏次要图元 */
 export const XS_DEGRADATION_RULES = Object.freeze({
@@ -14,7 +49,7 @@ export const XS_DEGRADATION_RULES = Object.freeze({
     maxCornerHeightPx: 96,
   }),
   shore: Object.freeze({
-    keep: Object.freeze(["shore-band", "shore-umbrella"]),
+    keep: Object.freeze(["shore-waves", "shore-umbrella"]),
     hide: Object.freeze(["shore-sun", "shore-palm", "shore-gulls"]),
     maxCornerHeightPx: 96,
   }),
@@ -22,6 +57,7 @@ export const XS_DEGRADATION_RULES = Object.freeze({
     keep: Object.freeze(["midnight-moon"]),
     hide: Object.freeze([]),
     maxCornerHeightPx: 48,
+    maxWidthPx: 48,
   }),
 });
 
@@ -85,12 +121,7 @@ export function parseDeliveredThemesArg(argv) {
   return themes;
 }
 
-/**
- * 计算循环动画的关键相位采样时刻（单位与 duration/delay 一致，Web Animations 为毫秒）。
- * - alternate / alternate-reverse 的完整周期为 2 * duration；以偶迭代起点对齐正向 0 -> 1 区间，
- *   采样 k = 0..4 共 5 个时刻（覆盖 0、1/4、1/2、3/4、1，确保负延迟下同样命中两端极值）。
- * - 单向动画采样 k = 0..3 共 4 个时刻。
- */
+/** 计算循环动画关键相位采样时刻（alternate 周期 2*duration 采 0..4 共 5 点；单向采 0..3 共 4 点）。 */
 export function computeAnimationSampleTimes({ duration, delay = 0, direction = "normal" }) {
   const dur = Number(duration);
   if (!Number.isFinite(dur) || dur <= 0) {
@@ -109,13 +140,7 @@ export function computeAnimationSampleTimes({ duration, delay = 0, direction = "
   return out;
 }
 
-/**
- * 按首页首幕/窗帘层叠与裁剪规则求图元在当前视口内的可见矩形：
- * - hero：下缘被不透明 `.acts-curtain` 遮挡，裁到 Math.min(rect.bottom, curtainTop)；
- * - curtain：受 `.acts-curtain { clip-path: inset(0) }` 裁剪，上缘裁到 Math.max(rect.top, curtainTop)；
- * - global：不受窗帘裁剪；
- * 最后统一与当前视口纵向 [0, innerHeight] 求可见交集，宽或高 <= 0 返回 null。
- */
+/** 按首幕/窗帘层叠规则裁剪图元可见矩形并与 [0, innerHeight] 求交（宽或高 <= 0 返回 null）。 */
 export function clipDecorRectByCurtain(rect, placement, curtainTop, innerHeight) {
   if (!rect || typeof rect !== "object") return null;
   const left = Number(rect.left);
@@ -160,60 +185,30 @@ export function clipDecorRectByCurtain(rect, placement, curtainTop, innerHeight)
   const width = right - left;
   const height = clippedBottom - clippedTop;
   if (width <= 0 || height <= 0) return null;
-
-  return {
-    left,
-    top: clippedTop,
-    right,
-    bottom: clippedBottom,
-    width,
-    height,
-  };
+  return { left, top: clippedTop, right, bottom: clippedBottom, width, height };
 }
 
-/**
- * 针对 transform-origin: 50% 50% 的整圈旋转图元（调用前已将旋转置回 0deg 基准时刻 base），
- * 按中心到四角距离 r = hypot(width / 2, height / 2) 计算旋转扫过的圆外接正方形包围盒。
- */
+/** 按中心到四角距离 r = hypot(w/2, h/2) 计算整圈旋转图元扫过的圆外接正方形包围盒。 */
 export function sweptSpinBoundingRect(axisAlignedRect) {
   const left = Number(axisAlignedRect.left);
   const top = Number(axisAlignedRect.top);
-  const width =
-    axisAlignedRect.width !== undefined
-      ? Number(axisAlignedRect.width)
-      : Number(axisAlignedRect.right) - left;
-  const height =
-    axisAlignedRect.height !== undefined
-      ? Number(axisAlignedRect.height)
-      : Number(axisAlignedRect.bottom) - top;
+  const width = axisAlignedRect.width !== undefined ? Number(axisAlignedRect.width) : Number(axisAlignedRect.right) - left;
+  const height = axisAlignedRect.height !== undefined ? Number(axisAlignedRect.height) : Number(axisAlignedRect.bottom) - top;
   const cx = left + width / 2;
   const cy = top + height / 2;
   const r = Math.hypot(width / 2, height / 2);
-  return {
-    left: cx - r,
-    top: cy - r,
-    right: cx + r,
-    bottom: cy + r,
-    width: r * 2,
-    height: r * 2,
-  };
+  return { left: cx - r, top: cy - r, right: cx + r, bottom: cy + r, width: r * 2, height: r * 2 };
 }
 
 /** 严格面积交集判定（容差 eps 默认为 0.5px，消除边界贴合处亚像素舍入抖动）。 */
 export function rectsOverlap(a, b, eps = 0.5) {
   if (!a || !b) return false;
-  const aRight = a.right ?? a.left + a.width;
-  const aBottom = a.bottom ?? a.top + a.height;
-  const bRight = b.right ?? b.left + b.width;
-  const bBottom = b.bottom ?? b.top + b.height;
-  const ix = Math.min(aRight, bRight) - Math.max(a.left, b.left);
-  const iy = Math.min(aBottom, bBottom) - Math.max(a.top, b.top);
+  const ix = Math.min(a.right ?? a.left + a.width, b.right ?? b.left + b.width) - Math.max(a.left, b.left);
+  const iy = Math.min(a.bottom ?? a.top + a.height, b.bottom ?? b.top + b.height) - Math.max(a.top, b.top);
   return ix > eps && iy > eps;
 }
 
-/**
- * 对单个（视口 × 主题 × 路由 × 滚动位置）采样快照执行全部几何、可见性与交互断言。
- */
+/** 对单个（视口 × 主题 × 路由 × 滚动位置）采样快照执行全部几何、可见性与交互断言。 */
 export function evaluateViewportSample(sample, options = {}) {
   const deliveredThemes = options.deliveredThemes ?? DEFAULT_DELIVERED_THEMES;
   const defaultFontSize = options.defaultFontSize !== false;
@@ -304,12 +299,42 @@ export function evaluateViewportSample(sample, options = {}) {
   const innerWidth = Number(sample.innerWidth);
 
   for (const part of sample.parts) {
+    if (isDelivered && part.kind === "surface" && sample.innerWidth > 400 && sample.innerHeight > 540) {
+      assert.notEqual(
+        part.display,
+        "none",
+        `${where} 标准视口 (>400×540) 下必交付 surface 主体 ${part.name} 不得被 display:none 隐藏`,
+      );
+    }
     if (part.visibility !== "visible" || part.display === "none") continue;
+
+    if (part.name === "shore-sun") {
+      assert.equal(
+        Boolean(part.isSpin),
+        true,
+        `${where} 海滩太阳 shore-sun 必须保持旋转图元标记 isSpin=true`,
+      );
+    }
 
     const rawCandidates = [];
     if (part.isSpin) {
-      assert.ok(part.baseRect, `${where} 旋转图元 ${part.name} 缺少 0deg 基准矩形 baseRect`);
-      rawCandidates.push(sweptSpinBoundingRect(part.baseRect));
+      const spinBases =
+        Array.isArray(part.spinBaseRects) && part.spinBaseRects.length > 0
+          ? part.spinBaseRects
+          : part.baseRect
+            ? [part.baseRect]
+            : [];
+      assert.ok(
+        spinBases.length > 0,
+        `${where} 旋转图元 ${part.name} 缺少 0deg 基准矩形 spinBaseRects/baseRect`,
+      );
+      assert.ok(
+        (part.spinCenterDriftPx ?? 0) <= 1,
+        `${where} 旋转图元 ${part.name} 四相位实测中心相对 0deg 基准中心漂移过大 (${Number(part.spinCenterDriftPx).toFixed(2)}px > 1px)，疑似偏心旋转或缺失 transform-box: fill-box`,
+      );
+      for (const sb of spinBases) {
+        rawCandidates.push(sweptSpinBoundingRect(sb));
+      }
     }
     if (Array.isArray(part.phaseRects) && part.phaseRects.length > 0) {
       rawCandidates.push(...part.phaseRects);
@@ -412,6 +437,201 @@ export function evaluateViewportSample(sample, options = {}) {
           rect.top >= bandMinTop && rect.bottom <= sample.innerHeight + eps,
           `${where} 底边带 ${part.name} 纵向范围 [${rect.top.toFixed(2)}, ${rect.bottom.toFixed(2)}] 超出视口底部 --decor-band-h 区间 [${(sample.innerHeight - sample.decorBandHeight).toFixed(2)}, ${sample.innerHeight}]`,
         );
+        if (inViewportRects.length > 0) {
+          assert.ok(
+            rect.left >= -eps &&
+              rect.right <= sample.clientWidth + eps &&
+              rect.width >= sample.clientWidth - eps * 2,
+            `${where} 底边带 ${part.name} 横向范围 [${rect.left.toFixed(2)}, ${rect.right.toFixed(2)}]（宽 ${rect.width.toFixed(2)}）未贴齐视口可用宽度 [0, ${sample.clientWidth}]`,
+          );
+        }
+      }
+    }
+
+    if (part.isSpin && inViewportRects.length > 0) {
+      const rootForPart = sample.roots.find((r) => r.placement === part.placement);
+      const staticMode =
+        options.allowStatic === true ||
+        Boolean(sample.reducedMotion) ||
+        Boolean(rootForPart?.hasStaticClass);
+      if (!staticMode) {
+        assert.ok(
+          typeof part.spinCenterDriftPx === "number" && (part.spinPhaseCount ?? 4) >= 4,
+          `${where} 正常动效模式下可见旋转图元 ${part.name} 缺少实际旋转动画与四相位测量（spinCenterDriftPx=${part.spinCenterDriftPx}, spinPhaseCount=${part.spinPhaseCount}）`,
+        );
+        assert.ok(
+          typeof part.spinAngleSpanDeg === "number" && part.spinAngleSpanDeg >= 180,
+          `${where} 正常动效模式下可见旋转图元 ${part.name} 四相位变换未产生有效整圈旋转角度推进（spinAngleSpanDeg=${part.spinAngleSpanDeg}）`,
+        );
+      }
+    }
+
+    if (part.isBand && inViewportRects.length > 0) {
+      let matchedWaveLayers = null;
+      if (part.name === "shore-waves") {
+        assert.ok(
+          Array.isArray(part.bandLayerPhaseSpans) && part.bandLayerPhaseSpans.length >= 2,
+          `${where} 底边带 shore-waves 必须提交远、近双层海浪采样 bandLayerPhaseSpans`,
+        );
+        matchedWaveLayers = ["decor-wave--far", "decor-wave--near"].map((requiredClass) => {
+          const matched = part.bandLayerPhaseSpans.find((entry) =>
+            String(entry?.layer ?? "")
+              .split(/\s+/)
+              .includes(requiredClass),
+          );
+          assert.ok(
+            matched && Array.isArray(matched.phaseRects) && matched.phaseRects.length > 0,
+            `${where} 底边带 shore-waves 缺少必选海浪子层 (${requiredClass}) 的有效相位采样`,
+          );
+          return { requiredClass, matched };
+        });
+      }
+      if (Array.isArray(part.bandLayerPhaseSpans)) {
+        for (const layerEntry of part.bandLayerPhaseSpans) {
+          const layerName = layerEntry?.layer ?? "wave-layer";
+          const spans = Array.isArray(layerEntry?.phaseRects) ? layerEntry.phaseRects : [];
+          assert.ok(
+            spans.length > 0,
+            `${where} 底边带 ${part.name} 子层 (${layerName}) 缺少动画相位跨度采样`,
+          );
+          for (const span of spans) {
+            assert.ok(
+              span &&
+                span.width > 0 &&
+                span.height > 0 &&
+                span.left >= -eps &&
+                span.right <= sample.clientWidth + eps &&
+                span.width >= sample.clientWidth - eps * 2,
+              `${where} 底边带 ${part.name} 子层 (${layerName}) 相位绘制跨度 [${Number(span?.left ?? 0).toFixed(2)}, ${Number(span?.right ?? 0).toFixed(2)}]（宽 ${Number(span?.width ?? 0).toFixed(2)}）未铺满视口可用宽度 [0, ${sample.clientWidth}]`,
+            );
+            assert.equal(
+              span.continuousFill,
+              true,
+              `${where} 底边带 ${part.name} 子层 (${layerName}) 相位横向绘制存在内部断档（x=${span?.missingX ?? "?"}px 处未连续填充）`,
+            );
+          }
+        }
+      }
+      if (matchedWaveLayers) {
+        const rootForBand = sample.roots.find((r) => r.placement === part.placement);
+        const staticBandMode =
+          options.allowStatic === true ||
+          Boolean(sample.reducedMotion) ||
+          Boolean(rootForBand?.hasStaticClass);
+        if (!staticBandMode) {
+          for (const { requiredClass, matched } of matchedWaveLayers) {
+            assert.ok(
+              (matched.animCount ?? 0) > 0 && matched.phaseRects.length >= 2,
+              `${where} 正常动效模式下底边带 shore-waves 子层 (${requiredClass}) 缺少循环位移动画与多相位采样`,
+            );
+            assert.ok(
+              typeof matched.maxShiftPx === "number" &&
+                matched.maxShiftPx >= Math.max(20, sample.clientWidth * 0.25),
+              `${where} 正常动效模式下底边带 shore-waves 子层 (${requiredClass}) 跨相位横向位移不足 (maxShiftPx=${matched.maxShiftPx})`,
+            );
+            assert.ok(
+              typeof matched.tilePeriodPx === "number" &&
+                typeof matched.cycleShiftPx === "number" &&
+                Math.abs(matched.tilePeriodPx - sample.clientWidth) <= 1.5 &&
+                Math.abs(matched.cycleShiftPx - matched.tilePeriodPx) <= 1.5,
+              `${where} 正常动效模式下底边带 shore-waves 子层 (${requiredClass}) 完整周期净位移 (${Number(matched.cycleShiftPx ?? 0).toFixed(2)}px) 未对齐单周期平铺宽度 (${Number(matched.tilePeriodPx ?? 0).toFixed(2)}px / 视口 ${sample.clientWidth}px)，循环边界将发生波形跳变`,
+            );
+          }
+          const [farEntry, nearEntry] = matchedWaveLayers;
+          assert.ok(
+            farEntry.matched.durationMs > 0 &&
+              nearEntry.matched.durationMs > 0 &&
+              farEntry.matched.durationMs !== nearEntry.matched.durationMs,
+            `${where} 正常动效模式下 shore-waves 远近双层海浪必须具备不同周期视差动画 (${farEntry.matched.durationMs}ms vs ${nearEntry.matched.durationMs}ms)`,
+          );
+        }
+      }
+    }
+
+    if (part.kind === "surface" && inViewportRects.length > 0 && part.channelAlphas !== undefined) {
+      const spec = PART_DISCERNIBILITY_SPEC[part.name];
+      assert.ok(spec, `${where} 未知的 surface 主体 ${part.name} 缺少 PART_DISCERNIBILITY_SPEC 契约`);
+      for (const reqCh of spec.channels) {
+        assert.ok(
+          Object.hasOwn(part.channelAlphas, String(reqCh)),
+          `${where} 主体 ${part.name} 运行时缺失必选着色通道 decor-${reqCh}（实测通道: [${Object.keys(part.channelAlphas).join(", ")}]）`,
+        );
+      }
+      const chKeys = Object.keys(part.channelAlphas);
+      assert.ok(
+        chKeys.length > 0,
+        `${where} 可见 surface 主体 ${part.name} 未采集到任何有效着色通道透明度`,
+      );
+      const regionId = spec.region(sample);
+      const region = DECOR_REGIONS[sample.theme]?.find((r) => r.id === regionId);
+      if (options.requireLiveBg === true) {
+        assert.ok(
+          sample.liveBgMeta && sample.liveBgMeta.themeVars && sample.measuredRegionBgRgbs?.[regionId],
+          `${where} 远程/实测背景门禁缺少目标文档实时底色采样 (${regionId})`,
+        );
+      }
+      if (sample.liveBgMeta) {
+        assert.equal(
+          Boolean(sample.liveBgMeta.hasExternalBgUrl),
+          false,
+          `${where} 页面底色包含未授权的外部背景图 url(...) 覆盖，无法保证装饰可辨识度`,
+        );
+      }
+      const fallbackVars = CACHED_THEME_VARS[sample.theme];
+      const vars =
+        sample.liveBgMeta?.themeVars && fallbackVars
+          ? new Map([...fallbackVars, ...Object.entries(sample.liveBgMeta.themeVars).filter(([, v]) => v !== "")])
+          : fallbackVars;
+      assert.ok(region && vars, `${where} 主体 ${part.name} 缺少取样区域 (${regionId}) 或主题变量`);
+      {
+        const rootEntry = sample.roots.find((r) => r.placement === part.placement);
+        const groupOpacity =
+          typeof rootEntry?.sceneOpacity === "number"
+            ? rootEntry.sceneOpacity
+            : numberOf(vars, "decor-opacity");
+        const bgs = pageBackgroundsAt(vars, region.x, region.y);
+        const extraBgs = [
+          ...(Array.isArray(sample.liveBgMeta?.directBgRgbs) ? sample.liveBgMeta.directBgRgbs : []),
+          ...(Array.isArray(sample.measuredRegionBgRgbs?.[regionId]) ? [sample.measuredRegionBgRgbs[regionId]] : []),
+        ];
+        const bgNoOrb = bgs[2];
+        const assertPaintDiscernible = (tag, ch, entry) => {
+          const isObj = typeof entry === "object" && entry !== null;
+          const effAlpha = isObj ? Number(entry.alpha ?? 0) : Number(entry ?? 0);
+          assert.ok(!isObj || !entry.invalidPaint, `${where} 主体 ${part.name} ${tag} 计算着色格式不受支持或无法解析: ${entry?.invalidPaint}`);
+          if (isObj) {
+            assert.ok(Array.isArray(entry.rgb) && entry.rgb.length === 3, `${where} 主体 ${part.name} ${tag} 缺少解析后的绘制 RGB`);
+          }
+          if (options.requireLiveBg === true && effAlpha > 0) {
+            assert.ok(
+              isObj && entry.samplePoint && Number.isFinite(entry.samplePoint.x) && Number.isFinite(entry.samplePoint.y) && Array.isArray(entry.measuredBgRgb) && entry.measuredBgRgb.length === 3,
+              `${where} 实测背景门禁缺少主体 ${part.name} ${tag} 可绘制点底色采样`,
+            );
+            if (entry.isGradientStop) {
+              assert.ok(Array.isArray(entry.measuredRenderedRgb) && entry.measuredRenderedRgb.length === 3, `${where} 缺少主体 ${part.name} 渐变 ${tag} 取样点实测渲染像素`);
+              const dGrad = Math.hypot(entry.measuredRenderedRgb[0] - entry.measuredBgRgb[0], entry.measuredRenderedRgb[1] - entry.measuredBgRgb[1], entry.measuredRenderedRgb[2] - entry.measuredBgRgb[2]);
+              assert.ok(dGrad >= 24, `${where} 主体 ${part.name} 渐变 ${tag} 在取样点实测渲染像素 rgb(${entry.measuredRenderedRgb.join(",")}) 相对同点底色 rgb(${entry.measuredBgRgb.join(",")}) 色差 dRGB=${dGrad.toFixed(2)} < 24`);
+            }
+          }
+          const paintRgb = isObj && Array.isArray(entry.rgb) ? entry.rgb : rgbOf(vars, `decor-${ch}`);
+          const chCandidateBgs = [bgNoOrb, ...(region.y > 15 && region.y < 90 ? [bgs[3]] : []), ...extraBgs, ...(isObj && Array.isArray(entry.measuredBgRgb) ? [entry.measuredBgRgb] : [])];
+          for (const candidateBg of chCandidateBgs) {
+            const afterBg = compositeGroup(candidateBg, [{ rgb: paintRgb, alpha: effAlpha }], groupOpacity);
+            const dBg = Math.hypot(afterBg[0] - candidateBg[0], afterBg[1] - candidateBg[1], afterBg[2] - candidateBg[2]);
+            assert.ok(dBg >= 24, `${where} 主体 ${part.name} ${tag} 真实浏览器计算着色 rgb(${paintRgb.map((v) => Math.round(v)).join(",")}) × (${effAlpha.toFixed(2)} × ${groupOpacity.toFixed(2)}) 相对底色 rgb(${candidateBg.map((v) => Math.round(v)).join(",")}) 色差 dRGB=${dBg.toFixed(2)} < 24`);
+          }
+        };
+        for (const chKey of chKeys) {
+          assertPaintDiscernible(`通道 decor-${Number(chKey)}`, Number(chKey), part.channelAlphas[chKey]);
+        }
+        if (part.paintModes && typeof part.paintModes === "object") {
+          for (const reqMode of spec.modes ?? []) {
+            assert.ok(Object.hasOwn(part.paintModes, reqMode), `${where} 主体 ${part.name} 运行时缺失必选绘制方式 decor-${reqMode}`);
+          }
+          for (const [modeKey, modeEntry] of Object.entries(part.paintModes)) {
+            assertPaintDiscernible(`绘制方式 decor-${modeKey}`, Number(modeKey.slice(-1)), modeEntry);
+          }
+        }
       }
     }
   }
@@ -423,11 +643,24 @@ export function evaluateViewportSample(sample, options = {}) {
     );
   }
 
-  // 双层非空断言 (b)：整页裁剪后的可见图元集合（首页为 hero ∪ curtain，二级页为 global）至少 1 个可见且宽高 > 0
   assert.ok(
     visiblePartCount > 0,
     `${where} 整页经窗帘与视口裁剪后不存在可见宽高 > 0 的可见图元（可能为空或 0×0 矩形）`,
   );
+
+  if (
+    isDelivered &&
+    sample.innerWidth > 400 &&
+    sample.innerHeight > 540 &&
+    sample.svgTextRectCount !== undefined
+  ) {
+    for (const reqPart of FULL_VIEWPORT_SURFACE_PARTS[sample.theme] ?? []) {
+      assert.ok(
+        visiblePartNames.has(reqPart),
+        `${where} 标准视口 (>400×540) 必须呈现必交付主体 ${reqPart}，实测可见集合: [${[...visiblePartNames].join(", ")}]`,
+      );
+    }
+  }
 
   // <= 400px 窄屏降级表核验（主体高度同时覆盖 baseRect 与全部 phaseRects 包络极值）
   if (sample.innerWidth <= 400 && Object.hasOwn(XS_DEGRADATION_RULES, sample.theme)) {
@@ -437,23 +670,39 @@ export function evaluateViewportSample(sample, options = {}) {
         visiblePartNames.has(requiredName),
         `${where} <= 400px 窄屏必须保留主体 ${requiredName} 可见，实测可见集合: [${[...visiblePartNames].join(", ")}]`,
       );
-      if (!requiredName.endsWith("-band") && rule.maxCornerHeightPx) {
+      if (!requiredName.endsWith("-band")) {
         const matchingParts = sample.parts.filter(
-          (p) => p.name === requiredName && p.visibility === "visible" && p.display !== "none",
+          (p) =>
+            p.name === requiredName &&
+            !p.isBand &&
+            p.visibility === "visible" &&
+            p.display !== "none",
         );
         for (const mp of matchingParts) {
           const envelopeRects = [
             ...(mp.baseRect ? [mp.baseRect] : []),
             ...(Array.isArray(mp.phaseRects) ? mp.phaseRects : []),
           ];
-          const maxHeight = envelopeRects.reduce(
-            (acc, r) => Math.max(acc, Number(r?.height) || 0),
-            0,
-          );
-          assert.ok(
-            maxHeight <= rule.maxCornerHeightPx + eps,
-            `${where} <= 400px 窄屏主体 ${requiredName} 包络最大高度 (${maxHeight}) 超过上限 ${rule.maxCornerHeightPx}px`,
-          );
+          if (rule.maxCornerHeightPx) {
+            const maxHeight = envelopeRects.reduce(
+              (acc, r) => Math.max(acc, Number(r?.height) || 0),
+              0,
+            );
+            assert.ok(
+              maxHeight <= rule.maxCornerHeightPx + eps,
+              `${where} <= 400px 窄屏主体 ${requiredName} 包络最大高度 (${maxHeight}) 超过上限 ${rule.maxCornerHeightPx}px`,
+            );
+          }
+          if (rule.maxWidthPx) {
+            const maxWidth = envelopeRects.reduce(
+              (acc, r) => Math.max(acc, Number(r?.width) || 0),
+              0,
+            );
+            assert.ok(
+              maxWidth <= rule.maxWidthPx + eps,
+              `${where} <= 400px 窄屏主体 ${requiredName} 包络最大宽度 (${maxWidth}) 超过上限 ${rule.maxWidthPx}px`,
+            );
+          }
         }
       }
     }
@@ -493,6 +742,34 @@ export function evaluateCurtainSeamAlignment(seamSample, options = {}) {
     Array.isArray(seamSample.pairs) && seamSample.pairs.length > 0,
     `${where} 缺少首幕/窗帘 surface 图元配对列表`,
   );
+  if (seamSample.heroScene !== undefined || seamSample.curtainScene !== undefined) {
+    assert.equal(
+      seamSample.heroScene,
+      seamSample.curtainScene,
+      `${where} 首幕 (${seamSample.heroScene}) 与窗帘 (${seamSample.curtainScene}) data-scene 不一致`,
+    );
+  }
+  if (typeof options.expectedClientWidth === "number") {
+    assert.equal(
+      seamSample.clientWidth,
+      options.expectedClientWidth,
+      `${where} 窗帘交界实测 clientWidth (${seamSample.clientWidth}) 与目标内容宽度 (${options.expectedClientWidth}) 不一致`,
+    );
+  }
+  if (options.expectedTheme) {
+    assert.ok(
+      seamSample.documentTheme === options.expectedTheme &&
+        seamSample.heroScene === options.expectedTheme &&
+        seamSample.curtainScene === options.expectedTheme,
+      `${where} 窗帘交界实际渲染主题 (doc=${seamSample.documentTheme}, hero=${seamSample.heroScene}, curtain=${seamSample.curtainScene}) 与请求主题 (${options.expectedTheme}) 不一致`,
+    );
+    for (const pair of seamSample.pairs) {
+      assert.ok(
+        String(pair.part).startsWith(`${options.expectedTheme}-`),
+        `${where} 请求主题 (${options.expectedTheme}) 下采到其他主题图元: ${pair.part}`,
+      );
+    }
+  }
 
   let visiblePairCount = 0;
   let totalAnimationsChecked = 0;
@@ -521,22 +798,10 @@ export function evaluateCurtainSeamAlignment(seamSample, options = {}) {
         Math.abs(anim.hero.startTime - anim.curtain.startTime) < 1,
         `${where} 图元 ${pair.part} 首幕与窗帘动画 startTime 差值 >= 1ms (${anim.hero.startTime} vs ${anim.curtain.startTime})`,
       );
-      assert.equal(
-        anim.hero.duration,
-        anim.curtain.duration,
-        `${where} 图元 ${pair.part} 首幕与窗帘动画 duration 不一致 (${anim.hero.duration} vs ${anim.curtain.duration})`,
-      );
-      assert.equal(
-        anim.hero.delay,
-        anim.curtain.delay,
-        `${where} 图元 ${pair.part} 首幕与窗帘动画 delay 不一致 (${anim.hero.delay} vs ${anim.curtain.delay})`,
-      );
+      assert.equal(anim.hero.duration, anim.curtain.duration, `${where} 图元 ${pair.part} 首幕与窗帘动画 duration 不一致`);
+      assert.equal(anim.hero.delay, anim.curtain.delay, `${where} 图元 ${pair.part} 首幕与窗帘动画 delay 不一致`);
       if (anim.hero.direction !== undefined || anim.curtain.direction !== undefined) {
-        assert.equal(
-          anim.hero.direction,
-          anim.curtain.direction,
-          `${where} 图元 ${pair.part} 首幕与窗帘动画 direction 不一致`,
-        );
+        assert.equal(anim.hero.direction, anim.curtain.direction, `${where} 图元 ${pair.part} 首幕与窗帘动画 direction 不一致`);
       }
     }
 
@@ -574,6 +839,16 @@ export function evaluateCurtainSeamAlignment(seamSample, options = {}) {
       totalAnimationsChecked > 0,
       `${where} 首幕与窗帘未检出任何运行态循环动画（可能意外触发了 static/减动降档或动画丢失）`,
     );
+    for (const pair of seamSample.pairs) {
+      const heroEmpty = pair.heroRect.width <= 0 || pair.heroRect.height <= 0;
+      if (!heroEmpty && pair.part === "shore-waves") {
+        assert.ok(
+          pair.animations.length >= 2 &&
+            pair.animations[0]?.hero?.duration !== pair.animations[1]?.hero?.duration,
+          `${where} 首幕/窗帘底边带 shore-waves 在正常动效模式下必须具备远近双层独立视差循环动画（实测 ${pair.animations.length} 个）`,
+        );
+      }
+    }
   }
 
   if (seamSample.bottomScrollBands) {
@@ -593,38 +868,21 @@ function maxRgbChannelDiff(a, b) {
   return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
 }
 
-/**
- * 验证在首幕/窗帘同名图元注入异色纯色测试样式后，窗帘交界线上方像素来自首幕图元，下方像素来自窗帘图元。
- */
+/** 验证首幕/窗帘异色测试下，窗帘交界线上方像素来自首幕图元，下方像素来自窗帘图元。 */
 export function evaluateSeamPaintPixels(pixelSample, { tolerance = 35 } = {}) {
   assert.ok(pixelSample && typeof pixelSample === "object", "缺少像素裁剪样本");
-  const {
-    curtainTop,
-    aboveY,
-    belowY,
-    expectedHeroRgb,
-    expectedCurtainRgb,
-    aboveRgb,
-    belowRgb,
-  } = pixelSample;
+  const { curtainTop, aboveY, belowY, expectedHeroRgb, expectedCurtainRgb, aboveRgb, belowRgb } = pixelSample;
   assert.ok(
     aboveY < curtainTop && belowY > curtainTop,
     `采样纵坐标必须跨过窗帘交界线: aboveY=${aboveY}, curtainTop=${curtainTop}, belowY=${belowY}`,
   );
+  assert.ok(maxRgbChannelDiff(expectedHeroRgb, expectedCurtainRgb) > tolerance * 2, "测试填充色区分度不足");
   assert.ok(
-    maxRgbChannelDiff(expectedHeroRgb, expectedCurtainRgb) > tolerance * 2,
-    "测试填充色区分度不足",
-  );
-
-  const aboveDiff = maxRgbChannelDiff(aboveRgb, expectedHeroRgb);
-  assert.ok(
-    aboveDiff <= tolerance,
+    maxRgbChannelDiff(aboveRgb, expectedHeroRgb) <= tolerance,
     `窗帘交界线上方像素 (${JSON.stringify(aboveRgb)}) 未命中首幕测试色 (${JSON.stringify(expectedHeroRgb)})，疑似 .acts-curtain clip-path 失效漏色`,
   );
-
-  const belowDiff = maxRgbChannelDiff(belowRgb, expectedCurtainRgb);
   assert.ok(
-    belowDiff <= tolerance,
+    maxRgbChannelDiff(belowRgb, expectedCurtainRgb) <= tolerance,
     `窗帘交界线下方像素 (${JSON.stringify(belowRgb)}) 未命中窗帘测试色 (${JSON.stringify(expectedCurtainRgb)})`,
   );
 }

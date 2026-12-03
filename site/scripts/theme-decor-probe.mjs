@@ -3,18 +3,13 @@
  * 统一维护页面侧公共几何工具片段（PAGE_GEOMETRY_HELPERS_SOURCE），消除多处注入重复。
  */
 import { clipDecorRectByCurtain, computeAnimationSampleTimes } from "./theme-decor-geometry.mjs";
+import {
+  PAGE_GEOMETRY_HELPERS_SOURCE,
+  PAGE_PAINT_HELPERS_SOURCE,
+  WAIT_TWO_FRAMES_EXPR,
+} from "./theme-decor-page-helpers.mjs";
 
-export const WAIT_TWO_FRAMES_EXPR = `new Promise((r) => {
-  let done = false;
-  const finish = () => {
-    if (!done) {
-      done = true;
-      r(true);
-    }
-  };
-  requestAnimationFrame(() => requestAnimationFrame(finish));
-  setTimeout(finish, 80);
-})`;
+export { PAGE_GEOMETRY_HELPERS_SOURCE, WAIT_TWO_FRAMES_EXPR };
 
 /**
  * 主矩阵与非降档专项预置脚本：
@@ -100,70 +95,6 @@ export const PRELOAD_20FPS_RAF_THROTTLE_SCRIPT = `(() => {
   } catch {}
   (${install20FpsRafThrottle.toString()})(window, { frameMs: 50 });
 })();`;
-
-/** 页面侧共享几何与动画辅助片段（单一定义源，供视口采样与窗帘交界采样共用） */
-export const PAGE_GEOMETRY_HELPERS_SOURCE = `
-  const toPlainRect = (r) => ({
-    left: r.left,
-    top: r.top,
-    right: r.right,
-    bottom: r.bottom,
-    width: r.width,
-    height: r.height,
-  });
-
-  const intersectRect = (a, b) => {
-    if (!a || !b) return null;
-    const left = Math.max(a.left, b.left);
-    const top = Math.max(a.top, b.top);
-    const right = Math.min(a.right, b.right);
-    const bottom = Math.min(a.bottom, b.bottom);
-    if (right <= left || bottom <= top) return null;
-    return { left, top, right, bottom, width: right - left, height: bottom - top };
-  };
-
-  const unionRects = (rects) => {
-    const nonEmpty = rects.filter((r) => r && r.width > 0 && r.height > 0);
-    if (nonEmpty.length === 0) {
-      return rects[0]
-        ? toPlainRect(rects[0])
-        : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
-    }
-    let left = Infinity;
-    let top = Infinity;
-    let right = -Infinity;
-    let bottom = -Infinity;
-    for (const r of nonEmpty) {
-      left = Math.min(left, r.left);
-      top = Math.min(top, r.top);
-      right = Math.max(right, r.right);
-      bottom = Math.max(bottom, r.bottom);
-    }
-    return { left, top, right, bottom, width: right - left, height: bottom - top };
-  };
-
-  const getInfiniteAnims = (el) =>
-    el
-      .getAnimations({ subtree: true })
-      .filter(
-        (a) =>
-          a.effect &&
-          typeof a.effect.getTiming === "function" &&
-          a.effect.getTiming().iterations === Infinity,
-      );
-
-  const isVisiblyRendered = (el) => {
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      const cs = getComputedStyle(cur);
-      if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) <= 0.01) {
-        return false;
-      }
-      cur = cur.parentElement;
-    }
-    return true;
-  };
-`;
 
 export function buildWaitForRouteReadyExpression(routeSpec, timeoutMs = 15000) {
   const specJson = JSON.stringify({ path: routeSpec.path, testId: routeSpec.testId });
@@ -253,15 +184,134 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
     const computeAnimationSampleTimes = ${computeAnimationSampleTimes.toString()};
     const clipDecorRectByCurtain = ${clipDecorRectByCurtain.toString()};
     ${PAGE_GEOMETRY_HELPERS_SOURCE}
+    ${PAGE_PAINT_HELPERS_SOURCE}
+
+    const clipBoxToPart = (tb, partBox, clipsX, clipsY) => {
+      const left = clipsX ? Math.max(partBox.left, tb.left) : tb.left;
+      const right = clipsX ? Math.min(partBox.right, tb.right) : tb.right;
+      const top = clipsY ? Math.max(partBox.top, tb.top) : tb.top;
+      const bottom = clipsY ? Math.min(partBox.bottom, tb.bottom) : tb.bottom;
+      if (right <= left || bottom <= top) return null;
+      return { left, top, right, bottom, width: right - left, height: bottom - top };
+    };
+
+    const measureRawTargetBox = (el) => {
+      if (el.tagName && el.tagName.toLowerCase() === "svg") {
+        const rawShapes = [...el.querySelectorAll(SVG_GRAPHIC_SELECTOR)].filter(
+          (s) => !s.closest("defs"),
+        );
+        if (rawShapes.length > 0) {
+          const visRects = rawShapes
+            .filter((s) => isVisiblyRendered(s))
+            .map((s) => s.getBoundingClientRect());
+          return visRects.length > 0
+            ? unionRects(visRects)
+            : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        }
+      }
+      return el.getBoundingClientRect();
+    };
+
+    const measureChildTargetInPart = (partEl, targetEl) => {
+      if (!isVisiblyRendered(targetEl)) {
+        return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      }
+      const partBox = partEl.getBoundingClientRect();
+      const partCs = getComputedStyle(partEl);
+      const clipsX = CLIP_OVERFLOWS.has(partCs.overflowX);
+      const clipsY = CLIP_OVERFLOWS.has(partCs.overflowY);
+      const clipped = clipBoxToPart(measureRawTargetBox(targetEl), partBox, clipsX, clipsY);
+      return clipped ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    };
+
+    const measureBandLayerSpan = (partEl, svgEl, availWidth) => {
+      const rect = measureChildTargetInPart(partEl, svgEl);
+      if (!rect || rect.width <= 0 || rect.height <= 0 || availWidth <= 0) {
+        return { ...rect, continuousFill: false, missingX: 0 };
+      }
+      const partBox = partEl.getBoundingClientRect();
+      const svgBox = svgEl.getBoundingClientRect();
+      if (svgBox.width <= 0 || svgBox.height <= 0 || partBox.height <= 0) {
+        return { ...rect, continuousFill: false, missingX: 0 };
+      }
+      const fillShapes = [...svgEl.querySelectorAll("path, rect, circle, ellipse, polygon")].filter(
+        (s) => {
+          if (s.closest("defs") || !isVisiblyRendered(s)) return false;
+          const scs = getComputedStyle(s);
+          const parsedFill = parseCssColorRgba(scs.fill);
+          if (parsedFill.invalid || !(parsedFill.a * Number.parseFloat(scs.fillOpacity || "1") > 0.02)) {
+            return false;
+          }
+          return true;
+        },
+      );
+      const shapeEntries = fillShapes
+        .map((s) => {
+          if (typeof s.isPointInFill !== "function" || typeof s.getScreenCTM !== "function") return null;
+          const ctm = s.getScreenCTM();
+          if (!ctm) return null;
+          try {
+            return { s, invCtm: ctm.inverse() };
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean);
+      if (shapeEntries.length === 0) {
+        return { ...rect, continuousFill: false, missingX: 0 };
+      }
+      const sampleY = partBox.bottom - Math.max(1, Math.min(3, partBox.height * 0.08));
+      const cols = Math.max(2, Math.ceil(availWidth));
+      const screenPt = new DOMPoint(0, sampleY);
+      for (let col = 0; col < cols; col += 1) {
+        const xScreen = Math.min(availWidth - 0.5, Math.max(0.5, col + 0.5));
+        if (xScreen < svgBox.left || xScreen > svgBox.right) {
+          return { ...rect, continuousFill: false, missingX: Math.round(xScreen) };
+        }
+        screenPt.x = xScreen;
+        const hitFill = shapeEntries.some(
+          ({ s, invCtm }) =>
+            s.isPointInFill(screenPt.matrixTransform(invCtm)) &&
+            isPointVisibleUnderAncestors(s, partEl, xScreen, sampleY),
+        );
+        if (!hitFill) {
+          return { ...rect, continuousFill: false, missingX: Math.round(xScreen) };
+        }
+      }
+      return { ...rect, continuousFill: true };
+    };
 
     const measureDecorPartRect = (partEl, animTargets, rootPaintClipRect) => {
-      const boxes = [partEl.getBoundingClientRect()];
+      const partBox = partEl.getBoundingClientRect();
+      const partCs = getComputedStyle(partEl);
+      const clipsX = CLIP_OVERFLOWS.has(partCs.overflowX);
+      const clipsY = CLIP_OVERFLOWS.has(partCs.overflowY);
+      const isSvgRoot = partEl.tagName.toLowerCase() === "svg";
+
+      if (!isSvgRoot) {
+        const candidates = new Set([...partEl.querySelectorAll("svg"), ...animTargets]);
+        candidates.delete(partEl);
+        const childBoxes = [];
+        for (const t of candidates) {
+          if (t && typeof t.getBoundingClientRect === "function" && isVisiblyRendered(t)) {
+            const clipped = clipBoxToPart(measureRawTargetBox(t), partBox, clipsX, clipsY);
+            if (clipped) childBoxes.push(clipped);
+          }
+        }
+        if (childBoxes.length === 0) {
+          return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        }
+        return unionRects(childBoxes);
+      }
+
+      const boxes = [toPlainRect(partBox)];
       for (const t of animTargets) {
-        if (t && t !== partEl && typeof t.getBoundingClientRect === "function") {
-          const rawTargetRect = t.getBoundingClientRect();
-          const paintedTargetRect = rootPaintClipRect
-            ? intersectRect(rawTargetRect, rootPaintClipRect)
-            : rawTargetRect;
+        if (t && t !== partEl && typeof t.getBoundingClientRect === "function" && isVisiblyRendered(t)) {
+          const partClipped = clipBoxToPart(t.getBoundingClientRect(), partBox, clipsX, clipsY);
+          const paintedTargetRect =
+            partClipped && rootPaintClipRect
+              ? intersectRect(partClipped, rootPaintClipRect)
+              : partClipped;
           if (paintedTargetRect) boxes.push(paintedTargetRect);
         }
       }
@@ -336,16 +386,140 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
       }
     }
 
+    const measurePartComputedChannelAlphas = (partEl, rootEl, visibleBox) => {
+      const out = {};
+      const modes = {};
+      for (const el of [partEl, ...partEl.querySelectorAll("*")]) {
+        for (const cls of el.classList) {
+          if (
+            cls !== "decor-fill-1" &&
+            cls !== "decor-fill-2" &&
+            cls !== "decor-fill-3" &&
+            cls !== "decor-fill-4" &&
+            cls !== "decor-stroke-3" &&
+            cls !== "decor-stroke-4" &&
+            cls !== "decor-stop-1"
+          ) {
+            continue;
+          }
+          const ch = Number(cls.slice(-1));
+          const isStroke = cls.startsWith("decor-stroke-");
+          const isStop = cls.startsWith("decor-stop-");
+          const modeKey = cls.slice("decor-".length);
+          const ecs = getComputedStyle(el);
+          const elBox = !isStop ? el.getBoundingClientRect() : null;
+          const strokeW = isStroke ? Number.parseFloat(ecs.strokeWidth || "0") : 1;
+          const paintedPt =
+            !isStop &&
+            ecs.display !== "none" &&
+            ecs.visibility !== "hidden" &&
+            (!isStroke || strokeW > 0) &&
+            isVisiblyRendered(el) &&
+            (elBox.width > 0 || elBox.height > 0)
+              ? findUnclippedPaintedPoint(el, rootEl, isStroke, visibleBox)
+              : null;
+          if (!isStop && !paintedPt) {
+            if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0], samplePoint: null };
+            if (!(modeKey in modes)) modes[modeKey] = { alpha: 0, rgb: [0, 0, 0], samplePoint: null };
+            continue;
+          }
+          if (isStop && (ecs.display === "none" || ecs.visibility === "hidden")) {
+            if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0], samplePoint: null };
+            if (!(modeKey in modes)) modes[modeKey] = { alpha: 0, rgb: [0, 0, 0], samplePoint: null };
+            continue;
+          }
+          const paintVal = isStroke ? ecs.stroke : isStop ? ecs.stopColor : ecs.fill;
+          const parsedPaint = parseCssColorRgba(paintVal);
+          if (parsedPaint.invalid) {
+            out[ch] = { alpha: 0, rgb: null, invalidPaint: parsedPaint.invalid, samplePoint: null };
+            modes[modeKey] = { alpha: 0, rgb: null, invalidPaint: parsedPaint.invalid, samplePoint: null };
+            continue;
+          }
+          if (parsedPaint.a <= 0) {
+            if (!(ch in out)) out[ch] = { alpha: 0, rgb: parsedPaint.rgb, samplePoint: null };
+            if (!(modeKey in modes)) modes[modeKey] = { alpha: 0, rgb: parsedPaint.rgb, samplePoint: null };
+            continue;
+          }
+          let paintAlpha =
+            parsedPaint.a *
+            Number.parseFloat(
+              (isStroke ? ecs.strokeOpacity : isStop ? ecs.stopOpacity : ecs.fillOpacity) || "1",
+            );
+          let samplePoint = paintedPt;
+          if (isStop) {
+            const gradEl = el.closest("radialGradient, linearGradient");
+            const gradRef = gradEl && gradEl.id ? "#" + gradEl.id : "";
+            const userEntries = gradRef
+              ? [...partEl.querySelectorAll("path, circle, ellipse, rect, polygon")]
+                  .filter(
+                    (u) =>
+                      !u.closest("defs") &&
+                      isVisiblyRendered(u) &&
+                      getComputedStyle(u).fill.includes(gradRef),
+                  )
+                  .map((u) => ({ u, pt: findUnclippedPaintedPoint(u, rootEl, false, visibleBox) }))
+                  .filter((item) => Boolean(item.pt))
+              : [];
+            if (userEntries.length === 0) {
+              paintAlpha = 0;
+              samplePoint = null;
+            } else {
+              let bestUserAlpha = 0;
+              let bestPt = userEntries[0].pt;
+              for (const { u, pt } of userEntries) {
+                let ua = Number.parseFloat(getComputedStyle(u).fillOpacity || "1");
+                let cur = u;
+                while (cur && cur.nodeType === 1) {
+                  ua *= Number.parseFloat(getComputedStyle(cur).opacity || "1");
+                  if (cur === partEl) break;
+                  cur = cur.parentElement;
+                }
+                if (ua > bestUserAlpha) {
+                  bestUserAlpha = ua;
+                  bestPt = pt;
+                }
+              }
+              paintAlpha *= bestUserAlpha;
+              samplePoint = bestPt;
+            }
+          } else {
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              paintAlpha *= Number.parseFloat(getComputedStyle(cur).opacity || "1");
+              if (cur === partEl) break;
+              cur = cur.parentElement;
+            }
+          }
+          const rec = {
+            alpha: paintAlpha,
+            rgb: parsedPaint.rgb,
+            samplePoint: paintAlpha > 0 ? samplePoint : null,
+            ...(isStop ? { isGradientStop: true } : {}),
+          };
+          const prev = out[ch];
+          if (!prev || (!prev.invalidPaint && paintAlpha > prev.alpha)) out[ch] = { ...rec };
+          const prevMode = modes[modeKey];
+          if (!prevMode || (!prevMode.invalidPaint && paintAlpha > prevMode.alpha)) modes[modeKey] = { ...rec };
+        }
+      }
+      return { channelAlphas: out, paintModes: modes };
+    };
+
     const roots = [];
     const parts = [];
     for (const rootEl of document.querySelectorAll(".theme-decor")) {
       const placement = rootEl.getAttribute("data-placement") || "global";
       const scene = rootEl.getAttribute("data-scene") || "";
       const gutterCss = rootEl.style.getPropertyValue("--decor-gutter").trim();
-      const rootContain = getComputedStyle(rootEl).contain || "";
+      const rootCs = getComputedStyle(rootEl);
+      const rootContain = rootCs.contain || "";
       const rootPaintClipRect = /\\b(?:paint|content|strict)\\b/.test(rootContain)
         ? toPlainRect(rootEl.getBoundingClientRect())
         : null;
+      const sceneEl = rootEl.querySelector(".theme-decor-scene");
+      const sceneOpacity =
+        Number.parseFloat(rootCs.opacity || "1") *
+        (sceneEl ? Number.parseFloat(getComputedStyle(sceneEl).opacity || "1") : 1);
       const partEls = [...rootEl.querySelectorAll("[data-decor-part]")];
       roots.push({
         placement,
@@ -353,6 +527,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
         gutterCss,
         domPartCount: partEls.length,
         hasStaticClass: rootEl.classList.contains("theme-decor--static"),
+        sceneOpacity,
       });
 
       for (const partEl of partEls) {
@@ -390,34 +565,110 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           }
         }
 
+        const isAnimActivelyRunning = (a) => {
+          if (a.playState !== "running") return false;
+          const tgt = a.effect?.target;
+          if (tgt && tgt.nodeType === 1) {
+            const aps = String(getComputedStyle(tgt).animationPlayState || "");
+            if (aps.split(",").some((s) => s.trim() === "paused")) return false;
+          }
+          return true;
+        };
         const saved = infiniteAnims.map((a) => ({
           anim: a,
-          wasPlaying: a.playState === "running",
+          wasPlaying: isAnimActivelyRunning(a),
           currentTime: a.currentTime,
           startTime: a.startTime,
         }));
+        const wasPlayingSet = new Set(saved.filter((s) => s.wasPlaying).map((s) => s.anim));
 
         let baseRect;
+        let spinBaseRects;
+        let spinCenterDriftPx;
+        let spinPhaseCount;
+        let spinAngleSpanDeg;
+        let bandLayerPhaseSpans;
         const phaseRects = [];
         try {
           if (display === "none") {
             baseRect = toPlainRect(partEl.getBoundingClientRect());
             phaseRects.push(baseRect);
-          } else if (isSpin && infiniteAnims.length > 0) {
-            for (const anim of infiniteAnims) {
+          } else if (isSpin) {
+            const spinAnims = infiniteAnims.filter(
+              (a) =>
+                wasPlayingSet.has(a) &&
+                (a.animationName === "decorSpin" || a.effect?.target?.classList?.contains("decor-spin")),
+            );
+            const targetAnims = spinAnims.length > 0 ? spinAnims : infiniteAnims;
+            const animSampleLists = targetAnims.map((anim) => {
               const t = anim.effect.getTiming();
-              const [baseTime] = computeAnimationSampleTimes({
-                duration: Number(t.duration),
-                delay: Number(t.delay) || 0,
-                direction: t.direction || "normal",
-              });
+              const times = computeAnimationSampleTimes({ duration: Number(t.duration), delay: Number(t.delay) || 0, direction: t.direction || "normal" });
               anim.pause();
-              anim.currentTime = baseTime;
+              anim.currentTime = times[0];
+              return { anim, times };
+            });
+
+            const rawSpinTargets = partEl.classList.contains("decor-spin") ? [partEl] : [...partEl.querySelectorAll(".decor-spin")];
+            const spinTargets = (rawSpinTargets.length > 0 ? rawSpinTargets : animTargets).filter(
+              (t) => t && typeof t.getBoundingClientRect === "function" && isVisiblyRendered(t),
+            );
+            spinBaseRects = spinTargets.map((t) => toPlainRect(t.getBoundingClientRect()));
+            const baseCenters = spinBaseRects.map((r) => ({ cx: r.left + r.width / 2, cy: r.top + r.height / 2 }));
+
+            const staticLeafRects = [];
+            if (!partEl.classList.contains("decor-spin")) {
+              for (const leaf of partEl.querySelectorAll("path, circle, ellipse, rect, polygon, polyline, line")) {
+                if (leaf.closest(".decor-spin, defs") || !isVisiblyRendered(leaf)) continue;
+                const lr = toPlainRect(leaf.getBoundingClientRect());
+                const paintedLr = rootPaintClipRect ? intersectRect(lr, rootPaintClipRect) : lr;
+                if (paintedLr && paintedLr.width > 0 && paintedLr.height > 0) staticLeafRects.push(paintedLr);
+              }
             }
-            baseRect = measureDecorPartRect(partEl, animTargets, rootPaintClipRect);
-            phaseRects.push(baseRect);
+
+            baseRect =
+              spinBaseRects.length > 0 || staticLeafRects.length > 0
+                ? unionRects([...spinBaseRects, ...staticLeafRects])
+                : measureDecorPartRect(partEl, animTargets, rootPaintClipRect);
+            phaseRects.push(...staticLeafRects);
+
+            if (spinAnims.length > 0 && spinTargets.length > 0) {
+              spinCenterDriftPx = 0;
+              spinPhaseCount = 0;
+              const phaseAngles = [];
+              for (const { anim, times } of animSampleLists) {
+                for (const st of times) {
+                  anim.currentTime = st;
+                  spinPhaseCount += 1;
+                  for (let idx = 0; idx < spinTargets.length; idx += 1) {
+                    const pr = toPlainRect(spinTargets[idx].getBoundingClientRect());
+                    const paintedPr = rootPaintClipRect ? intersectRect(pr, rootPaintClipRect) : pr;
+                    if (paintedPr) phaseRects.push(paintedPr);
+                    const drift = Math.hypot(pr.left + pr.width / 2 - baseCenters[idx].cx, pr.top + pr.height / 2 - baseCenters[idx].cy);
+                    if (drift > spinCenterDriftPx) spinCenterDriftPx = drift;
+                    const tf = getComputedStyle(spinTargets[idx]).transform;
+                    const mat = tf && tf !== "none" ? new DOMMatrixReadOnly(tf) : null;
+                    const deg = mat ? ((((Math.atan2(mat.b, mat.a) * 180) / Math.PI) % 360) + 360) % 360 : 0;
+                    phaseAngles.push(deg);
+                  }
+                }
+                anim.currentTime = times[0];
+              }
+              if (phaseAngles.length >= 2) {
+                const sorted = [...phaseAngles].sort((a, b) => a - b);
+                let maxGap = 0;
+                for (let i = 0; i < sorted.length; i += 1) {
+                  const gap = i + 1 < sorted.length ? sorted[i + 1] - sorted[i] : sorted[0] + 360 - sorted[i];
+                  if (gap > maxGap) maxGap = gap;
+                }
+                spinAngleSpanDeg = 360 - maxGap;
+              } else {
+                spinAngleSpanDeg = 0;
+              }
+            }
+            if (phaseRects.length === 0) phaseRects.push(baseRect);
           } else if (infiniteAnims.length > 0) {
             baseRect = measureDecorPartRect(partEl, animTargets, rootPaintClipRect);
+            const isContainerBand = isBand && partEl.tagName.toLowerCase() !== "svg";
             for (const anim of infiniteAnims) {
               const t = anim.effect.getTiming();
               const sampleTimes = computeAnimationSampleTimes({
@@ -425,15 +676,48 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
                 delay: Number(t.delay) || 0,
                 direction: t.direction || "normal",
               });
+              const targetEl = anim.effect?.target;
               anim.pause();
               for (const st of sampleTimes) {
                 anim.currentTime = st;
                 phaseRects.push(measureDecorPartRect(partEl, animTargets, rootPaintClipRect));
+                if (isContainerBand && targetEl && targetEl !== partEl) {
+                  phaseRects.push(measureChildTargetInPart(partEl, targetEl));
+                }
               }
             }
           } else {
             baseRect = measureDecorPartRect(partEl, animTargets, rootPaintClipRect);
             phaseRects.push(baseRect);
+          }
+
+          if (display !== "none" && isBand && partEl.tagName.toLowerCase() !== "svg") {
+            bandLayerPhaseSpans = [...partEl.querySelectorAll(":scope > svg")].map((svgEl, svgIdx) => {
+              const layer = svgEl.getAttribute("class") || ("svg-" + svgIdx);
+              const svgAnim = infiniteAnims.find((a) => a.effect?.target === svgEl && wasPlayingSet.has(a));
+              if (!svgAnim) {
+                return { layer, animCount: 0, durationMs: 0, maxShiftPx: 0, phaseRects: [measureBandLayerSpan(partEl, svgEl, clientWidth)] };
+              }
+              const t = svgAnim.effect.getTiming();
+              const durationMs = Number(t.duration) || 0;
+              const dir = t.direction || "normal";
+              const times = computeAnimationSampleTimes({ duration: durationMs, delay: Number(t.delay) || 0, direction: dir });
+              svgAnim.pause();
+              svgAnim.currentTime = times[0];
+              const startBox = svgEl.getBoundingClientRect();
+              const tilePeriodPx = startBox.width / 2;
+              const fullPeriodMs = dir === "alternate" || dir === "alternate-reverse" ? durationMs * 2 : durationMs;
+              svgAnim.currentTime = times[0] + fullPeriodMs * 0.9999;
+              const cycleShiftPx = Math.abs(startBox.left - svgEl.getBoundingClientRect().left);
+              const rawLefts = [];
+              const phaseRects = times.map((st) => {
+                svgAnim.currentTime = st;
+                rawLefts.push(svgEl.getBoundingClientRect().left);
+                return measureBandLayerSpan(partEl, svgEl, clientWidth);
+              });
+              const maxShiftPx = rawLefts.length >= 2 ? Math.max(...rawLefts) - Math.min(...rawLefts) : 0;
+              return { layer, animCount: 1, durationMs, maxShiftPx, tilePeriodPx, cycleShiftPx, phaseRects };
+            });
           }
         } finally {
           for (const item of saved) {
@@ -450,6 +734,19 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           }
         }
 
+        const visibleBox = clipDecorRectByCurtain(
+          { left: 0, top: 0, right: clientWidth, bottom: innerHeight, width: clientWidth, height: innerHeight },
+          placement,
+          curtainTop,
+          innerHeight,
+        );
+        const paintMetrics =
+          kind === "surface" && visibility === "visible" && display !== "none" && visibleBox
+            ? measurePartComputedChannelAlphas(partEl, rootEl, visibleBox)
+            : undefined;
+        const channelAlphas = paintMetrics?.channelAlphas;
+        const paintModes = paintMetrics?.paintModes;
+
         parts.push({
           name,
           kind,
@@ -459,11 +756,22 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
           isBand,
           isSpin,
           baseRect,
+          ...(spinBaseRects !== undefined ? { spinBaseRects } : {}),
+          ...(spinCenterDriftPx !== undefined ? { spinCenterDriftPx } : {}),
+          ...(spinPhaseCount !== undefined ? { spinPhaseCount } : {}),
+          ...(spinAngleSpanDeg !== undefined ? { spinAngleSpanDeg } : {}),
+          ...(bandLayerPhaseSpans !== undefined ? { bandLayerPhaseSpans } : {}),
+          ...(channelAlphas !== undefined ? { channelAlphas } : {}),
+          ...(paintModes !== undefined ? { paintModes } : {}),
           phaseRects,
           hitInsideDecor,
         });
       }
     }
+
+    const reducedMotion = Boolean(
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+    );
 
     return {
       label: ${JSON.stringify(label)},
@@ -475,8 +783,10 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
       gutter,
       decorBandHeight,
       curtainTop,
+      reducedMotion,
       siteHeaderRect,
       heroContentRect,
+      liveBgMeta: collectLivePageBackgroundMeta(curtainEl),
       textRects,
       svgTextRectCount,
       roots,
@@ -485,283 +795,75 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
   })()`;
 }
 
-/** 构建窗帘交界处首幕与窗帘两份 surface 图元动画同步及包围盒对齐采样表达式。 */
-export function buildCollectCurtainSeamExpression({ label, tallHero = false }) {
-  return `(() => {
-    ${PAGE_GEOMETRY_HELPERS_SOURCE}
+export const PRELOAD_PAGE_ERROR_RECORDER_SCRIPT = `(() => {
+  window.__wjhDecorPageErrors = [];
+  window.addEventListener("error", (e) => {
+    const msg = String((e && (e.message || e.error)) || "window.error");
+    if (msg.includes("ResizeObserver loop")) return;
+    window.__wjhDecorPageErrors.push(msg);
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    const r = e && e.reason;
+    window.__wjhDecorPageErrors.push(String((r && r.message) || r || "unhandledrejection"));
+  });
+})();`;
 
-    const heroRoot = document.querySelector(".theme-decor--hero");
-    const curtainRoot = document.querySelector(".theme-decor--curtain");
-    if (!heroRoot || !curtainRoot) {
-      throw new Error("首页缺少 .theme-decor--hero 或 .theme-decor--curtain");
-    }
-    const hasStaticDecor =
-      heroRoot.classList.contains("theme-decor--static") ||
-      curtainRoot.classList.contains("theme-decor--static");
-
-    const heroSurfaces = [...heroRoot.querySelectorAll('[data-decor-kind="surface"]')];
-    const curtainSurfaces = [...curtainRoot.querySelectorAll('[data-decor-kind="surface"]')];
-    if (heroSurfaces.length !== curtainSurfaces.length) {
-      throw new Error(
-        "首幕与窗帘 surface 图元总数不一致: " + heroSurfaces.length + " vs " + curtainSurfaces.length,
-      );
-    }
-
-    const records = [];
-    for (const hPart of heroSurfaces) {
-      const partName = hPart.getAttribute("data-decor-part");
-      const cPart = curtainRoot.querySelector('[data-decor-part="' + CSS.escape(partName) + '"]');
-      if (!cPart) {
-        throw new Error("窗帘层缺少同名 surface 图元: " + partName);
+export function buildFirstSessionSplashPollExpression() {
+  return `new Promise((resolveSplash, rejectSplash) => {
+    let duringSplash = null;
+    const deadline = performance.now() + 12000;
+    const pollDuring = () => {
+      const splashEl = document.querySelector('[data-testid="splash"]');
+      const heroRoot = document.querySelector('.theme-decor--hero');
+      if (splashEl && heroRoot && document.documentElement.style.overflow === 'hidden') {
+        const cw = document.documentElement.clientWidth;
+        const accents = heroRoot.querySelectorAll('[data-decor-kind="accent"]').length;
+        if (cw >= 1328 && accents > 0) {
+          duringSplash = { clientWidth: cw, heroAccentCount: accents };
+          pollAfter();
+          return;
+        }
       }
-      const hAnims = getInfiniteAnims(hPart);
-      const cAnims = getInfiniteAnims(cPart);
-      if (hAnims.length !== cAnims.length) {
-        throw new Error("首幕与窗帘动画数量不一致 (" + partName + "): " + hAnims.length + " vs " + cAnims.length);
+      if (performance.now() > deadline) {
+        rejectSplash(new Error('未能在开屏期间观测到 clientWidth >= 1328 且存在亮点'));
+        return;
       }
-      const animMeta = hAnims.map((ha, idx) => {
-        const ca = cAnims[idx];
-        const ht = ha.effect.getTiming();
-        const ct = ca.effect.getTiming();
-        return {
-          ha,
-          ca,
-          meta: {
-            name: ha.animationName || String(idx),
-            hero: {
-              startTime: ha.startTime === null ? null : Number(ha.startTime),
-              duration: Number(ht.duration),
-              delay: Number(ht.delay) || 0,
-              direction: ht.direction || "normal",
-            },
-            curtain: {
-              startTime: ca.startTime === null ? null : Number(ca.startTime),
-              duration: Number(ct.duration),
-              delay: Number(ct.delay) || 0,
-              direction: ct.direction || "normal",
-            },
-          },
-        };
-      });
-      records.push({ partName, hPart, cPart, animMeta });
-    }
-
-    const now = Number(document.timeline.currentTime);
-    for (const rec of records) {
-      for (const item of rec.animMeta) {
-        const hStart = item.meta.hero.startTime ?? 0;
-        const cStart = item.meta.curtain.startTime ?? 0;
-        item.ha.pause();
-        item.ca.pause();
-        item.ha.currentTime = now - hStart;
-        item.ca.currentTime = now - cStart;
-      }
-    }
-
-    const pairs = records.map((rec) => {
-      const hTargets = rec.animMeta.map((x) => x.ha.effect?.target).filter(Boolean);
-      const cTargets = rec.animMeta.map((x) => x.ca.effect?.target).filter(Boolean);
-      const heroRect = unionRects([rec.hPart.getBoundingClientRect(), ...hTargets.map((t) => t.getBoundingClientRect())]);
-      const curtainRect = unionRects([rec.cPart.getBoundingClientRect(), ...cTargets.map((t) => t.getBoundingClientRect())]);
-      return {
-        part: rec.partName,
-        isBand: rec.hPart.classList.contains("decor-band") || rec.partName.endsWith("-band"),
-        heroRect,
-        curtainRect,
-        animations: rec.animMeta.map((x) => x.meta),
-      };
-    });
-
-    const actHeroHeight = document.querySelector(".act-hero")?.getBoundingClientRect().height ?? 0;
-
-    window.scrollTo(0, document.documentElement.scrollHeight);
-    const heroBand = heroRoot.querySelector(".decor-band");
-    const curtainBand = curtainRoot.querySelector(".decor-band");
-    const bottomScrollBands =
-      heroBand && curtainBand
-        ? {
-            innerHeight: window.innerHeight,
-            heroBandBottom: heroBand.getBoundingClientRect().bottom,
-            curtainBandBottom: curtainBand.getBoundingClientRect().bottom,
-          }
-        : undefined;
-
-    document.getElementById("__decor-tall-hero-test")?.remove();
-
-    return {
-      label: ${JSON.stringify(label)},
-      innerHeight: window.innerHeight,
-      actHeroHeight,
-      expectTallHero: ${JSON.stringify(tallHero)},
-      hasStaticDecor,
-      pairs,
-      bottomScrollBands,
+      setTimeout(pollDuring, 25);
     };
-  })()`;
-}
 
-/** 构建窗帘交界像素裁剪测试定位与异色纯色填充注入表达式。 */
-export function buildSetupSeamPaintTestExpression() {
-  return `(() => {
-    const now = Number(document.timeline.currentTime);
-    for (const anim of document.querySelectorAll(".theme-decor")) {
-      for (const a of anim.getAnimations({ subtree: true })) {
-        if (a.effect?.getTiming?.().iterations === Infinity) {
-          const st = a.startTime === null ? 0 : Number(a.startTime);
-          a.pause();
-          a.currentTime = now - st;
-        }
-      }
-    }
-
-    const heroRoot = document.querySelector(".theme-decor--hero");
-    const candidates = [
-      heroRoot?.querySelector('[data-decor-part="forest-fern"]'),
-      heroRoot?.querySelector(".decor-corner--left"),
-      heroRoot?.querySelector(".decor-band"),
-    ].filter(Boolean);
-
-    const dy = 5;
-    let chosen = null;
-
-    for (const partEl of candidates) {
-      const partName = partEl.getAttribute("data-decor-part");
-      const rect = partEl.getBoundingClientRect();
-      if (rect.width <= 4 || rect.height <= dy * 3) continue;
-      const midY = Math.round(rect.top + rect.height / 2);
-      const svg = partEl.tagName.toLowerCase() === "svg" ? partEl : partEl.querySelector("svg");
-      if (!svg || typeof svg.createSVGPoint !== "function") continue;
-      const paths = [...svg.querySelectorAll("path, circle, rect, polygon")].filter(
-        (p) => typeof p.isPointInFill === "function" && getComputedStyle(p).fill !== "none",
-      );
-
-      const pt = svg.createSVGPoint();
-      const isFilledAt = (screenX, screenY) => {
-        for (const p of paths) {
-          const ctm = p.getScreenCTM();
-          if (!ctm) continue;
-          pt.x = screenX;
-          pt.y = screenY;
-          const local = pt.matrixTransform(ctm.inverse());
-          if (p.isPointInFill(local)) return true;
-        }
-        return false;
-      };
-
-      for (let yOffset = 0; yOffset <= Math.floor(rect.height / 2) - dy - 2; yOffset += 2) {
-        for (const sign of [0, 1, -1]) {
-          if (yOffset === 0 && sign !== 0) continue;
-          const y = midY + sign * yOffset;
-          for (let x = Math.ceil(rect.left) + 2; x <= Math.floor(rect.right) - 2; x += 1) {
-            if (
-              isFilledAt(x, y - dy) &&
-              isFilledAt(x, y - 2) &&
-              isFilledAt(x, y + 2) &&
-              isFilledAt(x, y + dy)
-            ) {
-              chosen = { partName, sampleX: x, targetSeamY: y, dy, midY };
-              break;
-            }
-          }
-          if (chosen) break;
-        }
-        if (chosen) break;
-      }
-      if (chosen) break;
-    }
-
-    if (!chosen) {
-      throw new Error("未能在可见左下主体或底边带中找到填充路径覆盖列");
-    }
-
-    const curtain = document.querySelector(".acts-curtain");
-    const curTop = curtain.getBoundingClientRect().top;
-    window.scrollTo(0, Math.max(0, window.scrollY + (curTop - chosen.targetSeamY)));
-
-    const style = document.createElement("style");
-    style.id = "__decor-seam-paint-test";
-    const esc = CSS.escape(chosen.partName);
-    style.textContent = [
-      ".theme-decor--hero .theme-decor-scene, .theme-decor--curtain .theme-decor-scene { opacity: 1 !important; }",
-      ".theme-decor--hero [data-decor-part=\\"" + esc + "\\"], .theme-decor--hero [data-decor-part=\\"" + esc + "\\"] * { fill: rgb(255, 0, 0) !important; fill-opacity: 1 !important; stroke: none !important; }",
-      ".theme-decor--curtain [data-decor-part=\\"" + esc + "\\"], .theme-decor--curtain [data-decor-part=\\"" + esc + "\\"] * { fill: rgb(0, 220, 0) !important; fill-opacity: 1 !important; stroke: none !important; }",
-    ].join("\\n");
-    document.head.appendChild(style);
-
-    return new Promise((r) =>
-      requestAnimationFrame(() =>
-        requestAnimationFrame(() => {
-          const actualCurtainTop = curtain.getBoundingClientRect().top;
-          r({
-            ...chosen,
-            curtainTop: actualCurtainTop,
-            innerWidth: window.innerWidth,
-            innerHeight: window.innerHeight,
-          });
-        }),
-      ),
-    );
-  })()`;
-}
-
-/**
- * 构建 1920×1080 首页首张 README 卡片标题与首幕亮点垂直中心对齐表达式：
- * 若首次对齐后偏差仍 > 1.5px，则按残差再微调滚动重试一次后返回实测坐标。
- */
-export function buildReadmeCardTitleAlignExpression() {
-  return `new Promise((resolveAlign, rejectAlign) => {
-    const heroAccent = document.querySelector('.theme-decor--hero [data-decor-kind="accent"]');
-    const firstCardSvgText = document.querySelector('.readme-card.is-loaded svg text');
-    if (!heroAccent || !firstCardSvgText) {
-      rejectAlign(new Error('1920x1080 缺少首幕亮点或已加载 README 卡片 SVG <text>'));
-      return;
-    }
-    const waitFrames = (cb) => {
-      let done = false;
-      const finish = () => {
-        if (!done) {
+    const pollAfter = () => {
+      const splashEl = document.querySelector('[data-testid="splash"]');
+      if (!splashEl && document.documentElement.style.overflow !== 'hidden') {
+        let done = false;
+        const finishAfter = () => {
+          if (done) return;
           done = true;
-          cb();
-        }
-      };
-      requestAnimationFrame(() => requestAnimationFrame(finish));
-      setTimeout(finish, 80);
-    };
-    const accentRect = heroAccent.getBoundingClientRect();
-    const targetY = accentRect.top + accentRect.height / 2;
-    const textRect = firstCardSvgText.getBoundingClientRect();
-    const textCenterY = textRect.top + textRect.height / 2;
-    window.scrollTo(0, Math.max(0, window.scrollY + (textCenterY - targetY)));
-
-    const actCards = document.querySelector('.act-cards');
-    const deadline = performance.now() + 5000;
-    const poll = () => {
-      const cs = actCards ? getComputedStyle(actCards) : null;
-      if (!cs || (parseFloat(cs.opacity) >= 0.99 && cs.transform === 'none')) {
-        const adjustOnce = (retriesLeft) => {
-          const curRect = firstCardSvgText.getBoundingClientRect();
-          const curCenterY = curRect.top + curRect.height / 2;
-          if (Math.abs(curCenterY - targetY) > 1.5 && retriesLeft > 0) {
-            window.scrollTo(0, Math.max(0, window.scrollY + (curCenterY - targetY)));
-            waitFrames(() => adjustOnce(retriesLeft - 1));
-            return;
-          }
-          resolveAlign({
-            targetY,
-            settledTextCenterY: curCenterY,
-            settledTextLeft: curRect.left,
-            curtainTop: document.querySelector('.acts-curtain').getBoundingClientRect().top,
-          });
+          const heroRoot = document.querySelector('.theme-decor--hero');
+          const afterSplash = {
+            clientWidth: document.documentElement.clientWidth,
+            heroAccentCount: heroRoot
+              ? heroRoot.querySelectorAll('[data-decor-kind="accent"]').length
+              : -1,
+          };
+          resolveSplash({ duringSplash, afterSplash });
         };
-        adjustOnce(2);
+        requestAnimationFrame(() => requestAnimationFrame(finishAfter));
+        setTimeout(finishAfter, 100);
         return;
       }
       if (performance.now() > deadline) {
-        rejectAlign(new Error('等待 .act-cards 入场动画完成超时'));
+        rejectSplash(new Error('等待开屏退场结束超时'));
         return;
       }
-      setTimeout(poll, 40);
+      setTimeout(pollAfter, 50);
     };
-    poll();
+
+    pollDuring();
   })`;
 }
+
+export {
+  buildCollectCurtainSeamExpression,
+  buildReadmeCardTitleAlignExpression,
+  buildSetupSeamPaintTestExpression,
+} from "./theme-decor-seam-probe.mjs";

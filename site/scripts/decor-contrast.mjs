@@ -48,7 +48,7 @@ export function compositeGroup(base, layers, groupOpacity) {
   let alpha = 0;
   for (const { rgb, alpha: a } of layers) {
     const outA = a + alpha * (1 - a);
-    color = color.map((c, i) => (rgb[i] * a + c * alpha * (1 - a)) / outA);
+    color = outA === 0 ? [0, 0, 0] : color.map((c, i) => (rgb[i] * a + c * alpha * (1 - a)) / outA);
     alpha = outA;
   }
   return over(base, color, alpha * groupOpacity);
@@ -126,13 +126,15 @@ export function numberOf(vars, name) {
   return n;
 }
 
-const RADIAL_RE =
+const RADIAL_VAR_RE =
   /radial-gradient\(\s*([\d.]+)% ([\d.]+)% at ([\d.]+)% ([\d.]+)%,\s*rgba\(var\(--([a-z0-9-]+)-rgb\),\s*([\d.]+)\)\s+0%,\s*transparent\s+([\d.]+)%\s*\)/g;
+const RADIAL_RESOLVED_RE =
+  /radial-gradient\(\s*([\d.]+)% ([\d.]+)% at ([\d.]+)% ([\d.]+)%,\s*rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\s*\)\s+0%,\s*(?:transparent|rgba\(\s*0[,\s]+0[,\s]+0[,\s/]+0\s*\))\s+([\d.]+)%\s*\)/g;
 
-/** 解析 --page-background / --page-orbs 里的径向渐变层（CSS 中先写的在上层） */
+/** 解析 --page-background / --page-orbs 里的径向渐变层（支持源码 var(--*-rgb) 与浏览器计算态 rgba(R,G,B,A)） */
 export function parseRadials(value) {
   const layers = [];
-  for (const m of value.matchAll(RADIAL_RE)) {
+  for (const m of value.matchAll(RADIAL_VAR_RE)) {
     layers.push({
       rx: Number(m[1]),
       ry: Number(m[2]),
@@ -141,6 +143,18 @@ export function parseRadials(value) {
       channel: m[5],
       alpha: Number(m[6]),
       stop: Number(m[7]) / 100,
+    });
+  }
+  if (layers.length > 0) return layers;
+  for (const m of value.matchAll(RADIAL_RESOLVED_RE)) {
+    layers.push({
+      rx: Number(m[1]),
+      ry: Number(m[2]),
+      cx: Number(m[3]),
+      cy: Number(m[4]),
+      rgb: [Number(m[5]), Number(m[6]), Number(m[7])],
+      alpha: m[8] === undefined ? 1 : Number(m[8]),
+      stop: Number(m[9]) / 100,
     });
   }
   return layers;
@@ -173,12 +187,12 @@ export function pageBackgroundsAt(vars, x, y) {
   for (const base of bases) {
     let c = base;
     for (const layer of [...radials].reverse()) {
-      c = over(c, rgbOf(vars, layer.channel), radialAlphaAt(layer, x, y));
+      c = over(c, layer.rgb ?? rgbOf(vars, layer.channel), radialAlphaAt(layer, x, y));
     }
     out.push(c);
     let withOrbs = c;
     for (const layer of [...orbs].reverse()) {
-      withOrbs = over(withOrbs, rgbOf(vars, layer.channel), radialAlphaAt(layer, ox, oy, 4));
+      withOrbs = over(withOrbs, layer.rgb ?? rgbOf(vars, layer.channel), radialAlphaAt(layer, ox, oy, 4));
     }
     out.push(withOrbs);
   }

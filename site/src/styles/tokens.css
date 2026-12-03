@@ -44,10 +44,10 @@
   --rc-text-rgb: 56, 189, 174;
   --rc-badge-fg-rgb: 255, 255, 255;
   /* 主题装饰通道（ThemeDecor）：1 远景大面积、2 中景、3 点缀条纹、4 茎干细线、glow 仅限外侧留白的亮点 */
-  --decor-1-rgb: 9, 14, 32;
-  --decor-2-rgb: 16, 24, 50;
-  --decor-3-rgb: 22, 30, 58;
-  --decor-4-rgb: 12, 18, 40;
+  --decor-1-rgb: 2, 5, 14;
+  --decor-2-rgb: 1, 3, 10;
+  --decor-3-rgb: 6, 10, 24;
+  --decor-4-rgb: 4, 7, 18;
   --decor-glow-rgb: 240, 244, 255;
 
   /* 派生不透明色 */
@@ -83,7 +83,7 @@
   --comment-meta-fg: var(--text-muted);
   --placeholder-fg: rgba(var(--text-muted-rgb), 0.85);
   /* 主题装饰整层强度（.theme-decor-scene 的 opacity）与底边带高度 */
-  --decor-opacity: 0.7;
+  --decor-opacity: 0.92;
   --decor-band-h: clamp(28px, 6vh, 64px);
   --card-shadow:
     0 1px 2px rgba(var(--shadow-rgb), 0.4),
@@ -172,13 +172,13 @@
   --rc-icon-rgb: 111, 214, 176;
   --rc-text-rgb: 196, 228, 204;
   --rc-badge-fg-rgb: 238, 247, 239;
-  --decor-1-rgb: 4, 13, 8;
-  --decor-2-rgb: 9, 28, 17;
+  --decor-1-rgb: 0, 2, 1;
+  --decor-2-rgb: 0, 1, 0;
   --decor-3-rgb: 34, 72, 40;
-  --decor-4-rgb: 16, 24, 12;
+  --decor-4-rgb: 0, 2, 1;
   --decor-glow-rgb: 214, 236, 140;
 
-  --decor-opacity: 0.9;
+  --decor-opacity: 0.95;
 }
 
 :root[data-theme="shore"] {
@@ -225,10 +225,10 @@
   --rc-icon-rgb: 138, 72, 8;
   --rc-text-rgb: 35, 50, 58;
   --rc-badge-fg-rgb: 35, 50, 58;
-  --decor-1-rgb: 232, 250, 247;
-  --decor-2-rgb: 220, 250, 245;
-  --decor-3-rgb: 255, 240, 230;
-  --decor-4-rgb: 252, 244, 228;
+  --decor-1-rgb: 206, 252, 248;
+  --decor-2-rgb: 186, 252, 244;
+  --decor-3-rgb: 255, 248, 186;
+  --decor-4-rgb: 255, 255, 255;
   --decor-glow-rgb: 255, 255, 255;
 
   /* 浅色主题集中覆盖的复合与局部语义变量（组件 CSS 零 [data-theme] 选择器） */
@@ -242,7 +242,7 @@
   --loader-fg: var(--text-muted);
   --comment-meta-fg: var(--text-main);
   --placeholder-fg: var(--text-muted);
-  --decor-opacity: 0.9;
+  --decor-opacity: 0.95;
   --page-background:
     radial-gradient(
       120% 130% at 8% 6%,
