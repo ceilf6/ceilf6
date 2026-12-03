@@ -673,6 +673,7 @@ class WorkflowSnippetTests(unittest.TestCase):
             self.assertEqual(out_gemini["engine"], "codex,claude-code,dsh")
             self.assertEqual(out_gemini["agy_model"], "")
             self.assertEqual(out_gemini["head_sha"], sha_gemini)
+            self.assertIn("google", out_gemini["reason"])
 
             _git(
                 pr_dir,
