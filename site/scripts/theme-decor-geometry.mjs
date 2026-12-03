@@ -116,12 +116,7 @@ export function parseDeliveredThemesArg(argv) {
   return themes;
 }
 
-/**
- * 计算循环动画的关键相位采样时刻（单位与 duration/delay 一致，Web Animations 为毫秒）。
- * - alternate / alternate-reverse 的完整周期为 2 * duration；以偶迭代起点对齐正向 0 -> 1 区间，
- *   采样 k = 0..4 共 5 个时刻（覆盖 0、1/4、1/2、3/4、1，确保负延迟下同样命中两端极值）。
- * - 单向动画采样 k = 0..3 共 4 个时刻。
- */
+/** 计算循环动画关键相位采样时刻（alternate 周期 2*duration 采 0..4 共 5 点；单向采 0..3 共 4 点）。 */
 export function computeAnimationSampleTimes({ duration, delay = 0, direction = "normal" }) {
   const dur = Number(duration);
   if (!Number.isFinite(dur) || dur <= 0) {
@@ -140,13 +135,7 @@ export function computeAnimationSampleTimes({ duration, delay = 0, direction = "
   return out;
 }
 
-/**
- * 按首页首幕/窗帘层叠与裁剪规则求图元在当前视口内的可见矩形：
- * - hero：下缘被不透明 `.acts-curtain` 遮挡，裁到 Math.min(rect.bottom, curtainTop)；
- * - curtain：受 `.acts-curtain { clip-path: inset(0) }` 裁剪，上缘裁到 Math.max(rect.top, curtainTop)；
- * - global：不受窗帘裁剪；
- * 最后统一与当前视口纵向 [0, innerHeight] 求可见交集，宽或高 <= 0 返回 null。
- */
+/** 按首幕/窗帘层叠规则裁剪图元可见矩形并与 [0, innerHeight] 求交（宽或高 <= 0 返回 null）。 */
 export function clipDecorRectByCurtain(rect, placement, curtainTop, innerHeight) {
   if (!rect || typeof rect !== "object") return null;
   const left = Number(rect.left);
@@ -202,49 +191,27 @@ export function clipDecorRectByCurtain(rect, placement, curtainTop, innerHeight)
   };
 }
 
-/**
- * 针对 transform-origin: 50% 50% 的整圈旋转图元（调用前已将旋转置回 0deg 基准时刻 base），
- * 按中心到四角距离 r = hypot(width / 2, height / 2) 计算旋转扫过的圆外接正方形包围盒。
- */
+/** 按中心到四角距离 r = hypot(w/2, h/2) 计算整圈旋转图元扫过的圆外接正方形包围盒。 */
 export function sweptSpinBoundingRect(axisAlignedRect) {
   const left = Number(axisAlignedRect.left);
   const top = Number(axisAlignedRect.top);
-  const width =
-    axisAlignedRect.width !== undefined
-      ? Number(axisAlignedRect.width)
-      : Number(axisAlignedRect.right) - left;
-  const height =
-    axisAlignedRect.height !== undefined
-      ? Number(axisAlignedRect.height)
-      : Number(axisAlignedRect.bottom) - top;
+  const width = axisAlignedRect.width !== undefined ? Number(axisAlignedRect.width) : Number(axisAlignedRect.right) - left;
+  const height = axisAlignedRect.height !== undefined ? Number(axisAlignedRect.height) : Number(axisAlignedRect.bottom) - top;
   const cx = left + width / 2;
   const cy = top + height / 2;
   const r = Math.hypot(width / 2, height / 2);
-  return {
-    left: cx - r,
-    top: cy - r,
-    right: cx + r,
-    bottom: cy + r,
-    width: r * 2,
-    height: r * 2,
-  };
+  return { left: cx - r, top: cy - r, right: cx + r, bottom: cy + r, width: r * 2, height: r * 2 };
 }
 
 /** 严格面积交集判定（容差 eps 默认为 0.5px，消除边界贴合处亚像素舍入抖动）。 */
 export function rectsOverlap(a, b, eps = 0.5) {
   if (!a || !b) return false;
-  const aRight = a.right ?? a.left + a.width;
-  const aBottom = a.bottom ?? a.top + a.height;
-  const bRight = b.right ?? b.left + b.width;
-  const bBottom = b.bottom ?? b.top + b.height;
-  const ix = Math.min(aRight, bRight) - Math.max(a.left, b.left);
-  const iy = Math.min(aBottom, bBottom) - Math.max(a.top, b.top);
+  const ix = Math.min(a.right ?? a.left + a.width, b.right ?? b.left + b.width) - Math.max(a.left, b.left);
+  const iy = Math.min(a.bottom ?? a.top + a.height, b.bottom ?? b.top + b.height) - Math.max(a.top, b.top);
   return ix > eps && iy > eps;
 }
 
-/**
- * 对单个（视口 × 主题 × 路由 × 滚动位置）采样快照执行全部几何、可见性与交互断言。
- */
+/** 对单个（视口 × 主题 × 路由 × 滚动位置）采样快照执行全部几何、可见性与交互断言。 */
 export function evaluateViewportSample(sample, options = {}) {
   const deliveredThemes = options.deliveredThemes ?? DEFAULT_DELIVERED_THEMES;
   const defaultFontSize = options.defaultFontSize !== false;
@@ -749,6 +716,27 @@ export function evaluateCurtainSeamAlignment(seamSample, options = {}) {
     Array.isArray(seamSample.pairs) && seamSample.pairs.length > 0,
     `${where} 缺少首幕/窗帘 surface 图元配对列表`,
   );
+  if (seamSample.heroScene !== undefined || seamSample.curtainScene !== undefined) {
+    assert.equal(
+      seamSample.heroScene,
+      seamSample.curtainScene,
+      `${where} 首幕 (${seamSample.heroScene}) 与窗帘 (${seamSample.curtainScene}) data-scene 不一致`,
+    );
+  }
+  if (options.expectedTheme) {
+    assert.ok(
+      seamSample.documentTheme === options.expectedTheme &&
+        seamSample.heroScene === options.expectedTheme &&
+        seamSample.curtainScene === options.expectedTheme,
+      `${where} 窗帘交界实际渲染主题 (doc=${seamSample.documentTheme}, hero=${seamSample.heroScene}, curtain=${seamSample.curtainScene}) 与请求主题 (${options.expectedTheme}) 不一致`,
+    );
+    for (const pair of seamSample.pairs) {
+      assert.ok(
+        String(pair.part).startsWith(`${options.expectedTheme}-`),
+        `${where} 请求主题 (${options.expectedTheme}) 下采到其他主题图元: ${pair.part}`,
+      );
+    }
+  }
 
   let visiblePairCount = 0;
   let totalAnimationsChecked = 0;

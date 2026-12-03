@@ -36,16 +36,23 @@ export async function runSingleSeamCondition(
   cdp,
   serverOrigin,
   { evalInPage, applyViewport, navigateTo, reloadPage, waitForRouteReady, applyScrollPosition },
-  { label, theme = "forest", width, height, mobile, tallHero = false },
+  { label, theme = "forest", width, height, mobile, tallHero = false, onDocumentLoaded },
 ) {
   await applyViewport(cdp, { name: label, width, height, mobile });
+  await navigateTo(cdp, `${serverOrigin}/`);
+  await waitForRouteReady(cdp, ROUTE_MATRIX[0]);
+  if (typeof onDocumentLoaded === "function") {
+    await onDocumentLoaded(`${label}#initialNav`);
+  }
   await evalInPage(
     cdp,
     `window.localStorage.setItem("wjh-theme", ${JSON.stringify(theme)}); document.cookie = "wjh_theme=${theme};path=/";`,
   );
-  await navigateTo(cdp, `${serverOrigin}/`);
   await reloadPage(cdp);
   await waitForRouteReady(cdp, ROUTE_MATRIX[0]);
+  if (typeof onDocumentLoaded === "function") {
+    await onDocumentLoaded(`${label}#reloadNav`);
+  }
 
   if (tallHero) {
     await evalInPage(
@@ -68,10 +75,15 @@ export async function runSingleSeamCondition(
     { step: `seam:${label}` },
   );
 
-  evaluateCurtainSeamAlignment(seamSample, { expectAnimations: theme !== "midnight" });
+  evaluateCurtainSeamAlignment(seamSample, {
+    expectedTheme: theme,
+    expectAnimations: theme !== "midnight",
+  });
   return {
     label,
     theme,
+    heroScene: seamSample.heroScene,
+    curtainScene: seamSample.curtainScene,
     innerHeight: seamSample.innerHeight,
     actHeroHeight: seamSample.actHeroHeight,
     pairCount: seamSample.pairs.length,

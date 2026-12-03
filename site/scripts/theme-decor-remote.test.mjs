@@ -1,0 +1,351 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  DEFAULT_PUBLIC_VIEWPORT_NAMES,
+  parseThemeDecorCliArgs,
+  runThemeDecorCli,
+  runThemeDecorVerification,
+} from "./verify-theme-decor.mjs";
+import { runSingleSeamCondition } from "./theme-decor-special-checks.mjs";
+
+function makeRect(left, top, width, height) {
+  return { left, top, width, height, right: left + width, bottom: top + height };
+}
+
+test("公网双视口验收入口契约：CLI 参数校验、首访与重载双阶段核对及错误重定向/状态缺失拒绝", async () => {
+  assert.deepEqual(parseThemeDecorCliArgs(["node", "verify-theme-decor.mjs", "--headless"]), {
+    headless: true,
+  });
+  assert.deepEqual(
+    parseThemeDecorCliArgs([
+      "node",
+      "verify-theme-decor.mjs",
+      "--headless",
+      "--url=https://www.wangjinghong.com/",
+    ]),
+    {
+      headless: true,
+      targetUrl: "https://www.wangjinghong.com",
+      viewportNames: [...DEFAULT_PUBLIC_VIEWPORT_NAMES],
+    },
+  );
+  assert.deepEqual(
+    parseThemeDecorCliArgs([
+      "--url=https://www.wangjinghong.com",
+      "--viewports=1920x1080, 390x844",
+      "--delivered-themes=midnight,shore",
+    ]),
+    {
+      headless: false,
+      targetUrl: "https://www.wangjinghong.com",
+      viewportNames: ["1920x1080", "390x844"],
+      deliveredThemes: ["midnight", "shore"],
+    },
+  );
+
+  assert.throws(() => parseThemeDecorCliArgs(["--url="]), /不能为空/);
+  assert.throws(() => parseThemeDecorCliArgs(["--url=ftp://example.com"]), /http: 或 https:/);
+  assert.throws(() => parseThemeDecorCliArgs(["--url=https://example.com?x=1"]), /查询参数或 hash/);
+  assert.throws(
+    () => parseThemeDecorCliArgs(["--url=https://a.test", "--url=https://b.test"]),
+    /只能传一次/,
+  );
+  assert.throws(
+    () => parseThemeDecorCliArgs(["--viewports=1440x900,390x844"]),
+    /仅用于配合 --url=/,
+  );
+  assert.throws(
+    () => parseThemeDecorCliArgs(["--url=https://a.test", "--viewports=1440x900"]),
+    /至少需要 2 个视口/,
+  );
+  assert.throws(
+    () => parseThemeDecorCliArgs(["--url=https://a.test", "--viewports=1440x900,unknown_vp"]),
+    /未知视口/,
+  );
+  assert.throws(() => parseThemeDecorCliArgs(["--unknown-flag"]), /未知命令行参数/);
+
+  const cliErrors = [];
+  let ranCalled = false;
+  const badCliCode = await runThemeDecorCli(
+    ["node", "verify-theme-decor.mjs", "--url=ftp://bad.test"],
+    {
+      run: async () => {
+        ranCalled = true;
+        return { ok: true };
+      },
+      error: (msg) => cliErrors.push(String(msg)),
+    },
+  );
+  assert.equal(badCliCode, 2);
+  assert.equal(ranCalled, false);
+  assert.match(cliErrors.join("\n"), /http: 或 https:/);
+
+  const createMockRemoteCdp = ({
+    status = 200,
+    hrefHost = "https://www.wangjinghong.com",
+    overridePath = null,
+    firstNavOnlyError = null,
+    seamThemeOverride = null,
+  } = {}) => {
+    let curUrl = `${hrefHost}/`;
+    let curTheme = "midnight";
+    let curVp = { width: 1440, height: 900 };
+    const switchedThemes = [];
+    let activeErrors = [];
+    return {
+      switchedThemes,
+      pushError(msg) {
+        activeErrors.push(msg);
+      },
+      cdp: {
+        async onceEvent() {
+          return {};
+        },
+        async send(method, params = {}) {
+          if (method === "Page.addScriptToEvaluateOnNewDocument") {
+            return { identifier: "mock-script" };
+          }
+          if (method === "Page.navigate") {
+            const reqPath = new URL(params.url).pathname;
+            const nextPath = typeof overridePath === "function" ? overridePath(reqPath) : reqPath;
+            curUrl = `${hrefHost}${nextPath}`;
+            activeErrors = firstNavOnlyError ? [firstNavOnlyError] : [];
+            return {};
+          }
+          if (method === "Page.reload") {
+            // 模拟浏览器重载清空上份文档的 window.__wjhDecorPageErrors
+            activeErrors = [];
+            return {};
+          }
+          if (method === "Emulation.setDeviceMetricsOverride") {
+            curVp = { width: params.width, height: params.height };
+            return {};
+          }
+          if (method === "Runtime.evaluate") {
+            const expr = String(params.expression || "");
+            if (expr.includes('localStorage.setItem("wjh-theme"')) {
+              const m = expr.match(/wjh_theme=([a-z]+)/);
+              if (m) curTheme = m[1];
+              return { result: { value: undefined } };
+            }
+            if (expr.includes("data-theme-id=")) {
+              const m =
+                expr.match(/data-theme-id=\\"([a-z]+)\\"/) ||
+                expr.match(/"(midnight|forest|shore)"/);
+              curTheme = m ? m[1] : curTheme;
+              switchedThemes.push(curTheme);
+              return { result: { value: curTheme } };
+            }
+            if (expr.includes("performance.getEntriesByType")) {
+              return {
+                result: {
+                  value: {
+                    href: curUrl,
+                    status,
+                    errors: [...activeErrors],
+                  },
+                },
+              };
+            }
+            if (expr === 'document.documentElement.dataset.theme || "midnight"') {
+              return { result: { value: curTheme } };
+            }
+            if (expr === "document.documentElement.clientWidth") {
+              return { result: { value: curVp.width } };
+            }
+            if (expr.includes("curtainSurfaces.length")) {
+              const renderedTheme = seamThemeOverride ?? curTheme;
+              const isStaticScene = renderedTheme === "midnight";
+              return {
+                result: {
+                  value: {
+                    label: "mock-seam",
+                    documentTheme: renderedTheme,
+                    heroScene: renderedTheme,
+                    curtainScene: renderedTheme,
+                    innerHeight: curVp.height,
+                    actHeroHeight: curVp.height,
+                    expectTallHero: false,
+                    hasStaticDecor: false,
+                    pairs: [
+                      {
+                        part: isStaticScene
+                          ? "midnight-moon"
+                          : renderedTheme === "shore"
+                            ? "shore-waves"
+                            : "forest-band",
+                        isBand: !isStaticScene,
+                        heroRect: makeRect(0, curVp.height - 54, curVp.width, 54),
+                        curtainRect: makeRect(0, curVp.height - 54, curVp.width, 54),
+                        animations: isStaticScene
+                          ? []
+                          : renderedTheme === "shore"
+                            ? [
+                                {
+                                  name: "waveFar",
+                                  hero: { startTime: 0, duration: 24000, delay: 0, direction: "normal" },
+                                  curtain: { startTime: 0, duration: 24000, delay: 0, direction: "normal" },
+                                },
+                                {
+                                  name: "waveNear",
+                                  hero: { startTime: 0, duration: 16000, delay: 0, direction: "normal" },
+                                  curtain: { startTime: 0, duration: 16000, delay: 0, direction: "normal" },
+                                },
+                              ]
+                            : [
+                                {
+                                  name: "sway",
+                                  hero: { startTime: 0, duration: 8000, delay: 0, direction: "alternate" },
+                                  curtain: { startTime: 0, duration: 8000, delay: 0, direction: "alternate" },
+                                },
+                              ],
+                      },
+                    ],
+                  },
+                },
+              };
+            }
+            if (expr.includes("computeAnimationSampleTimes")) {
+              return {
+                result: {
+                  value: {
+                    route: new URL(curUrl).pathname,
+                    theme: curTheme,
+                    clientWidth: curVp.width,
+                    innerHeight: curVp.height,
+                  },
+                },
+              };
+            }
+            return { result: { value: true } };
+          }
+          return {};
+        },
+        close() {},
+      },
+    };
+  };
+
+  const evaluatedSamples = [];
+  const mock = createMockRemoteCdp();
+  // 注意：此处不替换 runSingleSeamCondition，直接走真实窗帘专项采样与 evaluateCurtainSeamAlignment 路径
+  const remoteReport = await runThemeDecorVerification({
+    distDir: "/nonexistent-dist-should-not-be-checked",
+    targetUrl: "https://www.wangjinghong.com/",
+    headless: true,
+    _deps: {
+      launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
+      connectCdp: async () => mock.cdp,
+      evaluateViewportSample: (sample) => evaluatedSamples.push(sample),
+    },
+  });
+
+  assert.equal(remoteReport.ok, true);
+  assert.equal(remoteReport.mode, "remote");
+  assert.equal(remoteReport.targetUrl, "https://www.wangjinghong.com");
+  assert.deepEqual(remoteReport.verifiedOrigins, ["https://www.wangjinghong.com"]);
+  assert.deepEqual(remoteReport.viewports, ["1440x900", "390x844"]);
+  assert.deepEqual(remoteReport.deliveredThemes, ["midnight", "forest", "shore"]);
+  assert.equal(remoteReport.totalSamplesChecked, 48);
+  assert.equal(remoteReport.pageExceptionCount, 0);
+  assert.equal(evaluatedSamples.length, 48);
+  assert.equal(Object.keys(remoteReport.curtainSeam).length, 6);
+  assert.equal(remoteReport.curtainSeam["1440x900_midnight"].heroScene, "midnight");
+  assert.ok(mock.switchedThemes.includes("forest") && mock.switchedThemes.includes("shore"));
+
+  const runWithMock = (mockObj, extraDeps = {}) =>
+    runThemeDecorVerification({
+      distDir: "/no",
+      targetUrl: "https://www.wangjinghong.com",
+      _deps: {
+        launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
+        connectCdp: async () => mockObj.cdp,
+        evaluateViewportSample: () => {},
+        ...extraDeps,
+      },
+    });
+
+  // 1) 首次导航发生未捕获异常、但 reload 后恢复时，initialNav 检查必须在 reload 冲刷前拦截
+  await assert.rejects(
+    () => runWithMock(createMockRemoteCdp({ firstNavOnlyError: "Uncaught ReferenceError: bootBoom" })),
+    /initialNav.*页面出现未捕获异常.*bootBoom/,
+  );
+
+  // 2) 无法取得主文档 HTTP 状态（null / 0）或 >= 400 时必须失败，不得回退填 200
+  await assert.rejects(() => runWithMock(createMockRemoteCdp({ status: null })), /HTTP 状态码缺失或异常: null/);
+  await assert.rejects(() => runWithMock(createMockRemoteCdp({ status: 0 })), /HTTP 状态码缺失或异常: 0/);
+  await assert.rejects(() => runWithMock(createMockRemoteCdp({ status: 502 })), /HTTP 状态码缺失或异常: 502/);
+
+  // 3) 同前缀欺骗域名重定向与同源错误路由均必须失败
+  await assert.rejects(
+    () => runWithMock(createMockRemoteCdp({ hrefHost: "https://www.wangjinghong.com.example.org" })),
+    /偏离指定目标站点/,
+  );
+  await assert.rejects(
+    () =>
+      runWithMock(
+        createMockRemoteCdp({ overridePath: (p) => (p === "/blog/student" ? "/blog" : p) }),
+      ),
+    /实际路由路径 \(\/blog\) 与预期路径 \(\/blog\/student\) 不一致/,
+  );
+
+  // 4) 仅在窗帘交界专项期间发生未捕获异常时必须失败
+  const mockSeamErr = createMockRemoteCdp();
+  await assert.rejects(
+    () =>
+      runWithMock(mockSeamErr, {
+        runSingleSeamCondition: async (cdp, origin, ops) => {
+          await ops.navigateTo(cdp, `${origin}/`);
+          mockSeamErr.pushError("Uncaught TypeError: seam crash");
+          return { ok: true };
+        },
+      }),
+    /seam.*页面出现未捕获异常.*seam crash/,
+  );
+
+  // 5) 真实 runSingleSeamCondition 路径：请求 midnight 时即使两层 forest 图元完全对齐，也必须因实际渲染主题不符而失败
+  const mockWrongSeamTheme = createMockRemoteCdp({ seamThemeOverride: "forest" });
+  await assert.rejects(() => runWithMock(mockWrongSeamTheme), /窗帘交界实际渲染主题.*doc=forest.*与请求主题 \(midnight\) 不一致/);
+
+  // 直接调用 runSingleSeamCondition：即使伪造 data-scene="midnight"，若采到 forest-fern 图元同样必败
+  await assert.rejects(
+    () =>
+      runSingleSeamCondition(
+        {},
+        "https://www.wangjinghong.com",
+        {
+          applyViewport: async () => {},
+          navigateTo: async () => {},
+          reloadPage: async () => {},
+          waitForRouteReady: async () => {},
+          applyScrollPosition: async () => {},
+          evalInPage: async (_cdp, expr) => {
+            if (String(expr).includes("curtainSurfaces.length")) {
+              return {
+                label: "spoofed-scene-seam",
+                documentTheme: "midnight",
+                heroScene: "midnight",
+                curtainScene: "midnight",
+                innerHeight: 900,
+                actHeroHeight: 900,
+                expectTallHero: false,
+                hasStaticDecor: false,
+                pairs: [
+                  {
+                    part: "forest-fern",
+                    isBand: false,
+                    heroRect: makeRect(0, 740, 140, 160),
+                    curtainRect: makeRect(0, 740, 140, 160),
+                    animations: [],
+                  },
+                ],
+              };
+            }
+            return true;
+          },
+        },
+        { label: "spoofed", theme: "midnight", width: 1440, height: 900, mobile: false },
+      ),
+    /请求主题 \(midnight\) 下采到其他主题图元: forest-fern/,
+  );
+});

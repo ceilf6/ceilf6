@@ -1,16 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   DEFAULT_DELIVERED_THEMES,
-  DEFAULT_PUBLIC_VIEWPORT_NAMES,
   XS_DEGRADATION_RULES,
   evaluateCurtainSeamAlignment,
   evaluateViewportSample,
-  parseThemeDecorCliArgs,
-  runThemeDecorVerification,
 } from "./verify-theme-decor.mjs";
 import { buildCollectViewportSampleExpression } from "./theme-decor-probe.mjs";
 import {
@@ -655,6 +651,8 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
     "theme-decor-geometry.mjs",
     "theme-decor-page-helpers.mjs",
     "theme-decor-probe.mjs",
+    "theme-decor-remote.test.mjs",
+    "theme-decor-s3.test.mjs",
     "theme-decor-seam-probe.mjs",
     "theme-decor-special-checks.mjs",
     "verify-theme-decor.mjs",
@@ -668,232 +666,4 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
   const helpersSrc = readFileSync(resolve(import.meta.dirname, "theme-decor-page-helpers.mjs"), "utf8");
   assert.match(helpersSrc, /shapeEl\.isPointInStroke\(/);
   assert.match(helpersSrc, /hasVisiblePaintedStrokeInPart/);
-});
-
-test("公网双视口验收入口契约：CLI 参数校验、无需本地 dist/ 访问指定目标地址并输出三主题双视口报告", async () => {
-  assert.deepEqual(parseThemeDecorCliArgs(["node", "verify-theme-decor.mjs", "--headless"]), {
-    headless: true,
-  });
-  assert.deepEqual(
-    parseThemeDecorCliArgs([
-      "node",
-      "verify-theme-decor.mjs",
-      "--headless",
-      "--url=https://www.wangjinghong.com/",
-    ]),
-    {
-      headless: true,
-      targetUrl: "https://www.wangjinghong.com",
-      viewportNames: [...DEFAULT_PUBLIC_VIEWPORT_NAMES],
-    },
-  );
-  assert.deepEqual(
-    parseThemeDecorCliArgs([
-      "--url=https://www.wangjinghong.com",
-      "--viewports=1920x1080, 390x844",
-      "--delivered-themes=midnight,shore",
-    ]),
-    {
-      headless: false,
-      targetUrl: "https://www.wangjinghong.com",
-      viewportNames: ["1920x1080", "390x844"],
-      deliveredThemes: ["midnight", "shore"],
-    },
-  );
-
-  assert.throws(() => parseThemeDecorCliArgs(["--url="]), /不能为空/);
-  assert.throws(() => parseThemeDecorCliArgs(["--url=ftp://example.com"]), /http: 或 https:/);
-  assert.throws(() => parseThemeDecorCliArgs(["--url=https://example.com?x=1"]), /查询参数或 hash/);
-  assert.throws(
-    () => parseThemeDecorCliArgs(["--url=https://a.test", "--url=https://b.test"]),
-    /只能传一次/,
-  );
-  assert.throws(
-    () => parseThemeDecorCliArgs(["--viewports=1440x900,390x844"]),
-    /仅用于配合 --url=/,
-  );
-  assert.throws(
-    () => parseThemeDecorCliArgs(["--url=https://a.test", "--viewports=1440x900"]),
-    /至少需要 2 个视口/,
-  );
-  assert.throws(
-    () => parseThemeDecorCliArgs(["--url=https://a.test", "--viewports=1440x900,unknown_vp"]),
-    /未知视口/,
-  );
-  assert.throws(() => parseThemeDecorCliArgs(["--unknown-flag"]), /未知命令行参数/);
-
-  // CLI 非法 --url= 在启动浏览器前以状态码 2 退出
-  const badCli = spawnSync(
-    process.execPath,
-    [resolve(import.meta.dirname, "verify-theme-decor.mjs"), "--url=ftp://bad.test"],
-    { encoding: "utf8" },
-  );
-  assert.equal(badCli.status, 2);
-  assert.match(badCli.stderr, /http: 或 https:/);
-
-  // 远程验收编排：即使 distDir 不存在也能直接访问指定地址，复用主题切换、路由就绪、几何与窗帘交界断言
-  const createMockRemoteCdp = ({
-    status = 200,
-    hrefHost = "https://www.wangjinghong.com",
-    overridePath = null,
-    pageErrors = [],
-  } = {}) => {
-    let curUrl = `${hrefHost}/`;
-    let curTheme = "midnight";
-    let curVp = { width: 1440, height: 900 };
-    const switchedThemes = [];
-    const activeErrors = [...pageErrors];
-    return {
-      switchedThemes,
-      pushError(msg) {
-        activeErrors.push(msg);
-      },
-      cdp: {
-        async onceEvent() {
-          return {};
-        },
-        async send(method, params = {}) {
-          if (method === "Page.addScriptToEvaluateOnNewDocument") {
-            return { identifier: "mock-script" };
-          }
-          if (method === "Page.navigate") {
-            const reqPath = new URL(params.url).pathname;
-            const nextPath = typeof overridePath === "function" ? overridePath(reqPath) : reqPath;
-            curUrl = `${hrefHost}${nextPath}`;
-            return {};
-          }
-          if (method === "Emulation.setDeviceMetricsOverride") {
-            curVp = { width: params.width, height: params.height };
-            return {};
-          }
-          if (method === "Runtime.evaluate") {
-            const expr = String(params.expression || "");
-            if (expr.includes('localStorage.setItem("wjh-theme"')) {
-              const m = expr.match(/wjh_theme=([a-z]+)/);
-              if (m) curTheme = m[1];
-              return { result: { value: undefined } };
-            }
-            if (expr.includes("data-theme-id=")) {
-              const m = expr.match(/data-theme-id=\\"([a-z]+)\\"/) || expr.match(/"(midnight|forest|shore)"/);
-              curTheme = m ? m[1] : curTheme;
-              switchedThemes.push(curTheme);
-              return { result: { value: curTheme } };
-            }
-            if (expr.includes("performance.getEntriesByType")) {
-              return {
-                result: {
-                  value: {
-                    href: curUrl,
-                    origin: new URL(curUrl).origin,
-                    status,
-                    errors: [...activeErrors],
-                  },
-                },
-              };
-            }
-            if (expr === "document.documentElement.dataset.theme || \"midnight\"") {
-              return { result: { value: curTheme } };
-            }
-            if (expr === "document.documentElement.clientWidth") {
-              return { result: { value: curVp.width } };
-            }
-            if (expr.includes("computeAnimationSampleTimes")) {
-              return {
-                result: {
-                  value: {
-                    route: new URL(curUrl).pathname,
-                    theme: curTheme,
-                    clientWidth: curVp.width,
-                    innerHeight: curVp.height,
-                  },
-                },
-              };
-            }
-            return { result: { value: true } };
-          }
-          return {};
-        },
-        close() {},
-      },
-    };
-  };
-
-  const mockDepsFor = (mockObj, onSeam = async () => {}) => ({
-    launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
-    connectCdp: async () => mockObj.cdp,
-    evaluateViewportSample: (sample) => evaluatedSamples.push(sample),
-    runSingleSeamCondition: async (cdp, origin, ops, opts) => {
-      await ops.navigateTo(cdp, `${origin}/`);
-      await onSeam(opts);
-      return { ok: true };
-    },
-  });
-
-  const evaluatedSamples = [];
-  const seamCalls = [];
-  const mock = createMockRemoteCdp();
-  const remoteReport = await runThemeDecorVerification({
-    distDir: "/nonexistent-dist-should-not-be-checked",
-    targetUrl: "https://www.wangjinghong.com/",
-    headless: true,
-    _deps: mockDepsFor(mock, async (opts) => {
-      seamCalls.push({ theme: opts.theme, width: opts.width, height: opts.height });
-    }),
-  });
-
-  assert.equal(remoteReport.ok, true);
-  assert.equal(remoteReport.mode, "remote");
-  assert.equal(remoteReport.targetUrl, "https://www.wangjinghong.com");
-  assert.deepEqual(remoteReport.verifiedOrigins, ["https://www.wangjinghong.com"]);
-  assert.deepEqual(remoteReport.viewports, ["1440x900", "390x844"]);
-  assert.deepEqual(remoteReport.deliveredThemes, ["midnight", "forest", "shore"]);
-  assert.equal(remoteReport.totalSamplesChecked, 48);
-  assert.equal(remoteReport.pageExceptionCount, 0);
-  assert.equal(evaluatedSamples.length, 48);
-  assert.equal(seamCalls.length, 6);
-  assert.ok(mock.switchedThemes.includes("forest") && mock.switchedThemes.includes("shore"));
-
-  // HTTP >= 400、同前缀欺骗域名重定向、同源错误路由、以及仅在窗帘交界专项期间发生的未捕获异常均必须失败
-  const mock502 = createMockRemoteCdp({ status: 502 });
-  await assert.rejects(
-    () => runThemeDecorVerification({ distDir: "/no", targetUrl: "https://www.wangjinghong.com", _deps: mockDepsFor(mock502) }),
-    /异常 HTTP 状态码 502/,
-  );
-
-  const mockSamePrefixDomain = createMockRemoteCdp({ hrefHost: "https://www.wangjinghong.com.example.org" });
-  await assert.rejects(
-    () =>
-      runThemeDecorVerification({
-        distDir: "/no",
-        targetUrl: "https://www.wangjinghong.com",
-        _deps: mockDepsFor(mockSamePrefixDomain),
-      }),
-    /偏离指定目标站点/,
-  );
-
-  const mockWrongPathname = createMockRemoteCdp({
-    overridePath: (reqPath) => (reqPath === "/blog/student" ? "/blog" : reqPath),
-  });
-  await assert.rejects(
-    () =>
-      runThemeDecorVerification({
-        distDir: "/no",
-        targetUrl: "https://www.wangjinghong.com",
-        _deps: mockDepsFor(mockWrongPathname),
-      }),
-    /实际路由路径 \(\/blog\) 与预期路径 \(\/blog\/student\) 不一致/,
-  );
-
-  const mockSeamOnlyError = createMockRemoteCdp();
-  await assert.rejects(
-    () =>
-      runThemeDecorVerification({
-        distDir: "/no",
-        targetUrl: "https://www.wangjinghong.com",
-        _deps: mockDepsFor(mockSeamOnlyError, async () => {
-          mockSeamOnlyError.pushError("Uncaught TypeError: seam crash");
-        }),
-      }),
-    /seam.*页面出现未捕获异常.*seam crash/,
-  );
 });

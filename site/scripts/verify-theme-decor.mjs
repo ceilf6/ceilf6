@@ -288,9 +288,10 @@ async function assertRemoteDocumentState(cdp, baseOrigin, routePath, stepLabel) 
     cdp,
     `(() => {
       const nav = performance.getEntriesByType("navigation")[0];
+      const rawStatus = nav && typeof nav.responseStatus === "number" ? nav.responseStatus : null;
       return {
         href: window.location.href,
-        status: nav && typeof nav.responseStatus === "number" ? Math.round(nav.responseStatus) : 200,
+        status: rawStatus !== null && Number.isFinite(rawStatus) ? Math.round(rawStatus) : null,
         errors: Array.isArray(window.__wjhDecorPageErrors) ? [...window.__wjhDecorPageErrors] : [],
       };
     })()`,
@@ -313,8 +314,8 @@ async function assertRemoteDocumentState(cdp, baseOrigin, routePath, stepLabel) 
     `[${stepLabel}] 远程验收实际路由路径 (${actualUrl.pathname}) 与预期路径 (${expectedUrl.pathname}) 不一致`,
   );
   assert.ok(
-    navMeta.status >= 200 && navMeta.status < 400,
-    `[${stepLabel}] 远程验收路由 ${expectedUrl.href} 返回异常 HTTP 状态码 ${navMeta.status}`,
+    typeof navMeta.status === "number" && navMeta.status >= 200 && navMeta.status < 400,
+    `[${stepLabel}] 远程验收路由 ${expectedUrl.href} 主文档 HTTP 状态码缺失或异常: ${JSON.stringify(navMeta.status)}`,
   );
   assert.equal(
     navMeta.errors.length,
@@ -347,6 +348,18 @@ async function scanRouteThemeViewportMatrix(
     await cdp.send("Network.clearBrowserCookies");
     const firstTheme = themes[0];
     await navigateTo(cdp, `${baseOrigin}${routeSpec.path}`);
+    await waitForRouteReady(cdp, routeSpec);
+    if (verifyRemoteNav) {
+      const initMeta = await assertRemoteDocumentState(
+        cdp,
+        baseOrigin,
+        routeSpec.path,
+        `initialNav:${routeSpec.path}`,
+      );
+      verifiedOrigins.add(initMeta.origin);
+      verifiedUrls.add(initMeta.href);
+      observedPageExceptions += initMeta.errorCount;
+    }
     await evalInPage(
       cdp,
       `window.localStorage.setItem("wjh-theme", ${JSON.stringify(firstTheme)}); document.cookie = "wjh_theme=${firstTheme};path=/";`,
@@ -359,7 +372,7 @@ async function scanRouteThemeViewportMatrix(
         cdp,
         baseOrigin,
         routeSpec.path,
-        `nav:${routeSpec.path}`,
+        `reloadNav:${routeSpec.path}`,
       );
       verifiedOrigins.add(navMeta.origin);
       verifiedUrls.add(navMeta.href);
@@ -494,6 +507,12 @@ async function runRemoteThemeDecorAcceptance({
           height: vp.height,
           mobile: vp.mobile,
           tallHero: false,
+          onDocumentLoaded: async (subLabel) => {
+            const subMeta = await assertRemoteDocumentState(cdp, baseOrigin, "/", subLabel);
+            verifiedOrigins.add(subMeta.origin);
+            verifiedUrls.add(subMeta.href);
+            observedPageExceptions += subMeta.errorCount;
+          },
         });
         const seamMeta = await assertRemoteDocumentState(cdp, baseOrigin, "/", seamLabel);
         verifiedOrigins.add(seamMeta.origin);
@@ -835,23 +854,36 @@ export async function runThemeDecorVerification({
   }
 }
 
+export async function runThemeDecorCli(
+  argv = process.argv,
+  {
+    run = runThemeDecorVerification,
+    log = (s) => console.log(s),
+    error = (e) => console.error(e),
+  } = {},
+) {
+  let cliOptions;
+  try {
+    cliOptions = parseThemeDecorCliArgs(argv);
+  } catch (err) {
+    error(err.message);
+    return 2;
+  }
+  try {
+    const report = await run(cliOptions);
+    log(JSON.stringify(report, null, 2));
+    return 0;
+  } catch (err) {
+    error(err);
+    return 1;
+  }
+}
+
 const isDirectCli =
   process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isDirectCli) {
-  let cliOptions;
-  try {
-    cliOptions = parseThemeDecorCliArgs(process.argv);
-  } catch (err) {
-    console.error(err.message);
-    process.exit(2);
-  }
-  runThemeDecorVerification(cliOptions)
-    .then((report) => {
-      console.log(JSON.stringify(report, null, 2));
-    })
-    .catch((err) => {
-      console.error(err);
-      process.exit(1);
-    });
+  runThemeDecorCli(process.argv).then((code) => {
+    process.exitCode = code;
+  });
 }
