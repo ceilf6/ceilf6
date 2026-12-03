@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { deflateSync } from "node:zlib";
 import {
   DEFAULT_PUBLIC_VIEWPORT_NAMES,
+  evaluateViewportSample,
   parseThemeDecorCliArgs,
   runThemeDecorCli,
   runThemeDecorVerification,
@@ -12,7 +14,27 @@ function makeRect(left, top, width, height) {
   return { left, top, width, height, right: left + width, bottom: top + height };
 }
 
-test("公网双视口验收入口契约：CLI 参数校验、首访与重载双阶段核对及错误重定向/状态缺失拒绝", async () => {
+function make1x1PngBase64([r, g, b]) {
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const raw = Buffer.from([0, r, g, b, 255]);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]).toString("base64");
+}
+
+test("公网双视口验收入口契约：CLI 参数校验、首访与重载双阶段核对、实时底色对比及异常拒绝", async () => {
   assert.deepEqual(parseThemeDecorCliArgs(["node", "verify-theme-decor.mjs", "--headless"]), {
     headless: true,
   });
@@ -86,6 +108,7 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
     overridePath = null,
     firstNavOnlyError = null,
     seamThemeOverride = null,
+    bgPixelRgb = [48, 52, 101],
   } = {}) => {
     let curUrl = `${hrefHost}/`;
     let curTheme = "midnight";
@@ -105,6 +128,9 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
           if (method === "Page.addScriptToEvaluateOnNewDocument") {
             return { identifier: "mock-script" };
           }
+          if (method === "Page.captureScreenshot") {
+            return { data: make1x1PngBase64(bgPixelRgb) };
+          }
           if (method === "Page.navigate") {
             const reqPath = new URL(params.url).pathname;
             const nextPath = typeof overridePath === "function" ? overridePath(reqPath) : reqPath;
@@ -113,7 +139,6 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
             return {};
           }
           if (method === "Page.reload") {
-            // 模拟浏览器重载清空上份文档的 window.__wjhDecorPageErrors
             activeErrors = [];
             return {};
           }
@@ -205,14 +230,86 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
                 },
               };
             }
+            if (expr.includes("__wjh-pure-bg-probe") && expr.includes("clientWidth")) {
+              return {
+                result: {
+                  value: { innerWidth: curVp.width, innerHeight: curVp.height, clientWidth: curVp.width },
+                },
+              };
+            }
             if (expr.includes("computeAnimationSampleTimes")) {
               return {
                 result: {
                   value: {
+                    label: `${curVp.width}x${curVp.height} / ${curTheme} / ${new URL(curUrl).pathname}`,
                     route: new URL(curUrl).pathname,
                     theme: curTheme,
-                    clientWidth: curVp.width,
+                    innerWidth: curVp.width,
                     innerHeight: curVp.height,
+                    clientWidth: curVp.width,
+                    gutter: Math.max(0, Math.floor((curVp.width - 1200) / 2 - 16)),
+                    decorBandHeight: 54,
+                    curtainTop: null,
+                    reducedMotion: false,
+                    siteHeaderRect: makeRect(0, 0, curVp.width, 56),
+                    heroContentRect: null,
+                    liveBgMeta: {
+                      themeVars: {
+                        "--bg-void-rgb": "11, 18, 38",
+                        "--bg-deep-rgb": "20, 34, 74",
+                        "--bg-midnight-rgb": "29, 48, 87",
+                        "--decor-opacity": "0.92",
+                        "--page-background": "",
+                        "--page-orbs": "",
+                      },
+                      directBgRgbs: [],
+                      hasExternalBgUrl: false,
+                    },
+                    textRects: [makeRect(320, 120, 600, 28)],
+                    svgTextRectCount: 1,
+                    roots: [
+                      {
+                        placement: "global",
+                        scene: curTheme,
+                        gutterCss: `${Math.max(0, Math.floor((curVp.width - 1200) / 2 - 16))}px`,
+                        domPartCount: 2,
+                        sceneOpacity: 0.92,
+                      },
+                    ],
+                    parts: [
+                      {
+                        name: "midnight-moon",
+                        kind: "surface",
+                        placement: "global",
+                        visibility: "visible",
+                        display: "block",
+                        isBand: false,
+                        isSpin: false,
+                        baseRect: makeRect(curVp.width - 120, 68, 108, 108),
+                        channelAlphas: {
+                          1: { alpha: 0.55, rgb: [2, 5, 14] },
+                          2: { alpha: 0.7, rgb: [1, 3, 10] },
+                        },
+                        phaseRects: [makeRect(curVp.width - 120, 68, 108, 108)],
+                        hitInsideDecor: false,
+                      },
+                      ...(curVp.width >= 1328
+                        ? [
+                            {
+                              name: "midnight-star-1",
+                              kind: "accent",
+                              placement: "global",
+                              visibility: "visible",
+                              display: "block",
+                              isBand: false,
+                              isSpin: false,
+                              baseRect: makeRect(20, 420, 10, 10),
+                              phaseRects: [makeRect(20, 420, 10, 10)],
+                              hitInsideDecor: false,
+                            },
+                          ]
+                        : []),
+                    ],
                   },
                 },
               };
@@ -228,7 +325,6 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
 
   const evaluatedSamples = [];
   const mock = createMockRemoteCdp();
-  // 注意：此处不替换 runSingleSeamCondition，直接走真实窗帘专项采样与 evaluateCurtainSeamAlignment 路径
   const remoteReport = await runThemeDecorVerification({
     distDir: "/nonexistent-dist-should-not-be-checked",
     targetUrl: "https://www.wangjinghong.com/",
@@ -236,7 +332,11 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
     _deps: {
       launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
       connectCdp: async () => mock.cdp,
-      evaluateViewportSample: (sample) => evaluatedSamples.push(sample),
+      evaluateViewportSample: (sample, opts) => {
+        assert.equal(opts.requireLiveBg, true);
+        assert.ok(sample.measuredRegionBgRgbs);
+        evaluatedSamples.push(sample);
+      },
     },
   });
 
@@ -305,9 +405,11 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
 
   // 5) 真实 runSingleSeamCondition 路径：请求 midnight 时即使两层 forest 图元完全对齐，也必须因实际渲染主题不符而失败
   const mockWrongSeamTheme = createMockRemoteCdp({ seamThemeOverride: "forest" });
-  await assert.rejects(() => runWithMock(mockWrongSeamTheme), /窗帘交界实际渲染主题.*doc=forest.*与请求主题 \(midnight\) 不一致/);
+  await assert.rejects(
+    () => runWithMock(mockWrongSeamTheme),
+    /窗帘交界实际渲染主题.*doc=forest.*与请求主题 \(midnight\) 不一致/,
+  );
 
-  // 直接调用 runSingleSeamCondition：即使伪造 data-scene="midnight"，若采到 forest-fern 图元同样必败
   await assert.rejects(
     () =>
       runSingleSeamCondition(
@@ -347,5 +449,22 @@ test("公网双视口验收入口契约：CLI 参数校验、首访与重载双�
         { label: "spoofed", theme: "midnight", width: 1440, height: 900, mobile: false },
       ),
     /请求主题 \(midnight\) 下采到其他主题图元: forest-fern/,
+  );
+
+  // 6) 远程部署页仅覆盖实际渲染底色像素（保留本地 tokens.css 与装饰着色不变）导致主体与底色同色时，真实 evaluateViewportSample 必败
+  const mockRemoteBgCamouflage = createMockRemoteCdp({ bgPixelRgb: [2, 4, 10] });
+  await assert.rejects(
+    () =>
+      runThemeDecorVerification({
+        distDir: "/no",
+        targetUrl: "https://www.wangjinghong.com",
+        deliveredThemes: ["midnight"],
+        _deps: {
+          launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
+          connectCdp: async () => mockRemoteBgCamouflage.cdp,
+          evaluateViewportSample,
+        },
+      }),
+    /midnight-moon.*decor-1.*相对底色 rgb\(2,4,10\) 色差 dRGB=.*< 24/,
   );
 });

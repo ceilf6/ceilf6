@@ -1,25 +1,13 @@
 #!/usr/bin/env node
-/**
- * 主题装饰层（ThemeDecor）真实浏览器几何、对齐与交互门禁编排入口。
- *
- * 模块分工：
- * - `theme-decor-png.mjs`：零依赖 PNG RGBA 解码与像素读取；
- * - `theme-decor-geometry.mjs`：纯几何、相位采样与视口/窗帘交界判定；
- * - `theme-decor-probe.mjs`：注入浏览器执行的表达式构造器与预置脚本；
- * - `theme-decor-special-checks.mjs`：交界对齐、像素裁剪、双主题灯箱、宽矮视口与海鸥穿透专项；
- * - 本文件：Chrome CDP 会话编排、主矩阵扫描、CLI 入口与向后兼容统一导出。
- */
+/** 主题装饰层（ThemeDecor）真实浏览器几何、对齐、公网双视口与交互门禁编排入口。 */
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  connectCdp,
-  findChromeBinary,
-  launchChromeWithCdp,
-  startStaticDistServer,
-} from "./verify-aurora-contrast.mjs";
+import { DECOR_REGIONS } from "./decor-contrast.mjs";
+import { connectCdp, findChromeBinary, launchChromeWithCdp, startStaticDistServer } from "./verify-aurora-contrast.mjs";
 import { assertThemeSwitched, buildThemeSwitchExpression } from "./aurora-theme-switch.mjs";
+import { captureLiveRegionBackgroundRgbs } from "./theme-decor-page-helpers.mjs";
 import { decodePngRgba, readPngRgbAt } from "./theme-decor-png.mjs";
 import {
   ALL_THEMES,
@@ -413,7 +401,16 @@ async function scanRouteThemeViewportMatrix(
             }),
             { step: label },
           );
-          evaluateSampleFn(sample, { deliveredThemes });
+          if (verifyRemoteNav) {
+            sample.measuredRegionBgRgbs = await captureLiveRegionBackgroundRgbs(
+              cdp,
+              evalInPage,
+              DECOR_REGIONS[themeId] ?? [],
+              decodePngRgba,
+              readPngRgbAt,
+            );
+          }
+          evaluateSampleFn(sample, { deliveredThemes, requireLiveBg: verifyRemoteNav });
           if (verifyRemoteNav) {
             const stepMeta = await assertRemoteDocumentState(cdp, baseOrigin, routeSpec.path, label);
             observedPageExceptions += stepMeta.errorCount;

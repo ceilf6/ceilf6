@@ -781,6 +781,16 @@ export async function runShoreDesktopNegativeChecks(
       '[data-decor-part="shore-umbrella"] .decor-fill-3, [data-decor-part="shore-umbrella"] .decor-stroke-3 { transform: translateX(-600px) !important; }',
       /shore-umbrella.*decor-3.*dRGB=0\.00 < 24/,
     ],
+    [
+      "page-bg-token-override-sun",
+      ':root[data-theme="shore"] { --bg-void-rgb: 255, 248, 186 !important; --bg-deep-rgb: 255, 248, 186 !important; --bg-midnight-rgb: 255, 248, 186 !important; --page-background: none !important; --page-orbs: none !important; }',
+      /(?:shore-umbrella|shore-sun).*decor-3.*dRGB=0\.00 < 24/,
+    ],
+    [
+      "page-direct-bg-override-sun",
+      "html, body, body::before { background: rgb(255, 248, 186) !important; } body::after { background: none !important; }",
+      /(?:shore-umbrella|shore-sun).*decor-3.*dRGB=0\.00 < 24/,
+    ],
   ]) {
     const negSample = await evalInPage(
       cdp,
@@ -833,6 +843,8 @@ export async function runShoreDesktopNegativeChecks(
     desktopWavePathTransformGapDetectedAsFailure: true,
     desktopHiddenPalmDetectedAsFailure: true,
     offscreenUmbrellaCh3DetectedAsFailure: true,
+    pageBgTokenOverrideDetectedAsFailure: true,
+    pageDirectBgOverrideDetectedAsFailure: true,
     desktopIsolatedWavePixelsVerified: true,
     desktopSecondPeriodAmpJumpDetectedAsFailure: true,
   };

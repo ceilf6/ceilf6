@@ -752,39 +752,27 @@ export async function runS3ViewportAndGullsChecks(
           const oRight = Math.min(gCur.right, bqCur.right);
           const oTop = Math.max(gCur.top, bqCur.top);
           const oBottom = Math.min(gCur.bottom, bqCur.bottom);
-          const probeX = oRight > oLeft ? (oLeft + oRight) / 2 : (gCur.left + gCur.right) / 2;
-          const probeY = oBottom > oTop ? (oTop + oBottom) / 2 : (gCur.top + gCur.bottom) / 2;
-          const hit = document.elementFromPoint(probeX, probeY);
           const gullRoot = gulls.closest(".theme-decor") || gulls;
-          const vpBox = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+          const overlapBox =
+            oRight > oLeft && oBottom > oTop
+              ? { left: oLeft, top: oTop, right: oRight, bottom: oBottom, width: oRight - oLeft, height: oBottom - oTop }
+              : null;
+          const strokePt = overlapBox ? findVisiblePaintedStrokePointInPart(gulls, gullRoot, overlapBox) : null;
+          const probeX = strokePt ? strokePt.x : (gCur.left + gCur.right) / 2;
+          const probeY = strokePt ? strokePt.y : (gCur.top + gCur.bottom) / 2;
+          const hit = document.elementFromPoint(probeX, probeY);
+          const stackHitsDecor = document
+            .elementsFromPoint(probeX, probeY)
+            .some((el) => Boolean(el.closest(".theme-decor")));
           return {
-            gullsRect: {
-              left: gCur.left,
-              top: gCur.top,
-              right: gCur.right,
-              bottom: gCur.bottom,
-              width: gCur.width,
-              height: gCur.height,
-            },
-            blockquoteRect: {
-              left: bqCur.left,
-              top: bqCur.top,
-              right: bqCur.right,
-              bottom: bqCur.bottom,
-            },
-            overlapRect: {
-              left: oLeft,
-              top: oTop,
-              right: oRight,
-              bottom: oBottom,
-              width: Math.max(0, oRight - oLeft),
-              height: Math.max(0, oBottom - oTop),
-            },
+            gullsRect: toPlainRect(gCur),
+            blockquoteRect: toPlainRect(bqCur),
+            overlapRect: overlapBox || { left: oLeft, top: oTop, right: oRight, bottom: oBottom, width: 0, height: 0 },
             probePoint: { x: probeX, y: probeY },
             hitTag: hit ? hit.tagName.toLowerCase() : null,
-            hitInsideDecor: !hit || Boolean(hit.closest(".theme-decor")),
+            hitInsideDecor: !hit || Boolean(hit.closest(".theme-decor")) || stackHitsDecor,
             hitInsideBlockquote: Boolean(hit && hit.closest("blockquote")),
-            gullsHasPaintedStroke: hasVisiblePaintedStrokeInPart(gulls, gullRoot, vpBox),
+            gullsHasPaintedStroke: Boolean(strokePt),
           };
         };
         const beforeScroll = measureGullsOverlapHit();
@@ -797,36 +785,46 @@ export async function runS3ViewportAndGullsChecks(
           style.textContent = '[data-decor-part="shore-gulls"] path { stroke-dasharray: 0 10000 !important; stroke-linecap: butt !important; }';
           document.head.appendChild(style);
           return ${WAIT_TWO_FRAMES_EXPR}.then(() => {
-            try {
-              return {
-                beforeScroll,
-                afterScroll,
-                zeroDashOverlap: measureGullsOverlapHit(),
-                zeroDashSample: ${buildCollectViewportSampleExpression({
-                  label: "430x932 / shore / /blog/student#zero-dash-gulls",
-                  route: "/blog/student",
-                  theme: "shore",
-                })},
-              };
-            } finally {
-              style.remove();
-            }
+            const zeroDashOverlap = measureGullsOverlapHit();
+            const zeroDashSample = ${buildCollectViewportSampleExpression({
+              label: "430x932 / shore / /blog/student#zero-dash-gulls",
+              route: "/blog/student",
+              theme: "shore",
+            })};
+            style.textContent = '[data-decor-part="shore-gulls"] path { pointer-events: visibleStroke !important; }';
+            return ${WAIT_TWO_FRAMES_EXPR}.then(() => {
+              try {
+                return {
+                  beforeScroll,
+                  afterScroll,
+                  zeroDashOverlap,
+                  zeroDashSample,
+                  strokePointerOverlap: measureGullsOverlapHit(),
+                };
+              } finally {
+                style.remove();
+              }
+            });
           });
         });
       })()`,
       { awaitPromise: true, step: "special7:shoreGulls430" },
     );
 
-    // 真实浏览器反例：未滚动前引用块尚未进入左上海鸥交叠区，assertShoreGullsScrollCheck 必须拦截
     assert.throws(
       () => assertShoreGullsScrollCheck(shoreGullsScrollAt430.beforeScroll),
-      /交叠区|引用块/,
+      /交叠区|引用块|描边/,
       "引用块未滚入左上海鸥交叠区时必须判定失败",
     );
     assert.throws(
       () => assertShoreGullsScrollCheck(shoreGullsScrollAt430.zeroDashOverlap),
       /海鸥描边未实际绘制/,
       "430×932 海鸥通过 stroke-dasharray 消除描边时，穿透专项必须拦截",
+    );
+    assert.throws(
+      () => assertShoreGullsScrollCheck(shoreGullsScrollAt430.strokePointerOverlap),
+      /不得命中装饰层/,
+      "430×932 仅对海鸥描边开启 pointer-events: visibleStroke 时，同一点命中检测必须拦截",
     );
     assert.throws(
       () => evaluateViewportSample(shoreGullsScrollAt430.zeroDashSample, { deliveredThemes }),
@@ -838,6 +836,7 @@ export async function runS3ViewportAndGullsChecks(
       ...shoreGullsScrollAt430.afterScroll,
       unscrolledNonOverlapDetectedAsFailure: true,
       zeroDashGullsDetectedAsFailureAt430: true,
+      strokePointerInterceptDetectedAsFailureAt430: true,
     };
 
     const gullsSample = await evalInPage(

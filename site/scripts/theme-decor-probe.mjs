@@ -757,6 +757,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
       reducedMotion,
       siteHeaderRect,
       heroContentRect,
+      liveBgMeta: collectLivePageBackgroundMeta(curtainEl),
       textRects,
       svgTextRectCount,
       roots,

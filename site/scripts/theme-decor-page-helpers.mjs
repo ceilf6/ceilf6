@@ -223,29 +223,29 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
   const isPointInVisibleBox = (vb, px, py) =>
     Boolean(vb && px > vb.left && px < vb.right && py > vb.top && py < vb.bottom);
 
-  const hasUnclippedPaintedPoint = (shapeEl, stopAtEl, isStroke, visibleBox) => {
-    if (!shapeEl || !visibleBox || typeof shapeEl.getScreenCTM !== "function") return false;
+  const findUnclippedPaintedPoint = (shapeEl, stopAtEl, isStroke, visibleBox) => {
+    if (!shapeEl || !visibleBox || typeof shapeEl.getScreenCTM !== "function") return null;
     const ctm = shapeEl.getScreenCTM();
-    if (!ctm) return false;
+    if (!ctm) return null;
     if (isStroke) {
-      if (typeof shapeEl.isPointInStroke !== "function") return false;
+      if (typeof shapeEl.isPointInStroke !== "function") return null;
       if (typeof shapeEl.getTotalLength === "function" && typeof shapeEl.getPointAtLength === "function") {
         const total = shapeEl.getTotalLength();
-        if (!(total > 0)) return false;
-        for (let k = 1; k < 24; k += 1) {
-          const lp = shapeEl.getPointAtLength((total * k) / 24);
+        if (!(total > 0)) return null;
+        for (let k = 1; k < 64; k += 1) {
+          const lp = shapeEl.getPointAtLength((total * k) / 64);
           const pt = new DOMPoint(lp.x, lp.y);
           if (!shapeEl.isPointInStroke(pt)) continue;
           const sp = pt.matrixTransform(ctm);
           if (isPointInVisibleBox(visibleBox, sp.x, sp.y) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) {
-            return true;
+            return { x: sp.x, y: sp.y };
           }
         }
-        return false;
+        return null;
       }
-      if (typeof shapeEl.getBBox !== "function") return false;
+      if (typeof shapeEl.getBBox !== "function") return null;
       const sbox = shapeEl.getBBox();
-      if (!(sbox.width > 0 || sbox.height > 0)) return false;
+      if (!(sbox.width > 0 || sbox.height > 0)) return null;
       const slp = new DOMPoint(0, 0);
       for (let iy = 0; iy < 11; iy += 1) {
         slp.y = sbox.y + (sbox.height > 0 ? sbox.height * ((iy + 0.5) / 11) : 0);
@@ -254,15 +254,15 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
           if (!shapeEl.isPointInStroke(slp)) continue;
           const sp = slp.matrixTransform(ctm);
           if (isPointInVisibleBox(visibleBox, sp.x, sp.y) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) {
-            return true;
+            return { x: sp.x, y: sp.y };
           }
         }
       }
-      return false;
+      return null;
     }
-    if (typeof shapeEl.getBBox !== "function" || typeof shapeEl.isPointInFill !== "function") return false;
+    if (typeof shapeEl.getBBox !== "function" || typeof shapeEl.isPointInFill !== "function") return null;
     const bbox = shapeEl.getBBox();
-    if (!(bbox.width > 0 && bbox.height > 0)) return false;
+    if (!(bbox.width > 0 && bbox.height > 0)) return null;
     const lp = new DOMPoint(0, 0);
     for (let iy = 0; iy < 11; iy += 1) {
       lp.y = bbox.y + bbox.height * ((iy + 0.5) / 11);
@@ -271,7 +271,7 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
         if (!shapeEl.isPointInFill(lp)) continue;
         const sp = lp.matrixTransform(ctm);
         if (isPointInVisibleBox(visibleBox, sp.x, sp.y) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) {
-          return true;
+          return { x: sp.x, y: sp.y };
         }
       }
     }
@@ -287,16 +287,19 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
           if (!shapeEl.isPointInFill(lp)) continue;
           const sp = lp.matrixTransform(ctm);
           if (isPointInVisibleBox(visibleBox, sp.x, sp.y) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) {
-            return true;
+            return { x: sp.x, y: sp.y };
           }
         }
       }
     }
-    return false;
+    return null;
   };
 
-  const hasVisiblePaintedStrokeInPart = (partEl, stopAtEl, visibleBox) => {
-    if (!partEl || !visibleBox) return false;
+  const hasUnclippedPaintedPoint = (shapeEl, stopAtEl, isStroke, visibleBox) =>
+    Boolean(findUnclippedPaintedPoint(shapeEl, stopAtEl, isStroke, visibleBox));
+
+  const findVisiblePaintedStrokePointInPart = (partEl, stopAtEl, visibleBox) => {
+    if (!partEl || !visibleBox) return null;
     for (const el of [partEl, ...partEl.querySelectorAll(SVG_GRAPHIC_SELECTOR)]) {
       const ecs = getComputedStyle(el);
       const sw = Number.parseFloat(ecs.strokeWidth || "0");
@@ -307,10 +310,134 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
       if (parsed.invalid || parsed.a <= 0) continue;
       const effAlpha = parsed.a * Number.parseFloat(ecs.strokeOpacity || "1");
       if (!(effAlpha > 0.01)) continue;
-      if (hasUnclippedPaintedPoint(el, stopAtEl, true, visibleBox)) {
-        return true;
+      const pt = findUnclippedPaintedPoint(el, stopAtEl, true, visibleBox);
+      if (pt) return pt;
+    }
+    return null;
+  };
+
+  const hasVisiblePaintedStrokeInPart = (partEl, stopAtEl, visibleBox) =>
+    Boolean(findVisiblePaintedStrokePointInPart(partEl, stopAtEl, visibleBox));
+
+  const extractColorCalls = (cssText) => {
+    const out = [];
+    const src = String(cssText || "");
+    for (const prefix of ["rgba(", "rgb(", "color("]) {
+      let idx = src.indexOf(prefix);
+      while (idx !== -1) {
+        const prev = idx > 0 ? src[idx - 1] : " ";
+        if (prev >= "a" && prev <= "z") {
+          idx = src.indexOf(prefix, idx + prefix.length);
+          continue;
+        }
+        let depth = 0;
+        let end = idx;
+        for (; end < src.length; end += 1) {
+          if (src[end] === "(") depth += 1;
+          else if (src[end] === ")") {
+            depth -= 1;
+            if (depth === 0) {
+              end += 1;
+              break;
+            }
+          }
+        }
+        if (depth === 0) {
+          const parsed = parseCssColorRgba(src.slice(idx, end));
+          if (!parsed.invalid && parsed.a > 0.5) {
+            out.push(parsed.rgb);
+          }
+        }
+        idx = src.indexOf(prefix, idx + prefix.length);
       }
     }
-    return false;
+    return out;
+  };
+
+  const collectLivePageBackgroundMeta = (curtainEl) => {
+    const rcs = getComputedStyle(document.documentElement);
+    const bodyBeforeCs = getComputedStyle(document.body, "::before");
+    const bodyAfterCs = getComputedStyle(document.body, "::after");
+    const themeVars = {
+      "--bg-void-rgb": rcs.getPropertyValue("--bg-void-rgb").trim(),
+      "--bg-deep-rgb": rcs.getPropertyValue("--bg-deep-rgb").trim(),
+      "--bg-midnight-rgb": rcs.getPropertyValue("--bg-midnight-rgb").trim(),
+      "--decor-opacity": rcs.getPropertyValue("--decor-opacity").trim(),
+      "--page-background":
+        bodyBeforeCs.backgroundImage && bodyBeforeCs.backgroundImage !== "none"
+          ? bodyBeforeCs.backgroundImage
+          : rcs.getPropertyValue("--page-background").trim(),
+      "--page-orbs":
+        bodyAfterCs.backgroundImage && bodyAfterCs.backgroundImage !== "none"
+          ? bodyAfterCs.backgroundImage
+          : rcs.getPropertyValue("--page-orbs").trim(),
+    };
+    const directBgRgbs = [];
+    let hasExternalBgUrl = false;
+    for (const [hostEl, pseudo] of [
+      [document.documentElement, null],
+      [document.body, null],
+      [document.body, "::before"],
+      ...(curtainEl ? [[curtainEl, null]] : []),
+    ]) {
+      const hcs = pseudo ? getComputedStyle(hostEl, pseudo) : getComputedStyle(hostEl);
+      const bgImg = String(hcs.backgroundImage || "");
+      const bgCol = parseCssColorRgba(hcs.backgroundColor);
+      if (bgImg === "none" && !bgCol.invalid && bgCol.a > 0.5) {
+        directBgRgbs.push(bgCol.rgb);
+      }
+      if (bgImg.includes("url(")) {
+        hasExternalBgUrl = true;
+      }
+      if (bgImg !== "none" && !bgImg.includes("radial-gradient(")) {
+        for (const rgb of extractColorCalls(bgImg)) {
+          directBgRgbs.push(rgb);
+        }
+      }
+    }
+    return { themeVars, directBgRgbs, hasExternalBgUrl };
   };
 `;
+
+/**
+ * 隐藏前景内容与装饰层，截取目标页面真实渲染底色，并读取各 DECOR_REGIONS 取样坐标像素。
+ */
+export async function captureLiveRegionBackgroundRgbs(
+  cdp,
+  evalInPage,
+  regions,
+  decodePngRgba,
+  readPngRgbAt,
+) {
+  const vpInfo = await evalInPage(
+    cdp,
+    `(() => {
+      const s = document.createElement("style");
+      s.id = "__wjh-pure-bg-probe";
+      s.textContent = ".theme-decor, .site-header, .act-hero > *, .acts-curtain > *, #root > *:not(.home-scroll) { visibility: hidden !important; }";
+      document.head.appendChild(s);
+      return ${WAIT_TWO_FRAMES_EXPR}.then(() => ({
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+    })()`,
+    { awaitPromise: true },
+  );
+  let shot;
+  try {
+    shot = await cdp.send("Page.captureScreenshot", { format: "png" }, 15000);
+  } finally {
+    await evalInPage(cdp, `document.getElementById("__wjh-pure-bg-probe")?.remove();`);
+  }
+  const png = decodePngRgba(Buffer.from(shot.data, "base64"));
+  const dprX = vpInfo.innerWidth > 0 ? png.width / vpInfo.innerWidth : 1;
+  const dprY = vpInfo.innerHeight > 0 ? png.height / vpInfo.innerHeight : 1;
+  const out = {};
+  for (const r of regions) {
+    const px = Math.min(png.width - 1, Math.max(0, Math.round((r.x / 100) * vpInfo.clientWidth * dprX)));
+    const py = Math.min(png.height - 1, Math.max(0, Math.round((r.y / 100) * vpInfo.innerHeight * dprY)));
+    out[r.id] = readPngRgbAt(png, px, py);
+  }
+  return out;
+}

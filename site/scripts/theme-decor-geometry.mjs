@@ -567,7 +567,24 @@ export function evaluateViewportSample(sample, options = {}) {
       );
       const regionId = spec.region(sample);
       const region = DECOR_REGIONS[sample.theme]?.find((r) => r.id === regionId);
-      const vars = CACHED_THEME_VARS[sample.theme];
+      if (options.requireLiveBg === true) {
+        assert.ok(
+          sample.liveBgMeta && sample.liveBgMeta.themeVars && sample.measuredRegionBgRgbs?.[regionId],
+          `${where} 远程/实测背景门禁缺少目标文档实时底色采样 (${regionId})`,
+        );
+      }
+      if (sample.liveBgMeta) {
+        assert.equal(
+          Boolean(sample.liveBgMeta.hasExternalBgUrl),
+          false,
+          `${where} 页面底色包含未授权的外部背景图 url(...) 覆盖，无法保证装饰可辨识度`,
+        );
+      }
+      const fallbackVars = CACHED_THEME_VARS[sample.theme];
+      const vars =
+        sample.liveBgMeta?.themeVars && fallbackVars
+          ? new Map([...fallbackVars, ...Object.entries(sample.liveBgMeta.themeVars).filter(([, v]) => v !== "")])
+          : fallbackVars;
       assert.ok(region && vars, `${where} 主体 ${part.name} 缺少取样区域 (${regionId}) 或主题变量`);
       {
         const rootEntry = sample.roots.find((r) => r.placement === part.placement);
@@ -576,6 +593,10 @@ export function evaluateViewportSample(sample, options = {}) {
             ? rootEntry.sceneOpacity
             : numberOf(vars, "decor-opacity");
         const bgs = pageBackgroundsAt(vars, region.x, region.y);
+        const extraBgs = [
+          ...(Array.isArray(sample.liveBgMeta?.directBgRgbs) ? sample.liveBgMeta.directBgRgbs : []),
+          ...(Array.isArray(sample.measuredRegionBgRgbs?.[regionId]) ? [sample.measuredRegionBgRgbs[regionId]] : []),
+        ];
         const bgNoOrb = bgs[2];
         for (const chKey of chKeys) {
           const ch = Number(chKey);
@@ -590,19 +611,12 @@ export function evaluateViewportSample(sample, options = {}) {
             assert.ok(Array.isArray(entry.rgb) && entry.rgb.length === 3, `${where} 主体 ${part.name} 通道 decor-${ch} 缺少解析后的绘制 RGB`);
           }
           const paintRgb = isObj && Array.isArray(entry.rgb) ? entry.rgb : rgbOf(vars, `decor-${ch}`);
-          const afterNoOrb = compositeGroup(bgNoOrb, [{ rgb: paintRgb, alpha: effAlpha }], groupOpacity);
-          const dNoOrb = Math.hypot(afterNoOrb[0] - bgNoOrb[0], afterNoOrb[1] - bgNoOrb[1], afterNoOrb[2] - bgNoOrb[2]);
-          assert.ok(
-            dNoOrb >= 24,
-            `${where} 主体 ${part.name} 通道 decor-${ch} 真实浏览器计算着色 rgb(${paintRgb.map((v) => Math.round(v)).join(",")}) × (${effAlpha.toFixed(2)} × ${groupOpacity.toFixed(2)}) 下色差 dRGB=${dNoOrb.toFixed(2)} < 24`,
-          );
-          if (region.y > 15 && region.y < 90) {
-            const bgWithOrb = bgs[3];
-            const afterWithOrb = compositeGroup(bgWithOrb, [{ rgb: paintRgb, alpha: effAlpha }], groupOpacity);
-            const dWithOrb = Math.hypot(afterWithOrb[0] - bgWithOrb[0], afterWithOrb[1] - bgWithOrb[1], afterWithOrb[2] - bgWithOrb[2]);
+          for (const candidateBg of [bgNoOrb, ...(region.y > 15 && region.y < 90 ? [bgs[3]] : []), ...extraBgs]) {
+            const afterBg = compositeGroup(candidateBg, [{ rgb: paintRgb, alpha: effAlpha }], groupOpacity);
+            const dBg = Math.hypot(afterBg[0] - candidateBg[0], afterBg[1] - candidateBg[1], afterBg[2] - candidateBg[2]);
             assert.ok(
-              dWithOrb >= 24,
-              `${where} 主体 ${part.name} 通道 decor-${ch} 含光斑计算着色下色差 dRGB=${dWithOrb.toFixed(2)} < 24`,
+              dBg >= 24,
+              `${where} 主体 ${part.name} 通道 decor-${ch} 真实浏览器计算着色 rgb(${paintRgb.map((v) => Math.round(v)).join(",")}) × (${effAlpha.toFixed(2)} × ${groupOpacity.toFixed(2)}) 相对底色 rgb(${candidateBg.map((v) => Math.round(v)).join(",")}) 色差 dRGB=${dBg.toFixed(2)} < 24`,
             );
           }
         }
