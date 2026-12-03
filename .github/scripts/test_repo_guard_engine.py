@@ -11,7 +11,7 @@ import repo_guard_engine as rge
 CLAUDE_COMMIT = "feat: x\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n"
 CODEX_COMMIT = "fix: y\n\nCo-Authored-By: Codex <noreply@openai.com>\n"
 GEMINI_COMMIT = "fix: z\n\nCo-Authored-By: Gemini Carbon <noreply@google.com>\n"
-DEFAULTS = dict(default_engine="claude-code,codex,dsh", default_agy_model="")
+DEFAULTS = dict(default_engine="codex,claude-code,dsh", default_agy_model="")
 
 
 def sel(msg, **kw):
@@ -27,11 +27,11 @@ class InferenceTests(unittest.TestCase):
 
     def test_codex_and_gemini_authors_exclude_their_own_vendor(self):
         self.assertEqual(sel(CODEX_COMMIT).engine, "claude-code,agy,dsh")
-        self.assertEqual(sel(GEMINI_COMMIT).engine, "claude-code,codex,dsh")
+        self.assertEqual(sel(GEMINI_COMMIT).engine, "codex,claude-code,dsh")
 
     def test_unknown_author_falls_back_to_repo_default(self):
         r = sel("docs: a\n")
-        self.assertEqual(r.engine, "claude-code,codex,dsh")
+        self.assertEqual(r.engine, "codex,claude-code,dsh")
         self.assertEqual(r.agy_model, "")
 
     def test_invalid_repo_default_falls_back_to_api(self):
@@ -79,7 +79,7 @@ class InferenceTests(unittest.TestCase):
 
     def test_co_author_outside_trailer_block_is_ignored(self):
         msg = "fix: a\n\nCo-Authored-By: Codex <noreply@openai.com>\n\n正文最后一段\n"
-        self.assertEqual(sel(msg).engine, "claude-code,codex,dsh")
+        self.assertEqual(sel(msg).engine, "codex,claude-code,dsh")
 
 
 class DeclarationTests(unittest.TestCase):
@@ -142,11 +142,11 @@ class DeclarationTests(unittest.TestCase):
     def test_last_paragraph_mixing_prose_is_not_a_trailer_block(self):
         msg = "ci: x\n\n文中举例：可以这样写\nRepo-Guard-Engine: dsh\n"
         r = sel(msg)
-        self.assertEqual(r.engine, "claude-code,codex,dsh")
+        self.assertEqual(r.engine, "codex,claude-code,dsh")
         self.assertNotIn("显式声明", r.reason)
         # 混入正文的段落里，共同作者署名同样不算
         msg2 = "ci: x\n\n说明一句\nCo-Authored-By: Codex <noreply@openai.com>\n"
-        self.assertEqual(sel(msg2).engine, "claude-code,codex,dsh")
+        self.assertEqual(sel(msg2).engine, "codex,claude-code,dsh")
         # 即使末段同时含 Signed-off-by，混有普通说明文字时整段仍不得视为尾注块
         msg3 = (
             "ci: x\n\n说明文字混在同一末段\n"
@@ -155,7 +155,7 @@ class DeclarationTests(unittest.TestCase):
             "Co-Authored-By: Codex <noreply@openai.com>\n"
         )
         r3 = sel(msg3)
-        self.assertEqual(r3.engine, "claude-code,codex,dsh")
+        self.assertEqual(r3.engine, "codex,claude-code,dsh")
         self.assertNotIn("显式声明", r3.reason)
 
     def test_conflicts_last_paragraph_does_not_leak_earlier_body_declarations(self):
@@ -167,7 +167,7 @@ class DeclarationTests(unittest.TestCase):
             "\t.github/workflows/repo-guard.yml\n"
         )
         r = sel(msg)
-        self.assertEqual(r.engine, "claude-code,codex,dsh")
+        self.assertEqual(r.engine, "codex,claude-code,dsh")
         self.assertNotIn("显式声明", r.reason)
 
     def test_pure_trailer_block_with_continuation_line_still_counts(self):
@@ -266,7 +266,7 @@ class DeclarationTests(unittest.TestCase):
                         {
                             "IS_PR": "true",
                             "REVIEW_TREE": repo,
-                            "DEFAULT_ENGINE": "claude-code,codex,dsh",
+                            "DEFAULT_ENGINE": "codex,claude-code,dsh",
                             "DEFAULT_AGY_MODEL": "",
                             "GITHUB_OUTPUT": out_file,
                         },
@@ -275,12 +275,12 @@ class DeclarationTests(unittest.TestCase):
                         self.assertFalse(os.path.exists(out_file))
 
     def test_indented_declaration_is_not_a_trailer(self):
-        self.assertEqual(sel("ci: x\n\n    Repo-Guard-Engine: dsh\n").engine, "claude-code,codex,dsh")
+        self.assertEqual(sel("ci: x\n\n    Repo-Guard-Engine: dsh\n").engine, "codex,claude-code,dsh")
 
     def test_empty_declaration_does_not_read_next_line(self):
         # 空声明不跨行读取下一行的 codex；该段因含非尾注行也不构成尾注块
         r = sel("x\n\nRepo-Guard-Engine:\ncodex\nCo-Authored-By: Codex <noreply@openai.com>\n")
-        self.assertEqual(r.engine, "claude-code,codex,dsh")
+        self.assertEqual(r.engine, "codex,claude-code,dsh")
         r = sel("x\n\nRepo-Guard-Engine:\nCo-Authored-By: Codex <noreply@openai.com>\n")
         self.assertEqual(r.engine, "claude-code,agy,dsh")
         self.assertNotIn("显式声明", r.reason)
@@ -376,7 +376,7 @@ class MainTests(unittest.TestCase):
         env = {
             "GITHUB_OUTPUT": out_path,
             "REVIEW_TREE": tree or self.tree,
-            "DEFAULT_ENGINE": "claude-code,codex,dsh",
+            "DEFAULT_ENGINE": "codex,claude-code,dsh",
             "PATH": os.environ.get("PATH", ""),
         }
         if is_pr is not None:
@@ -420,7 +420,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual(self._run("false")["head_sha"], "")
 
     def test_non_pr_event_ignores_commit(self):
-        self.assertEqual(self._run("false")["engine"], "claude-code,codex,dsh")
+        self.assertEqual(self._run("false")["engine"], "codex,claude-code,dsh")
 
     def test_missing_or_invalid_is_pr_fails_without_output(self):
         for value in (None, "", "yes", "True "):
@@ -437,11 +437,11 @@ class MainTests(unittest.TestCase):
 
     def test_pr_event_with_commit_lacking_trailers_uses_repo_default(self):
         self._commit("docs: 只有标题")
-        self.assertEqual(self._run("true")["engine"], "claude-code,codex,dsh")
+        self.assertEqual(self._run("true")["engine"], "codex,claude-code,dsh")
 
     def test_issue_event_does_not_need_review_tree(self):
         missing = os.path.join(self.tmp.name, "absent")
-        self.assertEqual(self._run("false", tree=missing)["engine"], "claude-code,codex,dsh")
+        self.assertEqual(self._run("false", tree=missing)["engine"], "codex,claude-code,dsh")
 
     def test_invalid_declaration_text_is_never_echoed_to_stdout(self):
         self._commit("x\n\nRepo-Guard-Engine: ::error::injected,codex\nCo-Authored-By: Codex <noreply@openai.com>\n")
@@ -458,7 +458,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual(set(out), {"engine", "agy_model", "head_sha", "reason"})
         # 读取提交时单独的回车被当作换行，"engine=api" 成为独立的非尾注行，整段不再是尾注块：
         # 不会注入额外输出，也不会采纳该段的任何声明
-        self.assertEqual(out["engine"], "claude-code,codex,dsh")
+        self.assertEqual(out["engine"], "codex,claude-code,dsh")
         self.assertNotIn("api", out["engine"].split(","))
 
 
@@ -502,7 +502,7 @@ class WorkflowSnippetTests(unittest.TestCase):
                 env={
                     "PATH": os.environ.get("PATH", ""),
                     "IS_PR": "true",
-                    "DEFAULT_ENGINE": "claude-code,codex,dsh",
+                    "DEFAULT_ENGINE": "codex,claude-code,dsh",
                     "DEFAULT_AGY_MODEL": "",
                     "REVIEW_TREE": "pr",
                     "GITHUB_OUTPUT": out_file,
@@ -629,7 +629,7 @@ class WorkflowSnippetTests(unittest.TestCase):
                     env={
                         "PATH": os.environ.get("PATH", ""),
                         "IS_PR": "true",
-                        "DEFAULT_ENGINE": "claude-code,codex,dsh",
+                        "DEFAULT_ENGINE": "codex,claude-code,dsh",
                         "DEFAULT_AGY_MODEL": "",
                         "REVIEW_TREE": "pr",
                         "GITHUB_OUTPUT": out_file,
@@ -649,11 +649,31 @@ class WorkflowSnippetTests(unittest.TestCase):
             sha2 = subprocess.run(
                 ["git", "-C", pr_dir, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
             ).stdout.strip()
-            self.assertEqual(out_no_trailer["engine"], "claude-code,codex,dsh")
+            self.assertEqual(out_no_trailer["engine"], "codex,claude-code,dsh")
             self.assertEqual(out_no_trailer["agy_model"], "")
             self.assertEqual(out_no_trailer["head_sha"], sha2)
 
-            # 提交 3 含 Google 尾注：trusted 主路径应选出跨厂商链 claude-code,codex,dsh；提交 4 含 Claude 尾注选出 codex,agy,dsh
+            # 提交 3 含 Google 尾注：trusted 主路径应选出跨厂商链 codex,claude-code,dsh；提交 4 含 Claude 尾注选出 codex,agy,dsh
+            _git(
+                pr_dir,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                GEMINI_COMMIT,
+            )
+            out_gemini = run_main_selector()
+            sha_gemini = subprocess.run(
+                ["git", "-C", pr_dir, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            self.assertEqual(out_gemini["engine"], "codex,claude-code,dsh")
+            self.assertEqual(out_gemini["agy_model"], "")
+            self.assertEqual(out_gemini["head_sha"], sha_gemini)
+
             _git(
                 pr_dir,
                 "-c",
