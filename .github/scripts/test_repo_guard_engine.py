@@ -480,6 +480,14 @@ class WorkflowSnippetTests(unittest.TestCase):
         self.assertIsNotNone(m, f"未在 repo-guard.yml 中找到步骤 {step_name}")
         return "\n".join(line[10:] for line in m.group(1).splitlines())
 
+    def test_repo_guard_action_uses_cc_mt_engine_only_on_dedicated_runner(self):
+        _, action = self.workflow.split("      - uses: ceilf6/repo-guard@main\n")
+        engines = [line.strip() for line in action.splitlines() if line.lstrip().startswith("engine:")]
+        self.assertEqual(engines, [
+            "engine: ${{ vars.REPO_GUARD_RUNNER == 'repo-guard-cc-mt' "
+            "&& 'claude-code' || steps.engine.outputs.engine }}",
+        ])
+
     def test_workflow_passes_selected_head_sha_to_repo_guard_action(self):
         self.assertIn("head-sha: ${{ steps.engine.outputs.head_sha }}", self.workflow)
 
