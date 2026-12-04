@@ -8,7 +8,9 @@ import {
   type ViewerSession,
 } from "../data/comments";
 import { CommentAvatar } from "./CommentAvatar";
+import { isCommentSummaryGuardValid } from "./commentWriteStore";
 import type {
+  CommentSummaryGuard,
   CommentWriteOutcome,
   CommentWriteTarget,
 } from "./commentWriteStore";
@@ -54,7 +56,13 @@ interface NoteCommentCardBaseProps {
   viewerStatus: ViewerLoadStatus;
   viewer: ViewerSession | null;
   /** 拿到权威根摘要后写回容器（items 与 localCreatedRef）。 */
-  onRootSummaryUpdated?: (rootId: number, root: CommentItem) => void;
+  onRootSummaryUpdated?: (
+    rootId: number,
+    root: CommentItem,
+    guard?: CommentSummaryGuard,
+  ) => void;
+  /** 409 补拉发起前取得写入守卫：响应到达时据此判断结果是否已过期。 */
+  onRootSummaryGuard?: (rootId: number) => CommentSummaryGuard;
   /** 点击回复预览入口时打开评论详情面板（只读楼中楼）；第二个参数是触发入口元素，用于关闭时回焦。 */
   onOpenThread?: (item: CommentItem, trigger: HTMLElement) => void;
   /** 点击「回复」；第二个参数是触发入口元素，用于关闭面板时回焦。 */
@@ -115,6 +123,7 @@ export function NoteCommentCard({
   onRefreshViewerAfterConflict,
   onCommentDeleted,
   onRootSummaryUpdated,
+  onRootSummaryGuard,
   onOpenThread,
   onReply,
   onWriteStart,
@@ -170,10 +179,19 @@ export function NoteCommentCard({
       return;
     }
 
+    // 补拉发起前的写入守卫：期间面板接管过、写入落地或有更新的读取，
+    // 这次结果就已过期，不得回写主卡片。
+    const guard = onRootSummaryGuard?.(item.id);
     try {
       const page = await fetchCommentReplies(item.id, { signal: ctrl.signal });
       if (ctrl.signal.aborted) return;
-      onRootSummaryUpdated?.(item.id, page.root);
+      if (guard && !isCommentSummaryGuardValid(guard)) {
+        // 过期结果：只保留本地二次确认，不改写主卡片摘要
+        setConfirming(true);
+        setDeleteError("该评论下的回复数已变化，请再次确认删除。");
+        return;
+      }
+      onRootSummaryUpdated?.(item.id, page.root, guard);
       setConfirming(true);
       setDeleteError(
         "该评论下已有 " + page.root.replyCount + " 条回复，请再次确认删除。",
@@ -190,7 +208,13 @@ export function NoteCommentCard({
       }
       // 补拉失败：用错误体里的回复数兜底，避免把摘要改回旧值。
       const fallbackCount = error.replyCount ?? item.replyCount;
-      onRootSummaryUpdated?.(item.id, { ...item, replyCount: fallbackCount });
+      if (!guard || isCommentSummaryGuardValid(guard)) {
+        onRootSummaryUpdated?.(
+          item.id,
+          { ...item, replyCount: fallbackCount },
+          guard,
+        );
+      }
       setConfirming(true);
       setDeleteError(
         "该评论下已有 " + fallbackCount + " 条回复，请再次确认删除。",

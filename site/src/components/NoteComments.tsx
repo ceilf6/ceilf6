@@ -14,17 +14,24 @@ import { NoteCommentThread } from "./NoteCommentThread";
 import {
   clearCommentDraftIfUnchanged,
   clearCommentPendingRefresh,
+  clearCommentRootSummaryUncertain,
   commentReplyScope,
+  forgetCommentRootSummaryUncertain,
   commentRootKey,
   getCommentEventSeq,
+  getCommentPendingRefreshes,
   getCommentRootSnapshot,
   getCommentRootSubscriberCount,
   getCommentRootTakeoverVersion,
   getCommentSlugEventsAfter,
+  isCommentSummaryGuardValid,
+  issueCommentSummaryGuard,
+  markCommentRootSummaryUncertain,
   setCommentPendingRefresh,
   settleCommentWrite,
   startCommentWrite,
   subscribeCommentSlugEvents,
+  type CommentSummaryGuard,
   type CommentWriteEvent,
   type CommentWriteOutcome,
   type CommentWriteTarget,
@@ -91,8 +98,6 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const rootSummaryRef = useRef<Map<number, CommentItem>>(new Map());
   /** 根列表请求发起时记录的各根评论写入序号映射。 */
   const listSeqRef = useRef<Map<number, number>>(new Map());
-  /** 每个根评论最新发起的权威刷新令牌：只让最新发起的那次生效。 */
-  const refreshTokensRef = useRef<Map<number, number>>(new Map());
   const refreshCtrlsRef = useRef<Map<number, AbortController>>(new Map());
   /**
    * 各根评论尚未完成的权威摘要刷新。
@@ -262,9 +267,12 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   /** 根评论被删除（自己删除或服务端已不存在）时移除该楼。 */
   const handleRootDeleted = useCallback(
     (rootId: number) => {
+      // 该楼已确认不存在：刷新责任结束，摘要也不再「不确定」
+      clearCommentPendingRefresh(slug, rootId);
+      forgetCommentRootSummaryUncertain(commentRootKey(slug, rootId));
       handleCommentDeleted(rootId);
     },
-    [handleCommentDeleted],
+    [handleCommentDeleted, slug],
   );
 
   /**
@@ -290,18 +298,30 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   );
 
   /**
-   * 根卡 409 补拉的摘要回写：复用容器的接管校验。
+   * 根卡 409 补拉的摘要回写：与容器刷新共用写入守卫。
    *
-   * 面板已接管该楼摘要时，本次补拉不再覆盖主卡片；
-   * 其余情况按服务端此刻的权威摘要应用。
+   * 补拉发起后如果面板接管过该楼、或期间有更新的权威读取，
+   * 这次结果已经过期，不得回写主卡片（否则会把新摘要回退成旧值）。
    */
   const handleRootSummaryUpdated = useCallback(
-    (rootId: number, root: CommentItem) => {
+    (rootId: number, root: CommentItem, guard?: CommentSummaryGuard) => {
+      if (guard && !isCommentSummaryGuardValid(guard)) return;
       const rootKey = commentRootKey(slug, rootId);
       if (getCommentRootSubscriberCount(rootKey) > 0) return;
+      // 这次权威读已生效：该楼的刷新责任结束
+      clearCommentPendingRefresh(slug, rootId);
+      if (guard) {
+        clearCommentRootSummaryUncertain(rootKey, guard.seq);
+      }
       applyRootSummary(rootId, root);
     },
     [applyRootSummary, slug],
+  );
+
+  /** 409 补拉发起前的写入守卫：由卡片在补拉前取得，响应到达时校验。 */
+  const handleRootSummaryGuard = useCallback(
+    (rootId: number) => issueCommentSummaryGuard(commentRootKey(slug, rootId)),
+    [slug],
   );
 
   /** 打开只读楼中楼面板：锁存根评论快照与触发入口，面板自己持有回复列表。 */
@@ -385,11 +405,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       const rootKey = commentRootKey(slug, rootId);
       // 面板已挂载并接管该楼摘要：容器不参与，避免旧响应覆盖面板的权威值
       if (getCommentRootSubscriberCount(rootKey) > 0) return;
-      const token = (refreshTokensRef.current.get(rootId) ?? 0) + 1;
-      refreshTokensRef.current.set(rootId, token);
-      const seqAtStart = getCommentRootSnapshot(rootKey).seq;
-      // 面板接管版本：请求期间面板一旦接管，本次响应永久失去摘要写入权
-      const takeoverAtStart = getCommentRootTakeoverVersion(rootKey);
+      // 写入守卫：令牌、接管版本与结算序号一次固定，响应到达时统一校验
+      const guard = issueCommentSummaryGuard(rootKey);
       // 登记「仍欠一次权威刷新」：被丢弃或失败时等下一次写入结算补做
       owedSummaryRefreshRef.current.add(rootId);
       // 登记该根评论的刷新责任：面板接管只变更负责人，不清除责任
@@ -402,24 +419,24 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       fetchCommentReplies(rootId, { signal: ctrl.signal })
         .then((page) => {
           if (ctrl.signal.aborted) return;
-          if ((refreshTokensRef.current.get(rootId) ?? 0) !== token) return;
+          // 守卫失效：面板中途接管过、期间有写入落地或有更新的权威读取
+          if (!isCommentSummaryGuardValid(guard)) return;
           // 请求期间面板重开并接管：容器不得再写摘要
           if (getCommentRootSubscriberCount(rootKey) > 0) return;
-          if (getCommentRootTakeoverVersion(rootKey) !== takeoverAtStart) {
-            return;
-          }
-          const current = getCommentRootSnapshot(rootKey);
-          if (current.seq !== seqAtStart || current.inFlight > 0) return;
+          // 仍有在途写入：这次读到的摘要可能已经过期
+          if (getCommentRootSnapshot(rootKey).inFlight > 0) return;
           owedSummaryRefreshRef.current.delete(rootId);
           // 权威摘要已生效：该根评论的刷新责任完成
           clearCommentPendingRefresh(slug, rootId);
+          // 这次读取发起于写入落定之后：摘要不再「可能已包含在途写入」
+          clearCommentRootSummaryUncertain(rootKey, guard.seq);
           // 容器自己的刷新已通过令牌、接管与序号校验，直接应用
           applyRootSummary(rootId, page.root);
         })
         .catch((error: unknown) => {
           if (isAbortLike(error, ctrl.signal)) return;
           // 成功与 404 分支共用同一有效性判断：面板接管后容器不再改动该楼
-          if (getCommentRootTakeoverVersion(rootKey) !== takeoverAtStart) {
+          if (getCommentRootTakeoverVersion(rootKey) !== guard.takeoverVersion) {
             return;
           }
           if (
@@ -485,6 +502,14 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     // 补发：本次渲染读到的序号之后的事件（覆盖渲染与订阅之间的空窗）
     const after = containerEventBaselineRef.current ?? 0;
     getCommentSlugEventsAfter(slug, after).forEach(listener);
+    // 接手上一实例遗留的未完成刷新：整页卸载时移交事件没有订阅者，
+    // 责任仍留在 store 里，由新挂载的容器补做恰好一次权威刷新。
+    getCommentPendingRefreshes(slug).forEach((pending) => {
+      if (pending.parentId === null) return;
+      // 本实例已为该楼发起过刷新：不重复（StrictMode 重复挂载）
+      if (refreshCtrlsRef.current.has(pending.parentId)) return;
+      refreshRootSummary(pending.parentId);
+    });
     return unsubscribe;
   }, [refreshRootSummary, slug]);
 
@@ -503,7 +528,12 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         // 仍有在途写入：只保留现值、不发刷新，交给该写入落定后的结算刷新处理
         // （此时发出的刷新读到的是提交前快照，可能晚于结算刷新返回并把权威值改回旧值）
         if (current.inFlight > 0) {
-          if (!existing && !cached) return item;
+          if (!existing && !cached) {
+            // 在途写入期间读到的列表摘要：可能已包含尚未交付的写入，标记为不确定。
+            // 面板收到该写入的 201 时不得再做乐观加减，计数等权威读确认。
+            markCommentRootSummaryUncertain(rootKey);
+            return item;
+          }
           const keepNow = cached ?? existing!;
           return {
             ...item,
@@ -674,6 +704,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
               repliesEnabled={repliesEnabled}
               onCommentDeleted={handleRootDeleted}
               onRootSummaryUpdated={handleRootSummaryUpdated}
+              onRootSummaryGuard={handleRootSummaryGuard}
               onOpenThread={handleOpenThread}
               onReply={handleReply}
               onWriteStart={handleWriteStart}

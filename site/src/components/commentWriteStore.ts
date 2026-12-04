@@ -127,6 +127,31 @@ interface PendingRefresh {
   cursor: number | null;
 }
 
+/**
+ * 摘要写入守卫：发起权威读取时登记，响应到达时校验是否仍然有效。
+ *
+ * 守卫把「这次读取还能不能写摘要」的三件事固定在一起：
+ * 面板接管版本（面板中途接管则永久失效）、结算序号（期间有写入落地则失效）、
+ * 写入令牌（期间有更新的权威读取则失效）。
+ */
+export interface CommentSummaryGuard {
+  rootKey: string;
+  /** 发起时的面板接管次数。 */
+  takeoverVersion: number;
+  /** 发起时的结算序号。 */
+  seq: number;
+  /** 发起时的摘要写入令牌。 */
+  token: number;
+}
+
+/** 未完成的权威刷新登记（按根评论索引）。 */
+export interface CommentPendingRefresh {
+  rootKey: string;
+  slug: string;
+  parentId: number | null;
+  cursor: number | null;
+}
+
 const roots = new Map<string, RootState>();
 /** 各根评论的面板接管次数：订阅者从 0 变 1 时递增。 */
 const rootTakeoverVersions = new Map<string, number>();
@@ -137,6 +162,15 @@ const draftVersions = new Map<string, number>();
 const draftClearedBodies = new Map<string, string | null>();
 const draftListeners = new Map<string, Set<() => void>>();
 const pendingRefreshes = new Map<string, PendingRefresh>();
+/** 各根评论最近一次权威读取的写入令牌：只有最新发起的那次结果可以写摘要。 */
+const summaryTokens = new Map<string, number>();
+/**
+ * 当前摘要可能已包含在途写入的根评论：乐观加减必须让位给权威读。
+ *
+ * 值为「清除门槛」：只有发起序号不小于门槛的读取才能清除它
+ * （写入落定前发起的读取无法证明已经包含该写入）。
+ */
+const uncertainSummaries = new Map<string, number>();
 
 let globalSeq = 0;
 let entryIdCounter = 0;
@@ -229,7 +263,8 @@ export function subscribeCommentRootEvents(
       if (getRootState(rootKey).eventListeners.size > 0) return;
       const pending = pendingRefreshes.get(rootKey);
       if (!pending) return;
-      pendingRefreshes.delete(rootKey);
+      // 移交不等于完成：登记保留到权威摘要被应用或根评论确认删除，
+      // 这样整页卸载（没有容器订阅者）时责任不会丢失，新容器可以接手。
       const event: CommentWriteEvent = {
         seq: ++globalSeq,
         type: "handover",
@@ -360,6 +395,10 @@ export function settleCommentWrite(
   const seq = ++globalSeq;
   state.seq = seq;
   refreshSnapshot(state);
+  // 写入落定：此后发起的读取可以证明已包含该写入，清除门槛降到本次序号
+  if (uncertainSummaries.has(rootKey)) {
+    uncertainSummaries.set(rootKey, seq);
+  }
 
   const event: CommentWriteEvent = {
     seq,
@@ -435,6 +474,81 @@ export function subscribeCommentDraftVersion(
   };
 }
 
+/** 登记一次权威读取的写入守卫：令牌、接管版本与结算序号一起固定。 */
+export function issueCommentSummaryGuard(rootKey: string): CommentSummaryGuard {
+  const token = (summaryTokens.get(rootKey) ?? 0) + 1;
+  summaryTokens.set(rootKey, token);
+  return {
+    rootKey,
+    takeoverVersion: rootTakeoverVersions.get(rootKey) ?? 0,
+    seq: getRootState(rootKey).seq,
+    token,
+  };
+}
+
+/**
+ * 守卫是否仍然有效：面板中途接管过、期间有写入落地、
+ * 期间有更新的权威读取，都会让这次结果失去写摘要的资格。
+ */
+export function isCommentSummaryGuardValid(guard: CommentSummaryGuard): boolean {
+  if ((rootTakeoverVersions.get(guard.rootKey) ?? 0) !== guard.takeoverVersion) {
+    return false;
+  }
+  if (getRootState(guard.rootKey).seq !== guard.seq) return false;
+  return (summaryTokens.get(guard.rootKey) ?? 0) === guard.token;
+}
+
+/**
+ * 标记「当前摘要可能已包含在途写入」。
+ *
+ * 场景：写入已在服务端提交但 201 尚未交付时重挂载，根列表读到的摘要
+ * 已经包含这条回复，却无法确定是否包含——此时不能做乐观加减。
+ */
+export function markCommentRootSummaryUncertain(rootKey: string): void {
+  // 写入落定前读到的摘要都不能证明已包含该写入
+  uncertainSummaries.set(rootKey, Number.POSITIVE_INFINITY);
+}
+
+/** 当前摘要是否可能已包含在途写入。 */
+export function isCommentRootSummaryUncertain(rootKey: string): boolean {
+  return uncertainSummaries.has(rootKey);
+}
+
+/**
+ * 权威摘要已应用：这次读取发起于写入落定之后时，「不确定」可以清除。
+ *
+ * 发起序号早于门槛的读取（写入落定前发出）无法证明已包含该写入，标记保留。
+ */
+export function clearCommentRootSummaryUncertain(
+  rootKey: string,
+  appliedSeq: number,
+): void {
+  const threshold = uncertainSummaries.get(rootKey);
+  if (threshold === undefined) return;
+  if (appliedSeq < threshold) return;
+  uncertainSummaries.delete(rootKey);
+}
+
+/** 根评论已确认不存在：该楼不再有「可能已包含在途写入」的摘要。 */
+export function forgetCommentRootSummaryUncertain(rootKey: string): void {
+  uncertainSummaries.delete(rootKey);
+}
+
+/** 列出某 slug 下仍未完成的权威刷新：新挂载的容器据此接手。 */
+export function getCommentPendingRefreshes(slug: string): CommentPendingRefresh[] {
+  const result: CommentPendingRefresh[] = [];
+  pendingRefreshes.forEach((pending, rootKey) => {
+    if (pending.slug !== slug) return;
+    result.push({
+      rootKey,
+      slug: pending.slug,
+      parentId: pending.parentId,
+      cursor: pending.cursor,
+    });
+  });
+  return result;
+}
+
 /** 登记某根评论「未完成的权威刷新」，供面板退订时移交给容器。 */
 export function setCommentPendingRefresh(
   slug: string,
@@ -463,6 +577,8 @@ export function resetCommentWriteStore(): void {
   draftClearedBodies.clear();
   draftListeners.clear();
   pendingRefreshes.clear();
+  summaryTokens.clear();
+  uncertainSummaries.clear();
   globalSeq = 0;
   entryIdCounter = 0;
 }

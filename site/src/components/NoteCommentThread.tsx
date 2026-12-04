@@ -17,10 +17,12 @@ import {
 import { NoteCommentCard } from "./NoteCommentCard";
 import {
   clearCommentPendingRefresh,
+  clearCommentRootSummaryUncertain,
   commentReplyScope,
   commentRootKey,
   getCommentRootEventsAfter,
   getCommentRootSnapshot,
+  isCommentRootSummaryUncertain,
   setCommentPendingRefresh,
   subscribeCommentRoot,
   subscribeCommentRootEvents,
@@ -178,6 +180,8 @@ export function NoteCommentThread({
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [rootDeleted, setRootDeleted] = useState(false);
+  /** 根评论已确认不存在：终止该楼的后续摘要与刷新处理。 */
+  const rootGoneRef = useRef(false);
   const [reloadSeq, setReloadSeq] = useState(0);
   const [replyTarget, setReplyTarget] = useState<NoteCommentReplyTarget>({
     parentId: rootId,
@@ -259,15 +263,6 @@ export function NoteCommentThread({
     setNextAfter(next);
   }, []);
 
-  /** 根评论已被删除：面板保持挂载、隐藏回复列表、焦点移到关闭按钮。 */
-  const enterRootDeleted = useCallback(() => {
-    setRootDeleted(true);
-    setStatus("ready");
-    setLoadMoreError(null);
-    closeRef.current?.focus();
-    rootDeletedRef.current?.(rootId);
-  }, [rootId]);
-
   // —— 分页请求 ——————————————————————————————————————————————
 
   /** 请求是否仍然有效：未被作废，且同一游标没有更晚发起的请求取代它。 */
@@ -282,6 +277,24 @@ export function NoteCommentThread({
     request.ctrl.abort();
     requestsRef.current.delete(request.id);
   }, []);
+
+  /**
+   * 根评论已被删除：面板保持挂载、隐藏回复列表、焦点移到关闭按钮。
+   *
+   * 该楼进入终止状态：刷新责任就此结束、在途读取一律作废，
+   * 后续结算事件也不再为它安排刷新或写摘要。
+   */
+  const enterRootDeleted = useCallback(() => {
+    setRootDeleted(true);
+    rootGoneRef.current = true;
+    setStatus("ready");
+    setLoadMoreError(null);
+    // 刷新责任结束：关闭面板时不再把刷新移交给容器
+    clearCommentPendingRefresh(slug, rootId);
+    requestsRef.current.forEach((request) => invalidateRequest(request));
+    closeRef.current?.focus();
+    rootDeletedRef.current?.(rootId);
+  }, [invalidateRequest, rootId, slug]);
 
   const issueRequest = useCallback(
     (type: RequestType, cursor: number | null): number => {
@@ -381,6 +394,8 @@ export function NoteCommentThread({
         appliedSummaryTokenRef.current = request.summaryToken;
         lastAppliedCursorRef.current = request.cursor;
         applyRoot(page.root);
+        // 这次读取发起于写入落定之后时，摘要不再「可能已包含在途写入」
+        clearCommentRootSummaryUncertain(rootKey, request.seqAtStart);
         summaryRef.current?.(page.root);
         // 权威摘要已生效：该根评论的刷新责任完成
         clearCommentPendingRefresh(slug, rootId);
@@ -482,6 +497,9 @@ export function NoteCommentThread({
         enterRootDeleted();
         return;
       }
+      // 旧请求（同一轮里更早发起）的失败不得改写面板：
+      // 更新的摘要已经生效时，晚到的错误提示只会误导用户。
+      if (request.summaryToken < appliedSummaryTokenRef.current) return;
       if (request.type === "rebuild") rebuildInFlightRef.current = false;
       if (
         (request.type === "advance" || request.type === "rebuild") &&
@@ -583,6 +601,8 @@ export function NoteCommentThread({
 
       const outcome = event.outcome;
       if (!outcome) return;
+      // 该楼已确认不存在：不再写摘要，也不再为它安排刷新
+      if (rootGoneRef.current) return;
       let rootGone = false;
 
       if (outcome.status === "created") {
@@ -590,13 +610,17 @@ export function NoteCommentThread({
         applyReplies(
           mergeReplyItems(repliesRef.current, [comment], deletedIdsRef.current),
         );
-        const rootState = rootStateRef.current;
-        applyRoot({
-          ...rootState,
-          replyCount: rootState.replyCount + 1,
-          latestReply: comment,
-        });
-        summaryRef.current?.(rootStateRef.current);
+        // 摘要可能已包含本次写入（重挂载后读到的列表摘要）：
+        // 此时不做乐观加减，计数等权威读确认。
+        if (!isCommentRootSummaryUncertain(rootKey)) {
+          const rootState = rootStateRef.current;
+          applyRoot({
+            ...rootState,
+            replyCount: rootState.replyCount + 1,
+            latestReply: comment,
+          });
+          summaryRef.current?.(rootStateRef.current);
+        }
       } else if (outcome.status === "deleted") {
         const deletedId = outcome.commentId;
         const remaining = repliesRef.current.filter(
