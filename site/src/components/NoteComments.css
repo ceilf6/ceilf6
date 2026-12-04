@@ -358,3 +358,193 @@
   opacity: 0.6;
   cursor: default;
 }
+
+/* ---- 楼中楼只读视图（S4）：根评论回复预览框 + 评论详情面板 ---- */
+
+/* 评论区标题只作为焦点回退落点，程序化聚焦时不显示焦点框 */
+.note-comments-title:focus {
+  outline: none;
+}
+
+.note-comment-preview {
+  margin-top: 10px;
+}
+
+.note-comment-preview-btn {
+  appearance: none;
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  text-align: left;
+  font: inherit;
+  background: rgba(var(--bg-ink-rgb), 0.45);
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  padding: 9px 12px;
+  cursor: pointer;
+  transition:
+    border-color 0.18s ease,
+    background-color 0.18s ease;
+}
+
+.note-comment-preview-btn:hover {
+  border-color: var(--accent-gold);
+  background: rgba(var(--bg-deep-rgb), 0.6);
+}
+
+.note-comment-preview-latest {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-bottom: 5px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.note-comment-preview-count {
+  display: inline-block;
+  font-size: 12.5px;
+  letter-spacing: 0.04em;
+  color: var(--accent-gold);
+}
+
+.note-comment-reply-prefix {
+  color: var(--accent-gold);
+  margin-right: 2px;
+}
+
+.note-comment-thread-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(var(--overlay-rgb), 0.72);
+}
+
+.note-comment-thread-panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 640px;
+  max-height: min(86vh, 760px);
+  overflow: hidden;
+  background: rgba(var(--panel-rgb), 0.94);
+  border: 1px solid var(--panel-border);
+  border-radius: 16px;
+  box-shadow: var(--card-shadow);
+  color: var(--text-main);
+}
+
+.note-comment-thread-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--panel-border);
+}
+
+.note-comment-thread-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-main);
+}
+
+.note-comment-thread-close {
+  appearance: none;
+  background: none;
+  border: none;
+  padding: 0 4px;
+  font-size: 20px;
+  line-height: 1;
+  color: var(--comment-meta-fg);
+  cursor: pointer;
+}
+
+.note-comment-thread-close:hover {
+  color: var(--accent-dawn);
+}
+
+.note-comment-thread-body {
+  overflow-y: auto;
+  padding: 16px 18px 20px;
+}
+
+.note-comment-thread-root {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 14px;
+}
+
+.note-comment-thread-count {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  color: var(--comment-meta-fg);
+}
+
+.note-comment-thread-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.note-comment-thread-state {
+  margin: 0;
+  padding: 16px 18px;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--text-muted);
+  background: rgba(var(--bg-ink-rgb), 0.4);
+  border: 1px solid var(--panel-border);
+  border-radius: 12px;
+}
+
+.note-comment-thread-state-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.note-comment-thread-state-error p {
+  margin: 0;
+}
+
+.note-comment-thread-error {
+  margin: 12px 0 0;
+  font-size: 13px;
+  color: var(--accent-dawn);
+}
+
+.note-comment-thread-more {
+  margin-top: 16px;
+  display: flex;
+  justify-content: center;
+}
+
+@media (max-width: 560px) {
+  .note-comment-thread-backdrop {
+    padding: 0;
+  }
+
+  .note-comment-thread-panel {
+    max-width: none;
+    max-height: none;
+    height: 100%;
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+  }
+}
