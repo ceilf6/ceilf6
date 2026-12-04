@@ -12,6 +12,7 @@ from accounts.avatar import AVATAR_PALETTE, resolve_avatar_color
 from accounts.models import User
 from accounts.tests.helpers import gen_test_credential
 from comments.models import GUEST_DISPLAY_NAME, Comment
+from comments.tests.helpers import assert_business_queries
 from comments.views import MAX_SQLITE_INT64, note_comments_view
 from config.middleware import NO_STORE_CACHE_CONTROL
 
@@ -167,8 +168,7 @@ class NoteCommentsListApiTests(TestCase):
         collected_ids: list[int] = []
 
         # Anonymous Client: strictly 1 SQL query per page (LEFT OUTER JOIN accounts_user)
-        with self.assertNumQueries(1):
-            res_p1 = self.client.get(url)
+        res_p1 = assert_business_queries(self, 1, self.client.get, url)
         self.assertEqual(res_p1.status_code, 200)
         self._assert_no_store_headers(res_p1)
         data_p1 = res_p1.json()
@@ -176,16 +176,18 @@ class NoteCommentsListApiTests(TestCase):
         self.assertEqual(data_p1["nextBefore"], data_p1["items"][-1]["id"])
         collected_ids.extend(item["id"] for item in data_p1["items"])
 
-        with self.assertNumQueries(1):
-            res_p2 = self.client.get(f"{url}?before={data_p1['nextBefore']}")
+        res_p2 = assert_business_queries(
+            self, 1, self.client.get, f"{url}?before={data_p1['nextBefore']}"
+        )
         self.assertEqual(res_p2.status_code, 200)
         data_p2 = res_p2.json()
         self.assertEqual(len(data_p2["items"]), 20)
         self.assertEqual(data_p2["nextBefore"], data_p2["items"][-1]["id"])
         collected_ids.extend(item["id"] for item in data_p2["items"])
 
-        with self.assertNumQueries(1):
-            res_p3 = self.client.get(f"{url}?before={data_p2['nextBefore']}")
+        res_p3 = assert_business_queries(
+            self, 1, self.client.get, f"{url}?before={data_p2['nextBefore']}"
+        )
         self.assertEqual(res_p3.status_code, 200)
         data_p3 = res_p3.json()
         self.assertEqual(len(data_p3["items"]), 5)
@@ -196,14 +198,18 @@ class NoteCommentsListApiTests(TestCase):
 
         req = self.factory.get(url)
         req.user = authors[0]
-        with self.assertNumQueries(1):
-            direct_res = note_comments_view(req, slug="harness-cold-start")
+        direct_res = assert_business_queries(
+            self, 1, note_comments_view, req, slug="harness-cold-start"
+        )
         self.assertEqual(direct_res.status_code, 200)
         self._assert_no_store_headers(direct_res)
 
         empty_res = self.client.get("/api/notes/study4examagent/comments/")
         self.assertEqual(empty_res.status_code, 200)
-        self.assertEqual(empty_res.json(), {"items": [], "nextBefore": None})
+        self.assertEqual(
+            empty_res.json(),
+            {"items": [], "nextBefore": None, "repliesEnabled": True},
+        )
 
         for idx in range(20):
             Comment.objects.create(
@@ -414,8 +420,7 @@ class NoteCommentsListApiTests(TestCase):
 
         # Baseline on origin/main: 1 query for anonymous client, 3 queries for authenticated client
         anon_client = Client()
-        with self.assertNumQueries(1):
-            anon_res = anon_client.get(url)
+        anon_res = assert_business_queries(self, 1, anon_client.get, url)
         self.assertEqual(anon_res.status_code, 200)
         raw_text = anon_res.content.decode("utf-8")
         self.assertNotIn("@", raw_text)
@@ -435,8 +440,7 @@ class NoteCommentsListApiTests(TestCase):
 
         auth_client = Client()
         auth_client.force_login(authors[0])
-        with self.assertNumQueries(3):
-            auth_res = auth_client.get(url)
+        auth_res = assert_business_queries(self, 3, auth_client.get, url)
         self.assertEqual(auth_res.status_code, 200)
 
         # Updating author's avatar_color immediately reflects on subsequent list request
@@ -446,3 +450,145 @@ class NoteCommentsListApiTests(TestCase):
         updated_items = anon_client.get(url).json()["items"]
         self.assertEqual(updated_items[0]["author"]["id"], latest_author.pk)
         self.assertEqual(updated_items[0]["author"]["avatarColor"], "#BE123C")
+
+
+class NoteCommentsReplySummaryApiTests(TestCase):
+    """The root list carries the reply summary and the repliesEnabled capability flag."""
+
+    SLUG = "node-event-loop"
+
+    def _make_thread(self, slug: str, *, reply_count: int, with_reply_to: bool = False):
+        root = Comment.objects.create(note_slug=slug, author=None, body=f"根评论 {slug}")
+        replies = []
+        for idx in range(reply_count):
+            reply = Comment.objects.create(
+                note_slug=slug, author=None, body=f"回复 {idx}", parent=root
+            )
+            replies.append(reply)
+        if with_reply_to and len(replies) >= 2:
+            replies[-1].reply_to = replies[-2]
+            replies[-1].save(update_fields=["reply_to"])
+        return root, replies
+
+    def test_reply_summary_capability_flag_and_legacy_fields_are_unchanged(self) -> None:
+        root_with, replies = self._make_thread(self.SLUG, reply_count=2, with_reply_to=True)
+        root_without, _ = self._make_thread(self.SLUG, reply_count=0)
+        plain_root, _ = self._make_thread(self.SLUG, reply_count=1)
+
+        res = self.client.get(f"/api/notes/{self.SLUG}/comments/")
+        self.assertEqual(res.status_code, 200)
+        payload = res.json()
+        self.assertIs(payload["repliesEnabled"], True)
+
+        items = {item["id"]: item for item in payload["items"]}
+        self.assertEqual(set(items), {root_with.pk, root_without.pk, plain_root.pk})
+
+        # A root with replies reports the count and the newest reply.
+        with_replies = items[root_with.pk]
+        self.assertEqual(with_replies["replyCount"], 2)
+        self.assertEqual(with_replies["latestReply"]["id"], replies[-1].pk)
+        self.assertEqual(with_replies["latestReply"]["body"], "回复 1")
+        # The latest reply is serialized with the base shape only.
+        self.assertNotIn("replyCount", with_replies["latestReply"])
+        self.assertNotIn("latestReply", with_replies["latestReply"])
+        self.assertEqual(with_replies["latestReply"]["parentId"], root_with.pk)
+        self.assertEqual(
+            with_replies["latestReply"]["replyTo"],
+            {
+                "id": replies[0].pk,
+                "author": {
+                    "kind": "guest",
+                    "id": None,
+                    "displayName": GUEST_DISPLAY_NAME,
+                    "avatarColor": None,
+                },
+            },
+        )
+
+        # The legacy base fields keep their values and shape.
+        self.assertEqual(with_replies["body"], f"根评论 {self.SLUG}")
+        self.assertIs(with_replies["canDelete"], False)
+        self.assertIs(with_replies["parentId"], None)
+        self.assertIsNone(with_replies["replyTo"])
+        self.assertRegex(with_replies["createdAt"], ISO_UTC_Z_RE)
+        self.assertEqual(
+            with_replies["author"],
+            {
+                "kind": "guest",
+                "id": None,
+                "displayName": GUEST_DISPLAY_NAME,
+                "avatarColor": None,
+            },
+        )
+
+        # A root without replies reports an empty summary.
+        self.assertEqual(items[root_without.pk]["replyCount"], 0)
+        self.assertIsNone(items[root_without.pk]["latestReply"])
+        self.assertEqual(items[plain_root.pk]["replyCount"], 1)
+        self.assertIsNotNone(items[plain_root.pk]["latestReply"])
+
+    def test_business_query_budget_is_two_anonymous_and_four_authenticated(self) -> None:
+        url = f"/api/notes/{self.SLUG}/comments/"
+        for root_count in (2, 5):
+            with self.subTest(root_count=root_count):
+                Comment.objects.all().delete()
+                for idx in range(root_count):
+                    self._make_thread(
+                        self.SLUG, reply_count=2, with_reply_to=True
+                    )
+                # Keep the ids distinct from the previous subtest.
+                self.assertEqual(Comment.objects.count(), root_count * 3)
+
+                anon_res = assert_business_queries(self, 2, self.client.get, url)
+                self.assertEqual(anon_res.status_code, 200)
+                self.assertEqual(len(anon_res.json()["items"]), root_count)
+
+                author = User.objects.create_user(
+                    f"u_summary_{root_count}",
+                    f"summary-{root_count}@example.com",
+                    gen_test_credential(),
+                    display_name="摘要读者",
+                )
+                auth_client = Client()
+                auth_client.force_login(author)
+                auth_res = assert_business_queries(self, 4, auth_client.get, url)
+                self.assertEqual(auth_res.status_code, 200)
+                self.assertEqual(len(auth_res.json()["items"]), root_count)
+
+    def test_cursor_pagination_still_works_when_replies_exist(self) -> None:
+        url = f"/api/notes/{self.SLUG}/comments/"
+        roots = []
+        for idx in range(25):
+            root, _ = self._make_thread(self.SLUG, reply_count=1)
+            roots.append(root)
+
+        page1 = assert_business_queries(self, 2, self.client.get, url)
+        self.assertEqual(page1.status_code, 200)
+        data1 = page1.json()
+        self.assertEqual(len(data1["items"]), 20)
+        self.assertIsNotNone(data1["nextBefore"])
+        self.assertEqual(data1["nextBefore"], data1["items"][-1]["id"])
+        # Every listed root carries its own summary.
+        for item in data1["items"]:
+            self.assertEqual(item["replyCount"], 1)
+            self.assertIsNotNone(item["latestReply"])
+
+        page2 = assert_business_queries(
+            self, 2, self.client.get, f"{url}?before={data1['nextBefore']}"
+        )
+        data2 = page2.json()
+        self.assertEqual(len(data2["items"]), 5)
+        self.assertIsNone(data2["nextBefore"])
+        collected = [item["id"] for item in data1["items"]] + [
+            item["id"] for item in data2["items"]
+        ]
+        self.assertEqual(collected, [root.pk for root in reversed(roots)])
+
+    def test_empty_list_response_contains_the_capability_flag(self) -> None:
+        res = self.client.get(f"/api/notes/{self.SLUG}/comments/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(
+            res.json(),
+            {"items": [], "nextBefore": None, "repliesEnabled": True},
+        )
+

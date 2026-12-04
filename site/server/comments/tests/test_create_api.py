@@ -179,6 +179,10 @@ class NoteCommentsCreateApiTests(TestCase):
                     "displayName": GUEST_DISPLAY_NAME,
                     "avatarColor": None,
                 },
+                "parentId": None,
+                "replyTo": None,
+                "replyCount": 0,
+                "latestReply": None,
             },
         )
         self.assertRegex(created_json["createdAt"], ISO_UTC_Z_RE)

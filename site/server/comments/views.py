@@ -11,22 +11,27 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import RequestDataTooBig, ValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Count, OuterRef, Q, Subquery
 from django.http import HttpRequest, HttpResponse, JsonResponse, RawPostDataException
 from django.views.decorators.csrf import csrf_exempt, csrf_protect
 
 from comments.models import MAX_COMMENT_BODY_LENGTH, Comment
 from comments.permissions import can_delete_comment
 from comments.ratelimit import consume_comment_rate_limit
-from comments.serializers import serialize_comment
+from comments.serializers import serialize_comment, serialize_root_comment
 from comments.slugs import get_valid_note_slugs
 from config.http import empty_no_store, json_no_store
 
 ALLOWED_COMMENTS_METHODS = ("GET", "HEAD", "POST")
+ALLOWED_REPLIES_METHODS = ("GET", "HEAD")
 PAGE_SIZE = 20
+REPLY_PAGE_SIZE = 20
 MAX_SQLITE_INT64 = (1 << 63) - 1
 MAX_SQLITE_INT64_DIGITS = 19
 MAX_COMMENT_REQUEST_BYTES = 16_384
-ALLOWED_CREATE_KEYS = frozenset({"body", "expectedAuthorKind", "website"})
+ALLOWED_CREATE_KEYS = frozenset(
+    {"body", "expectedAuthorKind", "website", "parentId", "replyToId"}
+)
 ALLOWED_DELETE_KEYS = frozenset({"expectedReplyCount"})
 REQUIRED_CREATE_KEYS = frozenset({"body", "expectedAuthorKind"})
 VALID_AUTHOR_KINDS = frozenset({"guest", "member"})
@@ -37,14 +42,40 @@ _AUTHOR_ONLY_FIELDS: tuple[str, ...] = (
     if any(f.name == "avatar_color" for f in get_user_model()._meta.local_fields)
     else ("author__id", "author__display_name")
 )
+_REPLY_TO_AUTHOR_ONLY_FIELDS: tuple[str, ...] = (
+    (
+        "reply_to__author__id",
+        "reply_to__author__display_name",
+        "reply_to__author__avatar_color",
+    )
+    if any(f.name == "avatar_color" for f in get_user_model()._meta.local_fields)
+    else ("reply_to__author__id", "reply_to__author__display_name")
+)
+# Any query using .only() must carry every field the serializers touch, so
+# rendering a page never falls back to a per-row lazy query.
+_COMMENT_ONLY_FIELDS: tuple[str, ...] = (
+    "id",
+    "note_slug",
+    "author_id",
+    "body",
+    "created_at",
+    "parent_id",
+    "reply_to_id",
+    *_AUTHOR_ONLY_FIELDS,
+    *_REPLY_TO_AUTHOR_ONLY_FIELDS,
+)
 
 
-def _parse_before_cursor(request: HttpRequest) -> tuple[int | None, bool]:
-    """Return `(before_id, is_valid)` parsed from `?before=<id>`."""
-    if "before" not in request.GET:
+def _parse_positive_cursor(request: HttpRequest, key: str) -> tuple[int | None, bool]:
+    """Return `(cursor_id, is_valid)` parsed from `?<key>=<id>`.
+
+    The cursor must be a single ASCII decimal integer inside the SQLite int64
+    range; leading zeros are stripped (the `before` cursor is equally strict).
+    """
+    if key not in request.GET:
         return None, True
 
-    raw_values = request.GET.getlist("before")
+    raw_values = request.GET.getlist(key)
     if len(raw_values) != 1:
         return None, False
 
@@ -62,6 +93,16 @@ def _parse_before_cursor(request: HttpRequest) -> tuple[int | None, bool]:
     if value > MAX_SQLITE_INT64:
         return None, False
     return value, True
+
+
+def _parse_before_cursor(request: HttpRequest) -> tuple[int | None, bool]:
+    """Return `(before_id, is_valid)` parsed from `?before=<id>`."""
+    return _parse_positive_cursor(request, "before")
+
+
+def _parse_after_cursor(request: HttpRequest) -> tuple[int | None, bool]:
+    """Return `(after_id, is_valid)` parsed from `?after=<id>`."""
+    return _parse_positive_cursor(request, "after")
 
 
 def _reject_json_constant(constant: str) -> None:
@@ -106,6 +147,20 @@ def _parse_create_payload(
 
     if not REQUIRED_CREATE_KEYS.issubset(payload.keys()):
         return None, "请求缺少必填字段。"
+
+    # The reply target is type-checked while parsing, before any database
+    # lookup, so a malformed target never reaches the write transaction.
+    for key in ("parentId", "replyToId"):
+        if key not in payload:
+            continue
+        raw_target = payload[key]
+        if isinstance(raw_target, bool) or not isinstance(raw_target, int):
+            return None, "回复目标参数无效。"
+        if raw_target < 1 or raw_target > MAX_SQLITE_INT64:
+            return None, "回复目标参数无效。"
+
+    if "replyToId" in payload and "parentId" not in payload:
+        return None, "回复目标参数无效。"
 
     return payload, None
 
@@ -166,33 +221,61 @@ def _list_note_comments_view(request: HttpRequest, slug: str) -> JsonResponse:
             status=400,
         )
 
-    queryset = (
-        Comment.objects.filter(note_slug=slug, parent__isnull=True)
-        .select_related("author")
-        .only(
-            "id",
-            "note_slug",
-            "author_id",
-            "body",
-            "created_at",
-            *_AUTHOR_ONLY_FIELDS,
-        )
-        .order_by("-pk")
-    )
-    if before_id is not None:
-        queryset = queryset.filter(pk__lt=before_id)
-
-    fetched = list(queryset[: PAGE_SIZE + 1])
-    has_more = len(fetched) > PAGE_SIZE
-    page_rows = fetched[:PAGE_SIZE]
-    next_before = page_rows[-1].pk if has_more and page_rows else None
-
     viewer = request.user
-    items = [serialize_comment(row, viewer=viewer) for row in page_rows]
+    # The root page and the latest replies are two queries; wrapping both in
+    # one transaction makes them read the same snapshot (SQLite runs every
+    # atomic() as BEGIN IMMEDIATE, so the write lock is taken up front).
+    with transaction.atomic():
+        queryset = (
+            Comment.objects.filter(note_slug=slug, parent__isnull=True)
+            .select_related("author", "reply_to__author")
+            .annotate(
+                reply_count=Count("replies"),
+                latest_reply_id=Subquery(
+                    Comment.objects.filter(parent_id=OuterRef("pk"))
+                    .order_by("-pk")
+                    .values("pk")[:1]
+                ),
+            )
+            .only(*_COMMENT_ONLY_FIELDS)
+            .order_by("-pk")
+        )
+        if before_id is not None:
+            queryset = queryset.filter(pk__lt=before_id)
+
+        fetched = list(queryset[: PAGE_SIZE + 1])
+        has_more = len(fetched) > PAGE_SIZE
+        page_rows = fetched[:PAGE_SIZE]
+        next_before = page_rows[-1].pk if has_more and page_rows else None
+
+        # The second query is skipped entirely when no root comment has a reply.
+        latest_reply_ids = [
+            row.latest_reply_id for row in page_rows if row.latest_reply_id is not None
+        ]
+        latest_rows: dict[int, Comment] = {}
+        if latest_reply_ids:
+            latest_rows = {
+                row.pk: row
+                for row in Comment.objects.filter(pk__in=latest_reply_ids)
+                .select_related("author", "reply_to__author")
+                .only(*_COMMENT_ONLY_FIELDS)
+            }
+
+        items = [
+            serialize_root_comment(
+                row,
+                viewer=viewer,
+                reply_count=row.reply_count,
+                latest_reply=latest_rows.get(row.latest_reply_id),
+            )
+            for row in page_rows
+        ]
+
     return json_no_store(
         {
             "items": items,
             "nextBefore": next_before,
+            "repliesEnabled": True,
         },
         status=200,
     )
@@ -301,32 +384,83 @@ def _create_note_comment_view(request: HttpRequest, slug: str) -> JsonResponse:
             status=400,
         )
 
-    allowed, retry_after = consume_comment_rate_limit(
-        request, user_id=rate_limit_user_id
-    )
-    if not allowed:
-        return _rate_limited_response(retry_after)
+    parent_id = payload.get("parentId")
+    reply_to_id = payload.get("replyToId")
 
-    author = user if actual_kind == "member" else None
-    comment = Comment(
-        note_slug=slug,
-        author=author,
-        body=cleaned_body,
-    )
     try:
-        comment.full_clean()
-        comment.save()
-    except ValidationError:
-        return json_no_store(
-            {
-                "code": "invalid_body",
-                "message": "评论内容未通过校验。",
-            },
-            status=400,
+        # The whole write (target lookup, quota, validation, insert) runs in one
+        # BEGIN IMMEDIATE transaction so the reply target cannot disappear
+        # between the check and the insert.
+        with transaction.atomic():
+            parent_row: Comment | None = None
+            reply_to_row: Comment | None = None
+            if parent_id is not None:
+                parent_row = (
+                    Comment.objects.filter(pk=parent_id)
+                    .only("id", "note_slug", "parent_id")
+                    .first()
+                )
+                if (
+                    parent_row is None
+                    or parent_row.parent_id is not None
+                    or parent_row.note_slug != slug
+                ):
+                    return _comment_not_found_response()
+                if reply_to_id is not None:
+                    reply_to_row = (
+                        Comment.objects.filter(pk=reply_to_id)
+                        .select_related("author")
+                        .only(
+                            "id",
+                            "parent_id",
+                            "author_id",
+                            *_AUTHOR_ONLY_FIELDS,
+                        )
+                        .first()
+                    )
+                    if reply_to_row is None or reply_to_row.parent_id != parent_id:
+                        return _reply_target_not_found_response()
+
+            # A missing reply target must not consume the shared quota.
+            allowed, retry_after = consume_comment_rate_limit(
+                request, user_id=rate_limit_user_id
+            )
+            if not allowed:
+                return _rate_limited_response(retry_after)
+
+            author = user if actual_kind == "member" else None
+            comment = Comment(
+                note_slug=slug,
+                author=author,
+                body=cleaned_body,
+                parent=parent_row,
+                reply_to=reply_to_row,
+            )
+            try:
+                comment.full_clean()
+            except ValidationError:
+                return json_no_store(
+                    {
+                        "code": "invalid_body",
+                        "message": "评论内容未通过校验。",
+                    },
+                    status=400,
+                )
+            comment.save()
+    except IntegrityError:
+        # The reply foreign keys are DEFERRABLE INITIALLY DEFERRED, so a
+        # conflicting target only fails when the transaction commits.
+        return _comment_not_found_response()
+
+    if comment.parent_id is None:
+        payload_out = serialize_root_comment(
+            comment, viewer=user, reply_count=0, latest_reply=None
         )
+    else:
+        payload_out = serialize_comment(comment, viewer=user)
 
     return json_no_store(
-        serialize_comment(comment, viewer=user),
+        payload_out,
         status=201,
     )
 
@@ -348,6 +482,103 @@ def note_comments_view(request: HttpRequest, slug: str) -> JsonResponse:
     if request.method == "POST":
         return _create_note_comment_view(request, slug)
     return _list_note_comments_view(request, slug)
+
+
+def _list_comment_replies_view(request: HttpRequest, comment_id: str) -> JsonResponse:
+    """Return one page of the reply thread plus the authoritative root summary."""
+    parsed_id = _parse_positive_comment_id(comment_id)
+    if parsed_id is None:
+        return _comment_not_found_response()
+
+    after_id, cursor_ok = _parse_after_cursor(request)
+    if not cursor_ok:
+        return json_no_store(
+            {
+                "code": "invalid_cursor",
+                "message": "分页游标参数无效。",
+            },
+            status=400,
+        )
+
+    viewer = request.user
+    # The root summary and the reply page are two queries; one transaction
+    # makes both read the same snapshot.
+    with transaction.atomic():
+        # A single query fetches the root row and the latest reply row at once.
+        summary_rows = list(
+            Comment.objects.filter(
+                Q(pk=parsed_id)
+                | Q(
+                    pk=Subquery(
+                        Comment.objects.filter(parent_id=parsed_id)
+                        .order_by("-pk")
+                        .values("pk")[:1]
+                    )
+                )
+            )
+            .select_related("author", "reply_to__author")
+            .annotate(reply_count=Count("replies"))
+            .only(*_COMMENT_ONLY_FIELDS)
+            .order_by("-pk")
+        )
+        root_row = next((row for row in summary_rows if row.pk == parsed_id), None)
+        if (
+            root_row is None
+            or root_row.parent_id is not None
+            or root_row.note_slug not in get_valid_note_slugs()
+        ):
+            # Unknown, non-root or unpublished-note targets are indistinguishable.
+            return _comment_not_found_response()
+        latest_reply = next(
+            (row for row in summary_rows if row.pk != parsed_id), None
+        )
+
+        page_queryset = (
+            Comment.objects.filter(parent_id=parsed_id)
+            .select_related("author", "reply_to__author")
+            .only(*_COMMENT_ONLY_FIELDS)
+            .order_by("pk")
+        )
+        if after_id is not None:
+            page_queryset = page_queryset.filter(pk__gt=after_id)
+        fetched = list(page_queryset[: REPLY_PAGE_SIZE + 1])
+        has_more = len(fetched) > REPLY_PAGE_SIZE
+        page_rows = fetched[:REPLY_PAGE_SIZE]
+        next_after = page_rows[-1].pk if has_more and page_rows else None
+
+        root_payload = serialize_root_comment(
+            root_row,
+            viewer=viewer,
+            reply_count=root_row.reply_count,
+            latest_reply=latest_reply,
+        )
+        items = [serialize_comment(row, viewer=viewer) for row in page_rows]
+
+    return json_no_store(
+        {
+            "root": root_payload,
+            "items": items,
+            "nextAfter": next_after,
+        },
+        status=200,
+    )
+
+
+@csrf_exempt
+def comment_replies_view(request: HttpRequest, comment_id: str) -> HttpResponse:
+    """Dispatch the read-only GET/HEAD reply listing; other methods get 405."""
+    if request.method not in ALLOWED_REPLIES_METHODS:
+        response = json_no_store(
+            {
+                "code": "method_not_allowed",
+                "message": "Method not allowed.",
+            },
+            status=405,
+        )
+        response["Allow"] = ", ".join(ALLOWED_REPLIES_METHODS)
+        return response
+
+    return _list_comment_replies_view(request, comment_id)
 
 
 def _parse_positive_comment_id(raw_id: str) -> int | None:
@@ -421,6 +652,13 @@ def _parse_delete_payload(request: HttpRequest) -> tuple[int | None, str | None]
 def _comment_not_found_response() -> JsonResponse:
     return json_no_store(
         {"code": "comment_not_found", "message": "未找到对应的评论。"},
+        status=404,
+    )
+
+
+def _reply_target_not_found_response() -> JsonResponse:
+    return json_no_store(
+        {"code": "reply_target_not_found", "message": "未找到被回复的评论。"},
         status=404,
     )
 
