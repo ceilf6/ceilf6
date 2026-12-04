@@ -105,8 +105,6 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const deletedRootIdsRef = useRef<Set<number>>(new Set());
   /** 容器挂载补发的起点序号：本次渲染读到的全局事件序号。 */
   const containerEventBaselineRef = useRef<number | null>(null);
-  /** 各根评论最近一次删除写入发起时的写入序号：用于判断 409 补拉返回是否已过期。 */
-  const writeSeqAtStartRef = useRef<Map<number, number>>(new Map());
   /** 已消费的容器事件序号：实时事件与补发共用同一去重判断。 */
   const containerEventSeqRef = useRef(0);
 
@@ -122,7 +120,6 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     deletedRootIdsRef.current.clear();
     containerEventBaselineRef.current = null;
     containerEventSeqRef.current = 0;
-    writeSeqAtStartRef.current.clear();
     setItems([]);
     setRepliesEnabled(false);
     setThreadRootId(null);
@@ -293,21 +290,15 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   );
 
   /**
-   * 根卡 409 补拉的摘要回写：复用容器的接管与写入序号校验。
+   * 根卡 409 补拉的摘要回写：复用容器的接管校验。
    *
-   * 面板已接管该楼摘要、或该楼期间发生写入结算时，本次补拉不再覆盖主卡片。
+   * 面板已接管该楼摘要时，本次补拉不再覆盖主卡片；
+   * 其余情况按服务端此刻的权威摘要应用。
    */
   const handleRootSummaryUpdated = useCallback(
     (rootId: number, root: CommentItem) => {
       const rootKey = commentRootKey(slug, rootId);
       if (getCommentRootSubscriberCount(rootKey) > 0) return;
-      const recorded = writeSeqAtStartRef.current.get(rootId);
-      if (
-        recorded !== undefined &&
-        getCommentRootSnapshot(rootKey).seq !== recorded
-      ) {
-        return;
-      }
       applyRootSummary(rootId, root);
     },
     [applyRootSummary, slug],
@@ -349,13 +340,6 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const handleWriteStart = useCallback(
     (target: CommentWriteTarget) => {
       startCommentWrite(slug, target);
-      // 记录该楼删除写入发起时的写入序号：补拉返回时据此判断是否已过期
-      if (target.kind === "delete" && target.commentId !== undefined) {
-        writeSeqAtStartRef.current.set(
-          target.commentId,
-          getCommentRootSnapshot(commentRootKey(slug, target.commentId)).seq,
-        );
-      }
     },
     [slug],
   );
@@ -429,7 +413,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           owedSummaryRefreshRef.current.delete(rootId);
           // 权威摘要已生效：该根评论的刷新责任完成
           clearCommentPendingRefresh(slug, rootId);
-          handleRootSummaryUpdated(rootId, page.root);
+          // 容器自己的刷新已通过令牌、接管与序号校验，直接应用
+          applyRootSummary(rootId, page.root);
         })
         .catch((error: unknown) => {
           if (isAbortLike(error, ctrl.signal)) return;
@@ -477,15 +462,18 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         refreshRootSummary(event.parentId);
         return;
       }
-      // 回复目标已被删除：容器没有面板可提示，改为补一次该楼的权威刷新
-      if (
-        event.type === "error" &&
-        event.outcome !== undefined &&
-        "error" in event.outcome &&
-        event.outcome.error?.code === "reply_target_not_found"
-      ) {
-        refreshRootSummary(event.parentId);
-        return;
+      if (event.type === "error" && event.outcome !== undefined && "error" in event.outcome) {
+        // 根评论已被服务端删除：走既有根删除路径，登记已删除 id 并结束刷新责任
+        if (event.outcome.error?.code === "comment_not_found") {
+          clearCommentPendingRefresh(slug, event.parentId);
+          handleRootDeleted(event.parentId);
+          return;
+        }
+        // 回复目标已被删除：容器没有面板可提示，改为补一次该楼的权威刷新
+        if (event.outcome.error?.code === "reply_target_not_found") {
+          refreshRootSummary(event.parentId);
+          return;
+        }
       }
       // error / aborted：前一次成功写入的摘要刷新可能已被丢弃，
       // 最后一项写入结算时补做仍欠的刷新，避免摘要停在旧值。

@@ -391,23 +391,23 @@ export function NoteCommentThread({
         setErrorMessage(null);
       }
 
-      // 重建后检查当前发表目标是否仍在列表中
       if (request.type === "rebuild") {
         rebuildInFlightRef.current = false;
         // 重建结果成功应用后才登记签名：同样的状态不重复重建
         lastRebuildSignatureRef.current =
           rootStateRef.current.replyCount + ":" + repliesRef.current.length;
-        const target = replyTargetRef.current;
-        // 只有重建后的列表已完整（没有后续页）且确实没有该回复，才判定为已删除：
-        // 首屏没出现不等于已删除，目标可能仍在后续页。
-        if (
-          target.replyToId !== null &&
-          nextAfterRef.current === null &&
-          !repliesRef.current.some((item) => item.id === target.replyToId)
-        ) {
-          resetReplyTargetRef();
-          setNotice("被回复的评论已被删除，已改为回复主评论，请再次确认发表。");
-        }
+      }
+
+      // 发表目标校验：列表已完整（没有后续页）且确实没有该回复时才判定为已删除。
+      // 首屏缺失本身不是删除证据——目标可能仍在后续页。
+      const target = replyTargetRef.current;
+      if (
+        target.replyToId !== null &&
+        nextAfterRef.current === null &&
+        !repliesRef.current.some((item) => item.id === target.replyToId)
+      ) {
+        resetReplyTargetRef();
+        setNotice("被回复的评论已被删除，已改为回复主评论，请再次确认发表。");
       }
 
       validateLastPage();
@@ -561,14 +561,12 @@ export function NoteCommentThread({
     // 本轮请求已覆盖同游标的待重发条目
     pendingRefetchRef.current = pending.filter((item) => item.cursor !== cursor);
 
-    // 本轮摘要刷新由 advance / rebuild 接管：在途的旧 refresh 一并作废，
-    // 避免同一轮出现第二个可写 root 的 GET。
-    if (type === "advance" || type === "rebuild") {
-      requestsRef.current.forEach((request) => {
-        if (request.type !== "refresh") return;
-        invalidateRequest(request);
-      });
-    }
+    // 本轮选定权威请求后，在途的旧摘要刷新一并作废（不按游标区分）：
+    // 否则旧刷新迟到后会因序号变化重新入队，多发一次 GET。
+    requestsRef.current.forEach((request) => {
+      if (request.type !== "refresh") return;
+      invalidateRequest(request);
+    });
 
     issueRequest(type, cursor);
     // 登记「未完成的权威刷新」：负责人变更（面板 ↔ 容器）不改变这项责任，
@@ -585,6 +583,7 @@ export function NoteCommentThread({
 
       const outcome = event.outcome;
       if (!outcome) return;
+      let rootGone = false;
 
       if (outcome.status === "created") {
         const comment = outcome.comment;
@@ -629,9 +628,12 @@ export function NoteCommentThread({
           setNotice("被回复的评论已被删除，已改为回复主评论，请再次确认发表。");
         } else if (error?.code === "comment_not_found") {
           enterRootDeleted();
+          rootGone = true;
         }
       }
 
+      // 根评论已被删除：该楼不再需要权威刷新
+      if (rootGone) return;
       settleAuthoritativeRefresh();
     },
     [
