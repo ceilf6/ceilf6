@@ -422,6 +422,10 @@ export function NoteCommentThread({
       if (request.type !== "refresh" && request.cursor === null) {
         setStatus("ready");
         setErrorMessage(null);
+        // 列表已装载成功：失败类型失效，后续结算不再沿用它
+        if (request.type === "advance" || request.type === "rebuild") {
+          retryTypeRef.current = null;
+        }
       }
 
       if (request.type === "rebuild") {
@@ -614,7 +618,9 @@ export function NoteCommentThread({
     const pending = pendingRefetchRef.current;
     // 待重发里类型最强的一条接管本轮摘要刷新（重建 > 合并 > 只刷新摘要）
     const index = pickStrongestRefetch(pending);
-    let type: RequestType = "refresh";
+    // 首屏或重建尚未成功时沿用失败类型：
+    // 只刷新摘要无法恢复回复列表，结算必须重新装载列表。
+    let type: RequestType = retryTypeRef.current ?? "refresh";
     let cursor = lastAppliedCursorRef.current;
     if (index >= 0) {
       const entry = pending.splice(index, 1)[0];

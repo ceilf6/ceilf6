@@ -209,6 +209,9 @@ export function NoteCommentCard({
         return;
       }
       onRootSummaryUpdated?.(item.id, page.root, guard);
+      // 权威计数直接替换旧的兜底值：确认文案与下一次删除请求必须同源，
+      // 不能等主卡计数恰好变化才清除兜底。
+      setReplyCountOverride(page.root.replyCount);
       setConfirming(true);
       setDeleteError(
         "该评论下已有 " + page.root.replyCount + " 条回复，请再次确认删除。",
