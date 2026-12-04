@@ -130,6 +130,8 @@ export function NoteCommentCard({
   const canDelete = canViewerDeleteComment(item, viewerStatus, viewer);
 
   useEffect(() => {
+    // StrictMode 会模拟一次卸载再挂载：setup 必须把挂载标记恢复为 true。
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };

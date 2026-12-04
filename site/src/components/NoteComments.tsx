@@ -396,6 +396,41 @@ export function NoteComments({ slug }: NoteCommentsProps) {
    * 根列表响应按写入序号逐根比对：序号变化说明期间有写入落地，
    * 该根评论的摘要保留现值，并在应用完列表后补一次权威刷新。
    */
+  const compareListItems = useCallback(
+    (pageItems: CommentItem[], staleRoots: number[]) =>
+      pageItems.map((item) => {
+        const rootKey = commentRootKey(slug, item.id);
+        const recorded = listSeqRef.current.get(item.id) ?? 0;
+        const current = getCommentRootSnapshot(rootKey);
+        const existing = itemsRef.current.find((prev) => prev.id === item.id);
+        const cached = rootSummaryRef.current.get(item.id);
+        // 仍有在途写入：只保留现值、不发刷新，交给该写入落定后的结算刷新处理
+        // （此时发出的刷新读到的是提交前快照，可能晚于结算刷新返回并把权威值改回旧值）
+        if (current.inFlight > 0) {
+          if (!existing && !cached) return item;
+          const keepNow = cached ?? existing!;
+          return {
+            ...item,
+            replyCount: keepNow.replyCount,
+            latestReply: keepNow.latestReply,
+            canDelete: keepNow.canDelete,
+          };
+        }
+        if (current.seq === recorded) return item;
+        if (!existing && !cached) return item;
+        // 序号变化且无在途写入：保留现值，应用完列表后补一次权威摘要刷新
+        staleRoots.push(item.id);
+        const keep = cached ?? existing!;
+        return {
+          ...item,
+          replyCount: keep.replyCount,
+          latestReply: keep.latestReply,
+          canDelete: keep.canDelete,
+        };
+      }),
+    [slug],
+  );
+
   const applyListPage = useCallback(
     (page: { items: CommentItem[]; nextBefore: number | null }) => {
       const pageIds = new Set(page.items.map((item) => item.id));
@@ -409,30 +444,13 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       localCreatedRef.current = unsyncedLocal;
 
       const staleRoots: number[] = [];
-      const merged = page.items.map((item) => {
-        const rootKey = commentRootKey(slug, item.id);
-        const recorded = listSeqRef.current.get(item.id) ?? 0;
-        const current = getCommentRootSnapshot(rootKey);
-        if (current.seq === recorded) return item;
-        const existing = itemsRef.current.find((prev) => prev.id === item.id);
-        const cached = rootSummaryRef.current.get(item.id);
-        if (!existing && !cached) return item;
-        // 仍有在途写入：只保留现值、不发刷新，交给结算刷新处理
-        if (current.inFlight === 0) staleRoots.push(item.id);
-        const keep = cached ?? existing!;
-        return {
-          ...item,
-          replyCount: keep.replyCount,
-          latestReply: keep.latestReply,
-          canDelete: keep.canDelete,
-        };
-      });
+      const merged = compareListItems(page.items, staleRoots);
 
       commitItems([...unsyncedLocal, ...merged]);
       setNextBefore(page.nextBefore);
       staleRoots.forEach((rootId) => refreshRootSummary(rootId));
     },
-    [commitItems, refreshRootSummary, slug],
+    [commitItems, compareListItems, refreshRootSummary],
   );
 
   /** 记录本次列表请求发起时各根评论的写入序号。 */
@@ -491,13 +509,16 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     fetchNoteComments(slug, { before: nextBefore, signal: ctrl.signal })
       .then((page) => {
         if (ctrl.signal.aborted) return;
+        const staleRoots: number[] = [];
+        const compared = compareListItems(page.items, staleRoots);
         commitItems((prev) => {
           const seen = new Set(prev.map((item) => item.id));
-          const appended = page.items.filter((item) => !seen.has(item.id));
+          const appended = compared.filter((item) => !seen.has(item.id));
           return [...prev, ...appended];
         });
         setNextBefore(page.nextBefore);
         setLoadingMore(false);
+        staleRoots.forEach((rootId) => refreshRootSummary(rootId));
       })
       .catch((error: unknown) => {
         if (isAbortLike(error, ctrl.signal)) return;

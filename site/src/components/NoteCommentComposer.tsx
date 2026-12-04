@@ -97,6 +97,9 @@ export function NoteCommentComposer({
   const mountedRef = useRef(true);
 
   useEffect(() => {
+    // StrictMode 会模拟一次卸载再挂载：setup 必须把挂载标记恢复为 true，
+    // 否则首次写入后的提交态复位会被屏蔽。
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };

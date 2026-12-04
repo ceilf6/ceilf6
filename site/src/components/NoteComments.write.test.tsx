@@ -1625,13 +1625,16 @@ describe("札记评论楼中楼写入侧（S5）", () => {
         nextAfter: null,
       },
     };
-    api.state.post = () =>
-      Promise.resolve(
+    api.state.post = () => {
+      // 服务端侧：被回复的那条回复已被他人删除
+      applyServerDelete(api, 402);
+      return Promise.resolve(
         jsonResponse(
           { code: "reply_target_not_found", message: "未找到被回复的评论。" },
           404,
         ),
       );
+    };
 
     render(<NoteComments slug="cc-source-analysis" />);
     const dialog = await openThreadViaReply();
@@ -1814,6 +1817,354 @@ describe("札记评论楼中楼写入侧（S5）", () => {
     expect(
       api.repliesCalls.some((url) => url.includes("after=199")),
     ).toBe(false);
+  });
+
+  it("末页本地条数少于权威回复数时从第 1 页重建，缺失回复可被取回", async () => {
+    const api = installApi();
+    let page1Calls = 0;
+    api.state.replies = () => {
+      page1Calls += 1;
+      if (page1Calls === 1) {
+        // 首屏只拿到 1 条，服务端说共有 2 条
+        return Promise.resolve({
+          root: rootItem({ replyCount: 2 }),
+          items: [replyItem(402)],
+          nextAfter: null,
+        });
+      }
+      // 重建后拿到完整的两条
+      return Promise.resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [replyItem(402), replyItem(403)],
+        nextAfter: null,
+      });
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(2);
+    });
+    expect(within(dialog).getByText("相关回复共 2 条")).toBeInTheDocument();
+    expect(within(dialog).getByText("回复正文-403")).toBeInTheDocument();
+  });
+
+  it("刷新被第二次写入打断后再重发：被丢弃的刷新重新发出并只覆盖 root", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    api.state.root = rootItem({ replyCount: 1 });
+    api.state.replyPages = {
+      first: { items: [replyItem(402, { author })], nextAfter: null },
+    };
+    const deleteDeferred = deferred<Response>();
+    const postDeferred = deferred<Response>();
+    api.state.remove = () => deleteDeferred.promise;
+    api.state.post = () => postDeferred.promise;
+    const refreshQueue: Array<Deferred<unknown>> = [];
+    let repliesCalls = 0;
+    api.state.replies = () => {
+      repliesCalls += 1;
+      if (repliesCalls === 1) {
+        // 面板首屏
+        return Promise.resolve({
+          root: api.state.root,
+          items: api.state.replyPages.first.items,
+          nextAfter: null,
+        });
+      }
+      const pending = deferred<unknown>();
+      refreshQueue.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    const replyCard = (await within(dialog).findByText("回复正文-402")).closest(
+      "li",
+    )!;
+    fireEvent.click(within(replyCard).getByRole("button", { name: "删除" }));
+    fireEvent.click(
+      within(replyCard).getByRole("button", { name: "确认删除" }),
+    );
+    await publishReply(dialog, "第二次写入");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 第一次写入落定：面板发起权威刷新（响应挂起）
+    await act(async () => {
+      const reply = replyItem(500, { body: "第二次写入" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(refreshQueue.length).toBeGreaterThanOrEqual(1);
+    });
+    const refreshCountBefore = refreshQueue.length;
+
+    // 第二次写入落定：第一次刷新被打断
+    await act(async () => {
+      applyServerDelete(api, 402);
+      deleteDeferred.resolve(new Response(null, { status: 204 }));
+      await Promise.resolve();
+    });
+
+    // 被丢弃的刷新响应到达 → 重新发出一次刷新
+    await act(async () => {
+      refreshQueue[0].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(refreshQueue.length).toBeGreaterThan(refreshCountBefore);
+    });
+
+    // 重发的刷新只覆盖 root，不写 nextAfter
+    await act(async () => {
+      const last = refreshQueue[refreshQueue.length - 1];
+      last.resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [],
+        nextAfter: 199,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 2 条")).toBeInTheDocument();
+    });
+    expect(
+      api.repliesCalls.some((url) => url.includes("after=199")),
+    ).toBe(false);
+  });
+
+  it("写入失败后待重发的分页仍能继续：失败结算后重发同一游标并合并条目", async () => {
+    const api = installApi();
+    const range = (from: number, to: number) => {
+      const items = [];
+      for (let id = from; id <= to; id += 1) items.push(replyItem(id));
+      return items;
+    };
+    const page2 = deferred<unknown>();
+    let page2Calls = 0;
+    api.state.replies = (after) => {
+      if (after === 99) {
+        page2Calls += 1;
+        if (page2Calls === 1) return page2.promise;
+        return Promise.resolve({
+          root: rootItem({ replyCount: 40 }),
+          items: range(21, 40),
+          nextAfter: null,
+        });
+      }
+      return Promise.resolve({
+        root: rootItem({ replyCount: 40 }),
+        items: range(1, 20),
+        nextAfter: 99,
+      });
+    };
+    api.state.post = () =>
+      Promise.resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await within(dialog).findByText("回复正文-1");
+
+    // 展开更多回复（响应挂起），同时发表失败
+    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+    await waitFor(() => {
+      expect(page2Calls).toBe(1);
+    });
+    await publishReply(dialog, "会失败的回复");
+    await waitFor(() => {
+      expect(within(dialog).getByText("服务异常。")).toBeInTheDocument();
+    });
+
+    // 失败结算后待重发的分页继续：同一游标被重发并合并
+    await waitFor(() => {
+      expect(page2Calls).toBe(2);
+    });
+    await act(async () => {
+      page2.resolve({
+        root: rootItem({ replyCount: 40 }),
+        items: range(21, 40),
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("回复正文-40")).toBeInTheDocument();
+    });
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+  });
+
+  it("发表第 41 条回复后再展开 21–40：最终严格升序且无缺失", async () => {
+    const api = installApi();
+    const range = (from: number, to: number) => {
+      const items = [];
+      for (let id = from; id <= to; id += 1) items.push(replyItem(id));
+      return items;
+    };
+    api.state.replies = (after) => {
+      if (after === 99) {
+        return Promise.resolve({
+          root: rootItem({ replyCount: 41 }),
+          items: range(21, 40),
+          nextAfter: null,
+        });
+      }
+      return Promise.resolve({
+        root: rootItem({ replyCount: 41 }),
+        items: range(1, 20),
+        nextAfter: 99,
+      });
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await within(dialog).findByText("回复正文-1");
+
+    // 先发表第 41 条
+    await publishReply(dialog, "第 41 条回复");
+    await waitFor(() => {
+      expect(within(dialog).getByText("第 41 条回复")).toBeInTheDocument();
+    });
+
+    // 再展开 21–40
+    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+    await waitFor(() => {
+      expect(within(dialog).getByText("回复正文-40")).toBeInTheDocument();
+    });
+
+    const ids = Array.from(
+      threadReplyList(dialog).querySelectorAll("li[data-comment-id]"),
+    ).map((el) => Number(el.getAttribute("data-comment-id")));
+    expect(ids).toHaveLength(41);
+    expect(ids).toEqual([...ids].sort((a, b) => a - b));
+    expect(ids.slice(0, 40)).toEqual(
+      Array.from({ length: 40 }, (_, i) => i + 1),
+    );
+    expect(ids[40]).toBe(501);
+  });
+
+  it("列表在写入落定前到达：不发补刷新、主卡片保持现值，写入落定后由结算刷新更新", async () => {
+    const api = installApi();
+    api.state.nextBefore = 500;
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+    const listDeferred = deferred<unknown>();
+    let listCalls = 0;
+    api.state.list = () => {
+      listCalls += 1;
+      if (listCalls === 1) {
+        return Promise.resolve(
+          jsonResponse({
+            items: [rootItem({ replyCount: 0 })],
+            nextBefore: 500,
+            repliesEnabled: true,
+          }),
+        );
+      }
+      return listDeferred.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "在途的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 关闭面板（写入继续在途），触发一次列表读取
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "读取更多评论" }));
+    await waitFor(() => {
+      expect(listCalls).toBeGreaterThan(1);
+    });
+
+    // 列表响应在写入落定前到达：保持现值，不发补刷新
+    const refreshCallsBefore = api.repliesCalls.length;
+    await act(async () => {
+      listDeferred.resolve({
+        items: [rootItem({ replyCount: 0 })],
+        nextBefore: null,
+        repliesEnabled: true,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(api.listCalls.length).toBeGreaterThan(1);
+    });
+    expect(api.repliesCalls.length).toBe(refreshCallsBefore);
+
+    // 写入落定后由结算刷新更新主卡片
+    await act(async () => {
+      const reply = replyItem(500, { body: "在途的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card).getByRole("button", { name: "查看全部 1 条回复" }),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("StrictMode：首次成功后提交按钮恢复可用，失败后显示错误并可重试", async () => {
+    const api = installApi();
+    let fail = false;
+    api.state.post = () =>
+      fail
+        ? Promise.resolve(
+            jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+          )
+        : Promise.resolve(jsonResponse(replyItem(500, { body: "StrictMode 回复" }), 201));
+
+    render(
+      <StrictMode>
+        <NoteComments slug="cc-source-analysis" />
+      </StrictMode>,
+    );
+
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "StrictMode 回复");
+    await waitFor(() => {
+      expect(within(dialog).getByText("StrictMode 回复")).toBeInTheDocument();
+    });
+    // 首次成功后提交态复位：按钮恢复可用
+    fireEvent.change(panelComposer(dialog), { target: { value: "再来一条" } });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByRole("button", { name: "发表回复" }),
+      ).not.toBeDisabled();
+    });
+
+    // 失败后显示错误并可重试
+    fail = true;
+    await publishReply(dialog, "会失败的回复");
+    await waitFor(() => {
+      expect(within(dialog).getByText("服务异常。")).toBeInTheDocument();
+    });
+    fireEvent.change(panelComposer(dialog), { target: { value: "重试一次" } });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByRole("button", { name: "发表回复" }),
+      ).not.toBeDisabled();
+    });
   });
 
 });

@@ -260,17 +260,18 @@ export function NoteCommentThread({
   );
 
   /**
-   * 末页条数校验：已到末页且本地条数多于权威回复数时，说明有回复被他人删除而本地仍持有，
+   * 末页条数校验：已到末页且本地条数与权威回复数不一致时，
+   * 说明有回复被他人删除（本地多出来）或新增（本地少一截），
    * 使已加载分页失效并从第 1 页替换重建（保留线程草稿）。
    *
-   * 只在「本地多出来」时重建：本地少于权威数只说明他人新增了回复，末页游标已经为空，
-   * 不需要重建；重建签名去重避免同样的状态反复重建。
+   * 权威刷新只覆盖 root、不合并 items，缺失的回复只能靠重建取回；
+   * 重建签名去重避免同样的状态反复重建。
    */
   const validateLastPage = useCallback(() => {
     if (nextAfterRef.current !== null) return;
     const rootState = rootStateRef.current;
     const local = repliesRef.current.length;
-    if (local <= rootState.replyCount) return;
+    if (local === rootState.replyCount) return;
     const signature = rootState.replyCount + ":" + local;
     if (lastRebuildSignatureRef.current === signature) return;
     lastRebuildSignatureRef.current = signature;
