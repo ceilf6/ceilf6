@@ -109,6 +109,31 @@ def _reject_json_constant(constant: str) -> None:
     raise ValueError(f"Unsupported JSON constant: {constant}")
 
 
+class _OverlongJsonInt:
+    """Sentinel for a JSON integer too long to fit the SQLite int64 range."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "<overlong-json-int>"
+
+
+_OVERLONG_JSON_INT = _OverlongJsonInt()
+
+
+def _parse_bounded_json_int(raw: str) -> Any:
+    """Parse a JSON integer without tripping Python's int_max_str_digits limit.
+
+    Python refuses to convert very long decimal strings, which would turn an
+    over-long reply target into a generic JSON parse error. Such integers
+    become a sentinel instead, so the field validation below reports the
+    documented reply-target error. Python's digit limit stays enabled.
+    """
+    if len(raw.lstrip("-")) > MAX_SQLITE_INT64_DIGITS:
+        return _OVERLONG_JSON_INT
+    return int(raw)
+
+
 def _parse_create_payload(
     request: HttpRequest,
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -134,7 +159,11 @@ def _parse_create_payload(
 
     try:
         decoded = raw_body.decode("utf-8")
-        payload = json.loads(decoded, parse_constant=_reject_json_constant)
+        payload = json.loads(
+            decoded,
+            parse_constant=_reject_json_constant,
+            parse_int=_parse_bounded_json_int,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return None, "请求体 JSON 格式无效。"
 

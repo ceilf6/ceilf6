@@ -354,6 +354,30 @@ class CommentReplyCreateApiTests(TestCase):
                 self.assertEqual(res.json()["message"], "回复目标参数无效。")
         self.assertEqual(Comment.objects.filter(body="非法目标").count(), 0)
 
+    def test_overlong_reply_target_integers_use_the_reply_target_error(self) -> None:
+        # A 5000-digit integer is longer than Python's int_max_str_digits
+        # limit: the parser must not turn it into a generic JSON error.
+        overlong = "9" * 5000
+        for key in ("parentId", "replyToId"):
+            with self.subTest(key=key):
+                raw = (
+                    '{"body": "超长目标", "expectedAuthorKind": "member", "'
+                    + key
+                    + '": '
+                    + overlong
+                    + "}"
+                ).encode("utf-8")
+                res = self.client_c.post(
+                    f"/api/notes/{SLUG_A}/comments/",
+                    data=raw,
+                    content_type="application/json",
+                    HTTP_X_CSRFTOKEN=self.csrf,
+                )
+                self.assertEqual(res.status_code, 400)
+                self.assertEqual(res.json()["code"], "invalid_payload")
+                self.assertEqual(res.json()["message"], "回复目标参数无效。")
+        self.assertEqual(Comment.objects.filter(body="超长目标").count(), 0)
+
     def test_missing_cross_note_or_non_root_parent_returns_404(self) -> None:
         reply = Comment.objects.create(
             note_slug=SLUG_A, author=self.author, body="既有回复", parent=self.root
