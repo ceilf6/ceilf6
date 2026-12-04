@@ -351,6 +351,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const refreshRootSummary = useCallback(
     (rootId: number) => {
       const rootKey = commentRootKey(slug, rootId);
+      // 面板已挂载并接管该楼摘要：容器不参与，避免旧响应覆盖面板的权威值
+      if (getCommentRootSubscriberCount(rootKey) > 0) return;
       const token = (refreshTokensRef.current.get(rootId) ?? 0) + 1;
       refreshTokensRef.current.set(rootId, token);
       const seqAtStart = getCommentRootSnapshot(rootKey).seq;
@@ -365,6 +367,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         .then((page) => {
           if (ctrl.signal.aborted) return;
           if ((refreshTokensRef.current.get(rootId) ?? 0) !== token) return;
+          // 请求期间面板重开并接管：容器不得再写摘要
+          if (getCommentRootSubscriberCount(rootKey) > 0) return;
           const current = getCommentRootSnapshot(rootKey);
           if (current.seq !== seqAtStart || current.inFlight > 0) return;
           owedSummaryRefreshRef.current.delete(rootId);
@@ -404,6 +408,16 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       // 面板已挂载：由面板独占权威刷新
       if (getCommentRootSubscriberCount(event.rootKey) > 0) return;
       if (event.type === "created" || event.type === "deleted") {
+        refreshRootSummary(event.parentId);
+        return;
+      }
+      // 回复目标已被删除：容器没有面板可提示，改为补一次该楼的权威刷新
+      if (
+        event.type === "error" &&
+        event.outcome !== undefined &&
+        "error" in event.outcome &&
+        event.outcome.error?.code === "reply_target_not_found"
+      ) {
         refreshRootSummary(event.parentId);
         return;
       }

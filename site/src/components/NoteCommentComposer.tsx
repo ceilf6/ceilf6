@@ -19,6 +19,7 @@ import {
   type ViewerSession,
 } from "../data/comments";
 import {
+  getCommentDraftClearedBody,
   getCommentDraftVersion,
   subscribeCommentDraftVersion,
   type CommentWriteOutcome,
@@ -143,10 +144,15 @@ export function NoteCommentComposer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slug, scope]);
 
-  // 版本变化说明 store 已按「比对后清空」清掉草稿：重新从存储读取
+  // 版本变化说明 store 已按「比对后清空」清掉草稿：
+  // 只有本地正文仍等于本次提交正文时才清空，不能用存储读回值覆盖更新的输入。
+  const appliedDraftVersionRef = useRef(effectiveDraftVersion);
   useEffect(() => {
-    const stored = readCommentDraft(slug, scope);
-    setDraft((prev) => (prev === stored ? prev : stored));
+    if (appliedDraftVersionRef.current === effectiveDraftVersion) return;
+    appliedDraftVersionRef.current = effectiveDraftVersion;
+    const clearedBody = getCommentDraftClearedBody(slug, scope);
+    if (clearedBody === null) return;
+    setDraft((prev) => (prev === clearedBody ? "" : prev));
   }, [slug, scope, effectiveDraftVersion]);
 
   const notePath = `/blog/${encodeURIComponent(slug)}`;

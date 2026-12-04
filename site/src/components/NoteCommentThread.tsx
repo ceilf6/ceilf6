@@ -219,6 +219,10 @@ export function NoteCommentThread({
   const appliedSummaryTokenRef = useRef(0);
   /** 已登记「未完成的权威刷新」的请求 id：只有它或更新的请求成功应用才清除登记。 */
   const pendingRefreshRequestIdRef = useRef<number | null>(null);
+  /** 每个游标最新发起的请求 id：更早的请求视为已被取代，不得再写入面板状态。 */
+  const latestRequestIdByCursorRef = useRef<Map<number | null, number>>(
+    new Map(),
+  );
 
   // 快照通道：在途写入数与结算序号（面板不自己递增）
   const subscribeSnapshot = useCallback(
@@ -266,6 +270,11 @@ export function NoteCommentThread({
 
   // —— 分页请求 ——————————————————————————————————————————————
 
+  /** 请求是否仍然有效：同一游标没有更晚发起的请求取代它。 */
+  const isRequestCurrent = useCallback((request: PendingRequest) => {
+    return latestRequestIdByCursorRef.current.get(request.cursor) === request.id;
+  }, []);
+
   const issueRequest = useCallback(
     (type: RequestType, cursor: number | null): number => {
       const id = requestIdRef.current + 1;
@@ -280,6 +289,8 @@ export function NoteCommentThread({
         ctrl,
       };
       requestsRef.current.set(id, request);
+      // 同游标最新发起的请求取代更早的请求：旧请求不得再写入面板状态
+      latestRequestIdByCursorRef.current.set(cursor, id);
       if (type === "rebuild") rebuildInFlightRef.current = true;
 
       fetchCommentReplies(
@@ -296,7 +307,10 @@ export function NoteCommentThread({
         })
         .finally(() => {
           requestsRef.current.delete(id);
-          if (request.cursor !== null) setLoadingMore(false);
+          // 只有仍然有效的请求才能释放加载锁，否则旧请求会提前解锁分页
+          if (request.cursor !== null && isRequestCurrent(request)) {
+            setLoadingMore(false);
+          }
         });
 
       return id;
@@ -419,6 +433,8 @@ export function NoteCommentThread({
       request: PendingRequest,
       page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null },
     ) => {
+      // 已被同游标的新请求取代：旧响应不再写入面板状态
+      if (!isRequestCurrent(request)) return;
       const current = getCommentRootSnapshot(rootKey);
       // 写入期间到达的分页响应整包丢弃（root / items / nextAfter 一律不应用）
       if (request.seqAtStart !== current.seq || current.inFlight > 0) {
@@ -439,11 +455,16 @@ export function NoteCommentThread({
       // 本轮响应已应用：继续处理仍待重发的条目（例如先重建再补齐后续分页）
       processPendingRefetch();
     },
-    [addPendingRefetch, applyPage, processPendingRefetch, rootKey],
+    [addPendingRefetch, applyPage, isRequestCurrent, processPendingRefetch, rootKey],
   );
 
   const handlePageError = useCallback(
     (request: PendingRequest, error: unknown) => {
+      // 已被同游标的新请求取代：旧请求的错误不得改写面板状态
+      if (!isRequestCurrent(request)) return;
+      // 写入期间发出的旧请求同样不作数：结算刷新会重新取回数据
+      const current = getCommentRootSnapshot(rootKey);
+      if (request.seqAtStart !== current.seq) return;
       if (isRootDeletedError(error)) {
         enterRootDeleted();
         return;
@@ -459,7 +480,7 @@ export function NoteCommentThread({
       }
       setLoadMoreError("更多回复暂时无法读取，请重试。");
     },
-    [enterRootDeleted],
+    [enterRootDeleted, isRequestCurrent, rootKey],
   );
 
   // 打开即拉第 1 页
@@ -582,6 +603,8 @@ export function NoteCommentThread({
           const targetId = outcome.submitted?.replyToId ?? null;
           if (targetId !== null) cleanupDeletedReply(targetId);
           resetReplyTargetRef();
+          // 提示由当前面板的结算订阅统一负责：原发表框可能已卸载
+          setNotice("被回复的评论已被删除，已改为回复主评论。");
         } else if (error?.code === "comment_not_found") {
           enterRootDeleted();
         }

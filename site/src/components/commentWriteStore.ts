@@ -131,6 +131,8 @@ const roots = new Map<string, RootState>();
 const events: CommentWriteEvent[] = [];
 const slugEventListeners = new Map<string, Set<(event: CommentWriteEvent) => void>>();
 const draftVersions = new Map<string, number>();
+/** 各作用域最近一次清空草稿时对应的提交正文：已挂载的输入框据此判断是否该清空。 */
+const draftClearedBodies = new Map<string, string | null>();
 const draftListeners = new Map<string, Set<() => void>>();
 const pendingRefreshes = new Map<string, PendingRefresh>();
 
@@ -369,8 +371,23 @@ export function clearCommentDraftIfUnchanged(
   writeCommentDraft(slug, "", scope);
   const key = commentDraftScopeKey(slug, scope);
   draftVersions.set(key, (draftVersions.get(key) ?? 0) + 1);
+  draftClearedBodies.set(key, body);
   draftListeners.get(key)?.forEach((listener) => listener());
   return true;
+}
+
+/**
+ * 读取某作用域最近一次清空草稿时对应的提交正文；从未清空过时为 null。
+ *
+ * 已挂载的输入框只在「本地正文仍等于该正文」时清空：
+ * sessionStorage 写入失败（配额不足）时，新正文只存在于输入框，
+ * 不能被存储读回值覆盖。
+ */
+export function getCommentDraftClearedBody(
+  slug: string,
+  scope?: string,
+): string | null {
+  return draftClearedBodies.get(commentDraftScopeKey(slug, scope)) ?? null;
 }
 
 /** 读取某作用域的草稿版本号。 */
@@ -423,6 +440,7 @@ export function resetCommentWriteStore(): void {
   events.length = 0;
   slugEventListeners.clear();
   draftVersions.clear();
+  draftClearedBodies.clear();
   draftListeners.clear();
   pendingRefreshes.clear();
   globalSeq = 0;
