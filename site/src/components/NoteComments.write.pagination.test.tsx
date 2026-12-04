@@ -1504,6 +1504,69 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     expect(queue.length).toBe(2);
   });
 
+  it("首屏 500 先于用户提交：结算按首屏类型重发一次，错误态消失且新回复可见", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await waitFor(() => {
+      expect(queue.length).toBe(1);
+    });
+
+    // 首屏 500 先于用户提交：面板已进入错误态（首屏尚未成功装载过列表）
+    await act(async () => {
+      queue[0].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("回复暂时无法读取，请稍后重试。"),
+      ).toBeInTheDocument();
+    });
+
+    // 错误态下仍可发表
+    await publishReply(dialog, "首屏失败后发表的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 结算只发一次权威读取：首屏尚未成功过，必须重新装载列表而不是只刷新摘要
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+
+    // 重发的首屏返回：错误态消失，新回复可见
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: [replyItem(501, { body: "首屏失败后发表的回复" })],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 1 条")).toBeInTheDocument();
+    });
+    expect(
+      within(dialog).queryByText("回复暂时无法读取，请稍后重试。"),
+    ).toBeNull();
+    expect(within(dialog).getByText("首屏失败后发表的回复")).toBeInTheDocument();
+
+    // 只发一次结算 GET
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(queue.length).toBe(2);
+  });
+
   it("重建失败后手动重试仍按重建替换列表", async () => {
     const api = installApi();
     const queue: Array<Deferred<unknown>> = [];

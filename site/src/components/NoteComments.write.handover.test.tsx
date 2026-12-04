@@ -25,11 +25,25 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     resetCommentWriteStore();
   });
 
-  it("面板内发表回复后主列表不出现该回复的卡片，本页新建根评论的摘要同步更新，列表重拉后仍然没有", async () => {
+  it("面板内发表回复后主列表不出现该回复的卡片，本页新建根评论的摘要同步更新，同实例首屏重拉后仍然没有", async () => {
     const api = installApi();
     api.state.nextBefore = 500;
+    // 第二次列表读取由用例控制：先挂起，等断言准备好再交付
+    let listCalls = 0;
+    const listDeferred = deferred<unknown>();
+    api.state.list = () => {
+      listCalls += 1;
+      if (listCalls === 1) {
+        return {
+          items: api.state.listItems,
+          nextBefore: api.state.nextBefore,
+          repliesEnabled: api.state.repliesEnabled,
+        };
+      }
+      return listDeferred.promise;
+    };
 
-    render(<NoteComments slug="cc-source-analysis" />);
+    const { rerender } = render(<NoteComments slug="cc-source-analysis" />);
     await waitFor(() => {
       expect(mainCommentList()).toBeTruthy();
     });
@@ -66,9 +80,16 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
       ).toBeInTheDocument();
     });
 
-    // 主列表里没有这条回复的卡片
+    // 主列表里没有这条回复的卡片：按卡片 ID 断言
+    // （正文同时存在于发表框，只按文本查找无法区分主列表与面板）
+    const replyCard = await findCard(
+      () => threadReplyList(dialog),
+      "只应出现在面板里的回复",
+    );
+    const replyId = replyCard.getAttribute("data-comment-id");
+    expect(replyId).toBeTruthy();
     expect(
-      within(mainCommentList()).queryByText("只应出现在面板里的回复"),
+      mainCommentList()?.querySelector('[data-comment-id="' + replyId + '"]'),
     ).toBeNull();
 
     // 本页新建根评论的摘要同步为「共 1 条回复」
@@ -78,16 +99,33 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
       ).toBeInTheDocument();
     });
 
-    // 触发一次列表重拉：回复仍然不在主列表里，根评论也不重复
-    fireEvent.click(screen.getByRole("button", { name: "读取更多评论" }));
+    // 同实例内重拉首屏（不是追加分页）：容器的首屏读取只由切换札记或错误态
+    // 「重新读取」触发；同一 slug 成功读取后无法再回到错误态，
+    // 因此这里用切换札记在同一个容器实例内重拉首屏。
+    rerender(<NoteComments slug="cc-source-analysis-next" />);
     await waitFor(() => {
-      expect(api.listCalls.length).toBeGreaterThan(1);
+      expect(listCalls).toBe(2);
+    });
+    // 响应未到时列表已按首屏路径重置：这次读的是首屏，不是追加分页
+    expect(mainCommentList()).toBeNull();
+
+    // 交付首屏响应：等它应用后按卡片 ID 断言主列表仍没有这条回复
+    await act(async () => {
+      listDeferred.resolve({
+        items: api.state.listItems,
+        nextBefore: api.state.nextBefore,
+        repliesEnabled: api.state.repliesEnabled,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(mainCommentList()).toBeTruthy();
     });
     expect(
-      within(mainCommentList()).queryByText("只应出现在面板里的回复"),
+      mainCommentList()?.querySelector('[data-comment-id="' + replyId + '"]'),
     ).toBeNull();
     expect(
-      within(mainCommentList()).getAllByText("本页新建的根评论"),
+      within(mainCommentList() as HTMLElement).getAllByText("本页新建的根评论"),
     ).toHaveLength(1);
   });
 
