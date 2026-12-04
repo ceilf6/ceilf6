@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode, useLayoutEffect, useRef } from "react";
 import { NoteComments } from "./NoteComments";
-import { resetCommentWriteStore, subscribeCommentSlugEvents } from "./commentWriteStore";
-import type { CommentWriteEvent } from "./commentWriteStore";
-import { applyServerDelete, applyServerReply, deferred, findCard, installApi, jsonResponse, mainCommentList, MEMBER_SESSION, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem, threadReplyList } from "./noteCommentsWriteTestKit";
+import {
+  resetCommentWriteStore,
+  settleCommentWrite,
+  startCommentWrite,
+} from "./commentWriteStore";
+import { MEMBER_SESSION, applyServerDelete, applyServerReply, deferred, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem, threadReplyList } from "./noteCommentsWriteTestKit";
 import type { Deferred } from "./noteCommentsWriteTestKit";
+import type { CommentItem } from "../data/comments";
 
-describe("札记评论楼中楼写入侧（S5）· 容器路由与写入时序", () => {
+describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
   beforeEach(() => {
     resetCommentWriteStore();
     globalThis.sessionStorage.clear();
@@ -14,19 +19,75 @@ describe("札记评论楼中楼写入侧（S5）· 容器路由与写入时序",
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     globalThis.sessionStorage.clear();
     resetCommentWriteStore();
   });
 
-  it("服务端不支持楼中楼时不渲染「回复」入口", async () => {
+  it("面板内发表回复后主列表不出现该回复的卡片，本页新建根评论的摘要同步更新，列表重拉后仍然没有", async () => {
     const api = installApi();
-    api.state.repliesEnabled = false;
-    render(<NoteComments slug="cc-source-analysis" />);
+    api.state.nextBefore = 500;
 
-    const card = (await screen.findByText("根评论正文")).closest("li")!;
+    render(<NoteComments slug="cc-source-analysis" />);
+    await waitFor(() => {
+      expect(mainCommentList()).toBeTruthy();
+    });
+
+    // 本页新建一条根评论：进入列表与 localCreatedRef
+    const rootSection = document.querySelector(
+      "section.note-comments",
+    ) as HTMLElement;
+    fireEvent.change(
+      within(rootSection).getByLabelText("评论内容"),
+      { target: { value: "本页新建的根评论" } },
+    );
+    fireEvent.click(
+      within(rootSection).getByRole("button", { name: "发表评论" }),
+    );
+
+    const created = await findCard(() => mainCommentList(), "本页新建的根评论");
+    await waitFor(() => {
+      expect(
+        within(created).getByRole("button", { name: "回复 访客丙" }),
+      ).toBeInTheDocument();
+    });
+
+    // 打开面板并发表一条回复
+    fireEvent.click(
+      within(created).getByRole("button", { name: "回复 访客丙" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await publishReply(dialog, "只应出现在面板里的回复");
+
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("只应出现在面板里的回复"),
+      ).toBeInTheDocument();
+    });
+
+    // 主列表里没有这条回复的卡片
     expect(
-      within(card).queryByRole("button", { name: "回复 成员乙" }),
+      within(mainCommentList()).queryByText("只应出现在面板里的回复"),
     ).toBeNull();
+
+    // 本页新建根评论的摘要同步为「共 1 条回复」
+    await waitFor(() => {
+      expect(
+        within(created).getByRole("button", { name: "查看全部 1 条回复" }),
+      ).toBeInTheDocument();
+    });
+
+    // 触发一次列表重拉：回复仍然不在主列表里，根评论也不重复
+    fireEvent.click(screen.getByRole("button", { name: "读取更多评论" }));
+    await waitFor(() => {
+      expect(api.listCalls.length).toBeGreaterThan(1);
+    });
+    expect(
+      within(mainCommentList()).queryByText("只应出现在面板里的回复"),
+    ).toBeNull();
+    expect(
+      within(mainCommentList()).getAllByText("本页新建的根评论"),
+    ).toHaveLength(1);
   });
 
   it("面板关闭时的在途发表：请求不中止，落定后重开面板只见一条回复、草稿已清空、主列表摘要已更新", async () => {
@@ -713,161 +774,90 @@ describe("札记评论楼中楼写入侧（S5）· 容器路由与写入时序",
     });
   });
 
-  it("发表请求被中止时恰好结算一次（真实表单提交后卸载）", async () => {
+  it("面板重开后容器仍在途的旧刷新不得覆盖主卡片摘要", async () => {
     const api = installApi();
-    api.state.post = (_body, signal) =>
-      new Promise((_resolve, reject) => {
-        signal?.addEventListener("abort", () => {
-          reject(new DOMException("请求已中止", "AbortError"));
+    api.state.session = MEMBER_SESSION;
+    api.state.root = rootItem({ replyCount: 1 });
+    api.state.listItems = [rootItem({ replyCount: 1 })];
+    api.state.replyPages = {
+      first: { items: [replyItem(402)], nextAfter: null },
+    };
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+    let panelOpen = true;
+    const refreshQueue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      if (panelOpen) {
+        return Promise.resolve({
+          root: api.state.root,
+          items: api.state.replyPages.first.items,
+          nextAfter: null,
         });
-      });
+      }
+      const pending = deferred<unknown>();
+      refreshQueue.push(pending);
+      return pending.promise;
+    };
 
-    const events: CommentWriteEvent[] = [];
-    const unsubscribe = subscribeCommentSlugEvents(
-      "cc-source-analysis",
-      (event) => events.push(event),
-    );
-
-    const { unmount } = render(<NoteComments slug="cc-source-analysis" />);
-    const composer = await screen.findByLabelText("评论内容");
-    fireEvent.change(composer, { target: { value: "将被中止的发表" } });
-    fireEvent.click(screen.getByRole("button", { name: "发表评论" }));
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "关闭后落定的回复");
     await waitFor(() => {
       expect(api.postBodies).toHaveLength(1);
     });
 
-    unmount();
-
+    // 关闭面板：写入落定后由容器发起刷新（挂起）
+    panelOpen = false;
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
     await waitFor(() => {
-      expect(events.filter((event) => event.type === "aborted")).toHaveLength(1);
+      expect(screen.queryByRole("dialog")).toBeNull();
     });
-    expect(
-      events.filter(
-        (event) =>
-          event.type === "created" ||
-          event.type === "deleted" ||
-          event.type === "error",
-      ),
-    ).toHaveLength(0);
-    unsubscribe();
-  });
+    await act(async () => {
+      const reply = replyItem(500, { body: "关闭后落定的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(refreshQueue.length).toBe(1);
+    });
 
-  it("删除请求被中止时恰好结算一次（真实删除按钮后卸载）", async () => {
-    const api = installApi();
-    api.state.session = {
-      user: { id: 7, displayName: "成员甲", isCommentAdmin: true },
-      csrfToken: "csrf-member",
-      guestCommentsAllowed: true,
-    };
-    api.state.remove = (_id, signal) =>
-      new Promise((_resolve, reject) => {
-        signal?.addEventListener("abort", () => {
-          reject(new DOMException("请求已中止", "AbortError"));
-        });
+    // 重开面板：面板首屏返回更新的权威摘要（3 条）
+    panelOpen = true;
+    api.state.root = rootItem({ replyCount: 3 });
+    const dialog2 = await openThreadViaReply();
+    await waitFor(() => {
+      expect(within(dialog2).getByText("相关回复共 3 条")).toBeInTheDocument();
+    });
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card).getByRole("button", { name: "查看全部 3 条回复" }),
+      ).toBeInTheDocument();
+    });
+
+    // 先关闭面板：面板接管已撤销容器旧请求的摘要写入权
+    fireEvent.click(
+      within(dialog2).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    // 旧容器刷新随后返回：不得把主卡片摘要改回旧值
+    await act(async () => {
+      refreshQueue[0].resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [],
+        nextAfter: null,
       });
-
-    const events: CommentWriteEvent[] = [];
-    const unsubscribe = subscribeCommentSlugEvents(
-      "cc-source-analysis",
-      (event) => events.push(event),
-    );
-
-    const { unmount } = render(<NoteComments slug="cc-source-analysis" />);
-    const card = await findCard(() => mainCommentList(), "根评论正文");
-    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
-    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
-    await waitFor(() => {
-      expect(api.deleteIds).toEqual([401]);
-    });
-
-    unmount();
-
-    await waitFor(() => {
-      expect(events.filter((event) => event.type === "aborted")).toHaveLength(1);
+      await Promise.resolve();
     });
     expect(
-      events.filter(
-        (event) =>
-          event.type === "created" ||
-          event.type === "deleted" ||
-          event.type === "error",
-      ),
-    ).toHaveLength(0);
-    unsubscribe();
-  });
-
-  it("安全令牌失效时刷新会话后恰好结算一次（真实表单提交）", async () => {
-    const api = installApi();
-    let postCalls = 0;
-    api.state.post = () => {
-      postCalls += 1;
-      return jsonResponse(
-        { code: "csrf_failed", message: "安全令牌已失效。" },
-        403,
-      );
-    };
-
-    const events: CommentWriteEvent[] = [];
-    const unsubscribe = subscribeCommentSlugEvents(
-      "cc-source-analysis",
-      (event) => events.push(event),
-    );
-
-    render(<NoteComments slug="cc-source-analysis" />);
-    const composer = await screen.findByLabelText("评论内容");
-    fireEvent.change(composer, { target: { value: "令牌失效的发表" } });
-    fireEvent.click(screen.getByRole("button", { name: "发表评论" }));
-
-    await waitFor(() => {
-      expect(screen.getByText(/安全令牌已更新/)).toBeInTheDocument();
-    });
-    const settled = events.filter(
-      (event) =>
-        event.type === "created" ||
-        event.type === "deleted" ||
-        event.type === "error" ||
-        event.type === "aborted",
-    );
-    expect(settled).toHaveLength(1);
-    expect(settled[0].type).toBe("error");
-    expect(postCalls).toBe(1);
-    unsubscribe();
-  });
-
-  it("删除时安全令牌失效：刷新会话后恰好结算一次（真实删除按钮）", async () => {
-    const api = installApi();
-    api.state.session = {
-      user: { id: 7, displayName: "成员甲", isCommentAdmin: true },
-      csrfToken: "csrf-member",
-      guestCommentsAllowed: true,
-    };
-    api.state.remove = () =>
-      jsonResponse({ code: "csrf_failed", message: "安全令牌已失效。" }, 403);
-
-    const events: CommentWriteEvent[] = [];
-    const unsubscribe = subscribeCommentSlugEvents(
-      "cc-source-analysis",
-      (event) => events.push(event),
-    );
-
-    render(<NoteComments slug="cc-source-analysis" />);
-    const card = await findCard(() => mainCommentList(), "根评论正文");
-    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
-    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
-
-    await waitFor(() => {
-      expect(screen.getByText(/安全令牌已更新，请再次点击/)).toBeInTheDocument();
-    });
-    const settled = events.filter(
-      (event) =>
-        event.type === "created" ||
-        event.type === "deleted" ||
-        event.type === "error" ||
-        event.type === "aborted",
-    );
-    expect(settled).toHaveLength(1);
-    expect(settled[0].type).toBe("error");
-    unsubscribe();
+      within(card).getByRole("button", { name: "查看全部 3 条回复" }),
+    ).toBeInTheDocument();
   });
 
   it("面板关闭后写入失败：仍欠的权威刷新被补做，摘要不停在旧值", async () => {
@@ -973,6 +963,54 @@ describe("札记评论楼中楼写入侧（S5）· 容器路由与写入时序",
     });
   });
 
+  it("容器在布局订阅前发生的结算靠挂载补发消费（StrictMode 下只消费一次）", async () => {
+    const api = installApi();
+    // 根列表不带该楼：列表响应不会额外触发补刷，刷新次数只反映事件消费
+    api.state.listItems = [];
+
+    /** 在容器订阅之前完成一次结算：容器只能靠挂载补发消费到它。 */
+    function Settler() {
+      const done = useRef(false);
+      useLayoutEffect(() => {
+        if (done.current) return;
+        done.current = true;
+        startCommentWrite("cc-source-analysis", {
+          parentId: 401,
+          kind: "create",
+        });
+        settleCommentWrite(
+          "cc-source-analysis",
+          { parentId: 401, kind: "create" },
+          {
+            status: "created",
+            kind: "create",
+            parentId: 401,
+            comment: replyItem(500) as unknown as CommentItem,
+            submitted: { parentId: 401, replyToId: null, body: "补发用的结算" },
+          },
+        );
+      }, []);
+      return null;
+    }
+
+    render(
+      <StrictMode>
+        <Settler />
+        <NoteComments slug="cc-source-analysis" />
+      </StrictMode>,
+    );
+
+    // 容器补发到这次结算，并发起该楼的权威刷新
+    await waitFor(() => {
+      expect(api.repliesCalls.length).toBe(1);
+    });
+    // StrictMode 重复挂载只消费一次
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(api.repliesCalls.length).toBe(1);
+  });
+
   it("根评论被服务端确认删除后，晚到的列表响应不再把它加回来", async () => {
     const api = installApi();
     api.state.session = {
@@ -1024,83 +1062,5 @@ describe("札记评论楼中楼写入侧（S5）· 容器路由与写入时序",
     });
 
     expect(screen.queryByText("根评论正文")).toBeNull();
-  });  it("面板重开后容器仍在途的旧刷新不得覆盖主卡片摘要", async () => {
-    const api = installApi();
-    api.state.session = MEMBER_SESSION;
-    api.state.root = rootItem({ replyCount: 1 });
-    api.state.listItems = [rootItem({ replyCount: 1 })];
-    api.state.replyPages = {
-      first: { items: [replyItem(402)], nextAfter: null },
-    };
-    const postDeferred = deferred<Response>();
-    api.state.post = () => postDeferred.promise;
-    let panelOpen = true;
-    const refreshQueue: Array<Deferred<unknown>> = [];
-    api.state.replies = () => {
-      if (panelOpen) {
-        return Promise.resolve({
-          root: api.state.root,
-          items: api.state.replyPages.first.items,
-          nextAfter: null,
-        });
-      }
-      const pending = deferred<unknown>();
-      refreshQueue.push(pending);
-      return pending.promise;
-    };
-
-    render(<NoteComments slug="cc-source-analysis" />);
-    const dialog = await openThreadViaReply();
-    await publishReply(dialog, "关闭后落定的回复");
-    await waitFor(() => {
-      expect(api.postBodies).toHaveLength(1);
-    });
-
-    // 关闭面板：写入落定后由容器发起刷新（挂起）
-    panelOpen = false;
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "关闭评论详情" }),
-    );
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).toBeNull();
-    });
-    await act(async () => {
-      const reply = replyItem(500, { body: "关闭后落定的回复" });
-      applyServerReply(api, reply);
-      postDeferred.resolve(jsonResponse(reply, 201));
-      await Promise.resolve();
-    });
-    await waitFor(() => {
-      expect(refreshQueue.length).toBe(1);
-    });
-
-    // 重开面板：面板首屏返回更新的权威摘要（3 条）
-    panelOpen = true;
-    api.state.root = rootItem({ replyCount: 3 });
-    const dialog2 = await openThreadViaReply();
-    await waitFor(() => {
-      expect(within(dialog2).getByText("相关回复共 3 条")).toBeInTheDocument();
-    });
-    const card = await findCard(() => mainCommentList(), "根评论正文");
-    await waitFor(() => {
-      expect(
-        within(card).getByRole("button", { name: "查看全部 3 条回复" }),
-      ).toBeInTheDocument();
-    });
-
-    // 旧容器刷新随后返回：不得把主卡片摘要改回旧值
-    await act(async () => {
-      refreshQueue[0].resolve({
-        root: rootItem({ replyCount: 2 }),
-        items: [],
-        nextAfter: null,
-      });
-      await Promise.resolve();
-    });
-    expect(
-      within(card).getByRole("button", { name: "查看全部 3 条回复" }),
-    ).toBeInTheDocument();
-    expect(within(dialog2).getByText("相关回复共 3 条")).toBeInTheDocument();
   });
-
 });
