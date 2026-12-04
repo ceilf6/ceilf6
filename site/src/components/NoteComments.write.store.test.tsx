@@ -1,0 +1,110 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearCommentPendingRefresh, commentRootKey, getCommentRootEventsAfter, getCommentRootSnapshot, resetCommentWriteStore, setCommentPendingRefresh, settleCommentWrite, startCommentWrite, subscribeCommentRootEvents, subscribeCommentSlugEvents } from "./commentWriteStore";
+import type { CommentWriteEvent } from "./commentWriteStore";
+import { replyItem } from "./noteCommentsWriteTestKit";
+import type { CommentItem } from "../data/comments";
+
+describe("札记评论楼中楼写入侧（S5）· 写入侧 store 单测", () => {
+  beforeEach(() => {
+    resetCommentWriteStore();
+    globalThis.sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    globalThis.sessionStorage.clear();
+    resetCommentWriteStore();
+  });
+
+  it("store 事件通道：补发快照序号之后的事件，事件自带完整载荷，失败与中止同样移除表项", () => {
+    const rootKey = commentRootKey("cc-source-analysis", 401);
+    const seen: CommentWriteEvent[] = [];
+    const unsubscribe = subscribeCommentRootEvents(rootKey, (event) => {
+      seen.push(event);
+    });
+
+    startCommentWrite("cc-source-analysis", { parentId: 401, kind: "create" });
+    expect(getCommentRootSnapshot(rootKey).inFlight).toBe(1);
+
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "created",
+        kind: "create",
+        parentId: 401,
+        comment: replyItem(500) as unknown as CommentItem,
+        submitted: { parentId: 401, replyToId: null, body: "正文" },
+      },
+    );
+    expect(seen).toHaveLength(1);
+    expect(seen[0].outcome?.status).toBe("created");
+    // 事件自带完整载荷
+    const created = seen[0].outcome as { comment: { id: number } };
+    expect(created.comment.id).toBe(500);
+    // 补发：快照序号之后的事件
+    const replayed = getCommentRootEventsAfter(rootKey, 0);
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0].seq).toBe(seen[0].seq);
+    // 表项在落定后移除
+    expect(getCommentRootSnapshot(rootKey).inFlight).toBe(0);
+
+    // 失败与中止同样移除表项
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "delete",
+      commentId: 402,
+    });
+    expect(getCommentRootSnapshot(rootKey).inFlight).toBe(1);
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "delete", commentId: 402 },
+      {
+        status: "aborted",
+        kind: "delete",
+        parentId: 401,
+        commentId: 402,
+      },
+    );
+    expect(getCommentRootSnapshot(rootKey).inFlight).toBe(0);
+
+    unsubscribe();
+  });
+
+  it("登记未完成的权威刷新：最后一个订阅者退订时移交给容器，登记清除后不再移交", async () => {
+    const rootKey = commentRootKey("cc-source-analysis", 401);
+    // 移交事件走 slug 通道（容器订阅的就是这一路）
+    const seen: CommentWriteEvent[] = [];
+    const unsubscribeSlug = subscribeCommentSlugEvents(
+      "cc-source-analysis",
+      (event) => {
+        seen.push(event);
+      },
+    );
+    const handovers = () => seen.filter((event) => event.type === "handover");
+
+    // 未登记：退订不产生移交
+    const unsubscribeFirst = subscribeCommentRootEvents(rootKey, () => {});
+    unsubscribeFirst();
+    await Promise.resolve();
+    expect(handovers()).toHaveLength(0);
+
+    // 已登记：最后一个订阅者退订时移交仍未完成的刷新
+    const unsubscribeSecond = subscribeCommentRootEvents(rootKey, () => {});
+    setCommentPendingRefresh("cc-source-analysis", 401, 20);
+    unsubscribeSecond();
+    await Promise.resolve();
+    expect(handovers()).toHaveLength(1);
+    expect(handovers()[0].parentId).toBe(401);
+    expect(handovers()[0].cursor).toBe(20);
+
+    // 登记已清除：退订不再移交
+    const unsubscribeThird = subscribeCommentRootEvents(rootKey, () => {});
+    clearCommentPendingRefresh("cc-source-analysis", 401);
+    unsubscribeThird();
+    await Promise.resolve();
+    expect(handovers()).toHaveLength(1);
+
+    unsubscribeSlug();
+  });
+});
