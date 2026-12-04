@@ -13,6 +13,7 @@ import { NoteCommentComposer, type ViewerLoadStatus } from "./NoteCommentCompose
 import { NoteCommentThread } from "./NoteCommentThread";
 import {
   clearCommentDraftIfUnchanged,
+  clearCommentPendingRefresh,
   commentReplyScope,
   commentRootKey,
   getCommentEventSeq,
@@ -20,6 +21,7 @@ import {
   getCommentRootSubscriberCount,
   getCommentRootTakeoverVersion,
   getCommentSlugEventsAfter,
+  setCommentPendingRefresh,
   settleCommentWrite,
   startCommentWrite,
   subscribeCommentSlugEvents,
@@ -103,6 +105,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const deletedRootIdsRef = useRef<Set<number>>(new Set());
   /** 容器挂载补发的起点序号：本次渲染读到的全局事件序号。 */
   const containerEventBaselineRef = useRef<number | null>(null);
+  /** 各根评论最近一次删除写入发起时的写入序号：用于判断 409 补拉返回是否已过期。 */
+  const writeSeqAtStartRef = useRef<Map<number, number>>(new Map());
   /** 已消费的容器事件序号：实时事件与补发共用同一去重判断。 */
   const containerEventSeqRef = useRef(0);
 
@@ -118,6 +122,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     deletedRootIdsRef.current.clear();
     containerEventBaselineRef.current = null;
     containerEventSeqRef.current = 0;
+    writeSeqAtStartRef.current.clear();
     setItems([]);
     setRepliesEnabled(false);
     setThreadRootId(null);
@@ -269,7 +274,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
    * 写回权威根摘要：列表项与本页新建（localCreatedRef）都要更新，
    * 否则列表重拉会把本页新建根评论的摘要回退为旧值。
    */
-  const handleRootSummaryUpdated = useCallback(
+  const applyRootSummary = useCallback(
     (rootId: number, root: CommentItem) => {
       const applySummary = (item: CommentItem): CommentItem =>
         item.id === rootId
@@ -285,6 +290,27 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       commitItems((prev) => prev.map(applySummary));
     },
     [commitItems],
+  );
+
+  /**
+   * 根卡 409 补拉的摘要回写：复用容器的接管与写入序号校验。
+   *
+   * 面板已接管该楼摘要、或该楼期间发生写入结算时，本次补拉不再覆盖主卡片。
+   */
+  const handleRootSummaryUpdated = useCallback(
+    (rootId: number, root: CommentItem) => {
+      const rootKey = commentRootKey(slug, rootId);
+      if (getCommentRootSubscriberCount(rootKey) > 0) return;
+      const recorded = writeSeqAtStartRef.current.get(rootId);
+      if (
+        recorded !== undefined &&
+        getCommentRootSnapshot(rootKey).seq !== recorded
+      ) {
+        return;
+      }
+      applyRootSummary(rootId, root);
+    },
+    [applyRootSummary, slug],
   );
 
   /** 打开只读楼中楼面板：锁存根评论快照与触发入口，面板自己持有回复列表。 */
@@ -309,11 +335,12 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     [],
   );
 
+  /** 面板回写的摘要：面板是该楼摘要的当前负责人，直接应用。 */
   const handleThreadSummaryUpdated = useCallback(
     (root: CommentItem) => {
-      handleRootSummaryUpdated(root.id, root);
+      applyRootSummary(root.id, root);
     },
-    [handleRootSummaryUpdated],
+    [applyRootSummary],
   );
 
   /**
@@ -322,6 +349,13 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const handleWriteStart = useCallback(
     (target: CommentWriteTarget) => {
       startCommentWrite(slug, target);
+      // 记录该楼删除写入发起时的写入序号：补拉返回时据此判断是否已过期
+      if (target.kind === "delete" && target.commentId !== undefined) {
+        writeSeqAtStartRef.current.set(
+          target.commentId,
+          getCommentRootSnapshot(commentRootKey(slug, target.commentId)).seq,
+        );
+      }
     },
     [slug],
   );
@@ -374,6 +408,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       const takeoverAtStart = getCommentRootTakeoverVersion(rootKey);
       // 登记「仍欠一次权威刷新」：被丢弃或失败时等下一次写入结算补做
       owedSummaryRefreshRef.current.add(rootId);
+      // 登记该根评论的刷新责任：面板接管只变更负责人，不清除责任
+      setCommentPendingRefresh(slug, rootId, null);
 
       const ctrl = new AbortController();
       refreshCtrlsRef.current.get(rootId)?.abort();
@@ -391,6 +427,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           const current = getCommentRootSnapshot(rootKey);
           if (current.seq !== seqAtStart || current.inFlight > 0) return;
           owedSummaryRefreshRef.current.delete(rootId);
+          // 权威摘要已生效：该根评论的刷新责任完成
+          clearCommentPendingRefresh(slug, rootId);
           handleRootSummaryUpdated(rootId, page.root);
         })
         .catch((error: unknown) => {
@@ -405,6 +443,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
             error.code === "comment_not_found"
           ) {
             owedSummaryRefreshRef.current.delete(rootId);
+            // 根评论已确认不存在：刷新责任同时结束
+            clearCommentPendingRefresh(slug, rootId);
             handleRootDeleted(rootId);
           }
         })

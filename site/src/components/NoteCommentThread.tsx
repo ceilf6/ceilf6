@@ -71,6 +71,8 @@ interface PendingRequest {
   seqAtStart: number;
   /** 摘要写入权令牌：更早发起的请求后到时不得覆盖更新的权威摘要。 */
   summaryToken: number;
+  /** 已被同轮请求接管或作废：迟到响应不再写入面板状态，也不再入队。 */
+  invalidated: boolean;
   ctrl: AbortController;
 }
 
@@ -217,8 +219,6 @@ export function NoteCommentThread({
   const summaryTokenRef = useRef(0);
   /** 最近一次成功写入根摘要的请求令牌：更旧的令牌不得再写。 */
   const appliedSummaryTokenRef = useRef(0);
-  /** 已登记「未完成的权威刷新」的请求 id：只有它或更新的请求成功应用才清除登记。 */
-  const pendingRefreshRequestIdRef = useRef<number | null>(null);
   /** 每个游标最新发起的请求 id：更早的请求视为已被取代，不得再写入面板状态。 */
   const latestRequestIdByCursorRef = useRef<Map<number | null, number>>(
     new Map(),
@@ -270,9 +270,17 @@ export function NoteCommentThread({
 
   // —— 分页请求 ——————————————————————————————————————————————
 
-  /** 请求是否仍然有效：同一游标没有更晚发起的请求取代它。 */
+  /** 请求是否仍然有效：未被作废，且同一游标没有更晚发起的请求取代它。 */
   const isRequestCurrent = useCallback((request: PendingRequest) => {
+    if (request.invalidated) return false;
     return latestRequestIdByCursorRef.current.get(request.cursor) === request.id;
+  }, []);
+
+  /** 作废一个请求：中止它并移出调度表，迟到的响应不再入队。 */
+  const invalidateRequest = useCallback((request: PendingRequest) => {
+    request.invalidated = true;
+    request.ctrl.abort();
+    requestsRef.current.delete(request.id);
   }, []);
 
   const issueRequest = useCallback(
@@ -286,14 +294,14 @@ export function NoteCommentThread({
         type,
         seqAtStart: getCommentRootSnapshot(rootKey).seq,
         summaryToken: ++summaryTokenRef.current,
+        invalidated: false,
         ctrl,
       };
       // 同游标更早的请求作废：中止并移出调度表，
       // 否则结算重发会把已加载到的游标改回首屏游标。
       requestsRef.current.forEach((other) => {
         if (other.cursor !== cursor) return;
-        other.ctrl.abort();
-        requestsRef.current.delete(other.id);
+        invalidateRequest(other);
       });
       requestsRef.current.set(id, request);
       // 同游标最新发起的请求取代更早的请求：旧请求不得再写入面板状态
@@ -324,7 +332,7 @@ export function NoteCommentThread({
     },
     // handlePageResponse / handlePageError 通过 ref 读取最新状态，保持函数稳定
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rootId, rootKey],
+    [invalidateRequest, rootId, rootKey],
   );
 
   /**
@@ -374,12 +382,7 @@ export function NoteCommentThread({
         lastAppliedCursorRef.current = request.cursor;
         applyRoot(page.root);
         summaryRef.current?.(page.root);
-      }
-
-      // 该根评论的权威刷新已成功应用：清除「未完成的权威刷新」登记
-      const registered = pendingRefreshRequestIdRef.current;
-      if (registered !== null && request.id >= registered) {
-        pendingRefreshRequestIdRef.current = null;
+        // 权威摘要已生效：该根评论的刷新责任完成
         clearCommentPendingRefresh(slug, rootId);
       }
 
@@ -395,8 +398,11 @@ export function NoteCommentThread({
         lastRebuildSignatureRef.current =
           rootStateRef.current.replyCount + ":" + repliesRef.current.length;
         const target = replyTargetRef.current;
+        // 只有重建后的列表已完整（没有后续页）且确实没有该回复，才判定为已删除：
+        // 首屏没出现不等于已删除，目标可能仍在后续页。
         if (
           target.replyToId !== null &&
+          nextAfterRef.current === null &&
           !repliesRef.current.some((item) => item.id === target.replyToId)
         ) {
           resetReplyTargetRef();
@@ -555,11 +561,20 @@ export function NoteCommentThread({
     // 本轮请求已覆盖同游标的待重发条目
     pendingRefetchRef.current = pending.filter((item) => item.cursor !== cursor);
 
-    const requestId = issueRequest(type, cursor);
-    // 登记「未完成的权威刷新」：面板卸载时移交给容器，权威响应成功应用后才清除
-    pendingRefreshRequestIdRef.current = requestId;
+    // 本轮摘要刷新由 advance / rebuild 接管：在途的旧 refresh 一并作废，
+    // 避免同一轮出现第二个可写 root 的 GET。
+    if (type === "advance" || type === "rebuild") {
+      requestsRef.current.forEach((request) => {
+        if (request.type !== "refresh") return;
+        invalidateRequest(request);
+      });
+    }
+
+    issueRequest(type, cursor);
+    // 登记「未完成的权威刷新」：负责人变更（面板 ↔ 容器）不改变这项责任，
+    // 只有权威摘要成功应用或根评论确认删除才清除。
     setCommentPendingRefresh(slug, rootId, cursor);
-  }, [addPendingRefetch, issueRequest, rootId, slug]);
+  }, [addPendingRefetch, invalidateRequest, issueRequest, rootId, slug]);
 
   const handleWriteEvent = useCallback(
     (event: CommentWriteEvent) => {
