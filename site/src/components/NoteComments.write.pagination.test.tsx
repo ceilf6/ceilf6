@@ -1344,4 +1344,97 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
   });
 
+  it("跨游标的旧刷新在第二次写入期间返回并入队：权威分页成功后仍无额外 GET", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+    const postDeferred = deferred<Response>();
+    let postCalls = 0;
+    api.state.post = () => {
+      postCalls += 1;
+      if (postCalls === 1) {
+        return Promise.resolve(
+          jsonResponse(replyItem(500, { body: "第一次回复" }), 201),
+        );
+      }
+      return postDeferred.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 20 }),
+        items: Array.from({ length: 20 }, (_, index) => replyItem(402 + index)),
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 20 条")).toBeInTheDocument();
+    });
+
+    // 第一次发表：结算刷新（挂起）
+    await publishReply(dialog, "第一次回复");
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+
+    // 翻页在途（另一游标）
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+
+    // 第二次发表：写入在途
+    await publishReply(dialog, "第二次回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(2);
+    });
+
+    // 旧的刷新在第二次写入期间返回：进入待重发队列
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 21 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    expect(queue.length).toBe(3);
+
+    // 第二次写入落定：结算选中另一游标的 advance
+    await act(async () => {
+      postDeferred.resolve(
+        jsonResponse(replyItem(501, { body: "第二次回复" }), 201),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(queue.length).toBe(4);
+    });
+
+    // advance 成功后不得再多发一次 GET
+    await act(async () => {
+      queue[3].resolve({
+        root: rootItem({ replyCount: 22 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(queue.length).toBe(4);
+  });
+
 });

@@ -1475,6 +1475,20 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     };
     api.state.post = () =>
       jsonResponse(replyItem(500, { body: "离开后落定的回复" }), 201);
+    // 第二次挂载的根列表首屏挂起：用来验证「接手 GET 先成功」时的先后顺序
+    let listCalls = 0;
+    const listDeferred = deferred<unknown>();
+    api.state.list = () => {
+      listCalls += 1;
+      if (listCalls === 1) {
+        return Promise.resolve({
+          items: [rootItem({ replyCount: 0 })],
+          nextBefore: null,
+          repliesEnabled: true,
+        });
+      }
+      return listDeferred.promise;
+    };
 
     const first = render(<NoteComments slug="cc-source-analysis" />);
     const dialog = await openThreadViaReply();
@@ -1508,6 +1522,26 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     render(<NoteComments slug="cc-source-analysis" />);
     await waitFor(() => {
       expect(calls.length).toBe(3);
+    });
+
+    // 接手 GET 先成功：权威摘要写回缓存
+    await act(async () => {
+      calls[2].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    // 根列表首屏后交付：请求发出后没有新结算，不得再发一次 GET
+    await act(async () => {
+      listDeferred.resolve({
+        items: [rootItem({ replyCount: 1 })],
+        nextBefore: null,
+        repliesEnabled: true,
+      });
+      await Promise.resolve();
     });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -1561,6 +1595,25 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
 
     // 关闭面板：刷新责任已结束，不得再为该楼发 GET
     await closeThread();
+
+    // 关闭后交付仍在途的写入：已确认删除的根评论不得再被安排刷新
+    await act(async () => {
+      startCommentWrite("cc-source-analysis", {
+        parentId: 401,
+        kind: "create",
+      });
+      settleCommentWrite(
+        "cc-source-analysis",
+        { parentId: 401, kind: "create" },
+        {
+          status: "created",
+          kind: "create",
+          parentId: 401,
+          comment: replyItem(600) as unknown as CommentItem,
+        },
+      );
+      await Promise.resolve();
+    });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
@@ -1613,7 +1666,7 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     });
 
     // 重开面板：面板的首屏也已经包含这条回复
-    await openThreadViaReply();
+    const dialog2 = await openThreadViaReply();
     await waitFor(() => {
       expect(calls.length).toBe(2);
     });
@@ -1641,6 +1694,122 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     expect(
       within(card2).getByRole("button", { name: "查看全部 2 条回复" }),
     ).toBeInTheDocument();
+    // 面板同样不得显示重复加减后的计数
+    expect(within(dialog2).queryByText("相关回复共 3 条")).toBeNull();
+
+    // 权威读返回后：面板显示的仍是权威计数
+    await act(async () => {
+      calls[2].resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [replyItem(402), replyItem(500)],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog2).getByText("相关回复共 2 条")).toBeInTheDocument();
+    });
+    expect(within(dialog2).queryByText("相关回复共 3 条")).toBeNull();
+  });
+
+  it("409 补拉失败：本地二次确认仍可用，主卡片不被兜底覆盖，权威计数最终应用", async () => {
+    const api = installApi();
+    api.state.session = {
+      user: { id: 7, displayName: "成员甲", isCommentAdmin: true },
+      csrfToken: "csrf-member",
+      guestCommentsAllowed: true,
+    };
+    const preview = replyItem(402);
+    api.state.root = rootItem({ replyCount: 2, latestReply: preview });
+    api.state.listItems = [rootItem({ replyCount: 2, latestReply: preview })];
+    const calls: Array<Deferred<unknown>> = [];
+    let repliesCalls = 0;
+    api.state.replies = () => {
+      repliesCalls += 1;
+      // 第四次是 409 补拉：服务端失败
+      if (repliesCalls === 4) {
+        return Promise.resolve(
+          jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+        );
+      }
+      const pending = deferred<unknown>();
+      calls.push(pending);
+      return pending.promise;
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(500, { body: "先发表的回复" }), 201);
+    api.state.remove = () =>
+      jsonResponse(
+        { code: "reply_count_changed", message: "回复数已变化。", replyCount: 4 },
+        409,
+      );
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await waitFor(() => {
+      expect(repliesCalls).toBe(1);
+    });
+    await act(async () => {
+      calls[0].resolve({
+        root: rootItem({ replyCount: 2, latestReply: preview }),
+        items: [replyItem(402), replyItem(403)],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    // 发表回复：面板发起权威刷新（挂起）
+    await publishReply(dialog, "先发表的回复");
+    await waitFor(() => {
+      expect(repliesCalls).toBe(2);
+    });
+
+    // 关闭面板：未完成的刷新移交给容器接手（挂起）
+    await closeThread();
+    await waitFor(() => {
+      expect(repliesCalls).toBe(3);
+    });
+
+    // 删除根评论遇到 409：补拉失败
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(repliesCalls).toBe(4);
+    });
+
+    // 本地二次确认仍可用
+    await waitFor(() => {
+      expect(
+        within(card).getByText("该评论下已有 4 条回复，请再次确认删除。"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(card).getByText("确认删除？（含 4 条回复）"),
+    ).toBeInTheDocument();
+
+    // 兜底只供本地使用：主卡片摘要不被改写，也没有被误记为已完成
+    expect(
+      within(card).getByRole("button", { name: "查看全部 3 条回复" }),
+    ).toBeInTheDocument();
+
+    // 容器接手的权威 GET 返回权威值：计数与预览照常应用
+    // （失败的 409 补拉不得作废这次读取）
+    await act(async () => {
+      calls[2].resolve({
+        root: rootItem({ replyCount: 5, latestReply: replyItem(600) }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    const card2 = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card2).getByRole("button", { name: "查看全部 5 条回复" }),
+      ).toBeInTheDocument();
+    });
+    expect(within(card2).getByText(/访客丙：回复正文-600/)).toBeInTheDocument();
   });
 
 });
