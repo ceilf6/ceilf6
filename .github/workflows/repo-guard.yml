@@ -134,7 +134,7 @@ jobs:
         if: steps.fresh.outputs.stale != 'true'
         with:
           type: both
-          engine: ${{ steps.engine.outputs.engine }}
+          engine: ${{ vars.REPO_GUARD_RUNNER == 'repo-guard-cc-mt' && 'claude-code' || steps.engine.outputs.engine }}
           head-sha: ${{ steps.engine.outputs.head_sha }}
           claude-model: ${{ vars.CLAUDE_CODE_MODEL }}
           agy-model: ${{ steps.engine.outputs.agy_model }}
