@@ -261,11 +261,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   return (
     <section className="note-comments" aria-labelledby="note-comments-heading">
       <div className="note-comments-head">
-        <h2
-          id="note-comments-heading"
-          className="note-comments-title"
-          tabIndex={-1}
-        >
+        <h2 id="note-comments-heading" className="note-comments-title">
           评论
         </h2>
         {status === "ready" && items.length > 0 ? (

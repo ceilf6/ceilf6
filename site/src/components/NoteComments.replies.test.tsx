@@ -330,4 +330,140 @@ describe("NoteComments 楼中楼删除保护接线（S3）", () => {
     expect(deletes[1].body).toBeUndefined();
     expect(deletes[1].headers["Content-Type"]).toBeUndefined();
   });
+
+  it("409 后补拉回复列表失败时用错误体里的回复数兜底，并保持可重新确认", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(jsonResponse(MEMBER_SESSION));
+      }
+      if (url === "/api/comments/401/delete/" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              code: "reply_count_changed",
+              message: "该评论下已有 4 条回复，请刷新后重新确认删除。",
+              replyCount: 4,
+            },
+            409,
+          ),
+        );
+      }
+      if (url === "/api/comments/401/replies/") {
+        return Promise.resolve(
+          jsonResponse(
+            { code: "server_error", message: "服务暂时不可用，请稍后重试。" },
+            500,
+          ),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({
+          items: [rootItem()],
+          nextBefore: null,
+          repliesEnabled: true,
+        }),
+      );
+    });
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const card = (await screen.findByText("带回复的根评论")).closest("li")!;
+
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+
+    // 补拉失败：用错误体里的 replyCount 兜底，摘要不被改回旧值
+    expect(
+      await within(card).findByText("确认删除？（含 4 条回复）"),
+    ).toBeInTheDocument();
+    expect(
+      within(card).getByText("该评论下已有 4 条回复，请再次确认删除。"),
+    ).toBeInTheDocument();
+  });
+
+  it("重新读取成功后能力标记生效：本页新建根评论的 409 走补拉权威摘要并要求重新确认", async () => {
+    let listCalls = 0;
+    const replyFetches: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(jsonResponse(MEMBER_SESSION));
+      }
+      if (url === "/api/notes/cc-source-analysis/comments/" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            rootItem({ id: 402, body: "本页新建的根评论", replyCount: 0 }),
+            201,
+          ),
+        );
+      }
+      if (url === "/api/comments/402/delete/" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              code: "reply_count_changed",
+              message: "该评论下已有 4 条回复，请刷新后重新确认删除。",
+              replyCount: 4,
+            },
+            409,
+          ),
+        );
+      }
+      if (url === "/api/comments/402/replies/") {
+        replyFetches.push(url);
+        return Promise.resolve(
+          jsonResponse({
+            root: rootItem({ id: 402, body: "本页新建的根评论", replyCount: 4 }),
+            items: [],
+            nextAfter: null,
+          }),
+        );
+      }
+      if (url === "/api/notes/cc-source-analysis/comments/") {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return Promise.reject(new Error("network down"));
+        }
+        // 重拉时服务端首页里还没有这条评论
+        return Promise.resolve(
+          jsonResponse({ items: [], nextBefore: null, repliesEnabled: true }),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({ items: [], nextBefore: null, repliesEnabled: true }),
+      );
+    });
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    // 首次读取失败：能力标记尚未生效
+    expect(
+      await screen.findByRole("button", { name: "重新读取" }),
+    ).toBeInTheDocument();
+
+    // 重新读取成功：能力标记随新响应变为 true
+    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    await waitFor(() => {
+      expect(listCalls).toBe(2);
+    });
+
+    // 本页新建一条根评论（进入 localCreatedRef）
+    fireEvent.change(screen.getByLabelText("评论内容"), {
+      target: { value: "本页新建的根评论" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发表评论" }));
+    // 正文同时存在于发表框 textarea，必须限定在评论列表内查找，否则会先命中 textarea。
+    const list = await screen.findByRole("list");
+    const card = (
+      await within(list).findByText("本页新建的根评论")
+    ).closest("li")!;
+
+    // 删除得到 409：能力已生效，走补拉权威摘要 + 要求重新确认
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    expect(
+      await within(card).findByText("确认删除？（含 4 条回复）"),
+    ).toBeInTheDocument();
+    expect(replyFetches).toEqual(["/api/comments/402/replies/"]);
+  });
 });
