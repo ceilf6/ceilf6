@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   act,
@@ -8,7 +9,17 @@ import {
   within,
 } from "@testing-library/react";
 import { NoteComments } from "./NoteComments";
-import { resetCommentWriteStore } from "./commentWriteStore";
+import type { CommentItem } from "../data/comments";
+import {
+  commentRootKey,
+  getCommentRootEventsAfter,
+  getCommentRootSnapshot,
+  resetCommentWriteStore,
+  settleCommentWrite,
+  startCommentWrite,
+  subscribeCommentRootEvents,
+  type CommentWriteEvent,
+} from "./commentWriteStore";
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -17,7 +28,13 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
-function deferred<T>() {
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
   const promise = new Promise<T>((res, rej) => {
@@ -1103,6 +1120,700 @@ describe("札记评论楼中楼写入侧（S5）", () => {
     await waitFor(() => {
       expect(screen.queryByText("根评论正文")).toBeNull();
     });
+  });
+
+  it("两次写入先后落定且第一次刷新最后返回：主卡片摘要以最新发起的那次刷新为准", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    api.state.root = rootItem({ replyCount: 1 });
+    api.state.replyPages = {
+      first: { items: [replyItem(402, { author })], nextAfter: null },
+    };
+    const deleteDeferred = deferred<Response>();
+    const postDeferred = deferred<Response>();
+    api.state.remove = () => deleteDeferred.promise;
+    api.state.post = () => postDeferred.promise;
+    const refreshQueue: Array<Deferred<unknown>> = [];
+    let panelOpen = true;
+    api.state.replies = () => {
+      if (panelOpen) {
+        return Promise.resolve({
+          root: api.state.root,
+          items: api.state.replyPages.first.items,
+          nextAfter: null,
+        });
+      }
+      const pending = deferred<unknown>();
+      refreshQueue.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    const replyCard = (await within(dialog).findByText("回复正文-402")).closest(
+      "li",
+    )!;
+
+    // 删除在途（写一）
+    fireEvent.click(within(replyCard).getByRole("button", { name: "删除" }));
+    fireEvent.click(
+      within(replyCard).getByRole("button", { name: "确认删除" }),
+    );
+    await waitFor(() => {
+      expect(api.deleteIds).toEqual([402]);
+    });
+
+    // 发表在途（写二）：删除在途时提交按钮仍可用
+    await publishReply(dialog, "第二次写入");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 关闭面板：容器独占刷新
+    panelOpen = false;
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    // 写二先落定 → 容器发起第一次刷新
+    await act(async () => {
+      const reply = replyItem(500, { body: "第二次写入" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(refreshQueue.length).toBe(1);
+    });
+
+    // 写一后落定 → 容器发起第二次刷新
+    await act(async () => {
+      applyServerDelete(api, 402);
+      deleteDeferred.resolve(new Response(null, { status: 204 }));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(refreshQueue.length).toBe(2);
+    });
+
+    // 第二次刷新的响应先到
+    await act(async () => {
+      refreshQueue[1].resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card).getByRole("button", { name: "查看全部 2 条回复" }),
+      ).toBeInTheDocument();
+    });
+
+    // 第一次刷新的响应最后到：不得把摘要改回旧值
+    await act(async () => {
+      refreshQueue[0].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    expect(
+      within(card).getByRole("button", { name: "查看全部 2 条回复" }),
+    ).toBeInTheDocument();
+  });
+
+  it("204 送达后、刷新返回前关闭面板：未完成的刷新移交给容器，主卡片最终停在权威值", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    api.state.root = rootItem({ replyCount: 1 });
+    api.state.replyPages = {
+      first: { items: [replyItem(402, { author })], nextAfter: null },
+    };
+    const deleteDeferred = deferred<Response>();
+    api.state.remove = () => deleteDeferred.promise;
+    let panelOpen = true;
+    api.state.replies = () => {
+      if (panelOpen) {
+        return Promise.resolve({
+          root: api.state.root,
+          items: api.state.replyPages.first.items,
+          nextAfter: null,
+        });
+      }
+      return Promise.resolve({
+        root: rootItem({ replyCount: 0 }),
+        items: [],
+        nextAfter: null,
+      });
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    const replyCard = (await within(dialog).findByText("回复正文-402")).closest(
+      "li",
+    )!;
+    fireEvent.click(within(replyCard).getByRole("button", { name: "删除" }));
+    fireEvent.click(
+      within(replyCard).getByRole("button", { name: "确认删除" }),
+    );
+
+    // 204 送达：面板发起规则 4 的权威刷新（响应挂起）
+    await act(async () => {
+      applyServerDelete(api, 402);
+      deleteDeferred.resolve(new Response(null, { status: 204 }));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(api.repliesCalls.length).toBeGreaterThan(1);
+    });
+
+    // 关闭面板：面板中止自己的刷新，容器接手
+    panelOpen = false;
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card).queryByRole("button", { name: /查看全部/ }),
+      ).toBeNull();
+    });
+  });
+
+  it("两个写入在同一 tick 落定：两次结算都被处理", async () => {
+    const api = installApi();
+    void api;
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    api.state.root = rootItem({ replyCount: 1 });
+    api.state.replyPages = {
+      first: { items: [replyItem(402, { author })], nextAfter: null },
+    };
+    const deleteDeferred = deferred<Response>();
+    const postDeferred = deferred<Response>();
+    api.state.remove = () => deleteDeferred.promise;
+    api.state.post = () => postDeferred.promise;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    const replyCard = (await within(dialog).findByText("回复正文-402")).closest(
+      "li",
+    )!;
+    fireEvent.click(within(replyCard).getByRole("button", { name: "删除" }));
+    fireEvent.click(
+      within(replyCard).getByRole("button", { name: "确认删除" }),
+    );
+    await publishReply(dialog, "同一 tick 的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 两个写入在同一 tick 落定
+    await act(async () => {
+      const reply = replyItem(500, { body: "同一 tick 的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      applyServerDelete(api, 402);
+      deleteDeferred.resolve(new Response(null, { status: 204 }));
+      await Promise.resolve();
+    });
+
+    // 两次结算都被处理：删除生效、新回复在列
+    await waitFor(() => {
+      expect(within(dialog).queryByText("回复正文-402")).toBeNull();
+    });
+    expect(within(dialog).getByText("同一 tick 的回复")).toBeInTheDocument();
+  });
+
+  it("StrictMode 下重复订阅不会重复处理同一次结算", async () => {
+    installApi();
+    render(
+      <StrictMode>
+        <NoteComments slug="cc-source-analysis" />
+      </StrictMode>,
+    );
+
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "只处理一次");
+    await waitFor(() => {
+      expect(within(dialog).getByText("只处理一次")).toBeInTheDocument();
+    });
+    expect(within(dialog).getByText("相关回复共 1 条")).toBeInTheDocument();
+    expect(
+      threadReplyList(dialog).querySelectorAll("li").length,
+    ).toBe(1);
+  });
+
+  it("store 事件通道：补发快照序号之后的事件，事件自带完整载荷，失败与中止同样移除表项", () => {
+    const rootKey = commentRootKey("cc-source-analysis", 401);
+    const seen: CommentWriteEvent[] = [];
+    const unsubscribe = subscribeCommentRootEvents(rootKey, (event) => {
+      seen.push(event);
+    });
+
+    startCommentWrite("cc-source-analysis", { parentId: 401, kind: "create" });
+    expect(getCommentRootSnapshot(rootKey).inFlight).toBe(1);
+
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "created",
+        kind: "create",
+        parentId: 401,
+        comment: replyItem(500) as unknown as CommentItem,
+        submitted: { parentId: 401, replyToId: null, body: "正文" },
+      },
+    );
+    expect(seen).toHaveLength(1);
+    expect(seen[0].outcome?.status).toBe("created");
+    // 事件自带完整载荷
+    const created = seen[0].outcome as { comment: { id: number } };
+    expect(created.comment.id).toBe(500);
+    // 补发：快照序号之后的事件
+    const replayed = getCommentRootEventsAfter(rootKey, 0);
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0].seq).toBe(seen[0].seq);
+    // 表项在落定后移除
+    expect(getCommentRootSnapshot(rootKey).inFlight).toBe(0);
+
+    // 失败与中止同样移除表项
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "delete",
+      commentId: 402,
+    });
+    expect(getCommentRootSnapshot(rootKey).inFlight).toBe(1);
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "delete", commentId: 402 },
+      {
+        status: "aborted",
+        kind: "delete",
+        parentId: 401,
+        commentId: 402,
+      },
+    );
+    expect(getCommentRootSnapshot(rootKey).inFlight).toBe(0);
+
+    unsubscribe();
+  });
+
+  it("重开后旧请求以 error 落定：计数归零、第 1 页被应用、提交按钮恢复可用", async () => {
+    const api = installApi();
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "会失败的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    const dialog2 = await openThreadViaReply();
+
+    // 旧请求以失败落定
+    await act(async () => {
+      postDeferred.resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+
+    // 计数归零、提交按钮恢复可用
+    fireEvent.change(panelComposer(dialog2), { target: { value: "再来一条" } });
+    await waitFor(() => {
+      expect(
+        within(dialog2).getByRole("button", { name: "发表回复" }),
+      ).not.toBeDisabled();
+    });
+    // 第 1 页被应用
+    expect(within(dialog2).getByText("相关回复共 0 条")).toBeInTheDocument();
+  });
+
+  it("重开时有删除在途：删除落定后新面板移除该条回复并刷新摘要", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    api.state.root = rootItem({ replyCount: 1 });
+    api.state.replyPages = {
+      first: { items: [replyItem(402, { author })], nextAfter: null },
+    };
+    const deleteDeferred = deferred<Response>();
+    api.state.remove = () => deleteDeferred.promise;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    const replyCard = (await within(dialog).findByText("回复正文-402")).closest(
+      "li",
+    )!;
+    fireEvent.click(within(replyCard).getByRole("button", { name: "删除" }));
+    fireEvent.click(
+      within(replyCard).getByRole("button", { name: "确认删除" }),
+    );
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    const dialog2 = await openThreadViaReply();
+
+    // 删除落定（删除在途期间分页响应整包丢弃，落定后由结算刷新重新取回）
+    await act(async () => {
+      applyServerDelete(api, 402);
+      deleteDeferred.resolve(new Response(null, { status: 204 }));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(within(dialog2).queryByText("回复正文-402")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(within(dialog2).getByText("相关回复共 0 条")).toBeInTheDocument();
+    });
+  });
+
+  it("面板关闭时的在途删除：主列表预览与「共 N 条回复」同步消失", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    api.state.root = rootItem({ replyCount: 1 });
+    api.state.listItems = [rootItem({ replyCount: 1 })];
+    api.state.replyPages = {
+      first: { items: [replyItem(402, { author })], nextAfter: null },
+    };
+    const deleteDeferred = deferred<Response>();
+    api.state.remove = () => deleteDeferred.promise;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    const replyCard = (await within(dialog).findByText("回复正文-402")).closest(
+      "li",
+    )!;
+    fireEvent.click(within(replyCard).getByRole("button", { name: "删除" }));
+    fireEvent.click(
+      within(replyCard).getByRole("button", { name: "确认删除" }),
+    );
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card).getByRole("button", { name: "查看全部 1 条回复" }),
+      ).toBeInTheDocument();
+    });
+
+    await act(async () => {
+      applyServerDelete(api, 402);
+      deleteDeferred.resolve(new Response(null, { status: 204 }));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        within(card).queryByRole("button", { name: /查看全部/ }),
+      ).toBeNull();
+    });
+  });
+
+  it("发表回复失败路径：身份冲突、限频与访客暂停都有明确提示且写入结算", async () => {
+    const api = installApi();
+    let mode: "conflict" | "rate" | "guest" = "conflict";
+    api.state.post = () => {
+      if (mode === "conflict") {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              code: "author_state_changed",
+              message: "发言身份已变化。",
+              actualAuthorKind: "member",
+            },
+            409,
+          ),
+        );
+      }
+      if (mode === "rate") {
+        return Promise.resolve(
+          jsonResponse(
+            { code: "rate_limited", message: "发言太频繁，请稍后再试。" },
+            429,
+          ),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse(
+          { code: "guest_comments_disabled", message: "当前已暂停访客评论。" },
+          403,
+        ),
+      );
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    await publishReply(dialog, "身份冲突的回复");
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText(/草稿已保留，请确认身份后再次点击发表/),
+      ).toBeInTheDocument();
+    });
+    // 写入已结算：提交按钮恢复可用
+    fireEvent.change(panelComposer(dialog), { target: { value: "再来一条" } });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByRole("button", { name: "发表回复" }),
+      ).not.toBeDisabled();
+    });
+
+    mode = "rate";
+    await publishReply(dialog, "限频的回复");
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText(/发言太频繁，请稍后再试/),
+      ).toBeInTheDocument();
+    });
+
+    mode = "guest";
+    await publishReply(dialog, "访客暂停的回复");
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText(/当前已暂停未登录访客发表评论/),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("他人删除 A 后本地发表回复 A 得到 404 reply_target_not_found：草稿保留、A 移除、前缀消失、摘要刷新", async () => {
+    const api = installApi();
+    const author = { kind: "member", id: 3, displayName: "被回复者" };
+    api.state.root = rootItem({ replyCount: 2 });
+    api.state.replyPages = {
+      first: {
+        items: [
+          replyItem(402, { author }),
+          replyItem(403, {
+            replyTo: { id: 402, author },
+          }),
+        ],
+        nextAfter: null,
+      },
+    };
+    api.state.post = () =>
+      Promise.resolve(
+        jsonResponse(
+          { code: "reply_target_not_found", message: "未找到被回复的评论。" },
+          404,
+        ),
+      );
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    const targetCard = (await within(dialog).findByText("回复正文-402")).closest(
+      "li",
+    )!;
+    fireEvent.click(
+      within(targetCard).getByRole("button", { name: "回复 被回复者" }),
+    );
+    await publishReply(dialog, "回复已删除的 A");
+
+    // 提示与草稿保留
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText(
+          "被回复的评论已删除，已改为回复主评论，请再次确认发表。",
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(panelComposer(dialog)).toHaveValue("回复已删除的 A");
+
+    // A 从列表移除、引用 A 的前缀消失、发表目标复位
+    await waitFor(() => {
+      expect(within(dialog).queryByText("回复正文-402")).toBeNull();
+    });
+    expect(within(dialog).queryByText("回复 被回复者：")).toBeNull();
+    expect(within(dialog).queryByText("回复 被回复者")).toBeNull();
+  });
+
+  it("回复删除：跨分页的 A/B 前缀清空、发表目标复位、摘要刷新", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    api.state.root = rootItem({ replyCount: 2 });
+    api.state.replyPages = {
+      first: { items: [replyItem(402, { author })], nextAfter: 99 },
+      "99": {
+        items: [
+          replyItem(403, {
+            replyTo: { id: 402, author },
+          }),
+        ],
+        nextAfter: null,
+      },
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    const targetCard = (await within(dialog).findByText("回复正文-402")).closest(
+      "li",
+    )!;
+
+    // 展开到第 2 页：B 引用 A
+    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+    await within(dialog).findByText("回复正文-403");
+    expect(within(dialog).getByText("回复 成员甲：")).toBeInTheDocument();
+
+    // 把 A 选为发表目标
+    fireEvent.click(
+      within(targetCard).getByRole("button", { name: "回复 成员甲" }),
+    );
+    expect(within(dialog).getByText("回复 成员甲")).toBeInTheDocument();
+
+    // 删除 A
+    fireEvent.click(within(targetCard).getByRole("button", { name: "删除" }));
+    fireEvent.click(
+      within(targetCard).getByRole("button", { name: "确认删除" }),
+    );
+
+    await waitFor(() => {
+      expect(within(dialog).queryByText("回复正文-402")).toBeNull();
+    });
+    // 引用 A 的前缀清空、发表目标复位
+    expect(within(dialog).queryByText("回复 成员甲：")).toBeNull();
+    expect(within(dialog).queryByText("回复 成员甲")).toBeNull();
+    // 摘要刷新
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 1 条")).toBeInTheDocument();
+    });
+  });
+
+  it("根评论已被删除（发表 404）：面板保活、焦点移到关闭按钮，关闭后焦点回退到评论区标题", async () => {
+    const api = installApi();
+    api.state.post = () =>
+      Promise.resolve(
+        jsonResponse(
+          { code: "comment_not_found", message: "未找到对应的评论。" },
+          404,
+        ),
+      );
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "根评论已被删除");
+
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("该评论已被删除"),
+      ).toBeInTheDocument();
+    });
+    const closeBtn = within(dialog).getByRole("button", { name: "关闭评论详情" });
+    await waitFor(() => {
+      expect(closeBtn).toHaveFocus();
+    });
+    // 根评论卡片被容器移除
+    await waitFor(() => {
+      expect(screen.queryByText("根评论正文")).toBeNull();
+    });
+
+    fireEvent.click(closeBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect(document.activeElement).toBe(
+      document.getElementById("note-comments-heading"),
+    );
+  });
+
+  it("两个发表框同时挂载时无重复控件 id，面板 label 关联到面板输入框", async () => {
+    installApi();
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    const labels = Array.from(
+      document.querySelectorAll("label.note-comment-sr-only"),
+    );
+    const ids = labels.map((label) => label.getAttribute("for"));
+    expect(ids.length).toBe(2);
+    expect(new Set(ids).size).toBe(2);
+    ids.forEach((id) => {
+      expect(id).toBeTruthy();
+      expect(document.getElementById(id!)).toBeTruthy();
+    });
+
+    // 面板的 label 关联到面板内的输入框
+    const panelLabel = labels.find(
+      (label) => label.getAttribute("for") === panelComposer(dialog).id,
+    );
+    expect(panelLabel).toBeTruthy();
+    expect(panelLabel!.textContent).toBe("评论内容");
+  });
+
+  it("权威摘要刷新只覆盖 root、不写 nextAfter：游标不被重发响应改写", async () => {
+    const api = installApi();
+    let page1Calls = 0;
+    api.state.replies = () => {
+      page1Calls += 1;
+      if (page1Calls === 1) {
+        // 首屏：服务端游标 99
+        return Promise.resolve({
+          root: rootItem({ replyCount: 1 }),
+          items: [replyItem(402)],
+          nextAfter: 99,
+        });
+      }
+      // 结算后的权威刷新：服务端此时已有更多回复（游标 199），但刷新不得写游标
+      return Promise.resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [replyItem(402)],
+        nextAfter: 199,
+      });
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await within(dialog).findByText("回复正文-402");
+
+    await publishReply(dialog, "触发权威刷新");
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 2 条")).toBeInTheDocument();
+    });
+
+    // 展开更多回复仍然按服务端首屏游标 99 请求
+    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+    await waitFor(() => {
+      expect(
+        api.repliesCalls.some((url) => url.includes("after=99")),
+      ).toBe(true);
+    });
+    expect(
+      api.repliesCalls.some((url) => url.includes("after=199")),
+    ).toBe(false);
   });
 
 });

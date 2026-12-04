@@ -307,17 +307,24 @@ export function settleCommentWrite(
   const rootKey = commentRootKey(slug, target.parentId);
   const state = getRootState(rootKey);
 
+  // 优先精确匹配（删除按 commentId），再退回同类最早的一条，避免表项卡住
   let matchedId: number | null = null;
   for (const [id, entry] of state.entries) {
     if (entry.kind !== target.kind) continue;
     if (
       target.commentId !== undefined &&
-      entry.commentId !== target.commentId
+      entry.commentId === target.commentId
     ) {
-      continue;
+      matchedId = id;
+      break;
     }
-    matchedId = id;
-    break;
+  }
+  if (matchedId === null) {
+    for (const [id, entry] of state.entries) {
+      if (entry.kind !== target.kind) continue;
+      matchedId = id;
+      break;
+    }
   }
   if (matchedId !== null) {
     state.entries.delete(matchedId);
