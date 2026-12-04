@@ -31,6 +31,10 @@ describe("CommentAvatar 与 NoteCommentCard 评论者头像及防溢出布局", 
         displayName: "竹林听雨",
         avatarColor: "#4F46E5",
       },
+      parentId: null,
+      replyTo: null,
+      replyCount: 0,
+      latestReply: null,
     };
 
     const { container } = render(
@@ -40,6 +44,7 @@ describe("CommentAvatar 与 NoteCommentCard 评论者头像及防溢出布局", 
           viewerStatus="ready"
           viewer={{ user: null, csrfToken: "csrf", guestCommentsAllowed: true }}
           onRefreshViewerAfterConflict={noopRefresh}
+          repliesEnabled={false}
           onCommentDeleted={noopDeleted}
         />
       </ul>,
@@ -72,6 +77,7 @@ describe("CommentAvatar 与 NoteCommentCard 评论者头像及防溢出布局", 
           viewerStatus="ready"
           viewer={{ user: null, csrfToken: "csrf", guestCommentsAllowed: true }}
           onRefreshViewerAfterConflict={noopRefresh}
+          repliesEnabled={false}
           onCommentDeleted={noopDeleted}
         />
       </ul>,
@@ -94,6 +100,10 @@ describe("CommentAvatar 与 NoteCommentCard 评论者头像及防溢出布局", 
         id: null,
         displayName: "未登录用户",
       },
+      parentId: null,
+      replyTo: null,
+      replyCount: 0,
+      latestReply: null,
     };
 
     const { container } = render(
@@ -103,6 +113,7 @@ describe("CommentAvatar 与 NoteCommentCard 评论者头像及防溢出布局", 
           viewerStatus="ready"
           viewer={{ user: null, csrfToken: "csrf", guestCommentsAllowed: true }}
           onRefreshViewerAfterConflict={noopRefresh}
+          repliesEnabled={false}
           onCommentDeleted={noopDeleted}
         />
       </ul>,
@@ -150,6 +161,7 @@ describe("CommentAvatar 与 NoteCommentCard 评论者头像及防溢出布局", 
             viewerStatus="ready"
             viewer={{ user: null, csrfToken: "csrf", guestCommentsAllowed: true }}
             onRefreshViewerAfterConflict={noopRefresh}
+            repliesEnabled={false}
             onCommentDeleted={noopDeleted}
           />
         </ul>,
@@ -209,10 +221,15 @@ describe("CommentAvatar 与 NoteCommentCard 评论者头像及防溢出布局", 
               displayName: "长串测试者",
               avatarColor: "#0369A1",
             },
+            parentId: null,
+            replyTo: null,
+            replyCount: 0,
+            latestReply: null,
           }}
           viewerStatus="ready"
           viewer={{ user: null, csrfToken: "csrf", guestCommentsAllowed: true }}
           onRefreshViewerAfterConflict={noopRefresh}
+          repliesEnabled={false}
           onCommentDeleted={noopDeleted}
         />
       </ul>,

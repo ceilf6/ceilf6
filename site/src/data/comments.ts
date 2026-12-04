@@ -28,28 +28,54 @@ export interface CommentAuthor {
   avatarColor?: string;
 }
 
+export interface CommentReplyTarget {
+  id: number;
+  author: CommentAuthor;
+}
+
 export interface CommentItem {
   id: number;
   body: string;
   createdAt: string;
   canDelete: boolean;
   author: CommentAuthor;
+  /** 所属根评论 id；根评论为 null，回复为其根评论 id。 */
+  parentId: number | null;
+  /** 被回复的那条评论；没有回复其他评论时为 null。 */
+  replyTo: CommentReplyTarget | null;
+  /** 该根评论下的回复总数；仅根评论有意义。 */
+  replyCount: number;
+  /** 最新一条回复；仅根评论有意义，且只解析一层。 */
+  latestReply: CommentItem | null;
 }
 
 export interface CommentListPage {
   items: CommentItem[];
   nextBefore: number | null;
+  /** 服务端是否支持楼中楼回复；字段缺失视为 false（旧后端）。 */
+  repliesEnabled: boolean;
+}
+
+export interface CommentReplyPage {
+  root: CommentItem;
+  items: CommentItem[];
+  nextAfter: number | null;
 }
 
 export interface CreateNoteCommentInput {
   body: string;
   expectedAuthorKind: CommentAuthorKind;
   website?: string;
+  /** 回复的根评论 id；发表根评论时缺省。 */
+  parentId?: number;
+  /** 被回复的那条回复 id；回复根评论时缺省（后端不接受 null）。 */
+  replyToId?: number;
 }
 
 export interface CommentApiErrorOptions {
   actualAuthorKind?: CommentAuthorKind;
   retryAfterSeconds?: number;
+  replyCount?: number;
 }
 
 export class CommentApiError extends Error {
@@ -57,6 +83,8 @@ export class CommentApiError extends Error {
   readonly code: string;
   readonly actualAuthorKind?: CommentAuthorKind;
   readonly retryAfterSeconds?: number;
+  /** 409 reply_count_changed 时服务端给出的当前回复数。 */
+  readonly replyCount?: number;
 
   constructor(
     message: string,
@@ -70,6 +98,7 @@ export class CommentApiError extends Error {
     this.code = code;
     this.actualAuthorKind = options.actualAuthorKind;
     this.retryAfterSeconds = options.retryAfterSeconds;
+    this.replyCount = options.replyCount;
   }
 }
 
@@ -133,9 +162,17 @@ async function readJsonOrThrow(
         : undefined;
     const retryAfterSeconds =
       response.status === 429 ? parseRetryAfterHeader(response) : undefined;
+    const replyCount =
+      isRecord(parsed) &&
+      typeof parsed.replyCount === "number" &&
+      Number.isSafeInteger(parsed.replyCount) &&
+      parsed.replyCount >= 0
+        ? parsed.replyCount
+        : undefined;
     throw new CommentApiError(message, response.status, code, {
       actualAuthorKind,
       retryAfterSeconds,
+      replyCount,
     });
   }
 
@@ -149,25 +186,81 @@ async function readJsonOrThrow(
   return parsed;
 }
 
-export function parseCommentItem(raw: unknown): CommentItem {
-  if (!isRecord(raw) || !isRecord(raw.author)) {
+function parseCommentAuthor(raw: unknown): CommentAuthor {
+  if (!isRecord(raw)) {
     throw new CommentApiError("评论数据格式异常。", 500, "invalid_comment_item");
   }
-  const { id, body, createdAt, canDelete, author } = raw;
-  const kind = author.kind;
+  const { kind, id, displayName, avatarColor } = raw;
   const validAuthorId =
     kind === "guest"
-      ? author.id === null
-      : kind === "member" && isPositiveSafeInt(author.id);
+      ? id === null
+      : kind === "member" && isPositiveSafeInt(id);
+
+  if (
+    (kind !== "guest" && kind !== "member") ||
+    !validAuthorId ||
+    typeof displayName !== "string"
+  ) {
+    throw new CommentApiError("评论字段格式异常。", 500, "invalid_comment_fields");
+  }
+
+  return {
+    kind,
+    id: id as number | null,
+    displayName,
+    ...(kind === "member" && isValidAvatarColor(avatarColor)
+      ? { avatarColor }
+      : {}),
+  };
+}
+
+/** 缺失或 null 视为「没有该值」，其余非法类型一律报错。 */
+function parseOptionalCommentId(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isPositiveSafeInt(raw)) {
+    throw new CommentApiError("评论字段格式异常。", 500, "invalid_comment_fields");
+  }
+  return raw;
+}
+
+function parseReplyTarget(raw: unknown): CommentReplyTarget | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isRecord(raw) || !isPositiveSafeInt(raw.id)) {
+    throw new CommentApiError("评论字段格式异常。", 500, "invalid_comment_fields");
+  }
+  return { id: raw.id, author: parseCommentAuthor(raw.author) };
+}
+
+function parseReplyCount(raw: unknown): number {
+  if (raw === undefined) return 0;
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new CommentApiError("评论字段格式异常。", 500, "invalid_comment_fields");
+  }
+  return raw;
+}
+
+interface ParsedCommentBase {
+  id: number;
+  body: string;
+  createdAt: string;
+  canDelete: boolean;
+  author: CommentAuthor;
+  parentId: number | null;
+  replyTo: CommentReplyTarget | null;
+}
+
+function parseCommentBase(raw: unknown): ParsedCommentBase {
+  if (!isRecord(raw)) {
+    throw new CommentApiError("评论数据格式异常。", 500, "invalid_comment_item");
+  }
+  const author = parseCommentAuthor(raw.author);
+  const { id, body, createdAt, canDelete } = raw;
 
   if (
     !isPositiveSafeInt(id) ||
     typeof body !== "string" ||
     typeof createdAt !== "string" ||
-    typeof canDelete !== "boolean" ||
-    (kind !== "guest" && kind !== "member") ||
-    !validAuthorId ||
-    typeof author.displayName !== "string"
+    typeof canDelete !== "boolean"
   ) {
     throw new CommentApiError("评论字段格式异常。", 500, "invalid_comment_fields");
   }
@@ -177,14 +270,28 @@ export function parseCommentItem(raw: unknown): CommentItem {
     body,
     createdAt,
     canDelete,
-    author: {
-      kind,
-      id: author.id as number | null,
-      displayName: author.displayName,
-      ...(kind === "member" && isValidAvatarColor(author.avatarColor)
-        ? { avatarColor: author.avatarColor }
-        : {}),
-    },
+    author,
+    parentId: parseOptionalCommentId(raw.parentId),
+    replyTo: parseReplyTarget(raw.replyTo),
+  };
+}
+
+/** 最新回复只解析一层：它自身的回复数与最新回复一律归零 / 置空。 */
+function parseLatestReply(raw: unknown): CommentItem {
+  return { ...parseCommentBase(raw), replyCount: 0, latestReply: null };
+}
+
+export function parseCommentItem(raw: unknown): CommentItem {
+  const base = parseCommentBase(raw);
+  const rawRecord = raw as Record<string, unknown>;
+
+  return {
+    ...base,
+    replyCount: parseReplyCount(rawRecord.replyCount),
+    latestReply:
+      rawRecord.latestReply === undefined || rawRecord.latestReply === null
+        ? null
+        : parseLatestReply(rawRecord.latestReply),
   };
 }
 
@@ -258,9 +365,13 @@ export async function fetchNoteComments(
   });
   const data = await readJsonOrThrow(response, options.signal);
 
+  // 旧后端不返回该能力标记，视为「不支持楼中楼」。
+  const repliesEnabled = data.repliesEnabled === undefined ? false : data.repliesEnabled;
+
   if (
     !Array.isArray(data.items) ||
-    (data.nextBefore !== null && !isPositiveSafeInt(data.nextBefore))
+    (data.nextBefore !== null && !isPositiveSafeInt(data.nextBefore)) ||
+    typeof repliesEnabled !== "boolean"
   ) {
     throw new CommentApiError("评论列表结构异常。", 500, "invalid_comment_page");
   }
@@ -268,7 +379,71 @@ export async function fetchNoteComments(
   return {
     items: data.items.map(parseCommentItem),
     nextBefore: data.nextBefore,
+    repliesEnabled,
   };
+}
+
+export interface FetchCommentRepliesOptions {
+  after?: number;
+  signal?: AbortSignal;
+}
+
+/** 读取某个根评论下的回复列表与权威根摘要。 */
+export async function fetchCommentReplies(
+  rootId: number,
+  options: FetchCommentRepliesOptions = {},
+): Promise<CommentReplyPage> {
+  if (!isPositiveSafeInt(rootId)) {
+    throw new CommentApiError("未找到对应的评论。", 404, "comment_not_found");
+  }
+  if (options.after !== undefined && !isPositiveSafeInt(options.after)) {
+    throw new CommentApiError("分页游标参数无效。", 400, "invalid_cursor");
+  }
+
+  const encodedId = encodeURIComponent(String(rootId));
+  const query =
+    options.after !== undefined
+      ? "?after=" + encodeURIComponent(String(options.after))
+      : "";
+  const response = await fetch("/api/comments/" + encodedId + "/replies/" + query, {
+    method: "GET",
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+    signal: options.signal,
+  });
+  const data = await readJsonOrThrow(response, options.signal);
+
+  if (
+    !isRecord(data.root) ||
+    !Array.isArray(data.items) ||
+    (data.nextAfter !== null && !isPositiveSafeInt(data.nextAfter))
+  ) {
+    throw new CommentApiError("回复列表结构异常。", 500, "invalid_comment_page");
+  }
+
+  return {
+    root: parseCommentItem(data.root),
+    items: data.items.map(parseCommentItem),
+    nextAfter: data.nextAfter,
+  };
+}
+
+/** 组装发表请求体：回复根评论时省略 replyToId 键，后端不接受 null。 */
+function buildCreateCommentPayload(
+  input: CreateNoteCommentInput,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    body: input.body,
+    expectedAuthorKind: input.expectedAuthorKind,
+    website: input.website ?? "",
+  };
+  if (input.parentId !== undefined) {
+    payload.parentId = input.parentId;
+  }
+  if (isPositiveSafeInt(input.replyToId)) {
+    payload.replyToId = input.replyToId;
+  }
+  return payload;
 }
 
 export async function createNoteComment(
@@ -296,11 +471,7 @@ export async function createNoteComment(
       "Content-Type": "application/json",
       "X-CSRFToken": token,
     },
-    body: JSON.stringify({
-      body: input.body,
-      expectedAuthorKind: input.expectedAuthorKind,
-      website: input.website ?? "",
-    }),
+    body: JSON.stringify(buildCreateCommentPayload(input)),
     signal,
   });
   const data = await readJsonOrThrow(response, signal);
@@ -311,6 +482,7 @@ export async function deleteComment(
   commentId: number,
   csrfToken: string,
   signal?: AbortSignal,
+  expectedReplyCount?: number,
 ): Promise<void> {
   if (!isPositiveSafeInt(commentId)) {
     throw new CommentApiError("未找到对应的评论。", 404, "comment_not_found");
@@ -325,15 +497,23 @@ export async function deleteComment(
   }
 
   const encodedId = encodeURIComponent(String(commentId));
-  const response = await fetch(`/api/comments/${encodedId}/delete/`, {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "X-CSRFToken": token,
+  };
+  const request: RequestInit = {
     method: "POST",
     credentials: "same-origin",
-    headers: {
-      Accept: "application/json",
-      "X-CSRFToken": token,
-    },
+    headers,
     signal,
-  });
+  };
+  if (expectedReplyCount !== undefined) {
+    // 服务端对非空请求体强制要求 application/json，否则直接 400。
+    headers["Content-Type"] = "application/json";
+    request.body = JSON.stringify({ expectedReplyCount });
+  }
+
+  const response = await fetch(`/api/comments/${encodedId}/delete/`, request);
 
   if (response.status === 204) {
     return;
@@ -348,18 +528,25 @@ export async function deleteComment(
   );
 }
 
-export function readCommentDraft(slug: string): string {
+/** 草稿存储键：根评论用 slug，回复草稿用 scope（如 "reply:12"）区分。 */
+function draftStorageKey(slug: string, scope?: string): string {
+  return scope
+    ? `${DRAFT_STORAGE_PREFIX}${slug}:${scope}`
+    : `${DRAFT_STORAGE_PREFIX}${slug}`;
+}
+
+export function readCommentDraft(slug: string, scope?: string): string {
   if (!slug) return "";
   try {
-    return globalThis.sessionStorage?.getItem(`${DRAFT_STORAGE_PREFIX}${slug}`) ?? "";
+    return globalThis.sessionStorage?.getItem(draftStorageKey(slug, scope)) ?? "";
   } catch {
     return "";
   }
 }
 
-export function writeCommentDraft(slug: string, draft: string): void {
+export function writeCommentDraft(slug: string, draft: string, scope?: string): void {
   if (!slug) return;
-  const key = `${DRAFT_STORAGE_PREFIX}${slug}`;
+  const key = draftStorageKey(slug, scope);
   try {
     if (draft) {
       globalThis.sessionStorage?.setItem(key, draft);

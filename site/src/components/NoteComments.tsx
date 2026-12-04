@@ -32,6 +32,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
 
   const [status, setStatus] = useState<ListStatus>("loading");
   const [items, setItems] = useState<CommentItem[]>([]);
+  /** 服务端是否支持楼中楼回复；旧后端缺失该能力标记时为 false。 */
+  const [repliesEnabled, setRepliesEnabled] = useState(false);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
@@ -45,6 +47,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   useEffect(() => {
     localCreatedRef.current = [];
     setItems([]);
+    setRepliesEnabled(false);
   }, [slug]);
 
   useEffect(() => {
@@ -116,6 +119,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         localCreatedRef.current = unsyncedLocal;
         setItems([...unsyncedLocal, ...page.items]);
         setNextBefore(page.nextBefore);
+        setRepliesEnabled(page.repliesEnabled);
         setStatus("ready");
       })
       .catch((error: unknown) => {
@@ -193,6 +197,35 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     setItems((prev) => prev.filter((existing) => existing.id !== commentId));
   }, []);
 
+  /** 根评论被删除（自己删除或服务端已不存在）时移除该楼。 */
+  const handleRootDeleted = useCallback(
+    (rootId: number) => {
+      handleCommentDeleted(rootId);
+    },
+    [handleCommentDeleted],
+  );
+
+  /**
+   * 写回权威根摘要：列表项与本页新建（localCreatedRef）都要更新，
+   * 否则列表重拉会把本页新建根评论的摘要回退为旧值。
+   */
+  const handleRootSummaryUpdated = useCallback(
+    (rootId: number, root: CommentItem) => {
+      const applySummary = (item: CommentItem): CommentItem =>
+        item.id === rootId
+          ? {
+              ...item,
+              replyCount: root.replyCount,
+              latestReply: root.latestReply,
+              canDelete: root.canDelete,
+            }
+          : item;
+      localCreatedRef.current = localCreatedRef.current.map(applySummary);
+      setItems((prev) => prev.map(applySummary));
+    },
+    [],
+  );
+
   const handleLoadMore = () => {
     if (nextBefore === null || loadingMore) return;
 
@@ -255,7 +288,9 @@ export function NoteComments({ slug }: NoteCommentsProps) {
               viewerStatus={viewerStatus}
               viewer={viewer}
               onRefreshViewerAfterConflict={handleRefreshViewerAfterConflict}
-              onCommentDeleted={handleCommentDeleted}
+              repliesEnabled={repliesEnabled}
+              onCommentDeleted={handleRootDeleted}
+              onRootSummaryUpdated={handleRootSummaryUpdated}
             />
           ))}
         </ol>
