@@ -409,7 +409,10 @@ class CommentReplyRootListTests(TestCase):
     def test_root_list_shape_is_unchanged(self) -> None:
         empty_res = Client().get(f"/api/notes/{SLUG_B}/comments/")
         self.assertEqual(empty_res.status_code, 200)
-        self.assertEqual(empty_res.json(), {"items": [], "nextBefore": None})
+        self.assertEqual(
+            empty_res.json(),
+            {"items": [], "nextBefore": None, "repliesEnabled": True},
+        )
 
 
 class CommentReplyMigrationTests(TestCase):

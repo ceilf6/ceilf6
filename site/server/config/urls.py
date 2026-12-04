@@ -11,7 +11,11 @@ from accounts.views import (
     password_reset_done_redirect_view,
     settings_view,
 )
-from comments.views import delete_comment_view, note_comments_view
+from comments.views import (
+    comment_replies_view,
+    delete_comment_view,
+    note_comments_view,
+)
 from config.views import health_check
 
 urlpatterns = [
@@ -29,6 +33,11 @@ urlpatterns = [
         "api/notes/<str:slug>/comments/",
         note_comments_view,
         name="api-note-comments",
+    ),
+    path(
+        "api/comments/<str:comment_id>/replies/",
+        comment_replies_view,
+        name="api-comment-replies",
     ),
     path(
         "api/comments/<str:comment_id>/delete/",

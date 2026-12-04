@@ -43,12 +43,53 @@ def serialize_comment_author(comment: Comment) -> dict[str, Any]:
     }
 
 
+def serialize_reply_target(comment: Comment) -> dict[str, Any] | None:
+    """Serialize the replied-to comment as `{id, author}` (never email/username).
+
+    Callers must load `reply_to__author` (select_related) so the target never
+    triggers a per-row lazy query.
+    """
+    if comment.reply_to_id is None:
+        return None
+
+    reply_to = comment.reply_to
+    if reply_to is None:
+        return None
+    return {
+        "id": reply_to.pk,
+        "author": serialize_comment_author(reply_to),
+    }
+
+
 def serialize_comment(comment: Comment, *, viewer: Any) -> dict[str, Any]:
-    """Serialize a single Comment row with viewer-specific `canDelete` flag."""
+    """Serialize the base comment shape shared by root comments and replies."""
     return {
         "id": comment.pk,
         "body": comment.body,
         "createdAt": format_utc_iso(comment.created_at),
         "canDelete": can_delete_comment(viewer, comment),
         "author": serialize_comment_author(comment),
+        "parentId": comment.parent_id,
+        "replyTo": serialize_reply_target(comment),
     }
+
+
+def serialize_root_comment(
+    comment: Comment,
+    *,
+    viewer: Any,
+    reply_count: int,
+    latest_reply: Comment | None,
+) -> dict[str, Any]:
+    """Serialize a root comment: the base shape plus its reply summary.
+
+    `latestReply` is serialized with the base shape only (single level).
+    """
+    payload = serialize_comment(comment, viewer=viewer)
+    payload["replyCount"] = reply_count
+    payload["latestReply"] = (
+        serialize_comment(latest_reply, viewer=viewer)
+        if latest_reply is not None
+        else None
+    )
+    return payload
