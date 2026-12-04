@@ -1437,4 +1437,71 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     expect(queue.length).toBe(4);
   });
 
+  it("首屏 GET 在写入落定前失败：落定后只重发一次首屏，列表恢复且新回复可见", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await waitFor(() => {
+      expect(queue.length).toBe(1);
+    });
+
+    // 首屏尚未返回时发表：写入在途
+    await publishReply(dialog, "先发表的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 首屏 GET 此时返回 500：写入期间不得写错误态
+    await act(async () => {
+      queue[0].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    expect(
+      within(dialog).queryByText("回复暂时无法读取，请稍后重试。"),
+    ).toBeNull();
+
+    // 写入落定：结算重发首屏（只重发一次）
+    await act(async () => {
+      postDeferred.resolve(
+        jsonResponse(replyItem(500, { body: "先发表的回复" }), 201),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+
+    // 重发的首屏返回：列表恢复且新回复可见
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: [replyItem(500)],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 1 条")).toBeInTheDocument();
+    });
+    expect(within(dialog).getByText("回复正文-500")).toBeInTheDocument();
+    expect(
+      within(dialog).queryByText("回复暂时无法读取，请稍后重试。"),
+    ).toBeNull();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(queue.length).toBe(2);
+  });
+
 });

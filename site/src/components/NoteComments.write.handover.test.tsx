@@ -9,6 +9,7 @@ import {
 } from "./commentWriteStore";
 import { MEMBER_SESSION, applyServerDelete, applyServerReply, closeThread, deferred, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem, threadReplyList } from "./noteCommentsWriteTestKit";
 import type { Deferred } from "./noteCommentsWriteTestKit";
+import { CommentApiError } from "../data/comments";
 import type { CommentItem } from "../data/comments";
 
 describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
@@ -1524,20 +1525,20 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
       expect(calls.length).toBe(3);
     });
 
-    // 接手 GET 先成功：权威摘要写回缓存
+    // 接手 GET 先成功：权威摘要写回缓存（计数与预览都与晚到列表不同）
     await act(async () => {
       calls[2].resolve({
-        root: rootItem({ replyCount: 1 }),
+        root: rootItem({ replyCount: 3, latestReply: replyItem(700) }),
         items: [],
         nextAfter: null,
       });
       await Promise.resolve();
     });
 
-    // 根列表首屏后交付：请求发出后没有新结算，不得再发一次 GET
+    // 根列表首屏后交付：较旧的列表快照不得回退已应用的权威摘要
     await act(async () => {
       listDeferred.resolve({
-        items: [rootItem({ replyCount: 1 })],
+        items: [rootItem({ replyCount: 1, latestReply: replyItem(402) })],
         nextBefore: null,
         repliesEnabled: true,
       });
@@ -1547,6 +1548,11 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
     expect(calls.length).toBe(3);
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    expect(
+      within(card).getByRole("button", { name: "查看全部 3 条回复" }),
+    ).toBeInTheDocument();
+    expect(within(card).getByText(/访客丙：回复正文-700/)).toBeInTheDocument();
   });
 
   it("面板的权威 GET 返回根评论 404 后关闭：不再对该楼发 GET", async () => {
@@ -1710,6 +1716,79 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
       expect(within(dialog2).getByText("相关回复共 2 条")).toBeInTheDocument();
     });
     expect(within(dialog2).queryByText("相关回复共 3 条")).toBeNull();
+  });
+
+  it("面板完成该楼权威读取后，关闭状态下的失败写入不再触发 GET", async () => {
+    const api = installApi();
+    const calls: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      calls.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    await findCard(() => mainCommentList(), "根评论正文");
+
+    // 写入结算触发容器发起权威刷新（挂起）
+    await act(async () => {
+      startCommentWrite("cc-source-analysis", {
+        parentId: 401,
+        kind: "create",
+      });
+      settleCommentWrite(
+        "cc-source-analysis",
+        { parentId: 401, kind: "create" },
+        {
+          status: "created",
+          kind: "create",
+          parentId: 401,
+          comment: replyItem(500) as unknown as CommentItem,
+        },
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(calls.length).toBe(1);
+    });
+
+    // 面板接管该楼并完成一次权威读取：刷新责任就此完成
+    await openThreadViaReply();
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    await act(async () => {
+      calls[1].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: [replyItem(500)],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await closeThread();
+
+    // 关闭状态下的一次失败写入：已完成的责任不再发 GET
+    await act(async () => {
+      startCommentWrite("cc-source-analysis", {
+        parentId: 401,
+        kind: "create",
+      });
+      settleCommentWrite(
+        "cc-source-analysis",
+        { parentId: 401, kind: "create" },
+        {
+          status: "error",
+          kind: "create",
+          parentId: 401,
+          error: new CommentApiError("服务异常。", 500, "server_error"),
+        },
+      );
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(calls.length).toBe(2);
   });
 
   it("409 补拉失败：本地二次确认仍可用，主卡片不被兜底覆盖，权威计数最终应用", async () => {
