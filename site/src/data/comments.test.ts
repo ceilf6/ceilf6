@@ -1,5 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchViewerSession, isValidAvatarColor, parseCommentItem } from "./comments";
+import {
+  CommentApiError,
+  createNoteComment,
+  deleteComment,
+  fetchCommentReplies,
+  fetchNoteComments,
+  fetchViewerSession,
+  isValidAvatarColor,
+  parseCommentItem,
+  readCommentDraft,
+  writeCommentDraft,
+} from "./comments";
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -212,5 +223,365 @@ describe("parseCommentItem 解析可选 author.avatarColor", () => {
       });
       expect("avatarColor" in guest.author).toBe(false);
     }
+  });
+});
+
+const ROOT_RAW = {
+  id: 21,
+  body: "根评论正文",
+  createdAt: "2026-12-04T00:00:00Z",
+  canDelete: true,
+  author: { kind: "member", id: 7, displayName: "楼主" },
+};
+
+const REPLY_RAW = {
+  id: 22,
+  body: "回复正文",
+  createdAt: "2026-12-04T01:00:00Z",
+  canDelete: false,
+  author: { kind: "guest", id: null, displayName: "未登录用户" },
+  parentId: 21,
+  replyTo: null,
+};
+
+describe("parseCommentItem 解析楼中楼新字段", () => {
+  it("旧后端缺少新字段时取默认值（parentId/replyTo/latestReply 为 null，replyCount 为 0）", () => {
+    const parsed = parseCommentItem({ ...ROOT_RAW });
+    expect(parsed.parentId).toBeNull();
+    expect(parsed.replyTo).toBeNull();
+    expect(parsed.replyCount).toBe(0);
+    expect(parsed.latestReply).toBeNull();
+  });
+
+  it("新字段存在时按服务端形状解析，replyTo.author 复用作者解析", () => {
+    const parsed = parseCommentItem({
+      ...ROOT_RAW,
+      parentId: 21,
+      replyTo: {
+        id: 22,
+        author: {
+          kind: "member",
+          id: 9,
+          displayName: "被回复者",
+          avatarColor: "#0F766E",
+        },
+      },
+      replyCount: 3,
+      latestReply: { ...REPLY_RAW },
+    });
+    expect(parsed.parentId).toBe(21);
+    expect(parsed.replyTo).toEqual({
+      id: 22,
+      author: {
+        kind: "member",
+        id: 9,
+        displayName: "被回复者",
+        avatarColor: "#0F766E",
+      },
+    });
+    expect(parsed.replyCount).toBe(3);
+    expect(parsed.latestReply?.id).toBe(22);
+    expect(parsed.latestReply?.parentId).toBe(21);
+  });
+
+  it("latestReply 只解析一层：其自身的 replyCount 与 latestReply 一律归零与置空", () => {
+    const parsed = parseCommentItem({
+      ...ROOT_RAW,
+      replyCount: 2,
+      latestReply: {
+        ...REPLY_RAW,
+        replyCount: 99,
+        latestReply: { ...REPLY_RAW, id: 23 },
+      },
+    });
+    expect(parsed.latestReply?.replyCount).toBe(0);
+    expect(parsed.latestReply?.latestReply).toBeNull();
+  });
+
+  it.each([
+    ["parentId", 0],
+    ["parentId", "21"],
+    ["parentId", 1.5],
+    ["replyCount", -1],
+    ["replyCount", "3"],
+    ["replyCount", null],
+    ["replyTo", 5],
+    ["replyTo", { id: 0, author: { kind: "guest", id: null, displayName: "访客" } }],
+    ["replyTo", { id: 5, author: "非法作者" }],
+    ["latestReply", 7],
+    ["latestReply", { id: 22 }],
+  ])("新字段 %s 存在但类型非法时抛 CommentApiError", (field, value) => {
+    expect(() => parseCommentItem({ ...ROOT_RAW, [field]: value })).toThrowError(
+      CommentApiError,
+    );
+  });
+});
+
+describe("fetchNoteComments repliesEnabled 能力标记", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("旧后端缺少 repliesEnabled 时按 false 处理", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({ items: [], nextBefore: null }),
+    );
+    const page = await fetchNoteComments("slug-a");
+    expect(page.repliesEnabled).toBe(false);
+  });
+
+  it("服务端返回 true 时透传该能力标记", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({ items: [], nextBefore: null, repliesEnabled: true }),
+    );
+    const page = await fetchNoteComments("slug-a");
+    expect(page.repliesEnabled).toBe(true);
+  });
+
+  it("repliesEnabled 类型非法时抛结构异常", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({ items: [], nextBefore: null, repliesEnabled: "yes" }),
+    );
+    await expect(fetchNoteComments("slug-a")).rejects.toMatchObject({
+      code: "invalid_comment_page",
+    });
+  });
+});
+
+describe("fetchCommentReplies 回复列表与权威根摘要", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("读取根评论的回复页并解析 root/items/nextAfter", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({
+        root: { ...ROOT_RAW, replyCount: 2, latestReply: { ...REPLY_RAW } },
+        items: [{ ...REPLY_RAW }],
+        nextAfter: null,
+      }),
+    );
+
+    const page = await fetchCommentReplies(21);
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/comments/21/replies/",
+      expect.objectContaining({ method: "GET", credentials: "same-origin" }),
+    );
+    expect(page.root.id).toBe(21);
+    expect(page.root.replyCount).toBe(2);
+    expect(page.root.latestReply?.id).toBe(22);
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0].parentId).toBe(21);
+    expect(page.nextAfter).toBeNull();
+  });
+
+  it("带 after 游标时按游标请求后续页", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({ root: { ...ROOT_RAW }, items: [], nextAfter: null }),
+    );
+
+    await fetchCommentReplies(21, { after: 22 });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/comments/21/replies/?after=22",
+      expect.objectContaining({ method: "GET" }),
+    );
+  });
+
+  it("目标不存在时抛出可识别的 comment_not_found", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse(
+        { code: "comment_not_found", message: "未找到对应的评论。" },
+        404,
+      ),
+    );
+    await expect(fetchCommentReplies(21)).rejects.toMatchObject({
+      status: 404,
+      code: "comment_not_found",
+    });
+  });
+
+  it("非法游标在请求前即被拒绝", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(() => Promise.reject(new Error("不应发起请求")));
+    await expect(fetchCommentReplies(21, { after: 0 })).rejects.toMatchObject({
+      code: "invalid_cursor",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("createNoteComment 回复目标请求体形状", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("回复根评论时携带 parentId 且不含 replyToId 键", async () => {
+    let capturedBody: string | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      capturedBody = String(init?.body);
+      return Promise.resolve(jsonResponse({ ...REPLY_RAW }, 201));
+    });
+
+    await createNoteComment(
+      "slug-a",
+      { body: "回复根评论", expectedAuthorKind: "member", parentId: 21 },
+      "csrf-1",
+    );
+    const payload = JSON.parse(capturedBody ?? "{}");
+    expect(payload.parentId).toBe(21);
+    expect("replyToId" in payload).toBe(false);
+  });
+
+  it("回复某条回复时携带正整数 replyToId", async () => {
+    let capturedBody: string | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      capturedBody = String(init?.body);
+      return Promise.resolve(jsonResponse({ ...REPLY_RAW }, 201));
+    });
+
+    await createNoteComment(
+      "slug-a",
+      {
+        body: "回复回复",
+        expectedAuthorKind: "member",
+        parentId: 21,
+        replyToId: 22,
+      },
+      "csrf-1",
+    );
+    const payload = JSON.parse(capturedBody ?? "{}");
+    expect(payload.parentId).toBe(21);
+    expect(payload.replyToId).toBe(22);
+  });
+
+  it.each([undefined, 0, -1])(
+    "replyToId 为 %j 时省略该键（后端不接受 null / 非正整数）",
+    async (replyToId) => {
+      let capturedBody: string | undefined;
+      vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+        capturedBody = String(init?.body);
+        return Promise.resolve(jsonResponse({ ...REPLY_RAW }, 201));
+      });
+
+      await createNoteComment(
+        "slug-a",
+        {
+          body: "只回复根评论",
+          expectedAuthorKind: "member",
+          parentId: 21,
+          ...(replyToId === undefined ? {} : { replyToId }),
+        },
+        "csrf-1",
+      );
+      const payload = JSON.parse(capturedBody ?? "{}");
+      expect("replyToId" in payload).toBe(false);
+    },
+  );
+
+  it("发表根评论时不携带任何回复目标字段", async () => {
+    let capturedBody: string | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      capturedBody = String(init?.body);
+      return Promise.resolve(jsonResponse({ ...ROOT_RAW }, 201));
+    });
+
+    await createNoteComment(
+      "slug-a",
+      { body: "根评论", expectedAuthorKind: "guest" },
+      "csrf-1",
+    );
+    const payload = JSON.parse(capturedBody ?? "{}");
+    expect("parentId" in payload).toBe(false);
+    expect("replyToId" in payload).toBe(false);
+  });
+});
+
+describe("deleteComment 删除保护参数与 409 错误对象", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("携带 expectedReplyCount 时同时发送 JSON 请求头与请求体", async () => {
+    let captured: RequestInit | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      captured = init;
+      return Promise.resolve(new Response(null, { status: 204 }));
+    });
+
+    await deleteComment(21, "csrf-1", undefined, 3);
+    const headers = (captured?.headers ?? {}) as Record<string, string>;
+    expect(headers["Content-Type"]).toBe("application/json");
+    expect(captured?.body).toBe(JSON.stringify({ expectedReplyCount: 3 }));
+  });
+
+  it("缺省 expectedReplyCount 时不发送请求体也不带 Content-Type（兼容旧后端）", async () => {
+    let captured: RequestInit | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      captured = init;
+      return Promise.resolve(new Response(null, { status: 204 }));
+    });
+
+    await deleteComment(21, "csrf-1");
+    const headers = (captured?.headers ?? {}) as Record<string, string>;
+    expect(headers["Content-Type"]).toBeUndefined();
+    expect(captured?.body).toBeUndefined();
+  });
+
+  it("409 reply_count_changed 抛出可识别的 CommentApiError 并带出 replyCount", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse(
+        {
+          code: "reply_count_changed",
+          message: "该评论下已有 5 条回复，请刷新后重新确认删除。",
+          replyCount: 5,
+        },
+        409,
+      ),
+    );
+
+    await expect(deleteComment(21, "csrf-1", undefined, 3)).rejects.toMatchObject({
+      name: "CommentApiError",
+      status: 409,
+      code: "reply_count_changed",
+      replyCount: 5,
+      message: "该评论下已有 5 条回复，请刷新后重新确认删除。",
+    });
+  });
+});
+
+describe("评论草稿 scope 分区", () => {
+  afterEach(() => {
+    globalThis.sessionStorage.clear();
+  });
+
+  it("根评论草稿与回复草稿互不覆盖", () => {
+    writeCommentDraft("slug-a", "根评论草稿");
+    writeCommentDraft("slug-a", "回复草稿", "reply:21");
+    expect(readCommentDraft("slug-a")).toBe("根评论草稿");
+    expect(readCommentDraft("slug-a", "reply:21")).toBe("回复草稿");
+  });
+
+  it("同一楼内切换被回复者共用同一份回复草稿", () => {
+    writeCommentDraft("slug-a", "线程草稿", "reply:21");
+    expect(readCommentDraft("slug-a", "reply:21")).toBe("线程草稿");
+    expect(readCommentDraft("slug-a", "reply:22")).toBe("");
+  });
+
+  it("清空回复草稿不影响根评论草稿", () => {
+    writeCommentDraft("slug-a", "根评论草稿");
+    writeCommentDraft("slug-a", "回复草稿", "reply:21");
+    writeCommentDraft("slug-a", "", "reply:21");
+    expect(readCommentDraft("slug-a")).toBe("根评论草稿");
+    expect(readCommentDraft("slug-a", "reply:21")).toBe("");
+  });
+
+  it("根评论草稿沿用原有存储键，兼容既有草稿", () => {
+    writeCommentDraft("slug-a", "旧版草稿");
+    expect(
+      globalThis.sessionStorage.getItem(
+        "wangjinghong:note-comment-draft:slug-a",
+      ),
+    ).toBe("旧版草稿");
   });
 });

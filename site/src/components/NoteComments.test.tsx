@@ -33,6 +33,10 @@ function makeComment(overrides: Partial<CommentItem> & { id: number }): CommentI
       id: 7,
       displayName: "测试同学",
     },
+    parentId: overrides.parentId ?? null,
+    replyTo: overrides.replyTo ?? null,
+    replyCount: overrides.replyCount ?? 0,
+    latestReply: overrides.latestReply ?? null,
   };
 }
 

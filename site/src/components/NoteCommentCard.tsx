@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   CommentApiError,
   deleteComment,
+  fetchCommentReplies,
   isAbortLike,
   type CommentItem,
   type ViewerSession,
@@ -48,16 +49,22 @@ interface NoteCommentCardProps {
   item: CommentItem;
   viewerStatus: ViewerLoadStatus;
   viewer: ViewerSession | null;
+  /** 服务端是否支持楼中楼回复；false 时删除请求不携带 expectedReplyCount。 */
+  repliesEnabled: boolean;
   onRefreshViewerAfterConflict: () => Promise<ViewerSession | null>;
   onCommentDeleted: (commentId: number) => void;
+  /** 拿到权威根摘要后写回容器（items 与 localCreatedRef）。 */
+  onRootSummaryUpdated?: (rootId: number, root: CommentItem) => void;
 }
 
 export function NoteCommentCard({
   item,
   viewerStatus,
   viewer,
+  repliesEnabled,
   onRefreshViewerAfterConflict,
   onCommentDeleted,
+  onRootSummaryUpdated,
 }: NoteCommentCardProps) {
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -79,6 +86,51 @@ export function NoteCommentCard({
     };
   }, []);
 
+  /**
+   * 服务端回复数与用户确认时看到的数量不一致（409 reply_count_changed）。
+   *
+   * 服务端支持楼中楼时：补拉权威根摘要写回容器，并要求用户重新确认；
+   * 服务端不支持时（repliesEnabled=false）：前端本就不携带 expectedReplyCount，
+   * 每次删除都会得到同一个 409，因此不补拉、不重新确认，直接展示服务端提示。
+   */
+  const handleReplyCountChanged = async (
+    error: CommentApiError,
+    ctrl: AbortController,
+  ) => {
+    if (!repliesEnabled) {
+      setConfirming(false);
+      setDeleteError(error.message);
+      return;
+    }
+
+    try {
+      const page = await fetchCommentReplies(item.id, { signal: ctrl.signal });
+      if (ctrl.signal.aborted) return;
+      onRootSummaryUpdated?.(item.id, page.root);
+      setConfirming(true);
+      setDeleteError(
+        "该评论下已有 " + page.root.replyCount + " 条回复，请再次确认删除。",
+      );
+    } catch (refetchError: unknown) {
+      if (isAbortLike(refetchError, ctrl.signal)) return;
+      if (
+        refetchError instanceof CommentApiError &&
+        refetchError.status === 404 &&
+        refetchError.code === "comment_not_found"
+      ) {
+        onCommentDeleted(item.id);
+        return;
+      }
+      // 补拉失败：用错误体里的回复数兜底，避免把摘要改回旧值。
+      const fallbackCount = error.replyCount ?? item.replyCount;
+      onRootSummaryUpdated?.(item.id, { ...item, replyCount: fallbackCount });
+      setConfirming(true);
+      setDeleteError(
+        "该评论下已有 " + fallbackCount + " 条回复，请再次确认删除。",
+      );
+    }
+  };
+
   const handleConfirmDelete = async () => {
     if (deleting || !viewer?.csrfToken) return;
 
@@ -89,7 +141,12 @@ export function NoteCommentCard({
     setDeleteError(null);
 
     try {
-      await deleteComment(item.id, viewer.csrfToken, ctrl.signal);
+      await deleteComment(
+        item.id,
+        viewer.csrfToken,
+        ctrl.signal,
+        repliesEnabled ? item.replyCount : undefined,
+      );
       if (ctrl.signal.aborted) return;
       onCommentDeleted(item.id);
     } catch (error: unknown) {
@@ -98,6 +155,11 @@ export function NoteCommentCard({
       if (error instanceof CommentApiError) {
         if (error.status === 404 && error.code === "comment_not_found") {
           onCommentDeleted(item.id);
+          return;
+        }
+
+        if (error.status === 409 && error.code === "reply_count_changed") {
+          await handleReplyCountChanged(error, ctrl);
           return;
         }
 
@@ -157,7 +219,11 @@ export function NoteCommentCard({
           {canDelete ? (
             confirming ? (
               <span className="note-comment-delete-confirm">
-                <span className="note-comment-delete-prompt">确认删除？</span>
+                <span className="note-comment-delete-prompt">
+                  {item.replyCount > 0
+                    ? "确认删除？（含 " + item.replyCount + " 条回复）"
+                    : "确认删除？"}
+                </span>
                 <button
                   type="button"
                   className="note-comment-danger-btn"
