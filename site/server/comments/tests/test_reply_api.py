@@ -111,6 +111,21 @@ class CommentRepliesListApiTests(TestCase):
                     {"code": "invalid_cursor", "message": "分页游标参数无效。"},
                 )
 
+    def test_zero_cursor_is_rejected_by_both_endpoints(self) -> None:
+        # A cursor is a positive integer: 0 is invalid on both endpoints.
+        root, _ = self._thread()
+        for url in (
+            f"/api/comments/{root.pk}/replies/?after=0",
+            f"/api/notes/{SLUG_A}/comments/?before=0",
+        ):
+            with self.subTest(url=url):
+                res = self.client.get(url)
+                self.assertEqual(res.status_code, 400)
+                self.assertEqual(
+                    res.json(),
+                    {"code": "invalid_cursor", "message": "分页游标参数无效。"},
+                )
+
     def test_unknown_non_root_and_unpublished_targets_return_404(self) -> None:
         root, replies = self._thread()
         unpublished_root = Comment.objects.create(

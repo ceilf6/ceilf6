@@ -90,7 +90,10 @@ def _parse_positive_cursor(request: HttpRequest, key: str) -> tuple[int | None, 
         return None, False
 
     value = int(normalized)
-    if value > MAX_SQLITE_INT64:
+    # A cursor is a positive integer: 0 and anything above int64 are invalid.
+    # The normalization above already drops a bare "0"; the explicit lower
+    # bound keeps the "positive integer" contract visible at this point.
+    if value < 1 or value > MAX_SQLITE_INT64:
         return None, False
     return value, True
 
