@@ -25,28 +25,32 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     resetCommentWriteStore();
   });
 
-  it("面板内发表回复后主列表不出现该回复的卡片，本页新建根评论的摘要同步更新，同实例首屏重拉后仍然没有", async () => {
+  it("面板内发表回复后主列表不出现该回复的卡片，本页新建根评论的摘要同步更新，同一 slug 首屏合并后仍然没有", async () => {
     const api = installApi();
     api.state.nextBefore = 500;
-    // 第二次列表读取由用例控制：先挂起，等断言准备好再交付
+    // 首屏读取先失败：容器进入错误态，才有机会在同一 slug 内重拉首屏
+    // （切换札记会清空 localCreatedRef，合并边界就测不到了）
     let listCalls = 0;
-    const listDeferred = deferred<unknown>();
     api.state.list = () => {
       listCalls += 1;
       if (listCalls === 1) {
-        return {
-          items: api.state.listItems,
-          nextBefore: api.state.nextBefore,
-          repliesEnabled: api.state.repliesEnabled,
-        };
+        return jsonResponse(
+          { code: "server_error", message: "服务异常。" },
+          500,
+        );
       }
-      return listDeferred.promise;
+      return {
+        items: api.state.listItems,
+        nextBefore: api.state.nextBefore,
+        repliesEnabled: api.state.repliesEnabled,
+      };
     };
 
-    const { rerender } = render(<NoteComments slug="cc-source-analysis" />);
-    await waitFor(() => {
-      expect(mainCommentList()).toBeTruthy();
-    });
+    render(<NoteComments slug="cc-source-analysis" />);
+    // 首屏失败：容器进入错误态
+    expect(
+      await screen.findByRole("button", { name: "重新读取" }),
+    ).toBeInTheDocument();
 
     // 本页新建一条根评论：进入列表与 localCreatedRef
     const rootSection = document.querySelector(
@@ -61,6 +65,19 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     );
 
     const created = await findCard(() => mainCommentList(), "本页新建的根评论");
+
+    // 同一 slug 内重拉首屏（错误态的「重新读取」）：首屏路径会重新读
+    // localCreatedRef，服务端已收录的本地评论不会重复出现
+    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    await waitFor(() => {
+      expect(listCalls).toBe(2);
+    });
+    await waitFor(() => {
+      expect(
+        within(mainCommentList()).getAllByText("本页新建的根评论"),
+      ).toHaveLength(1);
+    });
+
     await waitFor(() => {
       expect(
         within(created).getByRole("button", { name: "回复 访客丙" }),
@@ -99,28 +116,7 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
       ).toBeInTheDocument();
     });
 
-    // 同实例内重拉首屏（不是追加分页）：容器的首屏读取只由切换札记或错误态
-    // 「重新读取」触发；同一 slug 成功读取后无法再回到错误态，
-    // 因此这里用切换札记在同一个容器实例内重拉首屏。
-    rerender(<NoteComments slug="cc-source-analysis-next" />);
-    await waitFor(() => {
-      expect(listCalls).toBe(2);
-    });
-    // 响应未到时列表已按首屏路径重置：这次读的是首屏，不是追加分页
-    expect(mainCommentList()).toBeNull();
-
-    // 交付首屏响应：等它应用后按卡片 ID 断言主列表仍没有这条回复
-    await act(async () => {
-      listDeferred.resolve({
-        items: api.state.listItems,
-        nextBefore: api.state.nextBefore,
-        repliesEnabled: api.state.repliesEnabled,
-      });
-      await Promise.resolve();
-    });
-    await waitFor(() => {
-      expect(mainCommentList()).toBeTruthy();
-    });
+    // 首屏合并后主列表仍只有根评论：按卡片 ID 再断言一次
     expect(
       mainCommentList()?.querySelector('[data-comment-id="' + replyId + '"]'),
     ).toBeNull();

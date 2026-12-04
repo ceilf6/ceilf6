@@ -5,6 +5,7 @@ import { NoteComments } from "./NoteComments";
 import { resetCommentWriteStore, subscribeCommentSlugEvents } from "./commentWriteStore";
 import type { CommentWriteEvent } from "./commentWriteStore";
 import { MEMBER_SESSION, applyServerDelete, applyServerReply, deferred, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem, threadReplyList } from "./noteCommentsWriteTestKit";
+import type { Deferred } from "./noteCommentsWriteTestKit";
 
 describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
   beforeEach(() => {
@@ -190,7 +191,6 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
 
   it("两个写入在同一 tick 落定：两次结算都被处理", async () => {
     const api = installApi();
-    void api;
     api.state.session = MEMBER_SESSION;
     const author = { kind: "member", id: 7, displayName: "成员甲" };
     api.state.root = rootItem({ replyCount: 1 });
@@ -199,11 +199,30 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
     };
     const deleteDeferred = deferred<Response>();
     const postDeferred = deferred<Response>();
+    // 结算后的权威读取挂起：先断言面板已消费两次结算，再交付权威响应。
+    // 否则计数不符触发的重建会把列表修正好，漏消费一次结算也测不出来。
+    const queue: Array<Deferred<unknown>> = [];
     api.state.remove = () => deleteDeferred.promise;
     api.state.post = () => postDeferred.promise;
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
 
     render(<NoteComments slug="cc-source-analysis" />);
     const dialog = await openThreadViaReply();
+    await waitFor(() => {
+      expect(queue.length).toBe(1);
+    });
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: [replyItem(402, { author })],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
     const replyCard = (await within(dialog).findByText("回复正文-402")).closest(
       "li",
     )!;
@@ -231,6 +250,23 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
       expect(within(dialog).queryByText("回复正文-402")).toBeNull();
     });
     expect(within(dialog).getByText("同一 tick 的回复")).toBeInTheDocument();
+    // 权威读取尚未交付：计数也必须已经按两次结算更新
+    expect(within(dialog).getByText("相关回复共 1 条")).toBeInTheDocument();
+
+    // 交付权威响应：列表与摘要最终以它为准
+    await act(async () => {
+      queue.slice(1).forEach((pending) => {
+        pending.resolve({
+          root: rootItem({ replyCount: 1 }),
+          items: [replyItem(500, { body: "同一 tick 的回复" })],
+          nextAfter: null,
+        });
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 1 条")).toBeInTheDocument();
+    });
   });
 
   it("StrictMode 下重复订阅不会重复处理同一次结算", async () => {
@@ -280,15 +316,22 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
       await Promise.resolve();
     });
 
-    // 计数归零、提交按钮恢复可用
-    fireEvent.change(panelComposer(dialog2), { target: { value: "再来一条" } });
+    // 计数归零、提交按钮恢复可用（草稿未清空，按钮因此可提交）
     await waitFor(() => {
       expect(
         within(dialog2).getByRole("button", { name: "发表回复" }),
       ).not.toBeDisabled();
     });
+    // 草稿保留：失败的请求不清草稿
+    expect(panelComposer(dialog2)).toHaveValue("会失败的回复");
     // 第 1 页被应用
     expect(within(dialog2).getByText("相关回复共 0 条")).toBeInTheDocument();
+
+    // 可以重新提交：再点一次发表会产生第二次 POST
+    fireEvent.click(within(dialog2).getByRole("button", { name: "发表回复" }));
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(2);
+    });
   });
 
   it("重开时有删除在途：删除落定后新面板移除该条回复并刷新摘要", async () => {

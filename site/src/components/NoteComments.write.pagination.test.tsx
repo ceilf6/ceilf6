@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { NoteComments } from "./NoteComments";
 import { resetCommentWriteStore } from "./commentWriteStore";
-import { MEMBER_SESSION, applyServerDelete, applyServerReply, deferred, installApi, jsonResponse, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem, threadReplyList } from "./noteCommentsWriteTestKit";
+import { MEMBER_SESSION, applyServerDelete, applyServerReply, deferred, findCard, installApi, jsonResponse, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem, threadReplyList } from "./noteCommentsWriteTestKit";
 import type { Deferred } from "./noteCommentsWriteTestKit";
 
 describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () => {
@@ -1565,6 +1565,170 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
     expect(queue.length).toBe(2);
+  });
+
+  it("删除已被他人删除的回复（404）：不乐观减计数，权威刷新挂起时计数仍正确", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+    // A 已被他人删除：服务端对删除请求回 404
+    api.state.remove = () =>
+      jsonResponse(
+        { code: "comment_not_found", message: "未找到对应的评论。" },
+        404,
+      );
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：A、B，还有下一页
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 3 }),
+        items: [replyItem(402, { author }), replyItem(403, { author })],
+        nextAfter: 10,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(2);
+    });
+
+    // 中间页：权威总数已扣除 A（他人删除），本地合并后仍持有 A
+    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [replyItem(404, { author })],
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(3);
+    });
+    expect(within(dialog).getByText("相关回复共 2 条")).toBeInTheDocument();
+
+    // 删除 A：服务端回 404（目标已不存在）
+    const cardA = await findCard(() => threadReplyList(dialog), "回复正文-402");
+    fireEvent.click(within(cardA).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(cardA).getByRole("button", { name: "确认删除" }));
+
+    // 条目被清理，但回复数不再乐观减一：权威总数已经扣过 A
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(2);
+    });
+    expect(within(dialog).getByText("相关回复共 2 条")).toBeInTheDocument();
+
+    // 结算后的权威刷新挂起：错误的计数不会先出现
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+    expect(within(dialog).getByText("相关回复共 2 条")).toBeInTheDocument();
+  });
+
+  it("末页重建失败后发表：结算只发一次不带 after 的恢复 GET 并退出错误态", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    const afters: Array<number | null> = [];
+    api.state.replies = (after) => {
+      afters.push(after);
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：20 条回复，还有下一页
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 21 }),
+        items: Array.from({ length: 20 }, (_, index) => replyItem(400 + index)),
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+
+    // 展开更多：加载到末页，游标变成 20
+    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 20 }),
+        items: [replyItem(420)],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    // 末页条数与权威回复数不符：触发从第 1 页替换重建
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+    expect(afters[2]).toBeNull();
+
+    // 重建 500：面板进入错误态
+    await act(async () => {
+      queue[2].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("回复暂时无法读取，请稍后重试。"),
+      ).toBeInTheDocument();
+    });
+
+    // 错误态下仍可发表
+    await publishReply(dialog, "重建失败后发表的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 结算只发一次恢复 GET：重建必须从首屏发起，不能带上次成功的尾页游标
+    await waitFor(() => {
+      expect(queue.length).toBe(4);
+    });
+    expect(afters[3]).toBeNull();
+
+    // 恢复请求返回：错误态退出，列表按重建语义整体替换
+    await act(async () => {
+      queue[3].resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [replyItem(430), replyItem(501)],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 2 条")).toBeInTheDocument();
+    });
+    expect(
+      within(dialog).queryByText("回复暂时无法读取，请稍后重试。"),
+    ).toBeNull();
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(2);
+    expect(within(dialog).getByText("回复正文-430")).toBeInTheDocument();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(queue.length).toBe(4);
   });
 
   it("重建失败后手动重试仍按重建替换列表", async () => {
