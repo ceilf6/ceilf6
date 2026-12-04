@@ -1280,4 +1280,68 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     expect(api.postBodies[1].parentId).toBe(401);
   });
 
+  it("跨游标的旧刷新返回 500：较新的分页成功后不出现错误提示", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(500, { body: "同轮回复" }), 201);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 20 }),
+        items: Array.from({ length: 20 }, (_, index) => replyItem(402 + index)),
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 20 条")).toBeInTheDocument();
+    });
+
+    // 发表 → 结算刷新（挂起）；随后展开更多回复（分页请求，另一游标）
+    await publishReply(dialog, "同轮回复");
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+
+    // 较新的分页先到：已到末页
+    await act(async () => {
+      queue[2].resolve({
+        root: rootItem({ replyCount: 22 }),
+        items: [replyItem(422)],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
+    });
+
+    // 同一轮里更早发起的刷新返回 500：不得再显示无法读取的提示
+    await act(async () => {
+      queue[1].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    expect(
+      within(dialog).queryByText("更多回复暂时无法读取，请重试。"),
+    ).toBeNull();
+    expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
+  });
+
 });
