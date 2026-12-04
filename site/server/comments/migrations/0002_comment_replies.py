@@ -7,7 +7,7 @@
 
 import django.db.models.deletion
 from django.conf import settings
-from django.db import DatabaseError, migrations, models
+from django.db import migrations, models
 
 _STASH_TABLE = "temp.comments_seq_stash"
 
@@ -24,7 +24,12 @@ def _comment_db_table(apps):
 
 
 def _stash_comment_id_sequence(apps, schema_editor):
-    """Save the current AUTOINCREMENT sequence value of the comment table."""
+    """Save the current AUTOINCREMENT sequence value of the comment table.
+
+    Database errors are deliberately not swallowed: a silently skipped stash
+    lets the migration commit without the high-water mark, and the next
+    comment would then reuse the id of an already deleted one.
+    """
     db_table = _comment_db_table(apps)
     if schema_editor.connection.vendor != "sqlite":
         return
@@ -37,16 +42,22 @@ def _stash_comment_id_sequence(apps, schema_editor):
                 [db_table],
             )
             row = cursor.fetchone()
-        except DatabaseError:
-            row = None
-        cursor.execute(
-            f"INSERT INTO {_STASH_TABLE} (seq) VALUES (%s)",
-            [row[0] if row else None],
-        )
+            cursor.execute(
+                f"INSERT INTO {_STASH_TABLE} (seq) VALUES (%s)",
+                [row[0] if row else None],
+            )
+        except Exception:
+            cursor.execute(f"DROP TABLE IF EXISTS {_STASH_TABLE}")
+            raise
 
 
 def _restore_comment_id_sequence(apps, schema_editor):
-    """Restore the saved AUTOINCREMENT sequence value after the rebuilds."""
+    """Restore the saved AUTOINCREMENT sequence value after the rebuilds.
+
+    Database errors are deliberately not swallowed: if the high-water mark
+    cannot be restored the migration has to fail (and roll back) instead of
+    committing a schema that would reuse deleted comment ids.
+    """
     db_table = _comment_db_table(apps)
     if schema_editor.connection.vendor != "sqlite":
         return
@@ -54,11 +65,8 @@ def _restore_comment_id_sequence(apps, schema_editor):
         try:
             cursor.execute(f"SELECT seq FROM {_STASH_TABLE}")
             row = cursor.fetchone()
-        except DatabaseError:
-            row = None
-        stashed = row[0] if row else None
-        if stashed is not None:
-            try:
+            stashed = row[0] if row else None
+            if stashed is not None:
                 cursor.execute(
                     "UPDATE sqlite_sequence SET seq = MAX(seq, %s) WHERE name = %s",
                     [stashed, db_table],
@@ -72,9 +80,8 @@ def _restore_comment_id_sequence(apps, schema_editor):
                         "INSERT INTO sqlite_sequence (name, seq) VALUES (%s, %s)",
                         [db_table, stashed],
                     )
-            except DatabaseError:
-                pass
-        cursor.execute(f"DROP TABLE IF EXISTS {_STASH_TABLE}")
+        finally:
+            cursor.execute(f"DROP TABLE IF EXISTS {_STASH_TABLE}")
 
 
 class Migration(migrations.Migration):

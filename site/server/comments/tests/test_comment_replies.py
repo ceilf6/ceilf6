@@ -136,6 +136,96 @@ print(json.dumps(report))
 """
 
 
+_SEQUENCE_FAULT_SCRIPT = r"""
+import json, os, sqlite3, django
+django.setup()
+from django.core.management import call_command
+from django.db import DatabaseError, connections
+
+DB_PATH = os.environ["SQLITE_PATH"]
+TARGET = os.environ["CEILF6_FAULT_TARGET"]
+TABLE = "comments_comment"
+
+
+def sql(query, params=()):
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        cur = conn.execute(query, params)
+        rows = cur.fetchall()
+        conn.commit()
+        return rows
+    finally:
+        conn.close()
+
+
+def seq():
+    rows = sql("SELECT seq FROM sqlite_sequence WHERE name = ?", (TABLE,))
+    return rows[0][0] if rows else None
+
+
+def insert_raw(body):
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        cur = conn.execute(
+            'INSERT INTO "comments_comment" '
+            '("note_slug", "body", "created_at", "author_id") '
+            "VALUES ('harness-cold-start', ?, '2026-01-01 00:00:00', NULL)",
+            (body,),
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def migrate(*args):
+    call_command("migrate", *args, verbosity=0, interactive=False)
+
+
+migrate()
+migrate("comments", "0001")
+for idx in range(3):
+    insert_raw("body-%d" % idx)
+sql('DELETE FROM "comments_comment" WHERE "id" = ?', (3,))
+
+report = {"target": TARGET, "seq_before": seq()}
+
+
+def injector(execute, sql_text, params, many, context):
+    upper = sql_text.strip().upper()
+    if TARGET == "stash" and upper.startswith("SELECT SEQ FROM SQLITE_SEQUENCE"):
+        raise DatabaseError("injected sqlite_sequence read failure")
+    if TARGET == "restore" and upper.startswith("UPDATE SQLITE_SEQUENCE"):
+        raise DatabaseError("injected sqlite_sequence write failure")
+    return execute(sql_text, params, many, context)
+
+
+with connections["default"].execute_wrapper(injector):
+    try:
+        migrate("comments", "0002")
+    except Exception as exc:
+        report["error"] = type(exc).__name__
+        report["error_message"] = str(exc)
+    else:
+        report["error"] = None
+        report["error_message"] = None
+
+report["applied"] = [
+    row[0]
+    for row in sql(
+        "SELECT name FROM django_migrations WHERE app = 'comments' ORDER BY name"
+    )
+]
+report["columns"] = [
+    row[1] for row in sql('PRAGMA table_info("comments_comment")')
+]
+report["seq_after"] = seq()
+report["rows"] = sql('SELECT "id" FROM "comments_comment" ORDER BY "id"')
+connections.close_all()
+print(json.dumps(report))
+"""
+
+
 class CommentReplyShapeConstraintTests(TestCase):
     """The merged CHECK constraint is the DB-level guard of the reply shape."""
 
@@ -260,9 +350,13 @@ class CommentCleanRuleTests(TestCase):
         self_row.parent_id = self_row.pk
         self._assert_clean_error(self_row, "parent")
 
-        other_row = Comment.objects.create(note_slug=SLUG_A, author=None, body="自身提及")
-        other_row.reply_to_id = other_row.pk
-        self._assert_clean_error(other_row, "reply_to")
+        # The reply_to self-reference is checked on a reply that already has a
+        # valid parent, so only the self-reference rule can fire here.
+        reply_row = Comment.objects.create(
+            note_slug=SLUG_A, author=None, body="自身提及的回复", parent=self.root
+        )
+        reply_row.reply_to_id = reply_row.pk
+        self._assert_clean_error(reply_row, "reply_to")
 
     def test_dangling_foreign_keys_raise_validation_error_not_does_not_exist(self) -> None:
         missing_pk = self.root.pk + 100000
@@ -320,6 +414,46 @@ class CommentReplyRootListTests(TestCase):
 
 class CommentReplyMigrationTests(TestCase):
     """The migration must keep the AUTOINCREMENT high-water mark intact."""
+
+    def test_sequence_protection_failure_aborts_the_migration(self) -> None:
+        """A broken sequence read/write must abort the migration, not pass silently."""
+        for target in ("stash", "restore"):
+            with self.subTest(target=target):
+                report = self._run_sequence_fault(target)
+                self.assertIsNotNone(report["error"], msg=report)
+                self.assertIn("injected", report["error_message"])
+                self.assertNotIn("0002_comment_replies", report["applied"])
+                self.assertNotIn("parent_id", report["columns"])
+                self.assertNotIn("reply_to_id", report["columns"])
+                self.assertEqual(report["seq_before"], 3)
+                self.assertEqual(report["seq_after"], 3)
+                self.assertEqual(report["rows"], [[1], [2]])
+
+    def _run_sequence_fault(self, target: str) -> dict:
+        with tempfile.TemporaryDirectory(prefix="ceilf6-comment-fault-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            env = {
+                **os.environ,
+                "DJANGO_DOTENV_PATH": str(tmp_path / ".env.empty"),
+                "DJANGO_DEBUG": "true",
+                "DJANGO_ALLOWED_HOSTS": "127.0.0.1,localhost",
+                "DJANGO_SETTINGS_MODULE": "config.settings",
+                "SQLITE_PATH": str(tmp_path / "comment_fault.sqlite3"),
+                "DJANGO_CACHE_PATH": str(tmp_path / "cache"),
+                "EMAIL_FILE_PATH": str(tmp_path / "mail"),
+                "CEILF6_FAULT_TARGET": target,
+            }
+            proc = subprocess.run(
+                [sys.executable, "-c", _SEQUENCE_FAULT_SCRIPT],
+                cwd=str(SERVER_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            return json.loads(proc.stdout.strip().splitlines()[-1])
 
     def test_primary_key_sequence_survives_forward_and_reverse_migrations(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ceilf6-comment-seq-") as tmp_dir:
