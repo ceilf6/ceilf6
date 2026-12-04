@@ -288,6 +288,13 @@ export function NoteCommentThread({
         summaryToken: ++summaryTokenRef.current,
         ctrl,
       };
+      // 同游标更早的请求作废：中止并移出调度表，
+      // 否则结算重发会把已加载到的游标改回首屏游标。
+      requestsRef.current.forEach((other) => {
+        if (other.cursor !== cursor) return;
+        other.ctrl.abort();
+        requestsRef.current.delete(other.id);
+      });
       requestsRef.current.set(id, request);
       // 同游标最新发起的请求取代更早的请求：旧请求不得再写入面板状态
       latestRequestIdByCursorRef.current.set(cursor, id);
@@ -393,7 +400,7 @@ export function NoteCommentThread({
           !repliesRef.current.some((item) => item.id === target.replyToId)
         ) {
           resetReplyTargetRef();
-          setNotice("被回复的评论已被删除，已改为回复主评论。");
+          setNotice("被回复的评论已被删除，已改为回复主评论，请再次确认发表。");
         }
       }
 
@@ -604,7 +611,7 @@ export function NoteCommentThread({
           if (targetId !== null) cleanupDeletedReply(targetId);
           resetReplyTargetRef();
           // 提示由当前面板的结算订阅统一负责：原发表框可能已卸载
-          setNotice("被回复的评论已被删除，已改为回复主评论。");
+          setNotice("被回复的评论已被删除，已改为回复主评论，请再次确认发表。");
         } else if (error?.code === "comment_not_found") {
           enterRootDeleted();
         }

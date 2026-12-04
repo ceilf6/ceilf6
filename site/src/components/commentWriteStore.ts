@@ -128,6 +128,8 @@ interface PendingRefresh {
 }
 
 const roots = new Map<string, RootState>();
+/** 各根评论的面板接管次数：订阅者从 0 变 1 时递增。 */
+const rootTakeoverVersions = new Map<string, number>();
 const events: CommentWriteEvent[] = [];
 const slugEventListeners = new Map<string, Set<(event: CommentWriteEvent) => void>>();
 const draftVersions = new Map<string, number>();
@@ -209,6 +211,13 @@ export function subscribeCommentRootEvents(
   listener: (event: CommentWriteEvent) => void,
 ): () => void {
   const state = getRootState(rootKey);
+  if (state.eventListeners.size === 0) {
+    // 面板接管该楼：容器此前发出的刷新请求永久失去摘要写入权
+    rootTakeoverVersions.set(
+      rootKey,
+      (rootTakeoverVersions.get(rootKey) ?? 0) + 1,
+    );
+  }
   state.eventListeners.add(listener);
   return () => {
     state.eventListeners.delete(listener);
@@ -266,6 +275,16 @@ export function getCommentSlugEventsAfter(
   afterSeq: number,
 ): CommentWriteEvent[] {
   return events.filter((event) => event.slug === slug && event.seq > afterSeq);
+}
+
+/** 该根评论的面板接管次数：容器用它判断自己发出的请求是否已被面板接管撤销。 */
+export function getCommentRootTakeoverVersion(rootKey: string): number {
+  return rootTakeoverVersions.get(rootKey) ?? 0;
+}
+
+/** 当前全局事件序号：容器渲染时读取，作为挂载补发的起点。 */
+export function getCommentEventSeq(): number {
+  return globalSeq;
 }
 
 /** 已挂载面板订阅该根评论的数量：容器据此决定是否独占刷新摘要。 */
@@ -437,6 +456,7 @@ export function clearCommentPendingRefresh(
 /** 仅供测试使用：重置模块状态，避免同一测试文件内多个用例互相影响。 */
 export function resetCommentWriteStore(): void {
   roots.clear();
+  rootTakeoverVersions.clear();
   events.length = 0;
   slugEventListeners.clear();
   draftVersions.clear();

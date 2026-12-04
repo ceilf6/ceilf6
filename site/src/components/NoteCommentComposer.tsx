@@ -312,13 +312,9 @@ export function NoteCommentComposer({
           onDisableGuestComments();
         }
 
-        // 被回复的那条回复已被他人删除：保留草稿并复位到根评论
+        // 被回复的那条回复已被他人删除：保留草稿并复位到根评论。
+        // 提示由当前面板的结算订阅统一展示，避免两条提示并存或重开后丢失。
         if (apiError.code === "reply_target_not_found") {
-          if (mountedRef.current) {
-            setSubmitError(
-              "被回复的评论已删除，已改为回复主评论，请再次确认发表。",
-            );
-          }
           onResetReplyTarget?.();
           settle({
             status: "error",

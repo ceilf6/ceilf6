@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   CommentApiError,
   fetchNoteComments,
@@ -15,8 +15,11 @@ import {
   clearCommentDraftIfUnchanged,
   commentReplyScope,
   commentRootKey,
+  getCommentEventSeq,
   getCommentRootSnapshot,
   getCommentRootSubscriberCount,
+  getCommentRootTakeoverVersion,
+  getCommentSlugEventsAfter,
   settleCommentWrite,
   startCommentWrite,
   subscribeCommentSlugEvents,
@@ -98,6 +101,10 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const owedSummaryRefreshRef = useRef<Set<number>>(new Set());
   /** 当前 slug 下已确认删除的根评论 id：晚到的列表响应不得把它们加回来。 */
   const deletedRootIdsRef = useRef<Set<number>>(new Set());
+  /** 容器挂载补发的起点序号：本次渲染读到的全局事件序号。 */
+  const containerEventBaselineRef = useRef<number | null>(null);
+  /** 已消费的容器事件序号：实时事件与补发共用同一去重判断。 */
+  const containerEventSeqRef = useRef(0);
 
   // 切换札记时在渲染期复位：面板必须立即卸载，
   // 否则面板内的发表框会带着新 slug 重渲染一次并中止在途请求。
@@ -109,12 +116,19 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     rootSummaryRef.current.clear();
     owedSummaryRefreshRef.current.clear();
     deletedRootIdsRef.current.clear();
+    containerEventBaselineRef.current = null;
+    containerEventSeqRef.current = 0;
     setItems([]);
     setRepliesEnabled(false);
     setThreadRootId(null);
     setThreadRoot(null);
     setThreadTrigger(null);
     setThreadFocus("close");
+  }
+
+  // 挂载补发起点：本次渲染读到的全局事件序号
+  if (containerEventBaselineRef.current === null) {
+    containerEventBaselineRef.current = getCommentEventSeq();
   }
 
   useEffect(() => {
@@ -356,6 +370,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       const token = (refreshTokensRef.current.get(rootId) ?? 0) + 1;
       refreshTokensRef.current.set(rootId, token);
       const seqAtStart = getCommentRootSnapshot(rootKey).seq;
+      // 面板接管版本：请求期间面板一旦接管，本次响应永久失去摘要写入权
+      const takeoverAtStart = getCommentRootTakeoverVersion(rootKey);
       // 登记「仍欠一次权威刷新」：被丢弃或失败时等下一次写入结算补做
       owedSummaryRefreshRef.current.add(rootId);
 
@@ -369,6 +385,9 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           if ((refreshTokensRef.current.get(rootId) ?? 0) !== token) return;
           // 请求期间面板重开并接管：容器不得再写摘要
           if (getCommentRootSubscriberCount(rootKey) > 0) return;
+          if (getCommentRootTakeoverVersion(rootKey) !== takeoverAtStart) {
+            return;
+          }
           const current = getCommentRootSnapshot(rootKey);
           if (current.seq !== seqAtStart || current.inFlight > 0) return;
           owedSummaryRefreshRef.current.delete(rootId);
@@ -376,6 +395,10 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         })
         .catch((error: unknown) => {
           if (isAbortLike(error, ctrl.signal)) return;
+          // 成功与 404 分支共用同一有效性判断：面板接管后容器不再改动该楼
+          if (getCommentRootTakeoverVersion(rootKey) !== takeoverAtStart) {
+            return;
+          }
           if (
             error instanceof CommentApiError &&
             error.status === 404 &&
@@ -398,8 +421,11 @@ export function NoteComments({ slug }: NoteCommentsProps) {
    * 容器也订阅同一个 store：没有已挂载面板订阅该根评论时，由容器做权威摘要刷新。
    * 面板退订时移交未完成的刷新也会走到这里。
    */
-  useEffect(() => {
+  useLayoutEffect(() => {
     const listener = (event: CommentWriteEvent) => {
+      // 实时事件与补发共用同一去重判断
+      if (event.seq <= containerEventSeqRef.current) return;
+      containerEventSeqRef.current = event.seq;
       if (event.type === "handover") {
         if (event.parentId !== null) refreshRootSummary(event.parentId);
         return;
@@ -428,6 +454,9 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       refreshRootSummary(event.parentId);
     };
     const unsubscribe = subscribeCommentSlugEvents(slug, listener);
+    // 补发：本次渲染读到的序号之后的事件（覆盖渲染与订阅之间的空窗）
+    const after = containerEventBaselineRef.current ?? 0;
+    getCommentSlugEventsAfter(slug, after).forEach(listener);
     return unsubscribe;
   }, [refreshRootSummary, slug]);
 
