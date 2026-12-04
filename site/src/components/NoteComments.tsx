@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  CommentApiError,
   fetchNoteComments,
   fetchViewerSession,
+  fetchCommentReplies,
   isAbortLike,
   type CommentItem,
   type ViewerSession,
@@ -9,6 +11,19 @@ import {
 import { NoteCommentCard } from "./NoteCommentCard";
 import { NoteCommentComposer, type ViewerLoadStatus } from "./NoteCommentComposer";
 import { NoteCommentThread } from "./NoteCommentThread";
+import {
+  clearCommentDraftIfUnchanged,
+  commentReplyScope,
+  commentRootKey,
+  getCommentRootSnapshot,
+  getCommentRootSubscriberCount,
+  settleCommentWrite,
+  startCommentWrite,
+  subscribeCommentSlugEvents,
+  type CommentWriteEvent,
+  type CommentWriteOutcome,
+  type CommentWriteTarget,
+} from "./commentWriteStore";
 import { useSession } from "../session/SessionProvider";
 import "./NoteComments.css";
 
@@ -17,6 +32,11 @@ interface NoteCommentsProps {
 }
 
 type ListStatus = "loading" | "ready" | "error";
+
+/** 写入落定后清草稿用的作用域：根评论用缺省作用域，回复用 "reply:<parentId>"。 */
+function draftScopeFor(parentId: number | null): string | undefined {
+  return parentId === null ? undefined : commentReplyScope(parentId);
+}
 
 export function NoteComments({ slug }: NoteCommentsProps) {
   const {
@@ -50,6 +70,13 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const conflictCtrlRef = useRef<AbortController | null>(null);
   const conflictPromiseRef = useRef<Promise<ViewerSession | null> | null>(null);
   const localCreatedRef = useRef<CommentItem[]>([]);
+  const itemsRef = useRef<CommentItem[]>([]);
+  itemsRef.current = items;
+  /** 根列表请求发起时记录的各根评论写入序号映射。 */
+  const listSeqRef = useRef<Map<number, number>>(new Map());
+  /** 每个根评论最新发起的权威刷新令牌：只让最新发起的那次生效。 */
+  const refreshTokensRef = useRef<Map<number, number>>(new Map());
+  const refreshCtrlsRef = useRef<Map<number, AbortController>>(new Map());
 
   useEffect(() => {
     localCreatedRef.current = [];
@@ -103,46 +130,6 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       }
     }
   }, [providerStatus, providerSession]);
-
-  useEffect(() => {
-    const ctrl = new AbortController();
-    loadMoreCtrlRef.current?.abort();
-    loadMoreCtrlRef.current = null;
-
-    setStatus("loading");
-    setItems(localCreatedRef.current);
-    setNextBefore(null);
-    setLoadingMore(false);
-    setLoadMoreError(null);
-
-    fetchNoteComments(slug, { signal: ctrl.signal })
-      .then((page) => {
-        if (ctrl.signal.aborted) return;
-        const pageIds = new Set(page.items.map((item) => item.id));
-        const highestPageId = page.items.reduce(
-          (max, item) => Math.max(max, item.id),
-          0,
-        );
-        const unsyncedLocal = localCreatedRef.current.filter(
-          (item) => !pageIds.has(item.id) && item.id > highestPageId,
-        );
-        localCreatedRef.current = unsyncedLocal;
-        setItems([...unsyncedLocal, ...page.items]);
-        setNextBefore(page.nextBefore);
-        setRepliesEnabled(page.repliesEnabled);
-        setStatus("ready");
-      })
-      .catch((error: unknown) => {
-        if (isAbortLike(error, ctrl.signal)) return;
-        setStatus("error");
-      });
-
-    return () => {
-      ctrl.abort();
-      loadMoreCtrlRef.current?.abort();
-      loadMoreCtrlRef.current = null;
-    };
-  }, [slug, reloadSeq]);
 
   const handleRefreshViewerAfterConflict = useCallback((): Promise<ViewerSession | null> => {
     if (
@@ -253,6 +240,193 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     [handleRootSummaryUpdated],
   );
 
+  /**
+   * 写入开始：只写模块级 store（面板与容器共用同一张在途写入表）。
+   */
+  const handleWriteStart = useCallback(
+    (target: CommentWriteTarget) => {
+      startCommentWrite(slug, target);
+    },
+    [slug],
+  );
+
+  /**
+   * 写入落定：移除在途表项、广播结算事件，并按「比对后清空」清草稿。
+   *
+   * 摘要不由此处写入：面板打开时由面板独占（乐观值 + 规则 4 权威刷新），
+   * 面板未打开时由容器的摘要刷新独占。
+   */
+  const handleWriteSettled = useCallback(
+    (outcome: CommentWriteOutcome) => {
+      const deletedId =
+        "commentId" in outcome ? outcome.commentId : undefined;
+      settleCommentWrite(
+        slug,
+        {
+          parentId: outcome.parentId,
+          kind: outcome.kind,
+          ...(deletedId === undefined ? {} : { commentId: deletedId }),
+        },
+        outcome,
+      );
+      if (outcome.status === "created" && outcome.submitted) {
+        clearCommentDraftIfUnchanged(
+          slug,
+          draftScopeFor(outcome.parentId),
+          outcome.submitted.body,
+        );
+      }
+    },
+    [slug],
+  );
+
+  /**
+   * 容器独占的权威摘要刷新：面板未打开时由它更新主卡片预览与「共 N 条回复」。
+   *
+   * 受 latest-wins 序号保护：记录发起时该根评论的 seq，响应到达时若 seq 已变化
+   * 或仍有在途写入则丢弃；同一根评论只让最新发起的那次刷新生效。
+   */
+  const refreshRootSummary = useCallback(
+    (rootId: number) => {
+      const rootKey = commentRootKey(slug, rootId);
+      const token = (refreshTokensRef.current.get(rootId) ?? 0) + 1;
+      refreshTokensRef.current.set(rootId, token);
+      const seqAtStart = getCommentRootSnapshot(rootKey).seq;
+
+      const ctrl = new AbortController();
+      refreshCtrlsRef.current.get(rootId)?.abort();
+      refreshCtrlsRef.current.set(rootId, ctrl);
+
+      fetchCommentReplies(rootId, { signal: ctrl.signal })
+        .then((page) => {
+          if (ctrl.signal.aborted) return;
+          if ((refreshTokensRef.current.get(rootId) ?? 0) !== token) return;
+          const current = getCommentRootSnapshot(rootKey);
+          if (current.seq !== seqAtStart || current.inFlight > 0) return;
+          handleRootSummaryUpdated(rootId, page.root);
+        })
+        .catch((error: unknown) => {
+          if (isAbortLike(error, ctrl.signal)) return;
+          if (
+            error instanceof CommentApiError &&
+            error.status === 404 &&
+            error.code === "comment_not_found"
+          ) {
+            handleRootDeleted(rootId);
+          }
+        })
+        .finally(() => {
+          if (refreshCtrlsRef.current.get(rootId) === ctrl) {
+            refreshCtrlsRef.current.delete(rootId);
+          }
+        });
+    },
+    [handleRootDeleted, handleRootSummaryUpdated, slug],
+  );
+
+  /**
+   * 容器也订阅同一个 store：没有已挂载面板订阅该根评论时，由容器做权威摘要刷新。
+   * 面板退订时移交未完成的刷新也会走到这里。
+   */
+  useEffect(() => {
+    const listener = (event: CommentWriteEvent) => {
+      if (event.type === "handover") {
+        if (event.parentId !== null) refreshRootSummary(event.parentId);
+        return;
+      }
+      if (event.parentId === null) return;
+      if (event.type !== "created" && event.type !== "deleted") return;
+      if (getCommentRootSubscriberCount(event.rootKey) > 0) return;
+      refreshRootSummary(event.parentId);
+    };
+    const unsubscribe = subscribeCommentSlugEvents(slug, listener);
+    return unsubscribe;
+  }, [refreshRootSummary, slug]);
+
+  /**
+   * 根列表响应按写入序号逐根比对：序号变化说明期间有写入落地，
+   * 该根评论的摘要保留现值，并在应用完列表后补一次权威刷新。
+   */
+  const applyListPage = useCallback(
+    (page: { items: CommentItem[]; nextBefore: number | null }) => {
+      const pageIds = new Set(page.items.map((item) => item.id));
+      const highestPageId = page.items.reduce(
+        (max, item) => Math.max(max, item.id),
+        0,
+      );
+      const unsyncedLocal = localCreatedRef.current.filter(
+        (item) => !pageIds.has(item.id) && item.id > highestPageId,
+      );
+      localCreatedRef.current = unsyncedLocal;
+
+      const staleRoots: number[] = [];
+      const merged = page.items.map((item) => {
+        const rootKey = commentRootKey(slug, item.id);
+        const recorded = listSeqRef.current.get(item.id) ?? 0;
+        const current = getCommentRootSnapshot(rootKey);
+        if (current.seq === recorded) return item;
+        const existing = itemsRef.current.find((prev) => prev.id === item.id);
+        if (!existing) return item;
+        // 仍有在途写入：只保留现值、不发刷新，交给结算刷新处理
+        if (current.inFlight === 0) staleRoots.push(item.id);
+        return {
+          ...item,
+          replyCount: existing.replyCount,
+          latestReply: existing.latestReply,
+          canDelete: existing.canDelete,
+        };
+      });
+
+      setItems([...unsyncedLocal, ...merged]);
+      setNextBefore(page.nextBefore);
+      staleRoots.forEach((rootId) => refreshRootSummary(rootId));
+    },
+    [refreshRootSummary, slug],
+  );
+
+  /** 记录本次列表请求发起时各根评论的写入序号。 */
+  const recordListSeq = useCallback(() => {
+    const seqMap = new Map<number, number>();
+    itemsRef.current.forEach((item) => {
+      seqMap.set(
+        item.id,
+        getCommentRootSnapshot(commentRootKey(slug, item.id)).seq,
+      );
+    });
+    listSeqRef.current = seqMap;
+  }, [slug]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    loadMoreCtrlRef.current?.abort();
+    loadMoreCtrlRef.current = null;
+
+    setStatus("loading");
+    setItems(localCreatedRef.current);
+    setNextBefore(null);
+    setLoadingMore(false);
+    setLoadMoreError(null);
+    recordListSeq();
+
+    fetchNoteComments(slug, { signal: ctrl.signal })
+      .then((page) => {
+        if (ctrl.signal.aborted) return;
+        applyListPage(page);
+        setRepliesEnabled(page.repliesEnabled);
+        setStatus("ready");
+      })
+      .catch((error: unknown) => {
+        if (isAbortLike(error, ctrl.signal)) return;
+        setStatus("error");
+      });
+
+    return () => {
+      ctrl.abort();
+      loadMoreCtrlRef.current?.abort();
+      loadMoreCtrlRef.current = null;
+    };
+  }, [applyListPage, recordListSeq, slug, reloadSeq]);
+
   const handleLoadMore = () => {
     if (nextBefore === null || loadingMore) return;
 
@@ -261,6 +435,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     loadMoreCtrlRef.current = ctrl;
     setLoadingMore(true);
     setLoadMoreError(null);
+    recordListSeq();
 
     fetchNoteComments(slug, { before: nextBefore, signal: ctrl.signal })
       .then((page) => {
@@ -308,6 +483,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         onRefreshViewerAfterConflict={handleRefreshViewerAfterConflict}
         onDisableGuestComments={handleDisableGuestComments}
         onCommentCreated={handleCommentCreated}
+        onWriteStart={handleWriteStart}
+        onWriteSettled={handleWriteSettled}
       />
 
       {items.length > 0 ? (
@@ -323,6 +500,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
               onCommentDeleted={handleRootDeleted}
               onRootSummaryUpdated={handleRootSummaryUpdated}
               onOpenThread={handleOpenThread}
+              onWriteStart={handleWriteStart}
+              onWriteSettled={handleWriteSettled}
             />
           ))}
         </ol>
@@ -373,7 +552,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
                 onClick={handleLoadMore}
                 disabled={loadingMore}
               >
-                {loadingMore ? "正在读取更多…" : "读取更多评论"}
+                {loadingMore ? "正在读取更多评论…" : "读取更多评论"}
               </button>
             </div>
           ) : null}

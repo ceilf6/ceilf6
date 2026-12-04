@@ -1,0 +1,407 @@
+/**
+ * 札记评论楼中楼「写入侧」模块级可订阅 store（S5）。
+ *
+ * 为什么放模块级而不是组件 state/ref：
+ * `NoteComments` 直接挂在札记页上，`App.tsx` 用 `AnimatePresence` + `key={location.pathname}`，
+ * 路由切换会把整棵评论区重新挂载。放在组件实例上的在途写入表会随卸载一起丢失，
+ * 导致「重开面板后提交按钮仍被禁用」「旧 201 到达后草稿没清」这类问题。
+ * 生命周期与 sessionStorage 草稿一致：页面刷新后仍然存在。
+ *
+ * 通道划分：
+ * - 快照通道（`useSyncExternalStore`）：某根评论的在途写入数与单调递增的结算序号；
+ * - 事件通道（`subscribeCommentRootEvents` / `subscribeCommentSlugEvents`）：
+ *   逐条投递结算事件，事件自带完整载荷（新建评论 / 被删 id / 错误与提交参数）。
+ *
+ * 投递规则只有一条：子组件把 `onWriteStart` / `onWriteSettled` 交给容器持有的稳定回调，
+ * 稳定回调只写本 store；面板只通过订阅拿到计数与结算事件，不存在「容器转发 + store 广播」两套并存。
+ */
+
+import {
+  readCommentDraft,
+  writeCommentDraft,
+  type CommentApiError,
+  type CommentItem,
+} from "../data/comments";
+
+/** 写入类型：发表回复或删除回复。 */
+export type CommentWriteKind = "create" | "delete";
+
+/** 一次写入的落点：在途写入表按（slug, parentId）归组，parentId 为根评论 id。 */
+export interface CommentWriteTarget {
+  /** 所属根评论 id；根评论自身（主列表里的根评论卡）为 null。 */
+  parentId: number | null;
+  kind: CommentWriteKind;
+  /** 删除目标评论 id（删除类写入），用于精确匹配在途表项。 */
+  commentId?: number;
+}
+
+/** 本次实际提交的参数：用于「回复目标已被删除」后的清理与草稿比对。 */
+export interface CommentSubmittedTarget {
+  parentId: number | null;
+  replyToId: number | null;
+  body: string;
+}
+
+/** 写入落定结果。事件与回调共用同一形状，事件自带完整载荷。 */
+export type CommentWriteOutcome =
+  | {
+      status: "created";
+      kind: CommentWriteKind;
+      parentId: number | null;
+      comment: CommentItem;
+      submitted?: CommentSubmittedTarget;
+    }
+  | {
+      status: "deleted";
+      kind: CommentWriteKind;
+      parentId: number | null;
+      commentId: number;
+      submitted?: CommentSubmittedTarget;
+    }
+  | {
+      status: "error";
+      kind: CommentWriteKind;
+      parentId: number | null;
+      error?: CommentApiError;
+      commentId?: number;
+      submitted?: CommentSubmittedTarget;
+    }
+  | {
+      status: "aborted";
+      kind: CommentWriteKind;
+      parentId: number | null;
+      error?: CommentApiError;
+      commentId?: number;
+      submitted?: CommentSubmittedTarget;
+    };
+
+/** 结算事件类型；handover 表示面板退订时把未完成的权威刷新移交给容器。 */
+export type CommentWriteEventType =
+  | "created"
+  | "deleted"
+  | "error"
+  | "aborted"
+  | "handover";
+
+export interface CommentWriteEvent {
+  /** 全局单调递增序号：补发与去重都按它比较。 */
+  seq: number;
+  type: CommentWriteEventType;
+  rootKey: string;
+  slug: string;
+  parentId: number | null;
+  kind: CommentWriteKind | null;
+  outcome?: CommentWriteOutcome;
+  /** handover 事件携带待移交的原始游标。 */
+  cursor?: number | null;
+}
+
+/** 快照通道的内容：在途写入数 + 结算序号。 */
+export interface CommentRootSnapshot {
+  inFlight: number;
+  seq: number;
+}
+
+interface WriteEntry {
+  id: number;
+  slug: string;
+  parentId: number | null;
+  kind: CommentWriteKind;
+  commentId?: number;
+}
+
+interface RootState {
+  entries: Map<number, WriteEntry>;
+  /** 最近一次结算事件的全局序号；面板直接把它当作 writeSeq。 */
+  seq: number;
+  snapshot: CommentRootSnapshot;
+  listeners: Set<() => void>;
+  eventListeners: Set<(event: CommentWriteEvent) => void>;
+}
+
+interface PendingRefresh {
+  slug: string;
+  parentId: number | null;
+  cursor: number | null;
+}
+
+const roots = new Map<string, RootState>();
+const events: CommentWriteEvent[] = [];
+const slugEventListeners = new Map<string, Set<(event: CommentWriteEvent) => void>>();
+const draftVersions = new Map<string, number>();
+const draftListeners = new Map<string, Set<() => void>>();
+const pendingRefreshes = new Map<string, PendingRefresh>();
+
+let globalSeq = 0;
+let entryIdCounter = 0;
+
+/** 根评论键：在途写入表与事件通道都按它归组。 */
+export function commentRootKey(slug: string, parentId: number | null): string {
+  return slug + "#" + (parentId === null ? "root" : String(parentId));
+}
+
+/** 草稿作用域键：回复草稿用 scope（"reply:<parentId>"），根评论用缺省作用域。 */
+export function commentDraftScopeKey(slug: string, scope?: string): string {
+  return slug + "#" + (scope ?? "root");
+}
+
+/** 回复草稿的作用域后缀。 */
+export function commentReplyScope(parentId: number): string {
+  return "reply:" + String(parentId);
+}
+
+function getRootState(rootKey: string): RootState {
+  let state = roots.get(rootKey);
+  if (!state) {
+    state = {
+      entries: new Map(),
+      seq: 0,
+      snapshot: { inFlight: 0, seq: 0 },
+      listeners: new Set(),
+      eventListeners: new Set(),
+    };
+    roots.set(rootKey, state);
+  }
+  return state;
+}
+
+function refreshSnapshot(state: RootState): void {
+  state.snapshot = { inFlight: state.entries.size, seq: state.seq };
+}
+
+/** 读取某根评论的快照：面板用 useSyncExternalStore 订阅。 */
+export function getCommentRootSnapshot(rootKey: string): CommentRootSnapshot {
+  return getRootState(rootKey).snapshot;
+}
+
+/** 订阅某根评论的快照变化。 */
+export function subscribeCommentRoot(
+  rootKey: string,
+  listener: () => void,
+): () => void {
+  const state = getRootState(rootKey);
+  state.listeners.add(listener);
+  return () => {
+    state.listeners.delete(listener);
+  };
+}
+
+/**
+ * 订阅某根评论的结算事件（面板通道）。
+ *
+ * 最后一个订阅者退订时，若该根评论仍有未完成的权威刷新，则把它移交给容器执行
+ * （面板卸载会中止自己发起的重发 GET，不移交会让主卡片停在乐观值）。
+ */
+export function subscribeCommentRootEvents(
+  rootKey: string,
+  listener: (event: CommentWriteEvent) => void,
+): () => void {
+  const state = getRootState(rootKey);
+  state.eventListeners.add(listener);
+  return () => {
+    state.eventListeners.delete(listener);
+    if (state.eventListeners.size > 0) return;
+    const pending = pendingRefreshes.get(rootKey);
+    if (!pending) return;
+    pendingRefreshes.delete(rootKey);
+    const event: CommentWriteEvent = {
+      seq: ++globalSeq,
+      type: "handover",
+      rootKey,
+      slug: pending.slug,
+      parentId: pending.parentId,
+      kind: null,
+      cursor: pending.cursor,
+    };
+    events.push(event);
+    emitEvent(event);
+  };
+}
+
+/** 订阅某 slug 下所有根评论的结算事件（容器通道）。 */
+export function subscribeCommentSlugEvents(
+  slug: string,
+  listener: (event: CommentWriteEvent) => void,
+): () => void {
+  let listeners = slugEventListeners.get(slug);
+  if (!listeners) {
+    listeners = new Set();
+    slugEventListeners.set(slug, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners?.delete(listener);
+  };
+}
+
+/** 补发「快照序号之后」的事件，覆盖挂载空窗。 */
+export function getCommentRootEventsAfter(
+  rootKey: string,
+  afterSeq: number,
+): CommentWriteEvent[] {
+  return events.filter((event) => event.rootKey === rootKey && event.seq > afterSeq);
+}
+
+/** 补发某 slug 下「快照序号之后」的事件。 */
+export function getCommentSlugEventsAfter(
+  slug: string,
+  afterSeq: number,
+): CommentWriteEvent[] {
+  return events.filter((event) => event.slug === slug && event.seq > afterSeq);
+}
+
+/** 已挂载面板订阅该根评论的数量：容器据此决定是否独占刷新摘要。 */
+export function getCommentRootSubscriberCount(rootKey: string): number {
+  return getRootState(rootKey).eventListeners.size;
+}
+
+function emitEvent(event: CommentWriteEvent): void {
+  getRootState(event.rootKey).eventListeners.forEach((listener) => {
+    listener(event);
+  });
+  slugEventListeners.get(event.slug)?.forEach((listener) => {
+    listener(event);
+  });
+}
+
+/** 登记一次在途写入：表项按（slug, parentId）归组。 */
+export function startCommentWrite(
+  slug: string,
+  target: CommentWriteTarget,
+): void {
+  const rootKey = commentRootKey(slug, target.parentId);
+  const state = getRootState(rootKey);
+  const entry: WriteEntry = {
+    id: ++entryIdCounter,
+    slug,
+    parentId: target.parentId,
+    kind: target.kind,
+    ...(target.commentId === undefined ? {} : { commentId: target.commentId }),
+  };
+  state.entries.set(entry.id, entry);
+  refreshSnapshot(state);
+  state.listeners.forEach((listener) => listener());
+}
+
+/**
+ * 结算一次写入：表项在任何落定结果下都被移除，事件携带完整载荷广播出去。
+ *
+ * 匹配规则：删除类按 commentId 精确匹配，发表类按最早登记的同类表项匹配
+ * （同一作用域的发表按钮在途期间被禁用，不会出现并发发表）。
+ */
+export function settleCommentWrite(
+  slug: string,
+  target: CommentWriteTarget,
+  outcome: CommentWriteOutcome,
+): void {
+  const rootKey = commentRootKey(slug, target.parentId);
+  const state = getRootState(rootKey);
+
+  let matchedId: number | null = null;
+  for (const [id, entry] of state.entries) {
+    if (entry.kind !== target.kind) continue;
+    if (
+      target.commentId !== undefined &&
+      entry.commentId !== target.commentId
+    ) {
+      continue;
+    }
+    matchedId = id;
+    break;
+  }
+  if (matchedId !== null) {
+    state.entries.delete(matchedId);
+  }
+
+  const seq = ++globalSeq;
+  state.seq = seq;
+  refreshSnapshot(state);
+
+  const event: CommentWriteEvent = {
+    seq,
+    type: outcome.status,
+    rootKey,
+    slug,
+    parentId: target.parentId,
+    kind: target.kind,
+    outcome,
+  };
+  events.push(event);
+
+  state.listeners.forEach((listener) => listener());
+  emitEvent(event);
+}
+
+/**
+ * 草稿清空只有这一处负责：只有「存储中的草稿仍等于本次提交的正文」时才清空，
+ * 用户在等待期间把草稿改写成 B 时保留 B。成功后递增该作用域的草稿版本。
+ */
+export function clearCommentDraftIfUnchanged(
+  slug: string,
+  scope: string | undefined,
+  body: string,
+): boolean {
+  const stored = readCommentDraft(slug, scope);
+  if (stored !== body) return false;
+  writeCommentDraft(slug, "", scope);
+  const key = commentDraftScopeKey(slug, scope);
+  draftVersions.set(key, (draftVersions.get(key) ?? 0) + 1);
+  draftListeners.get(key)?.forEach((listener) => listener());
+  return true;
+}
+
+/** 读取某作用域的草稿版本号。 */
+export function getCommentDraftVersion(
+  slug: string,
+  scope?: string,
+): number {
+  return draftVersions.get(commentDraftScopeKey(slug, scope)) ?? 0;
+}
+
+/** 订阅某作用域的草稿版本变化。 */
+export function subscribeCommentDraftVersion(
+  slug: string,
+  scope: string | undefined,
+  listener: () => void,
+): () => void {
+  const key = commentDraftScopeKey(slug, scope);
+  let listeners = draftListeners.get(key);
+  if (!listeners) {
+    listeners = new Set();
+    draftListeners.set(key, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners?.delete(listener);
+  };
+}
+
+/** 登记某根评论「未完成的权威刷新」，供面板退订时移交给容器。 */
+export function setCommentPendingRefresh(
+  slug: string,
+  parentId: number | null,
+  cursor: number | null,
+): void {
+  const rootKey = commentRootKey(slug, parentId);
+  pendingRefreshes.set(rootKey, { slug, parentId, cursor });
+}
+
+/** 清除某根评论已完成的权威刷新登记。 */
+export function clearCommentPendingRefresh(
+  slug: string,
+  parentId: number | null,
+): void {
+  pendingRefreshes.delete(commentRootKey(slug, parentId));
+}
+
+/** 仅供测试使用：重置模块状态，避免同一测试文件内多个用例互相影响。 */
+export function resetCommentWriteStore(): void {
+  roots.clear();
+  events.length = 0;
+  slugEventListeners.clear();
+  draftVersions.clear();
+  draftListeners.clear();
+  pendingRefreshes.clear();
+  globalSeq = 0;
+  entryIdCounter = 0;
+}

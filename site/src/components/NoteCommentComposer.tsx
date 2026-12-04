@@ -1,4 +1,13 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+  type RefObject,
+} from "react";
 import {
   CommentApiError,
   MAX_COMMENT_BODY_LENGTH,
@@ -9,8 +18,21 @@ import {
   type CommentItem,
   type ViewerSession,
 } from "../data/comments";
+import {
+  getCommentDraftVersion,
+  subscribeCommentDraftVersion,
+  type CommentWriteOutcome,
+  type CommentWriteTarget,
+} from "./commentWriteStore";
 
 export type ViewerLoadStatus = "loading" | "ready" | "error";
+
+/** 面板内回复发表框的目标：所属根评论 + 被回复的那条回复。 */
+export interface NoteCommentReplyTarget {
+  parentId: number;
+  replyToId: number | null;
+  replyToName: string | null;
+}
 
 interface NoteCommentComposerProps {
   slug: string;
@@ -20,6 +42,24 @@ interface NoteCommentComposerProps {
   onRefreshViewerAfterConflict: () => Promise<ViewerSession | null>;
   onDisableGuestComments: () => void;
   onCommentCreated: (comment: CommentItem) => void;
+  /** 面板内回复发表框：目标根评论与被回复的那条回复；缺省表示发表根评论。 */
+  replyTarget?: NoteCommentReplyTarget;
+  /** 取消回复目标（回到根评论）。 */
+  onResetReplyTarget?: () => void;
+  /** 面板聚焦正文框用。 */
+  textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  /** 草稿存储作用域后缀（面板内为 "reply:<parentId>"）。 */
+  scope?: string;
+  /** 本作用域是否有在途写入：只禁用提交按钮，正文框保持可编辑。 */
+  inFlight?: boolean;
+  /** 草稿版本号：由模块级 store 在「比对后清空」后递增。 */
+  draftVersion?: number;
+  /** 写入开始（真正发出请求前调用一次）。 */
+  onWriteStart?: (target: CommentWriteTarget) => void;
+  /** 写入落定（恰好一次）：created / error / aborted。 */
+  onWriteSettled?: (outcome: CommentWriteOutcome) => void;
+  /** 面板内传 true：卸载时不中止在途请求，也不记为 aborted。 */
+  keepRequestOnUnmount?: boolean;
 }
 
 function countNormalizedChars(raw: string): number {
@@ -35,26 +75,73 @@ export function NoteCommentComposer({
   onRefreshViewerAfterConflict,
   onDisableGuestComments,
   onCommentCreated,
+  replyTarget,
+  onResetReplyTarget,
+  textareaRef,
+  scope,
+  inFlight,
+  draftVersion,
+  onWriteStart,
+  onWriteSettled,
+  keepRequestOnUnmount = false,
 }: NoteCommentComposerProps) {
-  const [draft, setDraft] = useState<string>(() => readCommentDraft(slug));
+  // 控件 id 必须唯一：背景根发表框与面板发表框会同时挂载
+  const bodyId = useId();
+  const websiteId = useId();
+
+  const [draft, setDraft] = useState<string>(() => readCommentDraft(slug, scope));
   const [website, setWebsite] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const submitCtrlRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
 
+  useEffect(() => {
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // 草稿版本：store 在「比对后清空」后递增，这里重新从存储读取草稿
+  const subscribeDraftVersion = useCallback(
+    (listener: () => void) => subscribeCommentDraftVersion(slug, scope, listener),
+    [slug, scope],
+  );
+  const readDraftVersion = useCallback(
+    () => getCommentDraftVersion(slug, scope),
+    [slug, scope],
+  );
+  const storeDraftVersion = useSyncExternalStore(
+    subscribeDraftVersion,
+    readDraftVersion,
+    readDraftVersion,
+  );
+  const effectiveDraftVersion = draftVersion ?? storeDraftVersion;
+
+  // 草稿初始化只依赖 (slug, scope)：同线程切换被回复者保留草稿与提示
   useEffect(() => {
     submitCtrlRef.current?.abort();
     submitCtrlRef.current = null;
-    setDraft(readCommentDraft(slug));
+    setDraft(readCommentDraft(slug, scope));
     setWebsite("");
     setSubmitting(false);
     setSubmitError(null);
 
     return () => {
-      submitCtrlRef.current?.abort();
-      submitCtrlRef.current = null;
+      // 面板内 keepRequestOnUnmount：不中止已发出的请求，服务端可能已提交
+      if (!keepRequestOnUnmount) {
+        submitCtrlRef.current?.abort();
+        submitCtrlRef.current = null;
+      }
     };
-  }, [slug]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slug, scope]);
+
+  // 版本变化说明 store 已按「比对后清空」清掉草稿：重新从存储读取
+  useEffect(() => {
+    const stored = readCommentDraft(slug, scope);
+    setDraft((prev) => (prev === stored ? prev : stored));
+  }, [slug, scope, effectiveDraftVersion]);
 
   const notePath = `/blog/${encodeURIComponent(slug)}`;
   const nextQuery = encodeURIComponent(notePath);
@@ -70,18 +157,22 @@ export function NoteCommentComposer({
     viewer.user === null &&
     !viewer.guestCommentsAllowed;
 
+  const isReplyMode = replyTarget !== undefined;
+  const replyToName = replyTarget?.replyToName ?? null;
+
   const canSubmit =
     viewerStatus === "ready" &&
     viewer !== null &&
     Boolean(viewer.csrfToken) &&
     !isGuestPaused &&
     !submitting &&
+    inFlight !== true &&
     charCount >= 1 &&
     !overLimit;
 
   const handleDraftChange = (nextDraft: string) => {
     setDraft(nextDraft);
-    writeCommentDraft(slug, nextDraft);
+    writeCommentDraft(slug, nextDraft, scope);
     if (submitError) setSubmitError(null);
   };
 
@@ -97,75 +188,168 @@ export function NoteCommentComposer({
 
     const prevUserId = viewer.user?.id ?? null;
     const expectedAuthorKind = viewer.user ? "member" : "guest";
+    const body = draft;
+    const parentId = replyTarget?.parentId ?? null;
+    const replyToId = replyTarget?.replyToId ?? null;
+    const submitted = { parentId, replyToId, body };
+    const writeTarget: CommentWriteTarget = { parentId, kind: "create" };
+
+    let settled = false;
+    const settle = (outcome: CommentWriteOutcome) => {
+      if (settled) return;
+      settled = true;
+      onWriteSettled?.(outcome);
+    };
+
+    onWriteStart?.(writeTarget);
+
     try {
       const created = await createNoteComment(
         slug,
-        { body: draft, expectedAuthorKind, website },
+        {
+          body,
+          expectedAuthorKind,
+          website,
+          ...(parentId === null ? {} : { parentId }),
+          ...(replyToId === null || replyToId <= 0 ? {} : { replyToId }),
+        },
         viewer.csrfToken,
         ctrl.signal,
       );
-      if (ctrl.signal.aborted) return;
-      setDraft("");
-      writeCommentDraft(slug, "");
+      if (ctrl.signal.aborted) {
+        settle({ status: "aborted", kind: "create", parentId, submitted });
+        return;
+      }
       setWebsite("");
+      // 存储草稿由 store 的 clearDraftIfUnchanged 按「比对后清空」负责；
+      // 这里只清本地状态：本地正文仍等于本次提交正文时才清（等待期间被改写为 B 则保留）。
+      setDraft((prev) => (prev === body ? "" : prev));
       onCommentCreated(created);
+      settle({
+        status: "created",
+        kind: "create",
+        parentId,
+        comment: created,
+        submitted,
+      });
     } catch (error: unknown) {
-      if (isAbortLike(error, ctrl.signal)) return;
+      if (isAbortLike(error, ctrl.signal)) {
+        settle({ status: "aborted", kind: "create", parentId, submitted });
+        return;
+      }
 
-      if (error instanceof CommentApiError) {
+      const apiError =
+        error instanceof CommentApiError ? error : undefined;
+      if (apiError) {
         if (
-          error.code === "author_state_changed" ||
-          error.code === "csrf_failed"
+          apiError.code === "author_state_changed" ||
+          apiError.code === "csrf_failed"
         ) {
           const refreshed = await onRefreshViewerAfterConflict();
-          if (ctrl.signal.aborted) return;
+          if (ctrl.signal.aborted) {
+            settle({ status: "aborted", kind: "create", parentId, submitted });
+            return;
+          }
           if (!refreshed) {
-            setSubmitError(
-              "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。",
-            );
+            if (mountedRef.current) {
+              setSubmitError(
+                "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。",
+              );
+            }
+            settle({
+              status: "error",
+              kind: "create",
+              parentId,
+              error: apiError,
+              submitted,
+            });
             return;
           }
           const nextUserId = refreshed.user?.id ?? null;
           const identityChanged =
-            prevUserId !== nextUserId || error.code === "author_state_changed";
+            prevUserId !== nextUserId || apiError.code === "author_state_changed";
 
-          if (!refreshed.user && !refreshed.guestCommentsAllowed) {
-            setSubmitError(
-              "登录会话已过期且当前已暂停访客评论；草稿已保留，请重新登录后发表。",
-            );
-          } else if (!identityChanged) {
-            setSubmitError("安全令牌已更新，草稿已保留，请再次点击发表。");
-          } else if (refreshed.user) {
-            setSubmitError(
-              `登录状态已更新为「${refreshed.user.displayName}」，草稿已保留，请确认身份后再次点击发表。`,
-            );
-          } else {
-            setSubmitError(
-              "登录状态已变化（当前为「未登录用户」），草稿已保留，请确认身份后再次点击发表。",
-            );
+          if (mountedRef.current) {
+            if (!refreshed.user && !refreshed.guestCommentsAllowed) {
+              setSubmitError(
+                "登录会话已过期且当前已暂停访客评论；草稿已保留，请重新登录后发表。",
+              );
+            } else if (!identityChanged) {
+              setSubmitError("安全令牌已更新，草稿已保留，请再次点击发表。");
+            } else if (refreshed.user) {
+              setSubmitError(
+                `登录状态已更新为「${refreshed.user.displayName}」，草稿已保留，请确认身份后再次点击发表。`,
+              );
+            } else {
+              setSubmitError(
+                "登录状态已变化（当前为「未登录用户」），草稿已保留，请确认身份后再次点击发表。",
+              );
+            }
           }
+          settle({
+            status: "error",
+            kind: "create",
+            parentId,
+            error: apiError,
+            submitted,
+          });
           return;
         }
 
-        if (error.code === "guest_comments_disabled") {
+        if (apiError.code === "guest_comments_disabled") {
           onDisableGuestComments();
         }
 
+        // 被回复的那条回复已被他人删除：保留草稿并复位到根评论
+        if (apiError.code === "reply_target_not_found") {
+          if (mountedRef.current) {
+            setSubmitError(
+              "被回复的评论已删除，已改为回复主评论，请再次确认发表。",
+            );
+          }
+          onResetReplyTarget?.();
+          settle({
+            status: "error",
+            kind: "create",
+            parentId,
+            error: apiError,
+            submitted,
+          });
+          return;
+        }
+
         const retryHint =
-          error.status === 429 && error.retryAfterSeconds
-            ? `（建议 ${error.retryAfterSeconds} 秒后重试）`
+          apiError.status === 429 && apiError.retryAfterSeconds
+            ? `（建议 ${apiError.retryAfterSeconds} 秒后重试）`
             : "";
-        setSubmitError(`${error.message}${retryHint}`);
-      } else {
+        if (mountedRef.current) {
+          setSubmitError(`${apiError.message}${retryHint}`);
+        }
+      } else if (mountedRef.current) {
         setSubmitError("评论提交未成功，草稿已保留，请稍后重试。");
       }
+      settle({
+        status: "error",
+        kind: "create",
+        parentId,
+        ...(apiError ? { error: apiError } : {}),
+        submitted,
+      });
     } finally {
       if (submitCtrlRef.current === ctrl) {
         submitCtrlRef.current = null;
-        setSubmitting(false);
+        if (mountedRef.current) setSubmitting(false);
       }
     }
   };
+
+  const placeholder = isReplyMode
+    ? replyToName
+      ? `回复 ${replyToName}…`
+      : "写下你的回复…"
+    : isGuestPaused
+      ? "请先登录后发表评论（可在此先行记录草稿）…"
+      : "写下你对这篇札记的想法…";
 
   return (
     <div className="note-comment-composer">
@@ -231,28 +415,41 @@ export function NoteCommentComposer({
         )}
       </div>
 
+      {isReplyMode && replyToName ? (
+        <div className="note-comment-reply-target">
+          <span className="note-comment-reply-target-text">
+            回复 {replyToName}
+          </span>
+          <button
+            type="button"
+            className="note-comment-cancel-btn"
+            aria-label="取消回复目标"
+            onClick={() => onResetReplyTarget?.()}
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
+
       <form className="note-comment-form" onSubmit={handleSubmit} noValidate>
-        <label className="note-comment-sr-only" htmlFor={`note-comment-body-${slug}`}>
+        <label className="note-comment-sr-only" htmlFor={bodyId}>
           评论内容
         </label>
         <textarea
-          id={`note-comment-body-${slug}`}
+          id={bodyId}
+          ref={textareaRef}
           className="note-comment-textarea"
           rows={4}
-          placeholder={
-            isGuestPaused
-              ? "请先登录后发表评论（可在此先行记录草稿）…"
-              : "写下你对这篇札记的想法…"
-          }
+          placeholder={placeholder}
           value={draft}
           onChange={(event) => handleDraftChange(event.target.value)}
-          disabled={submitting}
+          disabled={submitting && inFlight === undefined}
         />
 
         <div className="note-comment-hp" aria-hidden="true">
-          <label htmlFor={`note-comment-website-${slug}`}>Website</label>
+          <label htmlFor={websiteId}>Website</label>
           <input
-            id={`note-comment-website-${slug}`}
+            id={websiteId}
             name="website"
             type="text"
             tabIndex={-1}
@@ -280,7 +477,13 @@ export function NoteCommentComposer({
             className="note-comments-btn note-comment-submit-btn"
             disabled={!canSubmit}
           >
-            {submitting ? "正在发表…" : "发表评论"}
+            {submitting
+              ? isReplyMode
+                ? "正在发表…"
+                : "正在发表…"
+              : isReplyMode
+                ? "发表回复"
+                : "发表评论"}
           </button>
         </div>
       </form>

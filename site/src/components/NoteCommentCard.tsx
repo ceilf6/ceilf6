@@ -8,6 +8,10 @@ import {
   type ViewerSession,
 } from "../data/comments";
 import { CommentAvatar } from "./CommentAvatar";
+import type {
+  CommentWriteOutcome,
+  CommentWriteTarget,
+} from "./commentWriteStore";
 import type { ViewerLoadStatus } from "./NoteCommentComposer";
 
 const SHANGHAI_TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
@@ -53,6 +57,14 @@ interface NoteCommentCardBaseProps {
   onRootSummaryUpdated?: (rootId: number, root: CommentItem) => void;
   /** 点击回复预览入口时打开评论详情面板（只读楼中楼）；第二个参数是触发入口元素，用于关闭时回焦。 */
   onOpenThread?: (item: CommentItem, trigger: HTMLElement) => void;
+  /** 点击「回复」；第二个参数是触发入口元素，用于关闭面板时回焦。 */
+  onReply?: (item: CommentItem, trigger: HTMLElement) => void;
+  /** 写入开始（真正发出请求前调用一次）。 */
+  onWriteStart?: (target: CommentWriteTarget) => void;
+  /** 写入落定（恰好一次）：deleted / error / aborted。 */
+  onWriteSettled?: (outcome: CommentWriteOutcome) => void;
+  /** 面板内传 true：卸载时不中止在途删除请求，也不记为 aborted。 */
+  keepRequestOnUnmount?: boolean;
 }
 
 /** 根评论卡（评论列表内）：可删除，删除相关回调在编译期必填。 */
@@ -74,7 +86,7 @@ interface NoteCommentRootSummaryProps extends NoteCommentCardBaseProps {
   onCommentDeleted?: (commentId: number) => void;
 }
 
-/** 回复卡（楼中楼面板内）：只读展示，操作区留空（回复与删除属于 S5）。 */
+/** 回复卡（楼中楼面板内）：操作区为「回复」「删除」。 */
 interface NoteCommentReplyCardProps extends NoteCommentCardBaseProps {
   variant: "reply";
   readOnly?: false;
@@ -85,7 +97,7 @@ interface NoteCommentReplyCardProps extends NoteCommentCardBaseProps {
 
 /**
  * 判别式 props：交互态（列表里的根评论卡）要求删除回调必填，
- * 只读态（面板里的根评论摘要与回复卡）不渲染任何操作控件，
+ * 只读态（面板里的根评论摘要）不渲染任何操作控件，
  * 避免出现「看得见但点不动」的控件。
  */
 export type NoteCommentCardProps =
@@ -104,13 +116,24 @@ export function NoteCommentCard({
   onCommentDeleted,
   onRootSummaryUpdated,
   onOpenThread,
+  onReply,
+  onWriteStart,
+  onWriteSettled,
+  keepRequestOnUnmount = false,
 }: NoteCommentCardProps) {
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const deleteCtrlRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
 
   const canDelete = canViewerDeleteComment(item, viewerStatus, viewer);
+
+  useEffect(() => {
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!canDelete && !deleting) {
@@ -120,10 +143,13 @@ export function NoteCommentCard({
 
   useEffect(() => {
     return () => {
-      deleteCtrlRef.current?.abort();
-      deleteCtrlRef.current = null;
+      // 面板内 keepRequestOnUnmount：服务端可能已提交删除，不能中止
+      if (!keepRequestOnUnmount) {
+        deleteCtrlRef.current?.abort();
+        deleteCtrlRef.current = null;
+      }
     };
-  }, []);
+  }, [keepRequestOnUnmount]);
 
   /**
    * 服务端回复数与用户确认时看到的数量不一致（409 reply_count_changed）。
@@ -179,63 +205,156 @@ export function NoteCommentCard({
     setDeleting(true);
     setDeleteError(null);
 
+    const isRoot = variant === "root";
+    const parentId = item.parentId;
+    const writeTarget: CommentWriteTarget = {
+      parentId,
+      kind: "delete",
+      commentId: item.id,
+    };
+    let settled = false;
+    const settle = (outcome: CommentWriteOutcome) => {
+      if (settled) return;
+      settled = true;
+      onWriteSettled?.(outcome);
+    };
+
+    onWriteStart?.(writeTarget);
+
     try {
       await deleteComment(
         item.id,
         viewer.csrfToken,
         ctrl.signal,
-        repliesEnabled === true ? item.replyCount : undefined,
+        repliesEnabled === true && isRoot ? item.replyCount : undefined,
       );
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted) {
+        settle({
+          status: "aborted",
+          kind: "delete",
+          parentId,
+          commentId: item.id,
+        });
+        return;
+      }
       onCommentDeleted?.(item.id);
+      settle({
+        status: "deleted",
+        kind: "delete",
+        parentId,
+        commentId: item.id,
+      });
     } catch (error: unknown) {
-      if (isAbortLike(error, ctrl.signal)) return;
+      if (isAbortLike(error, ctrl.signal)) {
+        settle({
+          status: "aborted",
+          kind: "delete",
+          parentId,
+          commentId: item.id,
+        });
+        return;
+      }
 
       if (error instanceof CommentApiError) {
         if (error.status === 404 && error.code === "comment_not_found") {
+          // 幂等删除：视为已删除
           onCommentDeleted?.(item.id);
+          settle({
+            status: "deleted",
+            kind: "delete",
+            parentId,
+            commentId: item.id,
+          });
           return;
         }
 
         if (error.status === 409 && error.code === "reply_count_changed") {
           await handleReplyCountChanged(error, ctrl);
+          settle({
+            status: "error",
+            kind: "delete",
+            parentId,
+            commentId: item.id,
+            error,
+          });
           return;
         }
 
         if (error.code === "csrf_failed") {
           const refreshed = await onRefreshViewerAfterConflict?.();
-          if (ctrl.signal.aborted) return;
-          if (!refreshed) {
-            setDeleteError("会话状态同步受阻，请点击上方「重试连接」后再试。");
+          if (ctrl.signal.aborted) {
+            settle({
+              status: "aborted",
+              kind: "delete",
+              parentId,
+              commentId: item.id,
+            });
             return;
           }
-          if (canViewerDeleteComment(item, "ready", refreshed)) {
-            setConfirming(true);
-            setDeleteError("安全令牌已更新，请再次点击「确认删除」。");
-          } else {
-            setConfirming(false);
-            setDeleteError("当前登录状态已变化，无法删除该条评论。");
+          if (mountedRef.current) {
+            if (!refreshed) {
+              setDeleteError("会话状态同步受阻，请点击上方「重试连接」后再试。");
+            } else if (canViewerDeleteComment(item, "ready", refreshed)) {
+              setConfirming(true);
+              setDeleteError("安全令牌已更新，请再次点击「确认删除」。");
+            } else {
+              setConfirming(false);
+              setDeleteError("当前登录状态已变化，无法删除该条评论。");
+            }
           }
+          settle({
+            status: "error",
+            kind: "delete",
+            parentId,
+            commentId: item.id,
+            error,
+          });
           return;
         }
 
         if (error.status === 401) {
           await onRefreshViewerAfterConflict?.();
-          if (ctrl.signal.aborted) return;
-          setConfirming(false);
-          setDeleteError(error.message);
+          if (ctrl.signal.aborted) {
+            settle({
+              status: "aborted",
+              kind: "delete",
+              parentId,
+              commentId: item.id,
+            });
+            return;
+          }
+          if (mountedRef.current) {
+            setConfirming(false);
+            setDeleteError(error.message);
+          }
+          settle({
+            status: "error",
+            kind: "delete",
+            parentId,
+            commentId: item.id,
+            error,
+          });
           return;
         }
 
-        setConfirming(false);
-        setDeleteError(error.message);
-      } else {
+        if (mountedRef.current) {
+          setConfirming(false);
+          setDeleteError(error.message);
+        }
+      } else if (mountedRef.current) {
         setDeleteError("评论删除未成功，请稍后重试。");
       }
+      settle({
+        status: "error",
+        kind: "delete",
+        parentId,
+        commentId: item.id,
+        ...(error instanceof CommentApiError ? { error } : {}),
+      });
     } finally {
       if (deleteCtrlRef.current === ctrl) {
         deleteCtrlRef.current = null;
-        setDeleting(false);
+        if (mountedRef.current) setDeleting(false);
       }
     }
   };
@@ -248,6 +367,11 @@ export function NoteCommentCard({
     repliesEnabled === true &&
     item.replyCount > 0 &&
     onOpenThread !== undefined;
+  // 「回复」按钮：根评论卡与回复卡都可回复；只读形态与服务端不支持时不渲染
+  const showReplyAction =
+    !readOnly &&
+    onReply !== undefined &&
+    (isRoot ? repliesEnabled === true : true);
 
   return (
     <li className="note-comment-card" data-comment-id={item.id}>
@@ -264,11 +388,22 @@ export function NoteCommentCard({
             {formatCommentTime(item.createdAt)}
           </time>
 
-          {isRoot && !readOnly && canDelete ? (
+          {showReplyAction ? (
+            <button
+              type="button"
+              className="note-comment-reply-btn"
+              aria-label={"回复 " + item.author.displayName}
+              onClick={(event) => onReply?.(item, event.currentTarget)}
+            >
+              回复
+            </button>
+          ) : null}
+
+          {!readOnly && canDelete ? (
             confirming ? (
               <span className="note-comment-delete-confirm">
                 <span className="note-comment-delete-prompt">
-                  {item.replyCount > 0
+                  {isRoot && item.replyCount > 0
                     ? "确认删除？（含 " + item.replyCount + " 条回复）"
                     : "确认删除？"}
                 </span>
