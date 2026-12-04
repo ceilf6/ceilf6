@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pwd
+import re
 import shutil
 import stat
 import subprocess
@@ -14,18 +15,11 @@ from unittest import mock
 
 from deploy import fs_safe, remote_server
 from deploy.runtime import DeployConfig, DeployError
-from deploy.tests.helpers import DeploySandbox
-
-
-def _latest_migration(migrations_dir: Path) -> tuple[int, str]:
-    candidates = [
-        (int(prefix), path.stem)
-        for path in migrations_dir.glob("[0-9][0-9][0-9][0-9]_*.py")
-        if (prefix := path.stem.split("_", 1)[0]).isdigit()
-    ]
-    if not candidates:
-        raise AssertionError(f"No numbered migrations found in {migrations_dir}")
-    return max(candidates)
+from deploy.tests.helpers import (
+    DeploySandbox,
+    _latest_migration,
+    next_migration,
+)
 
 
 class PrivilegeDroppedCollectstaticTests(unittest.TestCase):
@@ -219,15 +213,17 @@ class PrivilegeDroppedCollectstaticTests(unittest.TestCase):
             health_timeout=2.0,
         )
 
-        # 1. Deploy v1, then deploy v2 WITH a new table migration `0002_extra_tbl.py`
+        # 1. Deploy v1, then deploy v2 WITH a new table migration (synthetic, numbered after the latest real one)
         staged_v1 = sbx.clone_staged_server("v1")
         remote_server.deploy_release(cfg, staged_server=staged_v1, release_id="v1")
 
         staged_v2 = sbx.clone_staged_server("v2-schema")
-        (staged_v2 / "comments" / "migrations" / "0002_extra_tbl.py").write_text(
+        extra_mig_dir = staged_v2 / "comments" / "migrations"
+        extra_mig_name, extra_mig_dep = next_migration(extra_mig_dir, "extra_tbl")
+        (extra_mig_dir / f"{extra_mig_name}.py").write_text(
             "from django.db import migrations\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0001_initial')]\n"
+            f"    dependencies = [('comments', {extra_mig_dep!r})]\n"
             "    operations = [\n"
             "        migrations.RunSQL(\n"
             "            'CREATE TABLE v2_only_tbl (id INT PRIMARY KEY); '\n"
@@ -263,10 +259,12 @@ class PrivilegeDroppedCollectstaticTests(unittest.TestCase):
         #     `deploy_release` MUST reject it immediately after `migrate`, restore pre-migration DB,
         #     keep `v1` active, and clear `.maintenance`!
         staged_v2_unsynced = sbx.clone_staged_server("v2-unsynced")
-        (staged_v2_unsynced / "comments" / "migrations" / "0002_rename_col.py").write_text(
+        rename_mig_dir = staged_v2_unsynced / "comments" / "migrations"
+        rename_mig_name, rename_mig_dep = next_migration(rename_mig_dir, "rename_col")
+        (rename_mig_dir / f"{rename_mig_name}.py").write_text(
             "from django.db import migrations\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0001_initial')]\n"
+            f"    dependencies = [('comments', {rename_mig_dep!r})]\n"
             "    operations = [\n"
             "        migrations.RunSQL('ALTER TABLE comments_comment RENAME COLUMN body TO legacy_body;'),\n"
             "    ]\n",
@@ -306,16 +304,25 @@ class PrivilegeDroppedCollectstaticTests(unittest.TestCase):
         #     - `rollback --to v1 --restore-db <pre_tighten_bk>` SUCCEEDS cleanly!
         staged_v2_tight = sbx.clone_staged_server("v2-tighten")
         models_py = staged_v2_tight / "comments" / "models.py"
-        models_py.write_text(
-            models_py.read_text(encoding="utf-8").replace("null=True,\n        blank=True,", "null=False,"),
-            encoding="utf-8",
+        models_src = models_py.read_text(encoding="utf-8")
+        # Only the nullable Comment.author is tightened here: other nullable
+        # fields (reply columns) must keep their own nullability.
+        tightened_src, tightened_count = re.subn(
+            r"(author = models\.ForeignKey\(\n(?:.*\n)*?        )null=True,\n        blank=True,",
+            r"\1null=False,",
+            models_src,
+            count=1,
         )
-        (staged_v2_tight / "comments" / "migrations" / "0002_tighten_author.py").write_text(
+        self.assertEqual(tightened_count, 1)
+        models_py.write_text(tightened_src, encoding="utf-8")
+        tighten_mig_dir = staged_v2_tight / "comments" / "migrations"
+        tighten_mig_name, tighten_mig_dep = next_migration(tighten_mig_dir, "tighten_author")
+        (tighten_mig_dir / f"{tighten_mig_name}.py").write_text(
             "from django.conf import settings\n"
             "from django.db import migrations, models\n"
             "import django.db.models.deletion\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0001_initial')]\n"
+            f"    dependencies = [('comments', {tighten_mig_dep!r})]\n"
             "    operations = [\n"
             "        migrations.RunSQL('DELETE FROM comments_comment WHERE author_id IS NULL;'),\n"
             "        migrations.AlterField(\n"

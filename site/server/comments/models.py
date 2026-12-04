@@ -7,7 +7,7 @@ from collections.abc import Collection
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
-from django.db.models import Q, Value
+from django.db.models import F, Q, Value
 from django.db.models.functions import Chr, Length, Replace, StrIndex, Trim
 from django.db.models.lookups import Exact, GreaterThanOrEqual, LessThanOrEqual
 
@@ -60,6 +60,25 @@ class Comment(models.Model):
         "创建时间",
         auto_now_add=True,
     )
+    parent = models.ForeignKey(
+        "self",
+        verbose_name="所属主评论",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="replies",
+        # 由下方 (parent, id) 复合索引覆盖，避免重复单列索引
+        db_index=False,
+    )
+    reply_to = models.ForeignKey(
+        "self",
+        verbose_name="被回复的评论",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reply_mentions",
+        # 保留默认单列索引：SET NULL 级联时按 reply_to_id 定位被提及行
+    )
 
     class Meta:
         verbose_name = "评论"
@@ -69,6 +88,10 @@ class Comment(models.Model):
             models.Index(
                 fields=["note_slug", "-id"],
                 name="comments_note_slug_id_desc_idx",
+            ),
+            models.Index(
+                fields=["parent", "id"],
+                name="comments_parent_id_id_idx",
             ),
         ]
         constraints = [
@@ -81,6 +104,19 @@ class Comment(models.Model):
                     & LessThanOrEqual(Length("body"), MAX_COMMENT_BODY_LENGTH)
                 ),
                 name="comments_body_non_blank_and_max_length",
+            ),
+            # 两条结构规则合并成一条 CHECK：拆开会各自触发一次 SQLite 表重建。
+            # 允许的形状只有两种——根评论（parent 与 reply_to 皆空）或回复
+            # （parent 非空，且 reply_to 为空或与 parent 不是同一条评论）。
+            models.CheckConstraint(
+                condition=(
+                    (Q(parent__isnull=True) & Q(reply_to__isnull=True))
+                    | (
+                        Q(parent__isnull=False)
+                        & (Q(reply_to__isnull=True) | ~Q(reply_to=F("parent")))
+                    )
+                ),
+                name="comments_reply_thread_shape",
             ),
         ]
 
@@ -120,6 +156,60 @@ class Comment(models.Model):
                 errors.setdefault("body", []).append(
                     f"评论正文长度不能超过 {MAX_COMMENT_BODY_LENGTH} 个字符。"
                 )
+
+        if errors:
+            raise ValidationError(errors)
+
+    def clean(self) -> None:
+        """Enforce the cross-row rules of the two-level reply thread.
+
+        The DB-level CHECK constraint only enforces the row shape; the rules
+        below need other rows, so they are enforced here. Every lookup uses a
+        safe query (filter(...).first()) instead of attribute access so a
+        dangling foreign key raises ValidationError instead of DoesNotExist.
+        """
+        super().clean()
+        errors: dict[str, list[ValidationError | str]] = {}
+
+        if self.reply_to_id is not None and self.parent_id is None:
+            errors.setdefault("reply_to", []).append(
+                "回复必须归属于某条根评论，不能只指定被回复的评论。"
+            )
+
+        if self.parent_id is not None:
+            parent_row = (
+                Comment.objects.filter(pk=self.parent_id)
+                .only("id", "parent_id", "note_slug")
+                .first()
+            )
+            if parent_row is None:
+                errors.setdefault("parent", []).append("所属主评论不存在。")
+            else:
+                if parent_row.parent_id is not None:
+                    errors.setdefault("parent", []).append(
+                        "所属主评论必须是根评论，不能是另一条回复。"
+                    )
+                if parent_row.note_slug != self.note_slug:
+                    errors.setdefault("parent", []).append(
+                        "所属主评论必须与当前评论属于同一札记。"
+                    )
+
+        if self.reply_to_id is not None:
+            reply_row = (
+                Comment.objects.filter(pk=self.reply_to_id).only("id", "parent_id").first()
+            )
+            if reply_row is None:
+                errors.setdefault("reply_to", []).append("被回复的评论不存在。")
+            elif reply_row.parent_id != self.parent_id:
+                errors.setdefault("reply_to", []).append(
+                    "被回复的评论必须与当前评论属于同一条回复线程。"
+                )
+
+        if self.pk is not None:
+            if self.parent_id == self.pk:
+                errors.setdefault("parent", []).append("评论不能以自身作为所属主评论。")
+            if self.reply_to_id == self.pk:
+                errors.setdefault("reply_to", []).append("评论不能以自身作为被回复的评论。")
 
         if errors:
             raise ValidationError(errors)

@@ -169,6 +169,45 @@ raise SystemExit(2)
 """
 
 
+def _latest_migration(migrations_dir: Path) -> tuple[int, str]:
+    """Return (highest number, migration name) of the numbered migrations in a directory."""
+    candidates = [
+        (int(prefix), path.stem)
+        for path in migrations_dir.glob("[0-9][0-9][0-9][0-9]_*.py")
+        if (prefix := path.stem.split("_", 1)[0]).isdigit()
+    ]
+    if not candidates:
+        raise AssertionError(f"No numbered migrations found in {migrations_dir}")
+    return max(candidates)
+
+
+def next_migration(migrations_dir: Path, slug: str) -> tuple[str, str]:
+    """Return (migration_name, depends_on_name) for a synthetic migration.
+
+    Synthetic migrations must be numbered after the real ones and depend on the
+    current latest migration; otherwise Django reports conflicting leaf nodes
+    as soon as a real migration with the same number exists.
+    """
+    max_num, latest_name = _latest_migration(migrations_dir)
+    return f"{max_num + 1:04d}_{slug}", latest_name
+
+
+def next_migration_pair(
+    migrations_dir: Path, first_slug: str, second_slug: str
+) -> tuple[str, str, str]:
+    """Return (first_name, second_name, depends_on_name) for two chained migrations.
+
+    The second synthetic migration depends on the first one, so both numbers
+    are derived from the current latest real migration.
+    """
+    max_num, latest_name = _latest_migration(migrations_dir)
+    return (
+        f"{max_num + 1:04d}_{first_slug}",
+        f"{max_num + 2:04d}_{second_slug}",
+        latest_name,
+    )
+
+
 def pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

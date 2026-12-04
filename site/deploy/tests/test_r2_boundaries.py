@@ -16,7 +16,7 @@ from unittest import mock
 from deploy import remote_server
 from deploy.remote_server import main as remote_main
 from deploy.runtime import DeployError, load_and_validate_env_file
-from deploy.tests.helpers import DeploySandbox
+from deploy.tests.helpers import DeploySandbox, next_migration
 
 
 class Round2BoundaryRegressionTests(unittest.TestCase):
@@ -93,10 +93,12 @@ class Round2BoundaryRegressionTests(unittest.TestCase):
 
         # 1. Migration deploy when `systemctl stop` fails: must NOT run migrate!
         staged_mig = sbx.clone_staged_server("v3-mig")
-        (staged_mig / "comments" / "migrations" / "0002_mut.py").write_text(
+        mut_mig_dir = staged_mig / "comments" / "migrations"
+        mut_mig_name, mut_mig_dep = next_migration(mut_mig_dir, "mut")
+        (mut_mig_dir / f"{mut_mig_name}.py").write_text(
             "from django.db import migrations\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0001_initial')]\n"
+            f"    dependencies = [('comments', {mut_mig_dep!r})]\n"
             "    operations = [migrations.RunSQL(\"UPDATE comments_comment SET body='WIPED';\")]\n",
             encoding="utf-8",
         )
@@ -193,10 +195,12 @@ class Round2BoundaryRegressionTests(unittest.TestCase):
         self.assertFalse((sbx.app_root / "shared" / ".maintenance").exists())
 
         staged_v2_mig_bad = sbx.clone_staged_server("v2-mig-bad")
-        (staged_v2_mig_bad / "comments" / "migrations" / "0002_noop.py").write_text(
+        noop_mig_dir = staged_v2_mig_bad / "comments" / "migrations"
+        noop_mig_name, noop_mig_dep = next_migration(noop_mig_dir, "noop")
+        (noop_mig_dir / f"{noop_mig_name}.py").write_text(
             "from django.db import migrations\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0001_initial')]\n"
+            f"    dependencies = [('comments', {noop_mig_dep!r})]\n"
             "    operations = [migrations.RunSQL('SELECT 1;')]\n",
             encoding="utf-8",
         )
