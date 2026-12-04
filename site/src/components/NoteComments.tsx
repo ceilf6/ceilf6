@@ -65,6 +65,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const [threadRoot, setThreadRoot] = useState<CommentItem | null>(null);
   /** 打开面板的触发入口元素：关闭面板时把焦点还原到它。 */
   const [threadTrigger, setThreadTrigger] = useState<HTMLElement | null>(null);
+  /** 打开面板时的焦点落点：预览框入口落关闭按钮，「回复」入口落输入框。 */
+  const [threadFocus, setThreadFocus] = useState<"close" | "composer">("close");
 
   const loadMoreCtrlRef = useRef<AbortController | null>(null);
   const conflictCtrlRef = useRef<AbortController | null>(null);
@@ -85,6 +87,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     setThreadRootId(null);
     setThreadRoot(null);
     setThreadTrigger(null);
+    setThreadFocus("close");
   }, [slug]);
 
   useEffect(() => {
@@ -229,6 +232,18 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       setThreadRoot(root);
       setThreadRootId(root.id);
       setThreadTrigger(trigger);
+      setThreadFocus("close");
+    },
+    [],
+  );
+
+  /** 从根评论卡的「回复」进入面板：焦点落在面板内的回复输入框。 */
+  const handleReply = useCallback(
+    (root: CommentItem, trigger: HTMLElement) => {
+      setThreadRoot(root);
+      setThreadRootId(root.id);
+      setThreadTrigger(trigger);
+      setThreadFocus("composer");
     },
     [],
   );
@@ -500,6 +515,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
               onCommentDeleted={handleRootDeleted}
               onRootSummaryUpdated={handleRootSummaryUpdated}
               onOpenThread={handleOpenThread}
+              onReply={handleReply}
               onWriteStart={handleWriteStart}
               onWriteSettled={handleWriteSettled}
             />
@@ -509,13 +525,23 @@ export function NoteComments({ slug }: NoteCommentsProps) {
 
       {threadRootId !== null && threadRoot ? (
         <NoteCommentThread
+          slug={slug}
           root={threadRoot}
           trigger={threadTrigger}
+          focus={threadFocus}
           viewerStatus={viewerStatus}
           viewer={viewer}
-          onClose={() => setThreadRootId(null)}
+          onClose={() => {
+            setThreadRootId(null);
+            setThreadFocus("close");
+          }}
+          onRetryViewer={() => setViewerReloadSeq((n) => n + 1)}
+          onRefreshViewerAfterConflict={handleRefreshViewerAfterConflict}
+          onDisableGuestComments={handleDisableGuestComments}
           onRootSummaryUpdated={handleThreadSummaryUpdated}
           onRootDeleted={handleRootDeleted}
+          onWriteStart={handleWriteStart}
+          onWriteSettled={handleWriteSettled}
         />
       ) : null}
 
