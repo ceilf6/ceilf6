@@ -45,23 +45,53 @@ function canViewerDeleteComment(
   return item.author.kind === "member" && item.author.id === viewer.user.id;
 }
 
-interface NoteCommentCardProps {
+interface NoteCommentCardBaseProps {
   item: CommentItem;
-  /** 卡片形态：root 为评论列表里的根评论卡，reply 为楼中楼面板里的回复卡。 */
-  variant?: "root" | "reply";
-  /** 只读形态（评论详情面板顶部的根评论摘要）：不渲染删除操作与回复入口。 */
-  readOnly?: boolean;
   viewerStatus: ViewerLoadStatus;
   viewer: ViewerSession | null;
-  /** 服务端是否支持楼中楼回复；false 时不渲染任何回复入口，删除请求也不携带 expectedReplyCount。 */
-  repliesEnabled?: boolean;
-  onRefreshViewerAfterConflict?: () => Promise<ViewerSession | null>;
-  onCommentDeleted?: (commentId: number) => void;
   /** 拿到权威根摘要后写回容器（items 与 localCreatedRef）。 */
   onRootSummaryUpdated?: (rootId: number, root: CommentItem) => void;
   /** 点击回复预览入口时打开评论详情面板（只读楼中楼）；第二个参数是触发入口元素，用于关闭时回焦。 */
   onOpenThread?: (item: CommentItem, trigger: HTMLElement) => void;
 }
+
+/** 根评论卡（评论列表内）：可删除，删除相关回调在编译期必填。 */
+interface NoteCommentRootCardProps extends NoteCommentCardBaseProps {
+  variant?: "root";
+  readOnly?: false;
+  /** 服务端是否支持楼中楼回复；false 时不渲染任何回复入口，删除请求也不携带 expectedReplyCount。 */
+  repliesEnabled?: boolean;
+  onRefreshViewerAfterConflict: () => Promise<ViewerSession | null>;
+  onCommentDeleted: (commentId: number) => void;
+}
+
+/** 根评论只读摘要（评论详情面板顶部）：不渲染删除操作与回复入口。 */
+interface NoteCommentRootSummaryProps extends NoteCommentCardBaseProps {
+  variant: "root";
+  readOnly: true;
+  repliesEnabled?: false;
+  onRefreshViewerAfterConflict?: () => Promise<ViewerSession | null>;
+  onCommentDeleted?: (commentId: number) => void;
+}
+
+/** 回复卡（楼中楼面板内）：只读展示，操作区留空（回复与删除属于 S5）。 */
+interface NoteCommentReplyCardProps extends NoteCommentCardBaseProps {
+  variant: "reply";
+  readOnly?: false;
+  repliesEnabled?: false;
+  onRefreshViewerAfterConflict?: () => Promise<ViewerSession | null>;
+  onCommentDeleted?: (commentId: number) => void;
+}
+
+/**
+ * 判别式 props：交互态（列表里的根评论卡）要求删除回调必填，
+ * 只读态（面板里的根评论摘要与回复卡）不渲染任何操作控件，
+ * 避免出现「看得见但点不动」的控件。
+ */
+export type NoteCommentCardProps =
+  | NoteCommentRootCardProps
+  | NoteCommentRootSummaryProps
+  | NoteCommentReplyCardProps;
 
 export function NoteCommentCard({
   item,
@@ -213,7 +243,11 @@ export function NoteCommentCard({
   const isRoot = variant === "root";
   // 回复入口只在「服务端支持楼中楼 + 根评论 + 该楼确有回复 + 非只读形态」时出现
   const showThreadEntry =
-    isRoot && !readOnly && repliesEnabled === true && item.replyCount > 0;
+    isRoot &&
+    !readOnly &&
+    repliesEnabled === true &&
+    item.replyCount > 0 &&
+    onOpenThread !== undefined;
 
   return (
     <li className="note-comment-card" data-comment-id={item.id}>
