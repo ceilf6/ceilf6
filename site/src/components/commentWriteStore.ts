@@ -81,7 +81,9 @@ export type CommentWriteEventType =
   | "deleted"
   | "error"
   | "aborted"
-  | "handover";
+  | "handover"
+  /** 根评论已被删除：该楼已打开的面板必须进入终止态。 */
+  | "root_deleted";
 
 export interface CommentWriteEvent {
   /** 全局单调递增序号：补发与去重都按它比较。 */
@@ -415,6 +417,14 @@ export function settleCommentWrite(
     state.entries.delete(matchedId);
   }
 
+  // 草稿清理由 store 在结算时完成：先按「本次提交正文」比对清理，
+  // 再广播结算事件，订阅者收到事件时草稿与版本已经同步。
+  if (outcome.status === "created" && outcome.submitted) {
+    const scope =
+      target.parentId === null ? undefined : commentReplyScope(target.parentId);
+    clearCommentDraftIfUnchanged(slug, scope, outcome.submitted.body);
+  }
+
   const seq = ++globalSeq;
   state.seq = seq;
   refreshSnapshot(state);
@@ -588,6 +598,27 @@ export function clearCommentRootSummaryUncertain(
 /** 根评论已确认不存在：该楼不再有「可能已包含在途写入」的摘要。 */
 export function forgetCommentRootSummaryUncertain(rootKey: string): void {
   uncertainSummaries.delete(rootKey);
+}
+
+/**
+ * 通知某根评论已删除：该楼的面板（若已打开）进入终止态。
+ *
+ * 根评论自身的删除写入按 parentId=null 归组，面板订阅的是
+ * commentRootKey(slug, rootId) 通道，两者不通，因此单独广播一条终止事件。
+ */
+export function notifyCommentRootDeleted(slug: string, rootId: number): void {
+  const rootKey = commentRootKey(slug, rootId);
+  const event: CommentWriteEvent = {
+    seq: ++globalSeq,
+    type: "root_deleted",
+    rootKey,
+    slug,
+    parentId: rootId,
+    kind: null,
+  };
+  // 只做实时投递：终止信号不是写入结算，不进入可补发的事件队列
+  // （否则后来挂载的面板会把早已删除的根评论当成已删除态）。
+  emitEvent(event);
 }
 
 /** 某根评论是否仍登记着「未完成的权威刷新」。 */

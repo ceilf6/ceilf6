@@ -219,10 +219,14 @@ export function NoteCommentThread({
   const lastRebuildSignatureRef = useRef<string | null>(null);
   /** 是否有重建在途：避免同一状态并发发起多次重建。 */
   const rebuildInFlightRef = useRef(false);
+  /** 上一次失败请求的类型：手动重试沿用原类型（重建失败仍发重建）。 */
+  const retryTypeRef = useRef<RequestType | null>(null);
   /** 摘要写入权令牌：发放给每个会写根摘要的请求。 */
   const summaryTokenRef = useRef(0);
   /** 最近一次成功写入根摘要的请求令牌：更旧的令牌不得再写。 */
   const appliedSummaryTokenRef = useRef(0);
+  /** 持有翻页加载锁的请求 id：只有它能解锁，避免摘要刷新提前解锁。 */
+  const loadingMoreOwnerRef = useRef<number | null>(null);
   /** 每个游标最新发起的请求 id：更早的请求视为已被取代，不得再写入面板状态。 */
   const latestRequestIdByCursorRef = useRef<Map<number | null, number>>(
     new Map(),
@@ -285,6 +289,8 @@ export function NoteCommentThread({
    * 后续结算事件也不再为它安排刷新或写摘要。
    */
   const enterRootDeleted = useCallback(() => {
+    // 只在首次进入终止态时通知容器：容器的回执会再广播一条终止事件
+    const firstTime = !rootGoneRef.current;
     setRootDeleted(true);
     rootGoneRef.current = true;
     setStatus("ready");
@@ -293,7 +299,10 @@ export function NoteCommentThread({
     clearCommentPendingRefresh(slug, rootId);
     requestsRef.current.forEach((request) => invalidateRequest(request));
     closeRef.current?.focus();
-    rootDeletedRef.current?.(rootId);
+    // 只通知容器一次：容器的回执会再广播一条终止事件，避免来回通知
+    if (firstTime) {
+      rootDeletedRef.current?.(rootId);
+    }
   }, [invalidateRequest, rootId, slug]);
 
   const issueRequest = useCallback(
@@ -320,6 +329,10 @@ export function NoteCommentThread({
       // 同游标最新发起的请求取代更早的请求：旧请求不得再写入面板状态
       latestRequestIdByCursorRef.current.set(cursor, id);
       if (type === "rebuild") rebuildInFlightRef.current = true;
+      // 翻页类请求持有加载锁：只有它能解锁
+      if (type === "advance" && cursor !== null) {
+        loadingMoreOwnerRef.current = id;
+      }
 
       fetchCommentReplies(
         rootId,
@@ -335,8 +348,10 @@ export function NoteCommentThread({
         })
         .finally(() => {
           requestsRef.current.delete(id);
-          // 只有仍然有效的请求才能释放加载锁，否则旧请求会提前解锁分页
-          if (request.cursor !== null && isRequestCurrent(request)) {
+          // 只有持有加载锁的请求才能解锁：
+          // 摘要刷新（同一游标但不是翻页）先返回时不得提前解锁分页
+          if (loadingMoreOwnerRef.current === id) {
+            loadingMoreOwnerRef.current = null;
             setLoadingMore(false);
           }
         });
@@ -402,7 +417,9 @@ export function NoteCommentThread({
         clearCommentPendingRefresh(slug, rootId);
       }
 
-      if (request.type === "advance" && request.cursor === null) {
+      // 首屏、翻页与重建成功应用后都回到就绪态：
+      // 手动重试（重建）也必须结束「正在读取」的错误态展示。
+      if (request.type !== "refresh" && request.cursor === null) {
         setStatus("ready");
         setErrorMessage(null);
       }
@@ -530,6 +547,8 @@ export function NoteCommentThread({
         (request.type === "advance" || request.type === "rebuild") &&
         request.cursor === null
       ) {
+        // 记录失败类型：手动重试沿用它（重建失败仍按重建替换列表）
+        retryTypeRef.current = request.type;
         setStatus("error");
         setErrorMessage("回复暂时无法读取，请稍后重试。");
         return;
@@ -543,7 +562,8 @@ export function NoteCommentThread({
   useEffect(() => {
     setStatus("loading");
     setErrorMessage(null);
-    issueRequest("advance", null);
+    // 手动重试沿用上次失败的请求类型：重建失败后仍发重建（替换而非合并）
+    issueRequest(retryTypeRef.current ?? "advance", null);
 
     return () => {
       requestsRef.current.forEach((request) => request.ctrl.abort());
@@ -627,6 +647,11 @@ export function NoteCommentThread({
       if (event.seq <= processedEventSeqRef.current) return;
       processedEventSeqRef.current = event.seq;
 
+      // 根评论已被删除：该楼的面板进入终止态
+      if (event.type === "root_deleted") {
+        enterRootDeleted();
+        return;
+      }
       const outcome = event.outcome;
       if (!outcome) return;
       // 该楼已确认不存在：不再写摘要，也不再为它安排刷新

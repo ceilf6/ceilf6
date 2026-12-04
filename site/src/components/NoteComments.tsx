@@ -12,9 +12,7 @@ import { NoteCommentCard } from "./NoteCommentCard";
 import { NoteCommentComposer, type ViewerLoadStatus } from "./NoteCommentComposer";
 import { NoteCommentThread } from "./NoteCommentThread";
 import {
-  clearCommentDraftIfUnchanged,
   clearCommentPendingRefresh,
-  commentReplyScope,
   forgetCommentRootSummaryUncertain,
   commentRootKey,
   getCommentEventSeq,
@@ -30,6 +28,7 @@ import {
   issueCommentSummaryGuard,
   markCommentRootSummaryUncertain,
   noteCommentRootSummaryApplied,
+  notifyCommentRootDeleted,
   setCommentPendingRefresh,
   settleCommentWrite,
   startCommentWrite,
@@ -47,11 +46,6 @@ interface NoteCommentsProps {
 }
 
 type ListStatus = "loading" | "ready" | "error";
-
-/** 写入落定后清草稿用的作用域：根评论用缺省作用域，回复用 "reply:<parentId>"。 */
-function draftScopeFor(parentId: number | null): string | undefined {
-  return parentId === null ? undefined : commentReplyScope(parentId);
-}
 
 export function NoteComments({ slug }: NoteCommentsProps) {
   const {
@@ -119,6 +113,20 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const containerEventBaselineRef = useRef<number | null>(null);
   /** 已消费的容器事件序号：实时事件与补发共用同一去重判断。 */
   const containerEventSeqRef = useRef(0);
+  /**
+   * 容器实例是否仍挂载。
+   *
+   * 已卸载实例的读取不得写摘要、也不得清除共享的刷新登记：
+   * 新的容器实例可能已经接手同一份责任。
+   */
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // 切换札记时在渲染期复位：面板必须立即卸载，
   // 否则面板内的发表框会带着新 slug 重渲染一次并中止在途请求。
@@ -276,6 +284,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       // 该楼已确认不存在：刷新责任结束，摘要也不再「不确定」
       clearCommentPendingRefresh(slug, rootId);
       forgetCommentRootSummaryUncertain(commentRootKey(slug, rootId));
+      // 该楼已打开的面板进入终止态（作废在途读取、结束刷新责任）
+      notifyCommentRootDeleted(slug, rootId);
       // 取消该楼仍在途的容器刷新：已删除的楼不需要再读
       const ctrl = refreshCtrlsRef.current.get(rootId);
       if (ctrl) {
@@ -377,7 +387,10 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   );
 
   /**
-   * 写入落定：移除在途表项、广播结算事件，并按「比对后清空」清草稿。
+   * 写入落定：移除在途表项、广播结算事件。
+   *
+   * 草稿清理由 store 在结算时完成（按「本次提交正文」比对后清理），
+   * 容器只提交结算结果。
    *
    * 摘要不由此处写入：面板打开时由面板独占（乐观值 + 规则 4 权威刷新），
    * 面板未打开时由容器的摘要刷新独占。
@@ -395,13 +408,6 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         },
         outcome,
       );
-      if (outcome.status === "created" && outcome.submitted) {
-        clearCommentDraftIfUnchanged(
-          slug,
-          draftScopeFor(outcome.parentId),
-          outcome.submitted.body,
-        );
-      }
     },
     [slug],
   );
@@ -430,6 +436,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       fetchCommentReplies(rootId, { signal: ctrl.signal })
         .then((page) => {
           if (ctrl.signal.aborted) return;
+          // 实例已卸载：不得写摘要，也不得清除共享的刷新登记
+          if (!mountedRef.current) return;
           // 守卫失效：面板中途接管过、期间有写入落地或有更新的权威读取
           if (!isCommentSummaryGuardValid(guard)) return;
           // 请求期间面板重开并接管：容器不得再写摘要
@@ -445,6 +453,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         })
         .catch((error: unknown) => {
           if (isAbortLike(error, ctrl.signal)) return;
+          // 实例已卸载：不得改动该楼的状态与共享登记
+          if (!mountedRef.current) return;
           // 成功与 404 分支共用同一有效性判断：面板接管后容器不再改动该楼
           if (getCommentRootTakeoverVersion(rootKey) !== guard.takeoverVersion) {
             return;
