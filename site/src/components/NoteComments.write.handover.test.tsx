@@ -7,7 +7,7 @@ import {
   settleCommentWrite,
   startCommentWrite,
 } from "./commentWriteStore";
-import { MEMBER_SESSION, applyServerDelete, applyServerReply, deferred, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem, threadReplyList } from "./noteCommentsWriteTestKit";
+import { MEMBER_SESSION, applyServerDelete, applyServerReply, closeThread, deferred, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem, threadReplyList } from "./noteCommentsWriteTestKit";
 import type { Deferred } from "./noteCommentsWriteTestKit";
 import type { CommentItem } from "../data/comments";
 
@@ -1062,5 +1062,207 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     });
 
     expect(screen.queryByText("根评论正文")).toBeNull();
+  });  it("面板重开后首屏仍挂起就关闭：刷新责任移交容器，主卡片最终得到权威摘要", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    api.state.root = rootItem({ replyCount: 1 });
+    api.state.listItems = [rootItem({ replyCount: 1 })];
+    api.state.replyPages = {
+      first: { items: [replyItem(402)], nextAfter: null },
+    };
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+    let panelOpen = true;
+    let panelCalls = 0;
+    const panelQueue: Array<Deferred<unknown>> = [];
+    const refreshQueue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      if (panelOpen) {
+        panelCalls += 1;
+        if (panelCalls === 1) {
+          return Promise.resolve({
+            root: api.state.root,
+            items: api.state.replyPages.first.items,
+            nextAfter: null,
+          });
+        }
+        const pending = deferred<unknown>();
+        panelQueue.push(pending);
+        return pending.promise;
+      }
+      const pending = deferred<unknown>();
+      refreshQueue.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await within(dialog).findByText("回复正文-402");
+    await publishReply(dialog, "关闭后落定的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 关闭面板：写入落定后容器发起刷新（挂起）
+    panelOpen = false;
+    await closeThread();
+    await act(async () => {
+      const reply = replyItem(500, { body: "关闭后落定的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(refreshQueue.length).toBe(1);
+    });
+
+    // 重开面板：首屏仍挂起（面板接管使容器的旧刷新失效）
+    panelOpen = true;
+    await openThreadViaReply();
+    await waitFor(() => {
+      expect(panelQueue.length).toBe(1);
+    });
+
+    // 首屏返回前就关闭面板：刷新责任移交容器
+    panelOpen = false;
+    await closeThread();
+
+    await waitFor(() => {
+      expect(refreshQueue.length).toBe(2);
+    });
+    await act(async () => {
+      refreshQueue[0].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      refreshQueue[1].resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card).getByRole("button", { name: "查看全部 2 条回复" }),
+      ).toBeInTheDocument();
+    });
   });
+
+  it("根卡删除 409 的补拉挂起时打开面板并发表：晚到的补拉不回退主卡片摘要", async () => {
+    const api = installApi();
+    api.state.session = {
+      user: { id: 7, displayName: "成员甲", isCommentAdmin: true },
+      csrfToken: "csrf-member",
+      guestCommentsAllowed: true,
+    };
+    api.state.root = rootItem({ replyCount: 2 });
+    api.state.listItems = [rootItem({ replyCount: 2 })];
+    const refetchDeferred = deferred<unknown>();
+    let repliesCalls = 0;
+    api.state.replies = () => {
+      repliesCalls += 1;
+      if (repliesCalls === 1) return refetchDeferred.promise;
+      return Promise.resolve({
+        root: api.state.root,
+        items: [],
+        nextAfter: null,
+      });
+    };
+    api.state.remove = () =>
+      jsonResponse(
+        { code: "reply_count_changed", message: "回复数已变化。", replyCount: 3 },
+        409,
+      );
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+
+    // 删除根评论：服务端 409，卡片补拉权威摘要（挂起）
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(api.deleteIds).toEqual([401]);
+    });
+
+    // 打开面板并发表回复：面板接管该楼摘要
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "面板里的回复");
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 3 条")).toBeInTheDocument();
+    });
+    const card2 = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card2).getByRole("button", { name: "查看全部 3 条回复" }),
+      ).toBeInTheDocument();
+    });
+
+    // 晚到的 409 补拉：不得回退主卡片摘要
+    await act(async () => {
+      refetchDeferred.resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    expect(
+      within(card2).getByRole("button", { name: "查看全部 3 条回复" }),
+    ).toBeInTheDocument();
+  });
+
+  it("真正卸载容器后重新挂载：新面板打开且旧 201 未交付时提交不产生第二个 POST", async () => {
+    const api = installApi();
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+
+    const first = render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "卸载前提交的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 真正卸载容器：模块级 store 仍保留在途写入
+    first.unmount();
+
+    // 重新挂载并打开同一楼
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog2 = await openThreadViaReply();
+
+    // 旧写入仍在途：提交按钮不可用，不会产生第二个 POST
+    await waitFor(() => {
+      expect(
+        within(dialog2).getByRole("button", { name: "发表回复" }),
+      ).toBeDisabled();
+    });
+    fireEvent.click(within(dialog2).getByRole("button", { name: "发表回复" }));
+    expect(api.postBodies).toHaveLength(1);
+
+    // 旧 201 交付：草稿清空、计数一致、主列表摘要同步
+    await act(async () => {
+      const reply = replyItem(500, { body: "卸载前提交的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog2).getByText("相关回复共 1 条")).toBeInTheDocument();
+    });
+    expect(panelComposer(dialog2)).toHaveValue("");
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card).getByRole("button", { name: "查看全部 1 条回复" }),
+      ).toBeInTheDocument();
+    });
+  });
+
 });

@@ -416,15 +416,22 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
         nextAfter: null,
       },
     };
+    let postCalls = 0;
     api.state.post = () => {
-      // 服务端侧：被回复的那条回复已被他人删除
-      applyServerDelete(api, 402);
-      return Promise.resolve(
-        jsonResponse(
-          { code: "reply_target_not_found", message: "未找到被回复的评论。" },
-          404,
-        ),
-      );
+      postCalls += 1;
+      if (postCalls === 1) {
+        // 服务端侧：被回复的那条回复已被他人删除
+        applyServerDelete(api, 402);
+        return Promise.resolve(
+          jsonResponse(
+            { code: "reply_target_not_found", message: "未找到被回复的评论。" },
+            404,
+          ),
+        );
+      }
+      const reply = replyItem(500, { body: "回复已删除的 A" });
+      applyServerReply(api, reply);
+      return Promise.resolve(jsonResponse(reply, 201));
     };
 
     render(<NoteComments slug="cc-source-analysis" />);
@@ -458,6 +465,14 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
     });
     expect(within(dialog).queryByText("回复 被回复者：")).toBeNull();
     expect(within(dialog).queryByText("回复 被回复者")).toBeNull();
+
+    // 下一次提交通过真实表单发出：请求体不再携带 replyToId
+    await publishReply(dialog, "回复已删除的 A");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(2);
+    });
+    expect(api.postBodies[1].replyToId).toBeUndefined();
+    expect(api.postBodies[1].parentId).toBe(401);
   });
 
   it("根评论已被删除（发表 404）：面板保活、焦点移到关闭按钮，关闭后焦点回退到评论区标题", async () => {

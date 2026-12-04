@@ -915,5 +915,173 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     expect(
       within(dialog).queryByRole("button", { name: "展开更多回复" }),
     ).toBeNull();
+  });  it("不同游标的旧 refresh 晚到不再追加一次 GET：本轮只由重发的 advance 写入摘要与游标", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+    let postCalls = 0;
+    api.state.post = () => {
+      postCalls += 1;
+      return jsonResponse(
+        replyItem(500 + postCalls, { body: "第 " + postCalls + " 次发表" }),
+        201,
+      );
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：20 条，nextAfter=20
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 20 }),
+        items: Array.from({ length: 20 }, (_, index) => replyItem(402 + index)),
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByRole("button", { name: "展开更多回复" }),
+      ).toBeInTheDocument();
+    });
+
+    // 第一次发表：结算刷新（首屏游标）在途
+    await publishReply(dialog, "第一次发表");
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+
+    // 用户展开下一页：分页请求在途
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+
+    // 第二次发表落定：本轮摘要刷新由分页 advance 接管
+    await publishReply(dialog, "第二次发表");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(2);
+    });
+    await waitFor(() => {
+      expect(queue.length).toBe(4);
+    });
+
+    // 旧的刷新响应晚到：已被接管作废，不得再追加一次 GET
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 21 }),
+        items: [],
+        nextAfter: 99,
+      });
+      await Promise.resolve();
+    });
+    expect(queue.length).toBe(4);
+
+    // 重发的 advance 写入摘要与游标
+    await act(async () => {
+      queue[3].resolve({
+        root: rootItem({ replyCount: 22 }),
+        items: Array.from({ length: 20 }, (_, index) => replyItem(402 + index)),
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
+    });
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
   });
+
+  it("删除其他回复触发重建后：仍在后续页的发表目标不被复位", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    api.state.root = rootItem({ replyCount: 2 });
+    api.state.replyPages = {
+      first: { items: [replyItem(402, { author })], nextAfter: 20 },
+      "20": { items: [replyItem(403, { author })], nextAfter: null },
+    };
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = (after) => {
+      if (after === null) {
+        const pending = deferred<unknown>();
+        queue.push(pending);
+        return pending.promise;
+      }
+      return Promise.resolve({
+        root: api.state.root,
+        items: api.state.replyPages["20"].items,
+        nextAfter: null,
+      });
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: api.state.replyPages.first.items,
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    // 展开到末页：两条回复都在列
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(2);
+    });
+
+    // 选中第二页的 403 作为回复目标
+    const targetCard = (await within(dialog).findByText("回复正文-403")).closest(
+      "li",
+    )!;
+    fireEvent.click(
+      within(targetCard).getByRole("button", { name: "回复 成员甲" }),
+    );
+    await waitFor(() => {
+      expect(within(dialog).getByText("回复 成员甲")).toBeInTheDocument();
+    });
+
+    // 他人删除一条回复：本地条数与权威回复数不符，触发从第 1 页重建
+    api.state.root = rootItem({ replyCount: 1 });
+    await publishReply(dialog, "重建期间的回复");
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: api.state.replyPages.first.items,
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+
+    // 重建首屏仍不含 403（它在后续页）：不得据此判定删除并复位目标
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByText("回复正文-403"),
+      ).toBeNull();
+    });
+    expect(within(dialog).getByText("回复 成员甲")).toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(
+        "被回复的评论已被删除，已改为回复主评论，请再次确认发表。",
+      ),
+    ).toBeNull();
+  });
+
 });

@@ -5,7 +5,7 @@
  * 避免各文件重复维护同一份服务端状态模拟。
  */
 
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 
 export function jsonResponse(payload: unknown, status = 200): Response {
@@ -245,6 +245,20 @@ export async function openThreadViaReply(): Promise<HTMLElement> {
   const card = (await screen.findByText("根评论正文")).closest("li")!;
   fireEvent.click(within(card).getByRole("button", { name: "回复 成员乙" }));
   return screen.findByRole("dialog");
+}
+
+/** 关闭当前楼中楼面板：等待面板卸载完成。 */
+export async function closeThread(): Promise<void> {
+  fireEvent.click(screen.getByRole("button", { name: "关闭评论详情" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+}
+
+/** 关闭并重新打开同一楼中楼：返回新面板。 */
+export async function reopenThread(): Promise<HTMLElement> {
+  await closeThread();
+  return openThreadViaReply();
 }
 
 export function panelComposer(dialog: HTMLElement): HTMLTextAreaElement {
