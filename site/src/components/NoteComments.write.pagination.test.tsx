@@ -712,6 +712,91 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
   });
 
+  it("跨游标晚到的旧刷新不得多发一次 GET", async () => {
+    const api = installApi();
+    const calls: Array<{ after: number | null; pending: Deferred<unknown> }> = [];
+    api.state.replies = (after: number | null) => {
+      const pending = deferred<unknown>();
+      calls.push({ after, pending });
+      return pending.promise;
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(500 + api.postBodies.length, { body: "回复" }), 201);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏
+    await act(async () => {
+      calls[0].pending.resolve({
+        root: rootItem({ replyCount: 20 }),
+        items: Array.from({ length: 20 }, (_, index) => replyItem(402 + index)),
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 20 条")).toBeInTheDocument();
+    });
+
+    // 第一次发表：结算在首屏游标上发起权威刷新（挂起）
+    await publishReply(dialog, "第一次回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    expect(calls[1].after).toBeNull();
+
+    // 翻页成功：游标推进到 20
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBe(20);
+    await act(async () => {
+      calls[2].pending.resolve({
+        root: rootItem({ replyCount: 21 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 21 条")).toBeInTheDocument();
+    });
+
+    // 第二次发表：结算在新游标上发起权威刷新，旧刷新同时作废
+    await publishReply(dialog, "第二次回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBe(20);
+    await act(async () => {
+      calls[3].pending.resolve({
+        root: rootItem({ replyCount: 22 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
+    });
+
+    // 旧刷新晚到：不得重新入队，也不得多发一次 GET
+    await act(async () => {
+      calls[1].pending.resolve({
+        root: rootItem({ replyCount: 21 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    expect(calls.length).toBe(4);
+    expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
+  });
+
   it("旧首屏请求晚到的 500 不把面板切回错误态", async () => {
     const api = installApi();
     const queue: Array<Deferred<unknown>> = [];
@@ -1082,6 +1167,117 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
         "被回复的评论已被删除，已改为回复主评论，请再次确认发表。",
       ),
     ).toBeNull();
+  });
+  it("多页重建后加载到末页：已删除的目标被复位，下一次提交省略 replyToId", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    const page1 = Array.from({ length: 20 }, (_, index) =>
+      replyItem(402 + index, { author }),
+    );
+    const page2 = [replyItem(422, { author }), replyItem(423, { author })];
+    api.state.root = rootItem({ replyCount: 22 });
+    api.state.replyPages = {
+      first: { items: page1, nextAfter: 20 },
+      "20": { items: page2, nextAfter: null },
+    };
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = (after) => {
+      if (after === null) {
+        const pending = deferred<unknown>();
+        queue.push(pending);
+        return pending.promise;
+      }
+      return Promise.resolve({
+        root: api.state.root,
+        items: api.state.replyPages["20"].items,
+        nextAfter: null,
+      });
+    };
+    let postCalls = 0;
+    api.state.post = () => {
+      postCalls += 1;
+      return jsonResponse(
+        replyItem(500 + postCalls, { body: "末页之后的回复" }),
+        201,
+      );
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 22 }),
+        items: page1,
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    // 展开到末页
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(22);
+    });
+
+    // 选中末页的 423 作为回复目标
+    const targetCard = (await within(dialog).findByText("回复正文-423")).closest(
+      "li",
+    )!;
+    fireEvent.click(
+      within(targetCard).getByRole("button", { name: "回复 成员甲" }),
+    );
+    await waitFor(() => {
+      expect(within(dialog).getByText("回复 成员甲")).toBeInTheDocument();
+    });
+
+    // 他人删除 423：本地条数与权威数不符，触发从第 1 页重建
+    api.state.root = rootItem({ replyCount: 21 });
+    // 服务端第 2 页也不再返回已删除的 423
+    api.state.replyPages["20"] = {
+      items: [replyItem(422, { author })],
+      nextAfter: null,
+    };
+    await publishReply(dialog, "重建期间的回复");
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 21 }),
+        items: page1,
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+
+    // 重建首屏不含 423（仍在后续页）：目标先保留
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    expect(within(dialog).getByText("回复 成员甲")).toBeInTheDocument();
+
+    // 继续展开到末页：列表已完整且确实没有 423 → 复位目标并提示
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText(
+          "被回复的评论已被删除，已改为回复主评论，请再次确认发表。",
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(within(dialog).queryByText("回复 成员甲")).toBeNull();
+
+    // 下一次提交省略 replyToId
+    await publishReply(dialog, "末页之后的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(2);
+    });
+    expect(api.postBodies[1].replyToId).toBeUndefined();
+    expect(api.postBodies[1].parentId).toBe(401);
   });
 
 });

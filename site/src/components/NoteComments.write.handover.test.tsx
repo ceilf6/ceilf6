@@ -342,7 +342,6 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
       await Promise.resolve();
     });
 
-    console.log("[dbg] listCalls", api.listCalls.length, "repliesCalls", api.repliesCalls.length);
     const card = await findCard(() => mainCommentList(), "根评论正文");
     await waitFor(() => {
       expect(
@@ -1263,6 +1262,149 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
         within(card).getByRole("button", { name: "查看全部 1 条回复" }),
       ).toBeInTheDocument();
     });
+  });
+  it("409 完成后发表并关闭面板：容器 GET 仍更新主卡片的计数与预览", async () => {
+    const api = installApi();
+    api.state.session = {
+      user: { id: 7, displayName: "成员甲", isCommentAdmin: true },
+      csrfToken: "csrf-member",
+      guestCommentsAllowed: true,
+    };
+    const preview = replyItem(402);
+    api.state.root = rootItem({ replyCount: 2, latestReply: preview });
+    api.state.listItems = [
+      rootItem({ replyCount: 2, latestReply: preview }),
+    ];
+    const refetchDeferred = deferred<unknown>();
+    let repliesCalls = 0;
+    api.state.replies = () => {
+      repliesCalls += 1;
+      if (repliesCalls === 1) return refetchDeferred.promise;
+      return Promise.resolve({
+        root: api.state.root,
+        items: [],
+        nextAfter: null,
+      });
+    };
+    api.state.remove = () =>
+      jsonResponse(
+        { code: "reply_count_changed", message: "回复数已变化。", replyCount: 3 },
+        409,
+      );
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+
+    // 删除根评论：服务端 409，卡片补拉（挂起）
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(api.deleteIds).toEqual([401]);
+    });
+
+    // 打开面板并发表
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "409 之后的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 关闭面板
+    await closeThread();
+
+    // 409 的补拉此时才返回：面板已接管过，不再覆盖主卡片
+    await act(async () => {
+      refetchDeferred.resolve({
+        root: rootItem({ replyCount: 2, latestReply: preview }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    // 201 交付：容器 GET 拿到权威摘要
+    await act(async () => {
+      const reply = replyItem(500, { body: "409 之后的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+
+    const card2 = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card2).getByRole("button", { name: "查看全部 3 条回复" }),
+      ).toBeInTheDocument();
+    });
+    // 预览也同步为最新回复
+    await waitFor(() => {
+      expect(within(card2).getByText(/访客丙：409 之后的回复/)).toBeInTheDocument();
+    });
+  });
+
+  it("关闭面板后交付发表 404：根评论被移除，晚到列表不再复活该楼", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    api.state.nextBefore = 500;
+    const listDeferred = deferred<unknown>();
+    let listCalls = 0;
+    api.state.list = () => {
+      listCalls += 1;
+      if (listCalls === 1) {
+        return Promise.resolve({
+          items: api.state.listItems,
+          nextBefore: 500,
+          repliesEnabled: true,
+        });
+      }
+      return listDeferred.promise;
+    };
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    await findCard(() => mainCommentList(), "根评论正文");
+
+    // 「读取更多评论」在途
+    fireEvent.click(screen.getByRole("button", { name: "读取更多评论" }));
+    await waitFor(() => {
+      expect(listCalls).toBe(2);
+    });
+
+    // 打开面板发表后关闭面板
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "根评论已消失");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+    await closeThread();
+
+    // 404 到达：根评论被移除
+    await act(async () => {
+      postDeferred.resolve(
+        jsonResponse(
+          { code: "comment_not_found", message: "未找到该评论。" },
+          404,
+        ),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("根评论正文")).toBeNull();
+    });
+
+    // 晚到的列表响应：不得把已删除的楼加回来
+    await act(async () => {
+      listDeferred.resolve({
+        items: [rootItem()],
+        nextBefore: null,
+        repliesEnabled: true,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("根评论正文")).toBeNull();
   });
 
 });
