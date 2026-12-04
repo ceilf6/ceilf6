@@ -161,6 +161,10 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
       ).toBeDisabled();
     });
 
+    // 旧 201 送达前点击提交：按钮禁用，不会产生第二个 POST
+    fireEvent.click(within(dialog2).getByRole("button", { name: "发表回复" }));
+    expect(api.postBodies).toHaveLength(1);
+
     // 旧请求落定
     await act(async () => {
       const reply = replyItem(500, { body: "草稿 A" });
@@ -173,14 +177,16 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     await waitFor(() => {
       expect(panelComposer(dialog2)).toHaveValue("");
     });
+    // 草稿清空后点击提交：仍然不会产生第二个 POST
+    fireEvent.click(within(dialog2).getByRole("button", { name: "发表回复" }));
+    expect(api.postBodies).toHaveLength(1);
+    // 填入新草稿后按钮恢复可用
     fireEvent.change(panelComposer(dialog2), { target: { value: "第二条" } });
     await waitFor(() => {
       expect(
         within(dialog2).getByRole("button", { name: "发表回复" }),
       ).not.toBeDisabled();
     });
-    // 再次点击不会产生第二个 POST（草稿为空时按钮禁用）
-    expect(api.postBodies).toHaveLength(1);
   });
 
   it("重开前 201 未送达且草稿被改写为 B：正文框仍显示 B，sessionStorage 中该 scope 仍是 B", async () => {
@@ -1716,6 +1722,131 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
       expect(within(dialog2).getByText("相关回复共 2 条")).toBeInTheDocument();
     });
     expect(within(dialog2).queryByText("相关回复共 3 条")).toBeNull();
+  });
+
+  it("容器 GET 挂起时卸载并重挂载：旧 GET 不得清除新实例接手的登记", async () => {
+    const api = installApi();
+    const calls: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      calls.push(pending);
+      return pending.promise;
+    };
+
+    const first = render(<NoteComments slug="cc-source-analysis" />);
+    await findCard(() => mainCommentList(), "根评论正文");
+
+    // 写入结算触发容器发起权威刷新（挂起）
+    await act(async () => {
+      startCommentWrite("cc-source-analysis", {
+        parentId: 401,
+        kind: "create",
+      });
+      settleCommentWrite(
+        "cc-source-analysis",
+        { parentId: 401, kind: "create" },
+        {
+          status: "created",
+          kind: "create",
+          parentId: 401,
+          comment: replyItem(500) as unknown as CommentItem,
+        },
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(calls.length).toBe(1);
+    });
+
+    // 卸载并重新挂载：新实例接手，补一次权威刷新
+    first.unmount();
+    render(<NoteComments slug="cc-source-analysis" />);
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+
+    // 旧实例的 GET 此时返回：不得清除新实例接手的登记
+    await act(async () => {
+      calls[0].resolve({
+        root: rootItem({ replyCount: 9 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    // 一次失败写入：登记仍在 → 容器补做权威刷新
+    await act(async () => {
+      startCommentWrite("cc-source-analysis", {
+        parentId: 401,
+        kind: "create",
+      });
+      settleCommentWrite(
+        "cc-source-analysis",
+        { parentId: 401, kind: "create" },
+        {
+          status: "error",
+          kind: "create",
+          parentId: 401,
+          error: new CommentApiError("服务异常。", 500, "server_error"),
+        },
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+  });
+
+  it("根卡删除落定前打开的面板：删除落定后面板进入已删除态", async () => {
+    const api = installApi();
+    api.state.session = {
+      user: { id: 7, displayName: "成员甲", isCommentAdmin: true },
+      csrfToken: "csrf-member",
+      guestCommentsAllowed: true,
+    };
+    const deleteDeferred = deferred<Response>();
+    api.state.remove = () => deleteDeferred.promise;
+    const calls: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      calls.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(api.deleteIds).toEqual([401]);
+    });
+
+    // 删除尚未落定：面板仍可打开
+    const dialog = await openThreadViaReply();
+    await waitFor(() => {
+      expect(calls.length).toBe(1);
+    });
+    await act(async () => {
+      calls[0].resolve({
+        root: rootItem({ replyCount: 0 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    // 删除落定：已打开的面板进入已删除态，主卡片被移除
+    await act(async () => {
+      deleteDeferred.resolve(new Response(null, { status: 204 }));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("该评论已被删除")).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("根评论正文")).toBeNull();
+    });
   });
 
   it("面板完成该楼权威读取后，关闭状态下的失败写入不再触发 GET", async () => {

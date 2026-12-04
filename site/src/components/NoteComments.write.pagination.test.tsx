@@ -1504,4 +1504,150 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     expect(queue.length).toBe(2);
   });
 
+  it("重建失败后手动重试仍按重建替换列表", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏条数与权威回复数不符：触发从第 1 页替换重建
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [replyItem(402), replyItem(403), replyItem(404)],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    expect(within(dialog).getByText("回复正文-404")).toBeInTheDocument();
+
+    // 重建失败：错误态给出「重新读取」
+    await act(async () => {
+      queue[1].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("回复暂时无法读取，请稍后重试。"),
+      ).toBeInTheDocument();
+    });
+
+    // 手动重试：仍按重建替换列表，已删除的回复不会复活
+    fireEvent.click(within(dialog).getByRole("button", { name: "重新读取" }));
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+    await act(async () => {
+      queue[2].resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [replyItem(402), replyItem(403)],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).queryByText("回复正文-404")).toBeNull();
+    });
+    expect(within(dialog).getByText("回复正文-402")).toBeInTheDocument();
+  });
+
+  it("跨游标的 refresh 先返回时翻页按钮仍锁定", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(500, { body: "同轮回复" }), 201);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 40 }),
+        items: Array.from({ length: 20 }, (_, index) => replyItem(402 + index)),
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 40 条")).toBeInTheDocument();
+    });
+
+    // 加载第二页
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 40 }),
+        items: Array.from({ length: 20 }, (_, index) => replyItem(422 + index)),
+        nextAfter: 40,
+      });
+      await Promise.resolve();
+    });
+
+    // 发表：结算刷新在第二页的游标上发起（挂起）
+    await publishReply(dialog, "同轮回复");
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+
+    // 展开第三页（另一游标），此时按钮锁定
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(queue.length).toBe(4);
+    });
+    expect(
+      within(dialog).getByRole("button", { name: "正在读取更多回复…" }),
+    ).toBeDisabled();
+
+    // 摘要刷新先返回：不得提前解锁第三页按钮
+    await act(async () => {
+      queue[2].resolve({
+        root: rootItem({ replyCount: 41 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    expect(
+      within(dialog).getByRole("button", { name: "正在读取更多回复…" }),
+    ).toBeDisabled();
+
+    // 第三页返回后才解锁
+    await act(async () => {
+      queue[3].resolve({
+        root: rootItem({ replyCount: 41 }),
+        items: [replyItem(442)],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByRole("button", { name: "正在读取更多回复…" }),
+      ).toBeNull();
+    });
+  });
+
 });

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearCommentPendingRefresh, commentRootKey, getCommentRootEventsAfter, getCommentRootSnapshot, resetCommentWriteStore, setCommentPendingRefresh, settleCommentWrite, startCommentWrite, subscribeCommentRootEvents, subscribeCommentSlugEvents } from "./commentWriteStore";
+import { clearCommentPendingRefresh, commentReplyScope, commentRootKey, getCommentDraftVersion, getCommentRootEventsAfter, getCommentRootSnapshot, resetCommentWriteStore, setCommentPendingRefresh, settleCommentWrite, startCommentWrite, subscribeCommentDraftVersion, subscribeCommentRootEvents, subscribeCommentSlugEvents } from "./commentWriteStore";
 import type { CommentWriteEvent } from "./commentWriteStore";
 import { replyItem } from "./noteCommentsWriteTestKit";
+import { readCommentDraft, writeCommentDraft } from "../data/comments";
 import type { CommentItem } from "../data/comments";
 
 describe("札记评论楼中楼写入侧（S5）· 写入侧 store 单测", () => {
@@ -14,6 +15,42 @@ describe("札记评论楼中楼写入侧（S5）· 写入侧 store 单测", () =
     vi.restoreAllMocks();
     globalThis.sessionStorage.clear();
     resetCommentWriteStore();
+  });
+
+  it("store 结算成功时清空草稿：订阅者收到版本通知时草稿已清空", () => {
+    const scope = commentReplyScope(401);
+    writeCommentDraft("cc-source-analysis", "草稿正文", scope);
+    const seen: Array<{ body: string | null; version: number }> = [];
+    const unsubscribe = subscribeCommentDraftVersion(
+      "cc-source-analysis",
+      scope,
+      () => {
+        seen.push({
+          body: readCommentDraft("cc-source-analysis", scope),
+          version: getCommentDraftVersion("cc-source-analysis", scope),
+        });
+      },
+    );
+
+    startCommentWrite("cc-source-analysis", { parentId: 401, kind: "create" });
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "created",
+        kind: "create",
+        parentId: 401,
+        comment: replyItem(500) as unknown as CommentItem,
+        submitted: { parentId: 401, replyToId: null, body: "草稿正文" },
+      },
+    );
+    unsubscribe();
+
+    // 草稿清理由 store 在结算时完成：通知到达时草稿与版本都已同步
+    expect(seen).toHaveLength(1);
+    expect(seen[0].body).toBe("");
+    expect(seen[0].version).toBe(1);
+    expect(readCommentDraft("cc-source-analysis", scope)).toBe("");
   });
 
   it("store 事件通道：补发快照序号之后的事件，事件自带完整载荷，失败与中止同样移除表项", () => {
