@@ -59,8 +59,8 @@ interface NoteCommentCardProps {
   onCommentDeleted?: (commentId: number) => void;
   /** 拿到权威根摘要后写回容器（items 与 localCreatedRef）。 */
   onRootSummaryUpdated?: (rootId: number, root: CommentItem) => void;
-  /** 点击回复预览入口时打开评论详情面板（只读楼中楼）。 */
-  onOpenThread?: (item: CommentItem) => void;
+  /** 点击回复预览入口时打开评论详情面板（只读楼中楼）；第二个参数是触发入口元素，用于关闭时回焦。 */
+  onOpenThread?: (item: CommentItem, trigger: HTMLElement) => void;
 }
 
 export function NoteCommentCard({
@@ -288,7 +288,7 @@ export function NoteCommentCard({
               type="button"
               className="note-comment-preview-btn"
               aria-label={"查看全部 " + item.replyCount + " 条回复"}
-              onClick={() => onOpenThread?.(item)}
+              onClick={(event) => onOpenThread?.(item, event.currentTarget)}
             >
               {item.latestReply ? (
                 <span className="note-comment-preview-latest">

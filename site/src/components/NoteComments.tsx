@@ -43,6 +43,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const [threadRootId, setThreadRootId] = useState<number | null>(null);
   /** 打开面板时锁存的根评论快照（根评论被移除后面板仍能保活展示）。 */
   const [threadRoot, setThreadRoot] = useState<CommentItem | null>(null);
+  /** 打开面板的触发入口元素：关闭面板时把焦点还原到它。 */
+  const [threadTrigger, setThreadTrigger] = useState<HTMLElement | null>(null);
 
   const loadMoreCtrlRef = useRef<AbortController | null>(null);
   const conflictCtrlRef = useRef<AbortController | null>(null);
@@ -55,6 +57,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     setRepliesEnabled(false);
     setThreadRootId(null);
     setThreadRoot(null);
+    setThreadTrigger(null);
   }, [slug]);
 
   useEffect(() => {
@@ -233,11 +236,15 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     [],
   );
 
-  /** 打开只读楼中楼面板：锁存根评论快照，面板自己持有回复列表。 */
-  const handleOpenThread = useCallback((root: CommentItem) => {
-    setThreadRoot(root);
-    setThreadRootId(root.id);
-  }, []);
+  /** 打开只读楼中楼面板：锁存根评论快照与触发入口，面板自己持有回复列表。 */
+  const handleOpenThread = useCallback(
+    (root: CommentItem, trigger: HTMLElement) => {
+      setThreadRoot(root);
+      setThreadRootId(root.id);
+      setThreadTrigger(trigger);
+    },
+    [],
+  );
 
   const handleThreadSummaryUpdated = useCallback(
     (root: CommentItem) => {
@@ -324,6 +331,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       {threadRootId !== null && threadRoot ? (
         <NoteCommentThread
           root={threadRoot}
+          trigger={threadTrigger}
           viewerStatus={viewerStatus}
           viewer={viewer}
           onClose={() => setThreadRootId(null)}

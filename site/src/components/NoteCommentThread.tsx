@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   CommentApiError,
@@ -13,6 +13,8 @@ import type { ViewerLoadStatus } from "./NoteCommentComposer";
 export interface NoteCommentThreadProps {
   /** 打开面板时锁存的根评论快照；面板存续期间外部列表变化不会覆盖它。 */
   root: CommentItem;
+  /** 打开面板的触发入口元素：关闭时把焦点还原到它；元素已卸载则回退到评论区标题。 */
+  trigger?: HTMLElement | null;
   viewerStatus: ViewerLoadStatus;
   viewer: ViewerSession | null;
   onClose: () => void;
@@ -23,6 +25,15 @@ export interface NoteCommentThreadProps {
 }
 
 type ThreadStatus = "loading" | "ready" | "error";
+
+/** 根评论已被删除（服务端 404 comment_not_found）。 */
+function isRootDeletedError(error: unknown): boolean {
+  return (
+    error instanceof CommentApiError &&
+    error.status === 404 &&
+    error.code === "comment_not_found"
+  );
+}
 
 /**
  * 统一合并回复：按 id 去重后按 id 升序排序。
@@ -45,6 +56,7 @@ function mergeReplyItems(
  */
 export function NoteCommentThread({
   root,
+  trigger = null,
   viewerStatus,
   viewer,
   onClose,
@@ -65,7 +77,7 @@ export function NoteCommentThread({
 
   const closeRef = useRef<HTMLButtonElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLElement | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(trigger);
   const loadMoreCtrlRef = useRef<AbortController | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -73,6 +85,15 @@ export function NoteCommentThread({
   summaryRef.current = onRootSummaryUpdated;
   const rootDeletedRef = useRef(onRootDeleted);
   rootDeletedRef.current = onRootDeleted;
+
+  /** 根评论已被删除：面板保持挂载、隐藏回复列表、焦点移到关闭按钮。 */
+  const enterRootDeleted = useCallback(() => {
+    setRootDeleted(true);
+    setStatus("ready");
+    setLoadMoreError(null);
+    closeRef.current?.focus();
+    rootDeletedRef.current?.(rootId);
+  }, [rootId]);
 
   // 打开即拉第 1 页
   useEffect(() => {
@@ -92,16 +113,9 @@ export function NoteCommentThread({
       })
       .catch((error: unknown) => {
         if (isAbortLike(error, ctrl.signal)) return;
-        if (
-          error instanceof CommentApiError &&
-          error.status === 404 &&
-          error.code === "comment_not_found"
-        ) {
-          // 根评论已被删除：面板保持挂载，由用户关闭
-          setRootDeleted(true);
-          setStatus("ready");
-          closeRef.current?.focus();
-          rootDeletedRef.current?.(rootId);
+        // 根评论已被删除：面板保持挂载，由用户关闭
+        if (isRootDeletedError(error)) {
+          enterRootDeleted();
           return;
         }
         setStatus("error");
@@ -111,7 +125,7 @@ export function NoteCommentThread({
     return () => {
       ctrl.abort();
     };
-  }, [rootId, reloadSeq]);
+  }, [rootId, reloadSeq, enterRootDeleted]);
 
   useEffect(() => {
     return () => {
@@ -139,6 +153,11 @@ export function NoteCommentThread({
       })
       .catch((error: unknown) => {
         if (isAbortLike(error, ctrl.signal)) return;
+        // 翻页途中根评论被他人删除：与首屏一致进入已删除态
+        if (isRootDeletedError(error)) {
+          enterRootDeleted();
+          return;
+        }
         setLoadMoreError("更多回复暂时无法读取，请重试。");
       })
       .finally(() => {
@@ -152,9 +171,8 @@ export function NoteCommentThread({
 
   // 面板范式（复用看图弹层）：portal 到 body + 背景 inert + Esc 关闭 + 焦点还原
   useEffect(() => {
-    const active = document.activeElement;
-    triggerRef.current = active instanceof HTMLElement ? active : null;
-
+    // 触发入口在挂载时锁定：面板存续期间外部列表变化不影响回焦落点
+    const trigger = triggerRef.current;
     const background = [...document.body.children].filter(
       (el) => !el.contains(backdropRef.current) && !el.hasAttribute("inert"),
     );
@@ -171,7 +189,6 @@ export function NoteCommentThread({
       document.removeEventListener("keydown", onKey);
       // 必须解除 inert，否则背景不可聚焦
       background.forEach((el) => el.removeAttribute("inert"));
-      const trigger = triggerRef.current;
       if (trigger && trigger.isConnected) {
         trigger.focus();
       } else {

@@ -241,6 +241,102 @@ describe("札记评论楼中楼只读视图（S4）", () => {
     );
   });
 
+  it("不预先聚焦触发入口时，关闭面板后焦点仍回到该入口", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/me/") return Promise.resolve(jsonResponse(GUEST_SESSION));
+      if (url === "/api/comments/401/replies/") {
+        return Promise.resolve(
+          jsonResponse({ root: rootItem(), items: [replyItem(402)], nextAfter: null }),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({
+          items: [rootItem()],
+          nextBefore: null,
+          repliesEnabled: true,
+        }),
+      );
+    });
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const card = (await screen.findByText("带回复的根评论")).closest("li")!;
+    const entry = within(card).getByRole("button", { name: "查看全部 3 条回复" });
+
+    // 不预先 focus：焦点还原不能依赖浏览器点击后自动聚焦按钮的行为
+    fireEvent.click(entry);
+
+    const dialog = await screen.findByRole("dialog");
+    const closeBtn = within(dialog).getByRole("button", { name: "关闭评论详情" });
+    await waitFor(() => {
+      expect(closeBtn).toHaveFocus();
+    });
+
+    fireEvent.click(closeBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect(document.activeElement).toBe(entry);
+  });
+
+  it("翻页途中根评论被删除（分页返回 404）时同样进入已删除态并移除根卡片", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/me/") return Promise.resolve(jsonResponse(GUEST_SESSION));
+      if (url.startsWith("/api/comments/401/replies/")) {
+        if (url.includes("after=99")) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: "comment_not_found", message: "未找到对应的评论。" },
+              404,
+            ),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            root: rootItem(),
+            items: [replyItem(402)],
+            nextAfter: 99,
+          }),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({
+          items: [rootItem()],
+          nextBefore: null,
+          repliesEnabled: true,
+        }),
+      );
+    });
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const card = (await screen.findByText("带回复的根评论")).closest("li")!;
+    fireEvent.click(
+      within(card).getByRole("button", { name: "查看全部 3 条回复" }),
+    );
+
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText("回复正文-402");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+
+    // 分页 404 与首屏 404 同样进入「该评论已被删除」状态
+    expect(
+      await within(dialog).findByText("该评论已被删除"),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
+    expect(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    ).toHaveFocus();
+
+    // 根评论卡片被容器移除
+    await waitFor(() => {
+      expect(card).not.toBeInTheDocument();
+    });
+  });
+
   it("展开更多回复按服务端游标分页，合并后严格升序且不丢条目", async () => {
     const requested: string[] = [];
 
