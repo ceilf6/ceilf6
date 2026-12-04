@@ -1024,5 +1024,83 @@ describe("札记评论楼中楼写入侧（S5）· 容器路由与写入时序",
     });
 
     expect(screen.queryByText("根评论正文")).toBeNull();
+  });  it("面板重开后容器仍在途的旧刷新不得覆盖主卡片摘要", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    api.state.root = rootItem({ replyCount: 1 });
+    api.state.listItems = [rootItem({ replyCount: 1 })];
+    api.state.replyPages = {
+      first: { items: [replyItem(402)], nextAfter: null },
+    };
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+    let panelOpen = true;
+    const refreshQueue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      if (panelOpen) {
+        return Promise.resolve({
+          root: api.state.root,
+          items: api.state.replyPages.first.items,
+          nextAfter: null,
+        });
+      }
+      const pending = deferred<unknown>();
+      refreshQueue.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "关闭后落定的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 关闭面板：写入落定后由容器发起刷新（挂起）
+    panelOpen = false;
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    await act(async () => {
+      const reply = replyItem(500, { body: "关闭后落定的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(refreshQueue.length).toBe(1);
+    });
+
+    // 重开面板：面板首屏返回更新的权威摘要（3 条）
+    panelOpen = true;
+    api.state.root = rootItem({ replyCount: 3 });
+    const dialog2 = await openThreadViaReply();
+    await waitFor(() => {
+      expect(within(dialog2).getByText("相关回复共 3 条")).toBeInTheDocument();
+    });
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card).getByRole("button", { name: "查看全部 3 条回复" }),
+      ).toBeInTheDocument();
+    });
+
+    // 旧容器刷新随后返回：不得把主卡片摘要改回旧值
+    await act(async () => {
+      refreshQueue[0].resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    expect(
+      within(card).getByRole("button", { name: "查看全部 3 条回复" }),
+    ).toBeInTheDocument();
+    expect(within(dialog2).getByText("相关回复共 3 条")).toBeInTheDocument();
   });
+
 });

@@ -14,6 +14,7 @@ describe("札记评论楼中楼写入侧（S5）· 面板分页与写入一致�
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     globalThis.sessionStorage.clear();
     resetCommentWriteStore();
   });
@@ -1346,5 +1347,274 @@ describe("札记评论楼中楼写入侧（S5）· 面板分页与写入一致�
       await Promise.resolve();
     });
     expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
+  });  it("旧首屏请求晚到的 500 不把面板切回错误态", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(500, { body: "先发表" }), 201);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏在途时发表回复：结算重发的首屏先成功
+    await publishReply(dialog, "先发表");
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: [replyItem(500, { body: "先发表" })],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 1 条")).toBeInTheDocument();
+    });
+
+    // 旧首屏随后返回 500：不得把面板切回错误态，也不得回退列表
+    await act(async () => {
+      queue[0].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    expect(within(dialog).getByText("相关回复共 1 条")).toBeInTheDocument();
+    expect(
+      within(dialog).queryByText("回复暂时无法读取，请稍后重试。"),
+    ).toBeNull();
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(1);
   });
+
+  it("旧分页请求晚到的 500 不提前解锁分页，也不写错误提示", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(500, { body: "先发表" }), 201);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 20 }),
+        items: Array.from({ length: 20 }, (_, index) => replyItem(402 + index)),
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByRole("button", { name: "展开更多回复" }),
+      ).toBeInTheDocument();
+    });
+
+    // 展开更多回复：请求在途
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+
+    // 发表回复：结算重发同一游标
+    await publishReply(dialog, "先发表");
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+
+    // 旧分页请求返回 500：不得解锁分页、不得写错误提示
+    await act(async () => {
+      queue[1].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    expect(
+      within(dialog).getByRole("button", { name: "正在读取更多回复…" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByText("更多回复暂时无法读取，请重试。"),
+    ).toBeNull();
+
+    // 重发的分页成功：分页正常解锁
+    await act(async () => {
+      queue[2].resolve({
+        root: rootItem({ replyCount: 21 }),
+        items: Array.from({ length: 20 }, (_, index) => replyItem(402 + index)),
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 21 条")).toBeInTheDocument();
+    });
+  });
+
+  it("存储写入失败时旧发表成功不会清掉尚未发表的新正文", async () => {
+    const api = installApi();
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+    // 可控存储：B 的写入因配额失败，存储里仍留着 A
+    const storageData = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => storageData.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (value === "存储写不进去的新正文") {
+          throw new Error("QuotaExceededError");
+        }
+        storageData.set(key, value);
+      },
+      removeItem: (key: string) => {
+        storageData.delete(key);
+      },
+      clear: () => {
+        storageData.clear();
+      },
+      key: () => null,
+      length: 0,
+    });
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // A 已持久化并提交
+    fireEvent.change(panelComposer(dialog), {
+      target: { value: "先发表的正文" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "发表回复" }));
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+    expect(
+      storageData.get(
+        "wangjinghong:note-comment-draft:cc-source-analysis:reply:401",
+      ),
+    ).toBe("先发表的正文");
+
+    // 用户改写为 B：存储写入失败，B 只存在于输入框
+    fireEvent.change(panelComposer(dialog), {
+      target: { value: "存储写不进去的新正文" },
+    });
+    expect(panelComposer(dialog).value).toBe("存储写不进去的新正文");
+    expect(
+      storageData.get(
+        "wangjinghong:note-comment-draft:cc-source-analysis:reply:401",
+      ),
+    ).toBe("先发表的正文");
+
+    // A 的 201 到达：不得清掉 B
+    await act(async () => {
+      const reply = replyItem(500, { body: "先发表的正文" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(panelComposer(dialog).value).toBe("存储写不进去的新正文");
+    });
+  });
+
+  it("关闭并重开面板后才交付目标 404：重开的面板给出提示并复位回复目标", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    api.state.root = rootItem({ replyCount: 1 });
+    api.state.replyPages = {
+      first: { items: [replyItem(402, { author })], nextAfter: null },
+    };
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    const replyCard = (await within(dialog).findByText("回复正文-402")).closest(
+      "li",
+    )!;
+
+    // 回复成员甲并提交（请求在途）
+    fireEvent.click(
+      within(replyCard).getByRole("button", { name: "回复 成员甲" }),
+    );
+    await publishReply(dialog, "会被拒绝的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 关闭并重开面板
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    const dialog2 = await openThreadViaReply();
+
+    // 旧请求的 404 此刻才送达
+    await act(async () => {
+      postDeferred.resolve(
+        jsonResponse(
+          { code: "reply_target_not_found", message: "被回复的评论已被删除。" },
+          404,
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        within(dialog2).getByText("被回复的评论已被删除，已改为回复主评论。"),
+      ).toBeInTheDocument();
+    });
+    expect(within(dialog2).queryByText("回复 成员甲")).toBeNull();
+  });
+
+  it("关闭并重开面板后才交付旧 201：回复只出现一次且计数不翻倍", async () => {
+    const api = installApi();
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "迟到才送达的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 关闭并重开同一楼
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    const dialog2 = await openThreadViaReply();
+
+    // 旧 201 此刻才送达
+    await act(async () => {
+      const reply = replyItem(500, { body: "迟到才送达的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(within(dialog2).getByText("迟到才送达的回复")).toBeInTheDocument();
+    });
+    expect(within(dialog2).getByText("相关回复共 1 条")).toBeInTheDocument();
+    expect(threadReplyList(dialog2).querySelectorAll("li").length).toBe(1);
+  });
+
 });
