@@ -8,6 +8,7 @@ import {
 } from "../data/comments";
 import { NoteCommentCard } from "./NoteCommentCard";
 import { NoteCommentComposer, type ViewerLoadStatus } from "./NoteCommentComposer";
+import { NoteCommentThread } from "./NoteCommentThread";
 import { useSession } from "../session/SessionProvider";
 import "./NoteComments.css";
 
@@ -38,6 +39,12 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [reloadSeq, setReloadSeq] = useState(0);
+  /** 正在浏览的楼中楼根评论 id；null 表示面板未打开。 */
+  const [threadRootId, setThreadRootId] = useState<number | null>(null);
+  /** 打开面板时锁存的根评论快照（根评论被移除后面板仍能保活展示）。 */
+  const [threadRoot, setThreadRoot] = useState<CommentItem | null>(null);
+  /** 打开面板的触发入口元素：关闭面板时把焦点还原到它。 */
+  const [threadTrigger, setThreadTrigger] = useState<HTMLElement | null>(null);
 
   const loadMoreCtrlRef = useRef<AbortController | null>(null);
   const conflictCtrlRef = useRef<AbortController | null>(null);
@@ -48,6 +55,9 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     localCreatedRef.current = [];
     setItems([]);
     setRepliesEnabled(false);
+    setThreadRootId(null);
+    setThreadRoot(null);
+    setThreadTrigger(null);
   }, [slug]);
 
   useEffect(() => {
@@ -226,6 +236,23 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     [],
   );
 
+  /** 打开只读楼中楼面板：锁存根评论快照与触发入口，面板自己持有回复列表。 */
+  const handleOpenThread = useCallback(
+    (root: CommentItem, trigger: HTMLElement) => {
+      setThreadRoot(root);
+      setThreadRootId(root.id);
+      setThreadTrigger(trigger);
+    },
+    [],
+  );
+
+  const handleThreadSummaryUpdated = useCallback(
+    (root: CommentItem) => {
+      handleRootSummaryUpdated(root.id, root);
+    },
+    [handleRootSummaryUpdated],
+  );
+
   const handleLoadMore = () => {
     if (nextBefore === null || loadingMore) return;
 
@@ -261,7 +288,11 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   return (
     <section className="note-comments" aria-labelledby="note-comments-heading">
       <div className="note-comments-head">
-        <h2 id="note-comments-heading" className="note-comments-title">
+        <h2
+          id="note-comments-heading"
+          className="note-comments-title"
+          tabIndex={-1}
+        >
           评论
         </h2>
         {status === "ready" && items.length > 0 ? (
@@ -291,9 +322,22 @@ export function NoteComments({ slug }: NoteCommentsProps) {
               repliesEnabled={repliesEnabled}
               onCommentDeleted={handleRootDeleted}
               onRootSummaryUpdated={handleRootSummaryUpdated}
+              onOpenThread={handleOpenThread}
             />
           ))}
         </ol>
+      ) : null}
+
+      {threadRootId !== null && threadRoot ? (
+        <NoteCommentThread
+          root={threadRoot}
+          trigger={threadTrigger}
+          viewerStatus={viewerStatus}
+          viewer={viewer}
+          onClose={() => setThreadRootId(null)}
+          onRootSummaryUpdated={handleThreadSummaryUpdated}
+          onRootDeleted={handleRootDeleted}
+        />
       ) : null}
 
       {status === "loading" ? (
