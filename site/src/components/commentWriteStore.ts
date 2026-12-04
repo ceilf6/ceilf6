@@ -99,6 +99,8 @@ export interface CommentWriteEvent {
 /** 快照通道的内容：在途写入数 + 结算序号。 */
 export interface CommentRootSnapshot {
   inFlight: number;
+  /** 在途的「发表」写入数：面板发表框只看它（删除在途时提交按钮仍可用）。 */
+  createInFlight: number;
   seq: number;
 }
 
@@ -156,7 +158,7 @@ function getRootState(rootKey: string): RootState {
     state = {
       entries: new Map(),
       seq: 0,
-      snapshot: { inFlight: 0, seq: 0 },
+      snapshot: { inFlight: 0, createInFlight: 0, seq: 0 },
       listeners: new Set(),
       eventListeners: new Set(),
     };
@@ -166,7 +168,15 @@ function getRootState(rootKey: string): RootState {
 }
 
 function refreshSnapshot(state: RootState): void {
-  state.snapshot = { inFlight: state.entries.size, seq: state.seq };
+  let createInFlight = 0;
+  state.entries.forEach((entry) => {
+    if (entry.kind === "create") createInFlight += 1;
+  });
+  state.snapshot = {
+    inFlight: state.entries.size,
+    createInFlight,
+    seq: state.seq,
+  };
 }
 
 /** 读取某根评论的快照：面板用 useSyncExternalStore 订阅。 */

@@ -120,15 +120,18 @@ export function NoteCommentComposer({
 
   // 草稿初始化只依赖 (slug, scope)：同线程切换被回复者保留草稿与提示
   useEffect(() => {
-    submitCtrlRef.current?.abort();
-    submitCtrlRef.current = null;
+    // 面板内 keepRequestOnUnmount：不中止已发出的请求（服务端可能已提交），
+    // 作用域变化同样不中止，否则切页会取消已提交的发表。
+    if (!keepRequestOnUnmount) {
+      submitCtrlRef.current?.abort();
+      submitCtrlRef.current = null;
+    }
     setDraft(readCommentDraft(slug, scope));
     setWebsite("");
     setSubmitting(false);
     setSubmitError(null);
 
     return () => {
-      // 面板内 keepRequestOnUnmount：不中止已发出的请求，服务端可能已提交
       if (!keepRequestOnUnmount) {
         submitCtrlRef.current?.abort();
         submitCtrlRef.current = null;

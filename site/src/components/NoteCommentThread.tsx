@@ -191,7 +191,6 @@ export function NoteCommentThread({
     readSnapshot,
     readSnapshot,
   );
-  const inFlightWrites = snapshot.inFlight;
 
   if (eventBaselineRef.current === null) {
     eventBaselineRef.current = snapshot.seq;
@@ -604,7 +603,8 @@ export function NoteCommentThread({
     // 草稿清理由容器持有的稳定回调按「比对后清空」统一执行
   }, []);
 
-  const createInFlight = inFlightWrites > 0;
+  // 发表框只关心「发表」类在途写入：删除在途时提交按钮仍可用
+  const createInFlight = snapshot.createInFlight > 0;
 
   return createPortal(
     <div

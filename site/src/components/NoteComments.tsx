@@ -72,23 +72,39 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const conflictCtrlRef = useRef<AbortController | null>(null);
   const conflictPromiseRef = useRef<Promise<ViewerSession | null> | null>(null);
   const localCreatedRef = useRef<CommentItem[]>([]);
+  /**
+   * 列表项的同步镜像：根列表响应与写入摘要都要逐根比对，
+   * 用 state 会在同一 tick 内读到过期摘要（列表响应可能覆盖刚落定的权威值）。
+   */
   const itemsRef = useRef<CommentItem[]>([]);
-  itemsRef.current = items;
+  /**
+   * 各根评论最近一次已知的权威摘要缓存。
+   *
+   * 摘要刷新可能先于根列表响应到达（列表仍在加载时 items 为空），
+   * 缓存保证这次权威值不会丢：随后列表响应按写入序号比对时优先采用缓存值。
+   */
+  const rootSummaryRef = useRef<Map<number, CommentItem>>(new Map());
   /** 根列表请求发起时记录的各根评论写入序号映射。 */
   const listSeqRef = useRef<Map<number, number>>(new Map());
   /** 每个根评论最新发起的权威刷新令牌：只让最新发起的那次生效。 */
   const refreshTokensRef = useRef<Map<number, number>>(new Map());
   const refreshCtrlsRef = useRef<Map<number, AbortController>>(new Map());
 
-  useEffect(() => {
+  // 切换札记时在渲染期复位：面板必须立即卸载，
+  // 否则面板内的发表框会带着新 slug 重渲染一次并中止在途请求。
+  const [renderedSlug, setRenderedSlug] = useState(slug);
+  if (renderedSlug !== slug) {
+    setRenderedSlug(slug);
     localCreatedRef.current = [];
+    itemsRef.current = [];
+    rootSummaryRef.current.clear();
     setItems([]);
     setRepliesEnabled(false);
     setThreadRootId(null);
     setThreadRoot(null);
     setThreadTrigger(null);
     setThreadFocus("close");
-  }, [slug]);
+  }
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -179,23 +195,40 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     );
   }, []);
 
-  const handleCommentCreated = useCallback((created: CommentItem) => {
-    localCreatedRef.current = [
-      created,
-      ...localCreatedRef.current.filter((existing) => existing.id !== created.id),
-    ];
-    setItems((prev) => [
-      created,
-      ...prev.filter((existing) => existing.id !== created.id),
-    ]);
-  }, []);
+  /** 提交列表项：同步更新镜像与 state，避免同 tick 内读到过期值。 */
+  const commitItems = useCallback(
+    (next: CommentItem[] | ((prev: CommentItem[]) => CommentItem[])) => {
+      itemsRef.current =
+        typeof next === "function" ? next(itemsRef.current) : next;
+      setItems(itemsRef.current);
+    },
+    [],
+  );
 
-  const handleCommentDeleted = useCallback((commentId: number) => {
-    localCreatedRef.current = localCreatedRef.current.filter(
-      (existing) => existing.id !== commentId,
-    );
-    setItems((prev) => prev.filter((existing) => existing.id !== commentId));
-  }, []);
+  const handleCommentCreated = useCallback(
+    (created: CommentItem) => {
+      localCreatedRef.current = [
+        created,
+        ...localCreatedRef.current.filter((existing) => existing.id !== created.id),
+      ];
+      commitItems((prev) => [
+        created,
+        ...prev.filter((existing) => existing.id !== created.id),
+      ]);
+    },
+    [commitItems],
+  );
+
+  const handleCommentDeleted = useCallback(
+    (commentId: number) => {
+      rootSummaryRef.current.delete(commentId);
+      localCreatedRef.current = localCreatedRef.current.filter(
+        (existing) => existing.id !== commentId,
+      );
+      commitItems((prev) => prev.filter((existing) => existing.id !== commentId));
+    },
+    [commitItems],
+  );
 
   /** 根评论被删除（自己删除或服务端已不存在）时移除该楼。 */
   const handleRootDeleted = useCallback(
@@ -220,10 +253,11 @@ export function NoteComments({ slug }: NoteCommentsProps) {
               canDelete: root.canDelete,
             }
           : item;
+      rootSummaryRef.current.set(rootId, root);
       localCreatedRef.current = localCreatedRef.current.map(applySummary);
-      setItems((prev) => prev.map(applySummary));
+      commitItems((prev) => prev.map(applySummary));
     },
-    [],
+    [commitItems],
   );
 
   /** 打开只读楼中楼面板：锁存根评论快照与触发入口，面板自己持有回复列表。 */
@@ -381,22 +415,24 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         const current = getCommentRootSnapshot(rootKey);
         if (current.seq === recorded) return item;
         const existing = itemsRef.current.find((prev) => prev.id === item.id);
-        if (!existing) return item;
+        const cached = rootSummaryRef.current.get(item.id);
+        if (!existing && !cached) return item;
         // 仍有在途写入：只保留现值、不发刷新，交给结算刷新处理
         if (current.inFlight === 0) staleRoots.push(item.id);
+        const keep = cached ?? existing!;
         return {
           ...item,
-          replyCount: existing.replyCount,
-          latestReply: existing.latestReply,
-          canDelete: existing.canDelete,
+          replyCount: keep.replyCount,
+          latestReply: keep.latestReply,
+          canDelete: keep.canDelete,
         };
       });
 
-      setItems([...unsyncedLocal, ...merged]);
+      commitItems([...unsyncedLocal, ...merged]);
       setNextBefore(page.nextBefore);
       staleRoots.forEach((rootId) => refreshRootSummary(rootId));
     },
-    [refreshRootSummary, slug],
+    [commitItems, refreshRootSummary, slug],
   );
 
   /** 记录本次列表请求发起时各根评论的写入序号。 */
@@ -417,7 +453,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     loadMoreCtrlRef.current = null;
 
     setStatus("loading");
-    setItems(localCreatedRef.current);
+    commitItems(localCreatedRef.current);
     setNextBefore(null);
     setLoadingMore(false);
     setLoadMoreError(null);
@@ -455,7 +491,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     fetchNoteComments(slug, { before: nextBefore, signal: ctrl.signal })
       .then((page) => {
         if (ctrl.signal.aborted) return;
-        setItems((prev) => {
+        commitItems((prev) => {
           const seen = new Set(prev.map((item) => item.id));
           const appended = page.items.filter((item) => !seen.has(item.id));
           return [...prev, ...appended];
