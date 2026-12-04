@@ -66,6 +66,18 @@ type ThreadStatus = "loading" | "ready" | "error";
 /** 面板内请求类型：advance 合并条目并独占写游标，refresh 只覆盖根摘要，rebuild 替换重建列表。 */
 type RequestType = "advance" | "refresh" | "rebuild";
 
+/**
+ * 请求描述：类型与游标必须成对传递，不得分别取用。
+ *
+ * rebuild 的游标固定为 null：重建会替换整份列表，
+ * 而服务端按 pk > after 返回，带游标的重建只会拿到尾页（会把已加载的前几页丢掉）。
+ */
+type RequestSpec =
+  | { type: "advance"; cursor: number | null }
+  | { type: "refresh"; cursor: number | null }
+  | { type: "rebuild"; cursor: null };
+
+/** 面板内请求：本轮身份与写入权 + 已发出的请求描述。 */
 interface PendingRequest {
   id: number;
   cursor: number | null;
@@ -78,10 +90,23 @@ interface PendingRequest {
   ctrl: AbortController;
 }
 
-interface PendingRefetch {
-  /** advance 合并条目并写游标；refresh 只覆盖 root；rebuild 替换重建整份列表。 */
-  type: "advance" | "refresh" | "rebuild";
-  cursor: number | null;
+/** 待重发条目：与请求描述同型，重建同样只能从首屏发起。 */
+type PendingRefetch = RequestSpec;
+
+/**
+ * 已发出的请求 → 可重发描述：类型与游标成对取出。
+ *
+ * 重建的游标恒为 null：重建会替换整份列表，
+ * 而服务端按 pk > after 返回，带游标的重建只会拿到尾页（会把已加载的前几页丢掉）。
+ */
+function toRefetchSpec(request: PendingRequest): RequestSpec {
+  if (request.type === "rebuild") {
+    return { type: "rebuild", cursor: null };
+  }
+  if (request.type === "refresh") {
+    return { type: "refresh", cursor: request.cursor };
+  }
+  return { type: "advance", cursor: request.cursor };
 }
 
 /**
@@ -219,8 +244,13 @@ export function NoteCommentThread({
   const lastRebuildSignatureRef = useRef<string | null>(null);
   /** 是否有重建在途：避免同一状态并发发起多次重建。 */
   const rebuildInFlightRef = useRef(false);
-  /** 上一次失败请求的类型：手动重试沿用原类型（重建失败仍发重建）。 */
-  const retryTypeRef = useRef<RequestType | null>(null);
+  /**
+   * 上一次失败请求的完整描述：手动重试与结算重发都沿用它。
+   *
+   * 类型与游标必须成对保存：把失败类型与上次成功游标重新组合，
+   * 会让「重建」带着旧游标发出，服务端只返回尾页，整份列表会被尾页替换。
+   */
+  const retrySpecRef = useRef<RequestSpec | null>(null);
   /** 摘要写入权令牌：发放给每个会写根摘要的请求。 */
   const summaryTokenRef = useRef(0);
   /** 最近一次成功写入根摘要的请求令牌：更旧的令牌不得再写。 */
@@ -306,10 +336,13 @@ export function NoteCommentThread({
   }, [invalidateRequest, rootId, slug]);
 
   const issueRequest = useCallback(
-    (type: RequestType, cursor: number | null): number => {
+    (spec: RequestSpec): number => {
       const id = requestIdRef.current + 1;
       requestIdRef.current = id;
       const ctrl = new AbortController();
+      // 类型与游标必须成对使用：重建的游标恒为 null（见 RequestSpec）
+      const type = spec.type;
+      const cursor = spec.cursor;
       const request: PendingRequest = {
         id,
         cursor,
@@ -382,7 +415,7 @@ export function NoteCommentThread({
     const signature = rootState.replyCount + ":" + local;
     // 签名只在重建结果成功应用后登记：被写入打断的重建仍可重发
     if (lastRebuildSignatureRef.current === signature) return;
-    issueRequest("rebuild", null);
+    issueRequest({ type: "rebuild", cursor: null });
   }, [issueRequest]);
 
   const applyPage = useCallback(
@@ -422,10 +455,8 @@ export function NoteCommentThread({
       if (request.type !== "refresh" && request.cursor === null) {
         setStatus("ready");
         setErrorMessage(null);
-        // 列表已装载成功：失败类型失效，后续结算不再沿用它
-        if (request.type === "advance" || request.type === "rebuild") {
-          retryTypeRef.current = null;
-        }
+        // 列表已装载成功：失败请求的描述失效，后续结算不再沿用它
+        retrySpecRef.current = null;
       }
 
       if (request.type === "rebuild") {
@@ -460,7 +491,9 @@ export function NoteCommentThread({
     );
     if (existing) {
       if (REFETCH_TYPE_PRIORITY[entry.type] > REFETCH_TYPE_PRIORITY[existing.type]) {
-        existing.type = entry.type;
+        // 换成类型更强的一条：类型与游标必须成对替换
+        const index = pendingRefetchRef.current.indexOf(existing);
+        pendingRefetchRef.current[index] = entry;
       }
       return;
     }
@@ -475,7 +508,7 @@ export function NoteCommentThread({
     const index = pickStrongestRefetch(pending);
     if (index < 0) return;
     const entry = pending.splice(index, 1)[0];
-    issueRequest(entry.type, entry.cursor);
+    issueRequest(entry);
   }, [issueRequest, rootKey]);
 
   /**
@@ -492,7 +525,7 @@ export function NoteCommentThread({
       for (const other of requestsRef.current.values()) {
         if (other.id !== request.id && other.cursor === request.cursor) return;
       }
-      addPendingRefetch({ type: request.type, cursor: request.cursor });
+      addPendingRefetch(toRefetchSpec(request));
       processPendingRefetch();
     },
     [addPendingRefetch, processPendingRefetch],
@@ -547,12 +580,10 @@ export function NoteCommentThread({
       // 更新的摘要已经生效时，晚到的错误提示只会误导用户。
       if (request.summaryToken < appliedSummaryTokenRef.current) return;
       if (request.type === "rebuild") rebuildInFlightRef.current = false;
-      if (
-        (request.type === "advance" || request.type === "rebuild") &&
-        request.cursor === null
-      ) {
-        // 记录失败类型：手动重试沿用它（重建失败仍按重建替换列表）
-        retryTypeRef.current = request.type;
+      if (request.type !== "refresh" && request.cursor === null) {
+        // 记录失败请求的完整描述：手动重试与结算重发都沿用它，
+        // 不得与上次成功游标重新组合（带游标的重建只会拿到尾页）
+        retrySpecRef.current = toRefetchSpec(request);
         setStatus("error");
         setErrorMessage("回复暂时无法读取，请稍后重试。");
         return;
@@ -566,8 +597,8 @@ export function NoteCommentThread({
   useEffect(() => {
     setStatus("loading");
     setErrorMessage(null);
-    // 手动重试沿用上次失败的请求类型：重建失败后仍发重建（替换而非合并）
-    issueRequest(retryTypeRef.current ?? "advance", null);
+    // 手动重试沿用上次失败请求的完整描述：重建失败后仍发重建（替换而非合并）
+    issueRequest(retrySpecRef.current ?? { type: "advance", cursor: null });
 
     return () => {
       requestsRef.current.forEach((request) => request.ctrl.abort());
@@ -611,26 +642,30 @@ export function NoteCommentThread({
     // rebuild 必须保留替换语义，不能降级成 advance。
     requestsRef.current.forEach((request) => {
       if (request.type === "advance" || request.type === "rebuild") {
-        addPendingRefetch({ type: request.type, cursor: request.cursor });
+        addPendingRefetch(toRefetchSpec(request));
       }
     });
 
     const pending = pendingRefetchRef.current;
     // 待重发里类型最强的一条接管本轮摘要刷新（重建 > 合并 > 只刷新摘要）
     const index = pickStrongestRefetch(pending);
-    // 首屏或重建尚未成功时沿用失败类型：
-    // 只刷新摘要无法恢复回复列表，结算必须重新装载列表。
-    let type: RequestType = retryTypeRef.current ?? "refresh";
-    let cursor = lastAppliedCursorRef.current;
+    // 本轮请求的类型与游标必须成对：默认只刷新摘要（游标沿用已装载的位置）
+    let spec: RequestSpec = {
+      type: "refresh",
+      cursor: lastAppliedCursorRef.current,
+    };
     if (index >= 0) {
-      const entry = pending.splice(index, 1)[0];
-      type = entry.type;
-      cursor = entry.cursor;
+      spec = pending.splice(index, 1)[0];
+    } else if (retrySpecRef.current !== null) {
+      // 首屏或重建尚未成功装载过：沿用失败请求的完整描述。
+      // 只刷新摘要无法恢复回复列表；但也不能把失败类型与上次成功游标
+      // 重新组合——带游标的重建只会拿到尾页，会把整份列表替换成尾页。
+      spec = retrySpecRef.current;
     }
     // 本轮请求已覆盖同游标的待重发条目；本轮权威读取也一并覆盖所有
     // 待重发的摘要刷新（不限游标）：否则旧刷新会在权威分页之后再发一次 GET。
     pendingRefetchRef.current = pending.filter(
-      (item) => item.cursor !== cursor && item.type !== "refresh",
+      (item) => item.cursor !== spec.cursor && item.type !== "refresh",
     );
 
     // 本轮选定权威请求后，在途的旧摘要刷新一并作废（不按游标区分）：
@@ -640,10 +675,10 @@ export function NoteCommentThread({
       invalidateRequest(request);
     });
 
-    issueRequest(type, cursor);
+    issueRequest(spec);
     // 登记「未完成的权威刷新」：负责人变更（面板 ↔ 容器）不改变这项责任，
     // 只有权威摘要成功应用或根评论确认删除才清除。
-    setCommentPendingRefresh(slug, rootId, cursor);
+    setCommentPendingRefresh(slug, rootId, spec.cursor);
   }, [addPendingRefetch, invalidateRequest, issueRequest, rootId, slug]);
 
   const handleWriteEvent = useCallback(
@@ -686,9 +721,9 @@ export function NoteCommentThread({
           (item) => item.id !== deletedId,
         );
         cleanupDeletedReply(deletedId);
-        // 摘要可能已包含本次删除（重挂载后读到的列表摘要）：
-        // 与发表分支同一条规则，不做乐观加减，计数等权威读确认。
-        if (!isCommentRootSummaryUncertain(rootKey)) {
+        // 目标已被他人删除（404 幂等命中）：回复数已被权威读扣过，
+        // 再乐观减一就会多扣一次；只清理条目，计数等权威读确认。
+        if (!outcome.alreadyGone && !isCommentRootSummaryUncertain(rootKey)) {
           const rootState = rootStateRef.current;
           const fullyLoaded = nextAfterRef.current === null;
           const wasLatest =
@@ -782,7 +817,7 @@ export function NoteCommentThread({
     if (nextAfter === null || loadingMore) return;
     setLoadingMore(true);
     setLoadMoreError(null);
-    issueRequest("advance", nextAfter);
+    issueRequest({ type: "advance", cursor: nextAfter });
   };
 
   const handleReplyTarget = useCallback(

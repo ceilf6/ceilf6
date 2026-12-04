@@ -56,6 +56,12 @@ export type CommentWriteOutcome =
       kind: CommentWriteKind;
       parentId: number | null;
       commentId: number;
+      /**
+       * 目标已被他人删除（服务端 404 幂等命中）。
+       *
+       * 条目仍要清理，但回复数已被权威读扣过：此时再乐观减一就会多扣一次。
+       */
+      alreadyGone?: boolean;
       submitted?: CommentSubmittedTarget;
     }
   | {

@@ -299,13 +299,15 @@ export function NoteCommentCard({
 
       if (error instanceof CommentApiError) {
         if (error.status === 404 && error.code === "comment_not_found") {
-          // 幂等删除：视为已删除
+          // 幂等删除：目标已不存在（可能已被他人删除）。
+          // 条目照常清理，但回复数已被权威读扣过，不再乐观减一。
           onCommentDeleted?.(item.id);
           settle({
             status: "deleted",
             kind: "delete",
             parentId,
             commentId: item.id,
+            alreadyGone: true,
           });
           return;
         }
