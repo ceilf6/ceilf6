@@ -10,6 +10,7 @@ from allauth.account.models import EmailAddress
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import RequestDataTooBig, ValidationError
+from django.db import IntegrityError, transaction
 from django.http import HttpRequest, HttpResponse, JsonResponse, RawPostDataException
 from django.views.decorators.csrf import csrf_exempt, csrf_protect
 
@@ -26,6 +27,7 @@ MAX_SQLITE_INT64 = (1 << 63) - 1
 MAX_SQLITE_INT64_DIGITS = 19
 MAX_COMMENT_REQUEST_BYTES = 16_384
 ALLOWED_CREATE_KEYS = frozenset({"body", "expectedAuthorKind", "website"})
+ALLOWED_DELETE_KEYS = frozenset({"expectedReplyCount"})
 REQUIRED_CREATE_KEYS = frozenset({"body", "expectedAuthorKind"})
 VALID_AUTHOR_KINDS = frozenset({"guest", "member"})
 FORBIDDEN_BODY_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
@@ -165,7 +167,7 @@ def _list_note_comments_view(request: HttpRequest, slug: str) -> JsonResponse:
         )
 
     queryset = (
-        Comment.objects.filter(note_slug=slug)
+        Comment.objects.filter(note_slug=slug, parent__isnull=True)
         .select_related("author")
         .only(
             "id",
@@ -365,43 +367,55 @@ def _parse_positive_comment_id(raw_id: str) -> int | None:
     return value
 
 
-def _validate_delete_payload(request: HttpRequest) -> str | None:
+def _parse_delete_payload(request: HttpRequest) -> tuple[int | None, str | None]:
+    """Return (expected_reply_count, error) parsed from the delete request body.
+
+    The body may be empty, "{}" or {"expectedReplyCount": <non-negative int>}.
+    Anything else (unknown fields, wrong types, negative counts) is a 400.
+    """
     raw_length = str(request.META.get("CONTENT_LENGTH", "") or "").strip()
     if raw_length:
         try:
             parsed_len = int(raw_length)
         except ValueError:
-            return "请求体长度头无效。"
+            return None, "请求体长度头无效。"
         if parsed_len < 0 or parsed_len > MAX_COMMENT_REQUEST_BYTES:
-            return "请求体过大，请精简内容后重试。"
+            return None, "请求体过大，请精简内容后重试。"
 
     try:
         raw_body = request.body
     except (RequestDataTooBig, RawPostDataException):
-        return "请求体过大或无法读取，请精简内容后重试。"
+        return None, "请求体过大或无法读取，请精简内容后重试。"
 
     if len(raw_body) > MAX_COMMENT_REQUEST_BYTES:
-        return "请求体过大，请精简内容后重试。"
+        return None, "请求体过大，请精简内容后重试。"
 
     if len(raw_body) == 0:
-        return None
+        return None, None
 
     if (request.content_type or "").lower() != "application/json":
-        return "请求格式必须为 application/json。"
+        return None, "请求格式必须为 application/json。"
 
     try:
         decoded = raw_body.decode("utf-8")
         payload = json.loads(decoded, parse_constant=_reject_json_constant)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return "请求体 JSON 格式无效。"
+        return None, "请求体 JSON 格式无效。"
 
     if not isinstance(payload, dict):
-        return "请求体必须为 JSON 对象。"
+        return None, "请求体必须为 JSON 对象。"
 
-    if payload:
-        return "请求包含未允许的字段。"
+    unknown_keys = set(payload.keys()) - ALLOWED_DELETE_KEYS
+    if unknown_keys:
+        return None, "请求包含未允许的字段。"
 
-    return None
+    if not payload:
+        return None, None
+
+    raw_count = payload["expectedReplyCount"]
+    if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
+        return None, "回复数确认参数无效。"
+    return raw_count, None
 
 
 def _comment_not_found_response() -> JsonResponse:
@@ -415,7 +429,7 @@ def _comment_not_found_response() -> JsonResponse:
 def _delete_comment_post_view(
     request: HttpRequest, comment_id: str
 ) -> HttpResponse:
-    payload_error = _validate_delete_payload(request)
+    expected_reply_count, payload_error = _parse_delete_payload(request)
     if payload_error is not None:
         return json_no_store(
             {"code": "invalid_payload", "message": payload_error},
@@ -449,21 +463,55 @@ def _delete_comment_post_view(
     if parsed_id is None:
         return _comment_not_found_response()
 
-    comment = (
-        Comment.objects.only("id", "author_id").filter(pk=parsed_id).first()
-    )
-    if comment is None:
-        return _comment_not_found_response()
+    try:
+        with transaction.atomic():
+            comment = (
+                Comment.objects.only("id", "author_id", "parent_id")
+                .filter(pk=parsed_id)
+                .first()
+            )
+            if comment is None:
+                return _comment_not_found_response()
 
-    if not can_delete_comment(user, comment):
+            if not can_delete_comment(user, comment):
+                return json_no_store(
+                    {"code": "permission_denied", "message": "无权删除该条评论。"},
+                    status=403,
+                )
+
+            if comment.parent_id is None:
+                reply_count = Comment.objects.filter(parent_id=comment.pk).count()
+                if reply_count > 0 and expected_reply_count != reply_count:
+                    return json_no_store(
+                        {
+                            "code": "reply_count_changed",
+                            "message": (
+                                f"该评论下已有 {reply_count} 条回复，"
+                                "请刷新后重新确认删除。"
+                            ),
+                            "replyCount": reply_count,
+                        },
+                        status=409,
+                    )
+            elif expected_reply_count not in (None, 0):
+                return json_no_store(
+                    {"code": "invalid_payload", "message": "回复数确认参数无效。"},
+                    status=400,
+                )
+
+            deleted_count, _ = Comment.objects.filter(pk=comment.pk).delete()
+            if deleted_count == 0:
+                return _comment_not_found_response()
+    except IntegrityError:
+        # The reply foreign keys are DEFERRABLE INITIALLY DEFERRED, so a
+        # conflicting reply only fails when the transaction commits.
         return json_no_store(
-            {"code": "permission_denied", "message": "无权删除该条评论。"},
-            status=403,
+            {
+                "code": "delete_conflict",
+                "message": "评论状态已变化，请刷新后重试。",
+            },
+            status=409,
         )
-
-    deleted_count, _ = Comment.objects.filter(pk=comment.pk).delete()
-    if deleted_count == 0:
-        return _comment_not_found_response()
 
     return empty_no_store(status=204)
 

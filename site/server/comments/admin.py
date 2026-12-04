@@ -34,7 +34,14 @@ class CommentAdmin(admin.ModelAdmin):
     list_filter = ("note_slug", "created_at")
     list_select_related = ("author",)
     search_fields = ("note_slug", "body", "author__display_name", "author__email")
-    readonly_fields = ("note_slug", "author", "body", "created_at")
+    readonly_fields = (
+        "note_slug",
+        "author",
+        "body",
+        "created_at",
+        "parent",
+        "reply_to",
+    )
 
     @admin.display(description="评论作者", ordering="author__display_name")
     def author_display(self, obj: Comment) -> str:

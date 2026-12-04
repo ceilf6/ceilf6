@@ -7,22 +7,15 @@ import re
 import sqlite3
 import subprocess
 import unittest
-from pathlib import Path
 
 from deploy import remote_server
 from deploy.runtime import DeployConfig, DeployError
-from deploy.tests.helpers import DeploySandbox
-
-
-def _latest_migration(migrations_dir: Path) -> tuple[int, str]:
-    candidates = [
-        (int(prefix), path.stem)
-        for path in migrations_dir.glob("[0-9][0-9][0-9][0-9]_*.py")
-        if (prefix := path.stem.split("_", 1)[0]).isdigit()
-    ]
-    if not candidates:
-        raise AssertionError(f"No numbered migrations found in {migrations_dir}")
-    return max(candidates)
+from deploy.tests.helpers import (
+    DeploySandbox,
+    _latest_migration,
+    next_migration,
+    next_migration_pair,
+)
 
 
 class WriteConstraintRollbackTests(unittest.TestCase):
@@ -57,14 +50,16 @@ class WriteConstraintRollbackTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        (staged_v2_check / "comments" / "migrations" / "0002_tighten_check.py").write_text(
+        check_mig_dir = staged_v2_check / "comments" / "migrations"
+        check_mig_name, check_mig_dep = next_migration(check_mig_dir, "tighten_check")
+        (check_mig_dir / f"{check_mig_name}.py").write_text(
             "from django.db import migrations, models\n"
             "from django.db.models import Q, Value\n"
             "from django.db.models.functions import Chr, Length, Replace, StrIndex, Trim\n"
             "from django.db.models.lookups import Exact, GreaterThanOrEqual, LessThanOrEqual\n"
             "from comments.models import _trimmed_body_expression\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0001_initial')]\n"
+            f"    dependencies = [('comments', {check_mig_dep!r})]\n"
             "    operations = [\n"
             "        migrations.RemoveConstraint(\n"
             "            model_name='comment',\n"
@@ -104,10 +99,12 @@ class WriteConstraintRollbackTests(unittest.TestCase):
         # 2. Add a UNIQUE index on `comments_comment(note_slug, body)`:
         #    code-only rollback to v1 MUST fail before switching `current`!
         staged_v2_uniq = sbx.clone_staged_server("v2-uniq")
-        (staged_v2_uniq / "comments" / "migrations" / "0002_add_uniq.py").write_text(
+        uniq_mig_dir = staged_v2_uniq / "comments" / "migrations"
+        uniq_mig_name, uniq_mig_dep = next_migration(uniq_mig_dir, "add_uniq")
+        (uniq_mig_dir / f"{uniq_mig_name}.py").write_text(
             "from django.db import migrations\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0001_initial')]\n"
+            f"    dependencies = [('comments', {uniq_mig_dep!r})]\n"
             "    operations = [\n"
             "        migrations.RunSQL(\n"
             "            'CREATE UNIQUE INDEX comments_slug_body_uniq ON comments_comment (note_slug, body);'\n"
@@ -171,12 +168,14 @@ class WriteConstraintRollbackTests(unittest.TestCase):
         # 3. Add a FOREIGN KEY constraint (both on `Comment` itself and restrictive inbound FK from extra table):
         #    code-only rollback to v1 MUST fail before switching `current`!
         staged_v2_fk = sbx.clone_staged_server("v2-fk")
-        (staged_v2_fk / "comments" / "migrations" / "0002_add_fk.py").write_text(
+        fk_mig_dir = staged_v2_fk / "comments" / "migrations"
+        fk_mig_name, fk_mig_dep = next_migration(fk_mig_dir, "add_fk")
+        (fk_mig_dir / f"{fk_mig_name}.py").write_text(
             "from django.conf import settings\n"
             "from django.db import migrations, models\n"
             "import django.db.models.deletion\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0001_initial')]\n"
+            f"    dependencies = [('comments', {fk_mig_dep!r})]\n"
             "    operations = [\n"
             "        migrations.AddField(\n"
             "            model_name='comment',\n"
@@ -239,7 +238,11 @@ class WriteConstraintRollbackTests(unittest.TestCase):
         remote_server.deploy_release(cfg, staged_server=staged_v1, release_id="v1-hist")
 
         staged_v2 = sbx.clone_staged_server("v2-hist-dropped")
-        (staged_v2 / "comments" / "migrations" / "0002_hist_runpython.py").write_text(
+        hist_mig_dir = staged_v2 / "comments" / "migrations"
+        hist_mig_name, drop_mig_name, hist_mig_dep = next_migration_pair(
+            hist_mig_dir, "hist_runpython", "drop_temp_hist_col"
+        )
+        (hist_mig_dir / f"{hist_mig_name}.py").write_text(
             "from django.db import migrations, models\n"
             "def mutate_on_default_db(apps, schema_editor):\n"
             "    print('RunPython progress output on stdout must not break JSON schema dump')\n"
@@ -248,7 +251,7 @@ class WriteConstraintRollbackTests(unittest.TestCase):
             "    list(Comment.objects.values_list('temp_hist_col', flat=True))\n"
             "    Comment.objects.all().update(body='CLOBBERED-BY-HISTORICAL-RUNPYTHON')\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0001_initial')]\n"
+            f"    dependencies = [('comments', {hist_mig_dep!r})]\n"
             "    operations = [\n"
             "        migrations.AddField(\n"
             "            model_name='comment',\n"
@@ -259,10 +262,10 @@ class WriteConstraintRollbackTests(unittest.TestCase):
             "    ]\n",
             encoding="utf-8",
         )
-        (staged_v2 / "comments" / "migrations" / "0003_drop_temp_hist_col.py").write_text(
+        (hist_mig_dir / f"{drop_mig_name}.py").write_text(
             "from django.db import migrations\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0002_hist_runpython')]\n"
+            f"    dependencies = [('comments', {hist_mig_name!r})]\n"
             "    operations = [\n"
             "        migrations.RemoveField(model_name='comment', name='temp_hist_col'),\n"
             "    ]\n",
@@ -283,7 +286,7 @@ class WriteConstraintRollbackTests(unittest.TestCase):
         # 1. No-migration deploy v3 (copies v2's migrations): runs `verify-schema` BEFORE backup/maintenance.
         #    Must SUCCEED (even though `temp_hist_col` no longer exists on live DB) AND must NOT touch live rows!
         staged_v3 = sbx.clone_staged_server("v3-no-mig")
-        for mig_name in ("0002_hist_runpython.py", "0003_drop_temp_hist_col.py"):
+        for mig_name in (f"{hist_mig_name}.py", f"{drop_mig_name}.py"):
             (staged_v3 / "comments" / "migrations" / mig_name).write_text(
                 (staged_v2 / "comments" / "migrations" / mig_name).read_text(encoding="utf-8"),
                 encoding="utf-8",

@@ -145,6 +145,8 @@
 
   > **表结构兼容性提示**：不带 `--restore-db` 的 `rollback` 仅回退后端代码与 `shared/venv` 依赖，保留当前数据库中的全部新评论与用户数据（适用于常规代码回退或向后兼容的新增列/索引迁移）。若待回退的新版本曾执行过**不向后兼容的表结构破坏性变更**（如重命名/删除旧代码仍依赖的列），请按下述命令配合 `--restore-db` 同步恢复对应版本的迁移前数据库快照。
 
+  > **评论楼中楼迁移（`comments.0002_comment_replies`）的回退影响**：该迁移为 `comments_comment` 新增 `parent` / `reply_to` 两个自引用外键、`comments_parent_id_id_idx` 复合索引与合并 CHECK `comments_reply_thread_shape`，因此**纯代码回退到引入回复功能之前的版本会被 schema 门禁拒绝**（`fks constraints differ` / `checks constraints differ`），只能向前修复，或用 `rollback --to <上一版本> --restore-db <迁移前快照>`（会丢弃迁移后产生的数据）。同一迁移下的**纯代码回退（schema 相同）是安全的**：S1 已落地根列表 `parent__isnull=True` 过滤与删除端点的 `expectedReplyCount` 核对，有回复的根评论在未携带确认数时返回 `409 reply_count_changed`，整楼不会被无声删除。该迁移还会在 SQLite 表重建前后保存并恢复 `sqlite_sequence` 高水位，避免复用已删除评论的主键 id。
+
 - **回退到指定历史版本并恢复指定数据库快照**（注意：`db-<timestamp>-<migrating_release_id>.sqlite3` 保存的是 `<migrating_release_id>` **执行迁移之前**的数据库状态，因此 `--to` 应指定与之表结构匹配的**前一稳定版本 `<previous_release_id>`**；工具会在开放流量前对目标版本强制执行 `sqlite_ops.py verify-schema` 校验双向迁移图与 ORM 业务表读取兼容性，不匹配或中途异常将自动自愈恢复原版本与原服务）：
 
   ```bash

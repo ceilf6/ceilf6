@@ -14,7 +14,7 @@ from unittest import mock
 
 from deploy import remote_server
 from deploy.remote_server import main as remote_main
-from deploy.tests.helpers import DeploySandbox
+from deploy.tests.helpers import DeploySandbox, next_migration
 
 
 class SandboxDeployAndRollbackIntegrationTests(unittest.TestCase):
@@ -101,10 +101,12 @@ class SandboxDeployAndRollbackIntegrationTests(unittest.TestCase):
 
         # 3. Broken v3-broken with DB-polluting migration + HTTP 500 health check -> restores DB & v2
         staged_v3_bad = sbx.clone_staged_server("v3-broken")
-        (staged_v3_bad / "comments" / "migrations" / "0002_broken_pollute.py").write_text(
+        pollute_mig_dir = staged_v3_bad / "comments" / "migrations"
+        pollute_mig_name, pollute_mig_dep = next_migration(pollute_mig_dir, "broken_pollute")
+        (pollute_mig_dir / f"{pollute_mig_name}.py").write_text(
             "from django.db import migrations\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0001_initial')]\n"
+            f"    dependencies = [('comments', {pollute_mig_dep!r})]\n"
             "    operations = [\n"
             "        migrations.RunSQL(\n"
             "            \"UPDATE comments_comment SET body = 'POLLUTED-BY-V3'; \"\n"
@@ -222,10 +224,12 @@ class SandboxDeployAndRollbackIntegrationTests(unittest.TestCase):
 
         # Case B1: `migrate` itself fails mid-SQL -> restores backup & restarts v1 healthy
         staged_bad_mig = sbx.clone_staged_server("v2-bad-mig")
-        (staged_bad_mig / "comments" / "migrations" / "0002_bad_sql.py").write_text(
+        bad_mig_dir = staged_bad_mig / "comments" / "migrations"
+        bad_mig_name, bad_mig_dep = next_migration(bad_mig_dir, "bad_sql")
+        (bad_mig_dir / f"{bad_mig_name}.py").write_text(
             "from django.db import migrations\n"
             "class Migration(migrations.Migration):\n"
-            "    dependencies = [('comments', '0001_initial')]\n"
+            f"    dependencies = [('comments', {bad_mig_dep!r})]\n"
             "    operations = [\n"
             "        migrations.RunSQL(\"DELETE FROM comments_comment; SELECT * FROM missing_tbl;\"),\n"
             "    ]\n",
