@@ -176,6 +176,17 @@ const summaryTokens = new Map<string, number>();
  */
 const summaryAppliedTokens = new Map<string, number>();
 /**
+ * 各根评论最近一次应用权威摘要时的全局序号。
+ *
+ * 根列表合并时用它判断「这次列表读取期间是否已经应用过更新的权威摘要」：
+ * 有的话保留权威值，不用较旧的列表快照回退。
+ */
+const summaryAppliedSeq = new Map<string, number>();
+/** 权威摘要应用的全局计数器：根列表合并用它判断重叠期间是否已应用过权威值。 */
+let summaryApplyCounter = 0;
+/** 各根评论最近一次应用权威摘要时的计数器值。 */
+const summaryAppliedCounter = new Map<string, number>();
+/**
  * 当前摘要可能已包含在途写入的根评论：乐观加减必须让位给权威读。
  *
  * 值为「清除门槛」：只有发起序号不小于门槛的读取才能清除它
@@ -533,6 +544,9 @@ export function noteCommentRootSummaryApplied(
   if (token !== undefined) {
     summaryAppliedTokens.set(rootKey, token);
   }
+  summaryAppliedSeq.set(rootKey, globalSeq);
+  summaryApplyCounter += 1;
+  summaryAppliedCounter.set(rootKey, summaryApplyCounter);
   if (getRootState(rootKey).snapshot.inFlight > 0) {
     markCommentRootSummaryUncertain(rootKey);
     return;
@@ -574,6 +588,29 @@ export function clearCommentRootSummaryUncertain(
 /** 根评论已确认不存在：该楼不再有「可能已包含在途写入」的摘要。 */
 export function forgetCommentRootSummaryUncertain(rootKey: string): void {
   uncertainSummaries.delete(rootKey);
+}
+
+/** 某根评论是否仍登记着「未完成的权威刷新」。 */
+export function hasCommentPendingRefresh(
+  slug: string,
+  parentId: number | null,
+): boolean {
+  return pendingRefreshes.has(commentRootKey(slug, parentId));
+}
+
+/** 某根评论最近一次应用权威摘要的全局序号（从未应用过为 0）。 */
+export function getCommentRootSummaryAppliedSeq(rootKey: string): number {
+  return summaryAppliedSeq.get(rootKey) ?? 0;
+}
+
+/** 某根评论最近一次应用权威摘要的计数器值（从未应用过为 0）。 */
+export function getCommentRootSummaryAppliedCount(rootKey: string): number {
+  return summaryAppliedCounter.get(rootKey) ?? 0;
+}
+
+/** 当前的权威摘要应用计数器：列表请求发起时记录为基线。 */
+export function getCommentSummaryApplyCount(): number {
+  return summaryApplyCounter;
 }
 
 /** 列出某 slug 下仍未完成的权威刷新：新挂载的容器据此接手。 */
@@ -621,6 +658,9 @@ export function resetCommentWriteStore(): void {
   pendingRefreshes.clear();
   summaryTokens.clear();
   summaryAppliedTokens.clear();
+  summaryAppliedSeq.clear();
+  summaryAppliedCounter.clear();
+  summaryApplyCounter = 0;
   uncertainSummaries.clear();
   globalSeq = 0;
   entryIdCounter = 0;

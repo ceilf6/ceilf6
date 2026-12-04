@@ -20,9 +20,12 @@ import {
   getCommentEventSeq,
   getCommentPendingRefreshes,
   getCommentRootSnapshot,
+  getCommentRootSummaryAppliedCount,
+  getCommentSummaryApplyCount,
   getCommentRootSubscriberCount,
   getCommentRootTakeoverVersion,
   getCommentSlugEventsAfter,
+  hasCommentPendingRefresh,
   isCommentSummaryGuardValid,
   issueCommentSummaryGuard,
   markCommentRootSummaryUncertain,
@@ -103,14 +106,13 @@ export function NoteComments({ slug }: NoteCommentsProps) {
    * 历史序号不代表期间有新写入（否则重挂载时会多发一次 GET）。
    */
   const listBaselineSeqRef = useRef<number>(0);
-  const refreshCtrlsRef = useRef<Map<number, AbortController>>(new Map());
   /**
-   * 各根评论尚未完成的权威摘要刷新。
+   * 根列表请求发起时的权威摘要应用基线。
    *
-   * 刷新被丢弃（写入序号变化 / 仍有在途写入）或失败时保留，
-   * 等最后一项写入结算时（含 error / aborted）补做，避免摘要停在旧值。
+   * 请求之后应用过的权威摘要优先保留：较旧的列表快照不得回退计数与预览。
    */
-  const owedSummaryRefreshRef = useRef<Set<number>>(new Set());
+  const listApplyBaselineRef = useRef<number>(0);
+  const refreshCtrlsRef = useRef<Map<number, AbortController>>(new Map());
   /** 当前 slug 下已确认删除的根评论 id：晚到的列表响应不得把它们加回来。 */
   const deletedRootIdsRef = useRef<Set<number>>(new Set());
   /** 容器挂载补发的起点序号：本次渲染读到的全局事件序号。 */
@@ -126,7 +128,6 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     localCreatedRef.current = [];
     itemsRef.current = [];
     rootSummaryRef.current.clear();
-    owedSummaryRefreshRef.current.clear();
     deletedRootIdsRef.current.clear();
     containerEventBaselineRef.current = null;
     containerEventSeqRef.current = 0;
@@ -418,9 +419,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       if (getCommentRootSubscriberCount(rootKey) > 0) return;
       // 写入守卫：令牌、接管版本与结算序号一次固定，响应到达时统一校验
       const guard = issueCommentSummaryGuard(rootKey);
-      // 登记「仍欠一次权威刷新」：被丢弃或失败时等下一次写入结算补做
-      owedSummaryRefreshRef.current.add(rootId);
       // 登记该根评论的刷新责任：面板接管只变更负责人，不清除责任
+      // （store 登记是唯一事实来源：容器与面板共用同一份）
       setCommentPendingRefresh(slug, rootId, null);
 
       const ctrl = new AbortController();
@@ -436,7 +436,6 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           if (getCommentRootSubscriberCount(rootKey) > 0) return;
           // 仍有在途写入：这次读到的摘要可能已经过期
           if (getCommentRootSnapshot(rootKey).inFlight > 0) return;
-          owedSummaryRefreshRef.current.delete(rootId);
           // 权威摘要已生效：该根评论的刷新责任完成
           clearCommentPendingRefresh(slug, rootId);
           // 这次读取发起于写入落定之后：摘要不再「可能已包含在途写入」
@@ -455,7 +454,6 @@ export function NoteComments({ slug }: NoteCommentsProps) {
             error.status === 404 &&
             error.code === "comment_not_found"
           ) {
-            owedSummaryRefreshRef.current.delete(rootId);
             // 根评论已确认不存在：刷新责任同时结束
             clearCommentPendingRefresh(slug, rootId);
             handleRootDeleted(rootId);
@@ -512,7 +510,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       }
       // error / aborted：前一次成功写入的摘要刷新可能已被丢弃，
       // 最后一项写入结算时补做仍欠的刷新，避免摘要停在旧值。
-      if (!owedSummaryRefreshRef.current.has(event.parentId)) return;
+      // 刷新责任只看 store 的逐楼登记（面板接管后由面板完成也算完成）。
+      if (!hasCommentPendingRefresh(slug, event.parentId)) return;
       if (getCommentRootSnapshot(event.rootKey).inFlight > 0) return;
       refreshRootSummary(event.parentId);
     };
@@ -559,6 +558,21 @@ export function NoteComments({ slug }: NoteCommentsProps) {
             canDelete: keepNow.canDelete,
           };
         }
+        // 列表请求之后已经应用过权威摘要：保留权威值。
+        // 较旧的列表快照不得回退计数与预览，也不再补一次刷新。
+        if (
+          getCommentRootSummaryAppliedCount(rootKey) >
+          listApplyBaselineRef.current
+        ) {
+          const keep = cached ?? existing;
+          if (!keep) return item;
+          return {
+            ...item,
+            replyCount: keep.replyCount,
+            latestReply: keep.latestReply,
+            canDelete: keep.canDelete,
+          };
+        }
         // 请求发起之后确有结算，列表项才变陈旧
         if (current.seq <= listBaselineSeqRef.current) return item;
         if (!existing && !cached) return item;
@@ -601,9 +615,10 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     [commitItems, compareListItems, refreshRootSummary],
   );
 
-  /** 记录本次列表请求发起时的全局结算序号基线。 */
+  /** 记录本次列表请求发起时的全局结算序号基线与摘要应用基线。 */
   const recordListSeq = useCallback(() => {
     listBaselineSeqRef.current = getCommentEventSeq();
+    listApplyBaselineRef.current = getCommentSummaryApplyCount();
   }, []);
 
   useEffect(() => {

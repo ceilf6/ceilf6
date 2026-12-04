@@ -457,6 +457,26 @@ export function NoteCommentThread({
     issueRequest(entry.type, entry.cursor);
   }, [issueRequest, rootKey]);
 
+  /**
+   * 写入期间到达的响应整包丢弃（成功与失败共用同一条判定）。
+   *
+   * 保留原请求类型入队，由写入结算重发：既不写摘要，也不写错误态。
+   * 首屏、翻页与重建各自保留自己的类型，重建不会被降级成合并。
+   */
+  const discardDuringWrite = useCallback(
+    (request: PendingRequest): void => {
+      if (request.type === "rebuild") rebuildInFlightRef.current = false;
+      const appliedId = appliedCursorRequestIdRef.current.get(request.cursor);
+      if (appliedId !== undefined && appliedId > request.id) return;
+      for (const other of requestsRef.current.values()) {
+        if (other.id !== request.id && other.cursor === request.cursor) return;
+      }
+      addPendingRefetch({ type: request.type, cursor: request.cursor });
+      processPendingRefetch();
+    },
+    [addPendingRefetch, processPendingRefetch],
+  );
+
   const handlePageResponse = useCallback(
     (
       request: PendingRequest,
@@ -467,35 +487,39 @@ export function NoteCommentThread({
       const current = getCommentRootSnapshot(rootKey);
       // 写入期间到达的分页响应整包丢弃（root / items / nextAfter 一律不应用）
       if (request.seqAtStart !== current.seq || current.inFlight > 0) {
-        if (request.type === "rebuild") rebuildInFlightRef.current = false;
-        const appliedId = appliedCursorRequestIdRef.current.get(request.cursor);
-        if (appliedId !== undefined && appliedId > request.id) return;
-        for (const other of requestsRef.current.values()) {
-          if (other.id !== request.id && other.cursor === request.cursor) return;
-        }
-        addPendingRefetch({
-          type: request.type,
-          cursor: request.cursor,
-        });
-        processPendingRefetch();
+        discardDuringWrite(request);
         return;
       }
       applyPage(request, page);
       // 本轮响应已应用：继续处理仍待重发的条目（例如先重建再补齐后续分页）
       processPendingRefetch();
     },
-    [addPendingRefetch, applyPage, isRequestCurrent, processPendingRefetch, rootKey],
+    [
+      addPendingRefetch,
+      applyPage,
+      discardDuringWrite,
+      isRequestCurrent,
+      processPendingRefetch,
+      rootKey,
+    ],
   );
 
   const handlePageError = useCallback(
     (request: PendingRequest, error: unknown) => {
       // 已被同游标的新请求取代：旧请求的错误不得改写面板状态
       if (!isRequestCurrent(request)) return;
-      // 写入期间发出的旧请求同样不作数：结算刷新会重新取回数据
       const current = getCommentRootSnapshot(rootKey);
-      if (request.seqAtStart !== current.seq) return;
       if (isRootDeletedError(error)) {
-        enterRootDeleted();
+        // 根评论已被删除：无论是否在写入期间都要进入终止态
+        if (request.seqAtStart === current.seq) {
+          enterRootDeleted();
+        }
+        return;
+      }
+      // 写入期间到达的失败响应与成功响应同一条判定：
+      // 保留原请求类型入队，由结算重发，不写错误态。
+      if (request.seqAtStart !== current.seq || current.inFlight > 0) {
+        discardDuringWrite(request);
         return;
       }
       // 旧请求（同一轮里更早发起）的失败不得改写面板：
