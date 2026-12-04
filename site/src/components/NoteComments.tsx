@@ -89,6 +89,15 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   /** 每个根评论最新发起的权威刷新令牌：只让最新发起的那次生效。 */
   const refreshTokensRef = useRef<Map<number, number>>(new Map());
   const refreshCtrlsRef = useRef<Map<number, AbortController>>(new Map());
+  /**
+   * 各根评论尚未完成的权威摘要刷新。
+   *
+   * 刷新被丢弃（写入序号变化 / 仍有在途写入）或失败时保留，
+   * 等最后一项写入结算时（含 error / aborted）补做，避免摘要停在旧值。
+   */
+  const owedSummaryRefreshRef = useRef<Set<number>>(new Set());
+  /** 当前 slug 下已确认删除的根评论 id：晚到的列表响应不得把它们加回来。 */
+  const deletedRootIdsRef = useRef<Set<number>>(new Set());
 
   // 切换札记时在渲染期复位：面板必须立即卸载，
   // 否则面板内的发表框会带着新 slug 重渲染一次并中止在途请求。
@@ -98,6 +107,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     localCreatedRef.current = [];
     itemsRef.current = [];
     rootSummaryRef.current.clear();
+    owedSummaryRefreshRef.current.clear();
+    deletedRootIdsRef.current.clear();
     setItems([]);
     setRepliesEnabled(false);
     setThreadRootId(null);
@@ -221,6 +232,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
 
   const handleCommentDeleted = useCallback(
     (commentId: number) => {
+      // 已确认删除：登记下来，晚到的列表响应不得把该楼加回来
+      deletedRootIdsRef.current.add(commentId);
       rootSummaryRef.current.delete(commentId);
       localCreatedRef.current = localCreatedRef.current.filter(
         (existing) => existing.id !== commentId,
@@ -341,6 +354,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       const token = (refreshTokensRef.current.get(rootId) ?? 0) + 1;
       refreshTokensRef.current.set(rootId, token);
       const seqAtStart = getCommentRootSnapshot(rootKey).seq;
+      // 登记「仍欠一次权威刷新」：被丢弃或失败时等下一次写入结算补做
+      owedSummaryRefreshRef.current.add(rootId);
 
       const ctrl = new AbortController();
       refreshCtrlsRef.current.get(rootId)?.abort();
@@ -352,6 +367,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           if ((refreshTokensRef.current.get(rootId) ?? 0) !== token) return;
           const current = getCommentRootSnapshot(rootKey);
           if (current.seq !== seqAtStart || current.inFlight > 0) return;
+          owedSummaryRefreshRef.current.delete(rootId);
           handleRootSummaryUpdated(rootId, page.root);
         })
         .catch((error: unknown) => {
@@ -361,6 +377,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
             error.status === 404 &&
             error.code === "comment_not_found"
           ) {
+            owedSummaryRefreshRef.current.delete(rootId);
             handleRootDeleted(rootId);
           }
         })
@@ -384,8 +401,16 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         return;
       }
       if (event.parentId === null) return;
-      if (event.type !== "created" && event.type !== "deleted") return;
+      // 面板已挂载：由面板独占权威刷新
       if (getCommentRootSubscriberCount(event.rootKey) > 0) return;
+      if (event.type === "created" || event.type === "deleted") {
+        refreshRootSummary(event.parentId);
+        return;
+      }
+      // error / aborted：前一次成功写入的摘要刷新可能已被丢弃，
+      // 最后一项写入结算时补做仍欠的刷新，避免摘要停在旧值。
+      if (!owedSummaryRefreshRef.current.has(event.parentId)) return;
+      if (getCommentRootSnapshot(event.rootKey).inFlight > 0) return;
       refreshRootSummary(event.parentId);
     };
     const unsubscribe = subscribeCommentSlugEvents(slug, listener);
@@ -433,8 +458,12 @@ export function NoteComments({ slug }: NoteCommentsProps) {
 
   const applyListPage = useCallback(
     (page: { items: CommentItem[]; nextBefore: number | null }) => {
-      const pageIds = new Set(page.items.map((item) => item.id));
-      const highestPageId = page.items.reduce(
+      // 已确认删除的根评论不再出现在列表里（晚到的响应也不得加回来）
+      const visibleItems = page.items.filter(
+        (item) => !deletedRootIdsRef.current.has(item.id),
+      );
+      const pageIds = new Set(visibleItems.map((item) => item.id));
+      const highestPageId = visibleItems.reduce(
         (max, item) => Math.max(max, item.id),
         0,
       );
@@ -444,7 +473,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       localCreatedRef.current = unsyncedLocal;
 
       const staleRoots: number[] = [];
-      const merged = compareListItems(page.items, staleRoots);
+      const merged = compareListItems(visibleItems, staleRoots);
 
       commitItems([...unsyncedLocal, ...merged]);
       setNextBefore(page.nextBefore);
@@ -510,7 +539,10 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       .then((page) => {
         if (ctrl.signal.aborted) return;
         const staleRoots: number[] = [];
-        const compared = compareListItems(page.items, staleRoots);
+        const compared = compareListItems(
+          page.items.filter((item) => !deletedRootIdsRef.current.has(item.id)),
+          staleRoots,
+        );
         commitItems((prev) => {
           const seen = new Set(prev.map((item) => item.id));
           const appended = compared.filter((item) => !seen.has(item.id));

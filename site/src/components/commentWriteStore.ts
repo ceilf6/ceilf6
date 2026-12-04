@@ -211,13 +211,13 @@ export function subscribeCommentRootEvents(
   return () => {
     state.eventListeners.delete(listener);
     if (state.eventListeners.size > 0) return;
-    const pending = pendingRefreshes.get(rootKey);
-    if (!pending) return;
+    if (!pendingRefreshes.has(rootKey)) return;
     // 延迟一个微任务再移交：StrictMode 的重复挂载会在同一 tick 内重新订阅，
     // 那时刷新仍由面板负责，不应移交给容器。
     queueMicrotask(() => {
       if (getRootState(rootKey).eventListeners.size > 0) return;
-      if (!pendingRefreshes.has(rootKey)) return;
+      const pending = pendingRefreshes.get(rootKey);
+      if (!pending) return;
       pendingRefreshes.delete(rootKey);
       const event: CommentWriteEvent = {
         seq: ++globalSeq,
