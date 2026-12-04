@@ -116,6 +116,8 @@ interface RootState {
   entries: Map<number, WriteEntry>;
   /** 最近一次结算事件的全局序号；面板直接把它当作 writeSeq。 */
   seq: number;
+  /** 最近一次**成功**写入（新建或删除）的全局序号：失败写入不改变摘要。 */
+  writeSeq: number;
   snapshot: CommentRootSnapshot;
   listeners: Set<() => void>;
   eventListeners: Set<(event: CommentWriteEvent) => void>;
@@ -138,8 +140,10 @@ export interface CommentSummaryGuard {
   rootKey: string;
   /** 发起时的面板接管次数。 */
   takeoverVersion: number;
-  /** 发起时的结算序号。 */
+  /** 发起时的结算序号（用于不确定标记的门槛比较）。 */
   seq: number;
+  /** 发起时的成功写入序号：只有成功写入才会让摘要过期。 */
+  writeSeq: number;
   /** 发起时的摘要写入令牌。 */
   token: number;
 }
@@ -162,8 +166,15 @@ const draftVersions = new Map<string, number>();
 const draftClearedBodies = new Map<string, string | null>();
 const draftListeners = new Map<string, Set<() => void>>();
 const pendingRefreshes = new Map<string, PendingRefresh>();
-/** 各根评论最近一次权威读取的写入令牌：只有最新发起的那次结果可以写摘要。 */
+/** 各根评论最近一次权威读取的写入令牌：发放序号。 */
 const summaryTokens = new Map<string, number>();
+/**
+ * 各根评论最近一次**成功应用**的摘要令牌。
+ *
+ * 只有比它更新的读取结果才能继续写摘要：失败的读取不会作废更早的读取，
+ * 否则「409 补拉失败」会让在途的权威刷新白白失效。
+ */
+const summaryAppliedTokens = new Map<string, number>();
 /**
  * 当前摘要可能已包含在途写入的根评论：乐观加减必须让位给权威读。
  *
@@ -196,6 +207,7 @@ function getRootState(rootKey: string): RootState {
     state = {
       entries: new Map(),
       seq: 0,
+      writeSeq: 0,
       snapshot: { inFlight: 0, createInFlight: 0, seq: 0 },
       listeners: new Set(),
       eventListeners: new Set(),
@@ -399,6 +411,10 @@ export function settleCommentWrite(
   if (uncertainSummaries.has(rootKey)) {
     uncertainSummaries.set(rootKey, seq);
   }
+  // 只有成功写入才改变摘要，失败写入（409 / 404）不影响在途读取的有效性
+  if (outcome.status === "created" || outcome.status === "deleted") {
+    state.writeSeq = seq;
+  }
 
   const event: CommentWriteEvent = {
     seq,
@@ -482,6 +498,7 @@ export function issueCommentSummaryGuard(rootKey: string): CommentSummaryGuard {
     rootKey,
     takeoverVersion: rootTakeoverVersions.get(rootKey) ?? 0,
     seq: getRootState(rootKey).seq,
+    writeSeq: getRootState(rootKey).writeSeq,
     token,
   };
 }
@@ -494,8 +511,33 @@ export function isCommentSummaryGuardValid(guard: CommentSummaryGuard): boolean 
   if ((rootTakeoverVersions.get(guard.rootKey) ?? 0) !== guard.takeoverVersion) {
     return false;
   }
-  if (getRootState(guard.rootKey).seq !== guard.seq) return false;
-  return (summaryTokens.get(guard.rootKey) ?? 0) === guard.token;
+  // 期间有成功写入（新建或删除）才让摘要过期：失败写入不改变摘要
+  if (getRootState(guard.rootKey).writeSeq !== guard.writeSeq) return false;
+  // 已经有更新的读取应用过摘要：本次结果过期
+  return (summaryAppliedTokens.get(guard.rootKey) ?? 0) < guard.token;
+}
+
+/**
+ * 记录一次权威摘要的应用。
+ *
+ * - 仍有在途写入时：这份摘要可能已经包含该写入，重新标记为「不确定」，
+ *   乐观加减必须让位给权威读；
+ * - 落定之后发起的读取：可以清除「不确定」；
+ * - 令牌：成功的应用作废更早的读取结果，失败的读取不作废。
+ */
+export function noteCommentRootSummaryApplied(
+  rootKey: string,
+  appliedSeq: number,
+  token?: number,
+): void {
+  if (token !== undefined) {
+    summaryAppliedTokens.set(rootKey, token);
+  }
+  if (getRootState(rootKey).snapshot.inFlight > 0) {
+    markCommentRootSummaryUncertain(rootKey);
+    return;
+  }
+  clearCommentRootSummaryUncertain(rootKey, appliedSeq);
 }
 
 /**
@@ -578,6 +620,7 @@ export function resetCommentWriteStore(): void {
   draftListeners.clear();
   pendingRefreshes.clear();
   summaryTokens.clear();
+  summaryAppliedTokens.clear();
   uncertainSummaries.clear();
   globalSeq = 0;
   entryIdCounter = 0;

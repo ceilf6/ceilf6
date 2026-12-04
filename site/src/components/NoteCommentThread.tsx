@@ -17,12 +17,12 @@ import {
 import { NoteCommentCard } from "./NoteCommentCard";
 import {
   clearCommentPendingRefresh,
-  clearCommentRootSummaryUncertain,
   commentReplyScope,
   commentRootKey,
   getCommentRootEventsAfter,
   getCommentRootSnapshot,
   isCommentRootSummaryUncertain,
+  noteCommentRootSummaryApplied,
   setCommentPendingRefresh,
   subscribeCommentRoot,
   subscribeCommentRootEvents,
@@ -394,8 +394,9 @@ export function NoteCommentThread({
         appliedSummaryTokenRef.current = request.summaryToken;
         lastAppliedCursorRef.current = request.cursor;
         applyRoot(page.root);
-        // 这次读取发起于写入落定之后时，摘要不再「可能已包含在途写入」
-        clearCommentRootSummaryUncertain(rootKey, request.seqAtStart);
+        // 仍有在途写入时，这份摘要可能已经包含它：标记为「不确定」；
+        // 落定之后发起的读取则清除该标记
+        noteCommentRootSummaryApplied(rootKey, request.seqAtStart);
         summaryRef.current?.(page.root);
         // 权威摘要已生效：该根评论的刷新责任完成
         clearCommentPendingRefresh(slug, rootId);
@@ -576,8 +577,11 @@ export function NoteCommentThread({
       type = entry.type;
       cursor = entry.cursor;
     }
-    // 本轮请求已覆盖同游标的待重发条目
-    pendingRefetchRef.current = pending.filter((item) => item.cursor !== cursor);
+    // 本轮请求已覆盖同游标的待重发条目；本轮权威读取也一并覆盖所有
+    // 待重发的摘要刷新（不限游标）：否则旧刷新会在权威分页之后再发一次 GET。
+    pendingRefetchRef.current = pending.filter(
+      (item) => item.cursor !== cursor && item.type !== "refresh",
+    );
 
     // 本轮选定权威请求后，在途的旧摘要刷新一并作废（不按游标区分）：
     // 否则旧刷新迟到后会因序号变化重新入队，多发一次 GET。
@@ -626,22 +630,26 @@ export function NoteCommentThread({
         const remaining = repliesRef.current.filter(
           (item) => item.id !== deletedId,
         );
-        const rootState = rootStateRef.current;
-        const fullyLoaded = nextAfterRef.current === null;
-        const wasLatest =
-          rootState.latestReply !== null &&
-          rootState.latestReply.id === deletedId;
         cleanupDeletedReply(deletedId);
-        applyRoot({
-          ...rootState,
-          replyCount: Math.max(0, rootState.replyCount - 1),
-          latestReply: wasLatest
-            ? fullyLoaded
-              ? remaining[remaining.length - 1] ?? null
-              : null
-            : rootState.latestReply,
-        });
-        summaryRef.current?.(rootStateRef.current);
+        // 摘要可能已包含本次删除（重挂载后读到的列表摘要）：
+        // 与发表分支同一条规则，不做乐观加减，计数等权威读确认。
+        if (!isCommentRootSummaryUncertain(rootKey)) {
+          const rootState = rootStateRef.current;
+          const fullyLoaded = nextAfterRef.current === null;
+          const wasLatest =
+            rootState.latestReply !== null &&
+            rootState.latestReply.id === deletedId;
+          applyRoot({
+            ...rootState,
+            replyCount: Math.max(0, rootState.replyCount - 1),
+            latestReply: wasLatest
+              ? fullyLoaded
+                ? remaining[remaining.length - 1] ?? null
+                : null
+              : rootState.latestReply,
+          });
+          summaryRef.current?.(rootStateRef.current);
+        }
       } else if (outcome.status === "error") {
         const error = outcome.error;
         if (error?.code === "reply_target_not_found") {

@@ -14,7 +14,6 @@ import { NoteCommentThread } from "./NoteCommentThread";
 import {
   clearCommentDraftIfUnchanged,
   clearCommentPendingRefresh,
-  clearCommentRootSummaryUncertain,
   commentReplyScope,
   forgetCommentRootSummaryUncertain,
   commentRootKey,
@@ -27,6 +26,7 @@ import {
   isCommentSummaryGuardValid,
   issueCommentSummaryGuard,
   markCommentRootSummaryUncertain,
+  noteCommentRootSummaryApplied,
   setCommentPendingRefresh,
   settleCommentWrite,
   startCommentWrite,
@@ -96,8 +96,13 @@ export function NoteComments({ slug }: NoteCommentsProps) {
    * 缓存保证这次权威值不会丢：随后列表响应按写入序号比对时优先采用缓存值。
    */
   const rootSummaryRef = useRef<Map<number, CommentItem>>(new Map());
-  /** 根列表请求发起时记录的各根评论写入序号映射。 */
-  const listSeqRef = useRef<Map<number, number>>(new Map());
+  /**
+   * 根列表请求发起时的全局结算序号基线。
+   *
+   * 只有请求发出之后才发生的结算才让列表项变陈旧：请求之前就存在的
+   * 历史序号不代表期间有新写入（否则重挂载时会多发一次 GET）。
+   */
+  const listBaselineSeqRef = useRef<number>(0);
   const refreshCtrlsRef = useRef<Map<number, AbortController>>(new Map());
   /**
    * 各根评论尚未完成的权威摘要刷新。
@@ -270,6 +275,12 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       // 该楼已确认不存在：刷新责任结束，摘要也不再「不确定」
       clearCommentPendingRefresh(slug, rootId);
       forgetCommentRootSummaryUncertain(commentRootKey(slug, rootId));
+      // 取消该楼仍在途的容器刷新：已删除的楼不需要再读
+      const ctrl = refreshCtrlsRef.current.get(rootId);
+      if (ctrl) {
+        ctrl.abort();
+        refreshCtrlsRef.current.delete(rootId);
+      }
       handleCommentDeleted(rootId);
     },
     [handleCommentDeleted, slug],
@@ -311,7 +322,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       // 这次权威读已生效：该楼的刷新责任结束
       clearCommentPendingRefresh(slug, rootId);
       if (guard) {
-        clearCommentRootSummaryUncertain(rootKey, guard.seq);
+        noteCommentRootSummaryApplied(rootKey, guard.seq, guard.token);
       }
       applyRootSummary(rootId, root);
     },
@@ -429,7 +440,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           // 权威摘要已生效：该根评论的刷新责任完成
           clearCommentPendingRefresh(slug, rootId);
           // 这次读取发起于写入落定之后：摘要不再「可能已包含在途写入」
-          clearCommentRootSummaryUncertain(rootKey, guard.seq);
+          noteCommentRootSummaryApplied(rootKey, guard.seq, guard.token);
           // 容器自己的刷新已通过令牌、接管与序号校验，直接应用
           applyRootSummary(rootId, page.root);
         })
@@ -468,6 +479,13 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       // 实时事件与补发共用同一去重判断
       if (event.seq <= containerEventSeqRef.current) return;
       containerEventSeqRef.current = event.seq;
+      // 该楼已确认不存在：不再为它安排刷新（迟到的结算也不例外）
+      if (
+        event.parentId !== null &&
+        deletedRootIdsRef.current.has(event.parentId)
+      ) {
+        return;
+      }
       if (event.type === "handover") {
         if (event.parentId !== null) refreshRootSummary(event.parentId);
         return;
@@ -521,7 +539,6 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     (pageItems: CommentItem[], staleRoots: number[]) =>
       pageItems.map((item) => {
         const rootKey = commentRootKey(slug, item.id);
-        const recorded = listSeqRef.current.get(item.id) ?? 0;
         const current = getCommentRootSnapshot(rootKey);
         const existing = itemsRef.current.find((prev) => prev.id === item.id);
         const cached = rootSummaryRef.current.get(item.id);
@@ -542,7 +559,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
             canDelete: keepNow.canDelete,
           };
         }
-        if (current.seq === recorded) return item;
+        // 请求发起之后确有结算，列表项才变陈旧
+        if (current.seq <= listBaselineSeqRef.current) return item;
         if (!existing && !cached) return item;
         // 序号变化且无在途写入：保留现值，应用完列表后补一次权威摘要刷新
         staleRoots.push(item.id);
@@ -583,17 +601,10 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     [commitItems, compareListItems, refreshRootSummary],
   );
 
-  /** 记录本次列表请求发起时各根评论的写入序号。 */
+  /** 记录本次列表请求发起时的全局结算序号基线。 */
   const recordListSeq = useCallback(() => {
-    const seqMap = new Map<number, number>();
-    itemsRef.current.forEach((item) => {
-      seqMap.set(
-        item.id,
-        getCommentRootSnapshot(commentRootKey(slug, item.id)).seq,
-      );
-    });
-    listSeqRef.current = seqMap;
-  }, [slug]);
+    listBaselineSeqRef.current = getCommentEventSeq();
+  }, []);
 
   useEffect(() => {
     const ctrl = new AbortController();

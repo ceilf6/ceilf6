@@ -133,10 +133,22 @@ export function NoteCommentCard({
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  /**
+   * 409 补拉失败时服务端给出的回复数。
+   *
+   * 只用于卡片本地：二次确认文案与下一次删除请求携带的计数。
+   * 不写回主卡片摘要——那既可能覆盖更新的摘要，
+   * 也会把仍未完成的权威刷新误记为完成。
+   */
+  const [replyCountOverride, setReplyCountOverride] = useState<number | null>(
+    null,
+  );
   const deleteCtrlRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
 
   const canDelete = canViewerDeleteComment(item, viewerStatus, viewer);
+  /** 卡片当前认定的回复数：优先用 409 兜底给出的服务端计数。 */
+  const currentReplyCount = replyCountOverride ?? item.replyCount;
 
   useEffect(() => {
     // StrictMode 会模拟一次卸载再挂载：setup 必须把挂载标记恢复为 true。
@@ -151,6 +163,11 @@ export function NoteCommentCard({
       setConfirming(false);
     }
   }, [canDelete, deleting]);
+
+  // 容器给出新的权威计数后，本地兜底计数失效
+  useEffect(() => {
+    setReplyCountOverride(null);
+  }, [item.replyCount]);
 
   useEffect(() => {
     return () => {
@@ -206,15 +223,11 @@ export function NoteCommentCard({
         onCommentDeleted?.(item.id);
         return;
       }
-      // 补拉失败：用错误体里的回复数兜底，避免把摘要改回旧值。
+      // 补拉失败：409 的计数只供卡片本地二次确认，不写回主卡片摘要。
+      // 写回会被当成权威读：既可能覆盖更新的摘要，
+      // 也会把仍未完成的权威刷新误记为完成。
       const fallbackCount = error.replyCount ?? item.replyCount;
-      if (!guard || isCommentSummaryGuardValid(guard)) {
-        onRootSummaryUpdated?.(
-          item.id,
-          { ...item, replyCount: fallbackCount },
-          guard,
-        );
-      }
+      setReplyCountOverride(fallbackCount);
       setConfirming(true);
       setDeleteError(
         "该评论下已有 " + fallbackCount + " 条回复，请再次确认删除。",
@@ -252,7 +265,7 @@ export function NoteCommentCard({
         item.id,
         viewer.csrfToken,
         ctrl.signal,
-        repliesEnabled === true && isRoot ? item.replyCount : undefined,
+        repliesEnabled === true && isRoot ? currentReplyCount : undefined,
       );
       if (ctrl.signal.aborted) {
         settle({
@@ -429,8 +442,8 @@ export function NoteCommentCard({
             confirming ? (
               <span className="note-comment-delete-confirm">
                 <span className="note-comment-delete-prompt">
-                  {isRoot && item.replyCount > 0
-                    ? "确认删除？（含 " + item.replyCount + " 条回复）"
+                  {isRoot && currentReplyCount > 0
+                    ? "确认删除？（含 " + currentReplyCount + " 条回复）"
                     : "确认删除？"}
                 </span>
                 <button
