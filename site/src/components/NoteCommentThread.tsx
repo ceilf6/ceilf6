@@ -142,6 +142,8 @@ export function NoteCommentThread({
   const deletedIdsRef = useRef<Set<number>>(new Set());
   /** 重建在途期间用户点过「展开更多回复」：重建生效后按新游标补发。 */
   const expandAfterRebuildRef = useRef(false);
+  /** 用户点「展开更多回复」发出的请求 id：只有它代表用户的展开意图。 */
+  const userExpandRequestIdRef = useRef<number | null>(null);
   const processedEventSeqRef = useRef<number>(0);
   const eventBaselineRef = useRef<number | null>(null);
   /**
@@ -280,6 +282,34 @@ export function NoteCommentThread({
   }, []);
 
   /**
+   * 作废旧列表上的分页：迟到的旧分页不得落地（会闪一次旧内容），
+   * 排队里的旧游标重发也不得再执行（会跳过中间页）。
+   *
+   * 只保留**用户点过「展开更多回复」**的意图——结算内部重发的翻页不算，
+   * 否则重建成功后会把用户没要的那一页也补发一次。
+   */
+  const invalidateStalePagination = useCallback(() => {
+    let invalidated = false;
+    scheduler.inflightRequests().forEach((request) => {
+      if (request.type !== "advance") return;
+      invalidated = true;
+      // 只有**仍在途**的用户翻页才代表尚未满足的展开意图；
+      // 已经落地的翻页在 applyPage 里清掉了这个标记。
+      if (request.id === userExpandRequestIdRef.current) {
+        expandAfterRebuildRef.current = true;
+      }
+      scheduler.invalidate(request);
+    });
+    scheduler.retainPendingRefetch((item) => item.type !== "advance");
+    if (invalidated) {
+      // 被作废的请求不会再落定：加载态必须在这里释放，
+      // 否则「展开更多回复」会一直停在加载中。
+      setLoadingMore(false);
+      setLoadMoreError(null);
+    }
+  }, [scheduler]);
+
+  /**
    * 请求重建（替换语义，必须从第 1 页发起）：
    * 已有重建在途、或待重发队列里已有重建时不重复发起；
    * 同样的状态（签名相同）不重复重建。
@@ -289,8 +319,9 @@ export function NoteCommentThread({
     if (scheduler.pendingRefetches().some((item) => item.type === "rebuild")) return;
     // 签名只在重建结果成功应用后登记：被写入打断的重建仍可重发
     if (scheduler.lastRebuildSignature() === rebuildSignature()) return;
+    invalidateStalePagination();
     issueRequest({ type: "rebuild", cursor: null });
-  }, [issueRequest, rebuildSignature, scheduler]);
+  }, [invalidateStalePagination, issueRequest, rebuildSignature, scheduler]);
 
   /**
    * 末页条数校验：已到末页且本地条数与权威回复数不一致时，
@@ -310,6 +341,10 @@ export function NoteCommentThread({
 
   const applyPage = useCallback(
     (request: PendingRequest, page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null }) => {
+      if (request.id === userExpandRequestIdRef.current) {
+        // 用户的展开已经落地：不再有待满足的展开意图
+        userExpandRequestIdRef.current = null;
+      }
       // 更新的读取已经成功应用过：这份旧响应不得再回退列表、游标与发表目标
       const superseded = scheduler.isSupersededByApplied(request);
       // 这份请求发出之后列表被替换过：旧版本的翻页响应一律不再落地
@@ -434,6 +469,17 @@ export function NoteCommentThread({
       // 本地自认已到末页时，权威摘要的最新回复与本地尾条不一致同样说明列表已过时：
       // 新回复可能落在这次刷新的覆盖区间之外（下一页），
       // 已删除的回复也可能落在更早的页——只比覆盖区间与总数都发现不了。
+      // 本地自认已到末页，但权威尾页刷新仍返回后续游标：服务端比本地多出一页。
+      // 跨页等量替换时计数与最新回复都可能恰好相同，只能靠游标不一致发现。
+      if (
+        !stale &&
+        request.type === "refresh" &&
+        nextAfterRef.current === null &&
+        page.nextAfter !== null
+      ) {
+        requestRebuild();
+      }
+
       if (
         !stale &&
         request.type === "refresh" &&
@@ -467,6 +513,9 @@ export function NoteCommentThread({
   /** 在途写入归零后重发待重发条目：类型最强的一条先发（重建 > 合并 > 只刷新摘要）。 */
   const processPendingRefetch = useCallback(() => {
     if (getCommentRootSnapshot(rootKey).inFlight > 0) return;
+    // 重建在途时不重发任何待重发条目：迟到的旧分页不得用旧游标再发一次 GET，
+    // 重建自己也不得重复发起。展开意图等重建生效后按新游标补发。
+    if (scheduler.isRebuildInFlight()) return;
     const entry = scheduler.takeStrongestRefetch();
     if (entry === null) return;
     issueRequest(entry);
@@ -654,6 +703,13 @@ export function NoteCommentThread({
       (item) => item.cursor !== spec.cursor && item.type !== "refresh",
     );
 
+    if (spec.type === "rebuild") {
+      // 选中重建：旧列表上的分页一律作废，只保留用户点过「展开更多回复」的意图。
+      // 否则迟到的旧分页会先按旧游标重发（多一次 GET），
+      // 重建替换列表后也无法再按新游标补发。
+      invalidateStalePagination();
+    }
+
     // 本轮选定权威请求后，在途的旧摘要刷新一并作废（不按游标区分）：
     // 否则旧刷新迟到后会因序号变化重新入队，多发一次 GET。
     scheduler.inflightRequests().forEach((request) => {
@@ -818,7 +874,10 @@ export function NoteCommentThread({
     }
     setLoadingMore(true);
     setLoadMoreError(null);
-    issueRequest({ type: "advance", cursor: nextAfter });
+    userExpandRequestIdRef.current = issueRequest({
+      type: "advance",
+      cursor: nextAfter,
+    });
   };
 
   const handleReplyTarget = useCallback(
