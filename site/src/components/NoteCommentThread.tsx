@@ -19,6 +19,7 @@ import {
   clearCommentPendingRefresh,
   commentReplyScope,
   commentRootKey,
+  getCommentEventBufferStart,
   getCommentRootEventsAfter,
   getCommentRootSnapshot,
   isCommentRootSummaryUncertain,
@@ -204,6 +205,8 @@ export function NoteCommentThread({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  /** 摘要刷新失败：与翻页失败分开提示，末页没有翻页按钮时也能重试。 */
+  const [summaryError, setSummaryError] = useState<string | null>(null);
   const [rootDeleted, setRootDeleted] = useState(false);
   /** 根评论已确认不存在：终止该楼的后续摘要与刷新处理。 */
   const rootGoneRef = useRef(false);
@@ -257,6 +260,20 @@ export function NoteCommentThread({
   const appliedSummaryTokenRef = useRef(0);
   /** 持有翻页加载锁的请求 id：只有它能解锁，避免摘要刷新提前解锁。 */
   const loadingMoreOwnerRef = useRef<number | null>(null);
+  /**
+   * 首屏请求是否已经发出。
+   *
+   * 挂载补发（布局阶段订阅）会先于首屏 effect 消费结算事件：
+   * 那次结算的权威读取由随后的首屏请求承担，否则同一次结算会多发一次 GET。
+   */
+  const firstPageRequestedRef = useRef(false);
+  /**
+   * 挂载补发是否完整。
+   *
+   * 补发缓冲有界：基线早于缓冲窗口时，这段历史已被丢弃，
+   * 首屏必须按重建（替换整份列表）对账，而不是合并。
+   */
+  const replayIncompleteRef = useRef(false);
   /** 每个游标最新发起的请求 id：更早的请求视为已被取代，不得再写入面板状态。 */
   const latestRequestIdByCursorRef = useRef<Map<number | null, number>>(
     new Map(),
@@ -442,6 +459,8 @@ export function NoteCommentThread({
         appliedSummaryTokenRef.current = request.summaryToken;
         lastAppliedCursorRef.current = request.cursor;
         applyRoot(page.root);
+        // 这次权威读已生效：摘要刷新失败的提示消失
+        setSummaryError(null);
         // 仍有在途写入时，这份摘要可能已经包含它：标记为「不确定」；
         // 落定之后发起的读取则清除该标记
         noteCommentRootSummaryApplied(rootKey, request.seqAtStart);
@@ -588,6 +607,12 @@ export function NoteCommentThread({
         setErrorMessage("回复暂时无法读取，请稍后重试。");
         return;
       }
+      if (request.type === "refresh") {
+        // 摘要刷新失败不是翻页失败：末页没有「展开更多回复」按钮，
+        // 单独提示并给出重试入口，权威读取成功后提示自动消失。
+        setSummaryError("回复摘要暂时无法读取，请重试。");
+        return;
+      }
       setLoadMoreError("更多回复暂时无法读取，请重试。");
     },
     [enterRootDeleted, isRequestCurrent, rootKey],
@@ -597,8 +622,15 @@ export function NoteCommentThread({
   useEffect(() => {
     setStatus("loading");
     setErrorMessage(null);
-    // 手动重试沿用上次失败请求的完整描述：重建失败后仍发重建（替换而非合并）
-    issueRequest(retrySpecRef.current ?? { type: "advance", cursor: null });
+    firstPageRequestedRef.current = true;
+    // 手动重试沿用上次失败请求的完整描述：重建失败后仍发重建（替换而非合并）。
+    // 补发不完整时首屏按重建对账：合并会保留已经不该在列表里的旧条目。
+    issueRequest(
+      retrySpecRef.current ??
+        (replayIncompleteRef.current
+          ? { type: "rebuild", cursor: null }
+          : { type: "advance", cursor: null }),
+    );
 
     return () => {
       requestsRef.current.forEach((request) => request.ctrl.abort());
@@ -638,6 +670,12 @@ export function NoteCommentThread({
 
   /** 写入落定后的唯一权威刷新：本轮只发一个有权写 root 的请求。 */
   const settleAuthoritativeRefresh = useCallback(() => {
+    // 首屏还没发出（挂载补发场景）：这次权威读取由随后的首屏请求承担，
+    // 否则同一次结算会发两次 GET（补发的 refresh + 首屏 advance）。
+    if (!firstPageRequestedRef.current) {
+      setCommentPendingRefresh(slug, rootId, null);
+      return;
+    }
     // 结算时仍在途的 advance / rebuild 请求一律整包丢弃并记入待重发：
     // rebuild 必须保留替换语义，不能降级成 advance。
     requestsRef.current.forEach((request) => {
@@ -775,6 +813,8 @@ export function NoteCommentThread({
     };
     const unsubscribe = subscribeCommentRootEvents(rootKey, listener);
     const after = processedEventSeqRef.current;
+    // 补发缓冲有界：基线早于缓冲窗口说明这段历史已被丢弃，首屏要按重建对账
+    replayIncompleteRef.current = after < getCommentEventBufferStart();
     getCommentRootEventsAfter(rootKey, after).forEach(listener);
 
     return unsubscribe;
@@ -812,6 +852,12 @@ export function NoteCommentThread({
       }
     };
   }, [focus]);
+
+  /** 重试失败的摘要刷新：沿用已装载的游标重新取一次权威摘要。 */
+  const handleSummaryRetry = () => {
+    setSummaryError(null);
+    issueRequest({ type: "refresh", cursor: lastAppliedCursorRef.current });
+  };
 
   const handleLoadMore = () => {
     if (nextAfter === null || loadingMore) return;
@@ -956,6 +1002,19 @@ export function NoteCommentThread({
                     <p className="note-comment-thread-error" role="alert">
                       {loadMoreError}
                     </p>
+                  ) : null}
+
+                  {summaryError ? (
+                    <div className="note-comment-thread-error" role="alert">
+                      <p>{summaryError}</p>
+                      <button
+                        type="button"
+                        className="note-comments-btn"
+                        onClick={handleSummaryRetry}
+                      >
+                        重试读取摘要
+                      </button>
+                    </div>
                   ) : null}
 
                   {nextAfter !== null ? (

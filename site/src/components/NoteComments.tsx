@@ -327,6 +327,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
    */
   const handleRootSummaryUpdated = useCallback(
     (rootId: number, root: CommentItem, guard?: CommentSummaryGuard) => {
+      // 守卫失效（含「发起时摘要写入权已在面板手里」）：这次结果不得写回主卡片
       if (guard && !isCommentSummaryGuardValid(guard)) return;
       const rootKey = commentRootKey(slug, rootId);
       if (getCommentRootSubscriberCount(rootKey) > 0) return;

@@ -148,6 +148,13 @@ export interface CommentSummaryGuard {
   rootKey: string;
   /** 发起时的面板接管次数。 */
   takeoverVersion: number;
+  /**
+   * 发起时该楼是否已被面板接管（摘要写入权在面板手里）。
+   *
+   * 面板随后关闭也不会把写入权还给这次读取：
+   * 发起资格与响应有效性必须同时成立。
+   */
+  panelOwned: boolean;
   /** 发起时的结算序号（用于不确定标记的门槛比较）。 */
   seq: number;
   /** 发起时的成功写入序号：只有成功写入才会让摘要过期。 */
@@ -168,6 +175,32 @@ const roots = new Map<string, RootState>();
 /** 各根评论的面板接管次数：订阅者从 0 变 1 时递增。 */
 const rootTakeoverVersions = new Map<string, number>();
 const events: CommentWriteEvent[] = [];
+/**
+ * 补发缓冲的上限：超出后丢弃最旧的事件。
+ *
+ * 补发只覆盖「挂载空窗」这段区间（订阅者的基线就是挂载时的序号），
+ * 更久远的事件不会再被补发，长期站内导航也不必保留全部写入历史。
+ */
+const MAX_EVENT_HISTORY = 200;
+
+/** 追加一条可补发事件：超出上限时丢弃最旧的一条。 */
+function pushEvent(event: CommentWriteEvent): void {
+  events.push(event);
+  if (events.length > MAX_EVENT_HISTORY) {
+    events.splice(0, events.length - MAX_EVENT_HISTORY);
+  }
+}
+
+/**
+ * 补发缓冲里最旧一条事件的序号。
+ *
+ * 订阅者的基线早于它时，说明这段历史已被丢弃：
+ * 补发不再完整，订阅者必须走一次权威读取对账。
+ */
+export function getCommentEventBufferStart(): number {
+  const first = events[0];
+  return first ? first.seq : 0;
+}
 const slugEventListeners = new Map<string, Set<(event: CommentWriteEvent) => void>>();
 const draftVersions = new Map<string, number>();
 /** 各作用域最近一次清空草稿时对应的提交正文：已挂载的输入框据此判断是否该清空。 */
@@ -305,7 +338,7 @@ export function subscribeCommentRootEvents(
         kind: null,
         cursor: pending.cursor,
       };
-      events.push(event);
+      pushEvent(event);
       emitEvent(event);
     });
   };
@@ -452,7 +485,7 @@ export function settleCommentWrite(
     kind: target.kind,
     outcome,
   };
-  events.push(event);
+  pushEvent(event);
 
   state.listeners.forEach((listener) => listener());
   emitEvent(event);
@@ -524,6 +557,7 @@ export function issueCommentSummaryGuard(rootKey: string): CommentSummaryGuard {
   return {
     rootKey,
     takeoverVersion: rootTakeoverVersions.get(rootKey) ?? 0,
+    panelOwned: getCommentRootSubscriberCount(rootKey) > 0,
     seq: getRootState(rootKey).seq,
     writeSeq: getRootState(rootKey).writeSeq,
     token,
@@ -535,6 +569,11 @@ export function issueCommentSummaryGuard(rootKey: string): CommentSummaryGuard {
  * 期间有更新的权威读取，都会让这次结果失去写摘要的资格。
  */
 export function isCommentSummaryGuardValid(guard: CommentSummaryGuard): boolean {
+  // 发起时摘要写入权已在面板手里：这次读取永远不能写摘要，
+  // 也不能因为面板随后关闭就把旧结果当成当前值。
+  // 发起资格与响应有效性必须同时成立。
+  if (guard.panelOwned) return false;
+
   if ((rootTakeoverVersions.get(guard.rootKey) ?? 0) !== guard.takeoverVersion) {
     return false;
   }
