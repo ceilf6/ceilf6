@@ -154,6 +154,41 @@ export function hasReplyIdentityMismatch(
 }
 
 /**
+ * 本地声称已到末页时，这份权威响应能否证明「覆盖区间之外的本地条目」仍然可信。
+ *
+ * 「总数相等 + 最新回复相同」证明不了区间之外的条目没被等量替换：
+ * 他人删掉一条、再发一条时两者都可能恰好相同，
+ * 本地会留着已删除的回复、又没有展开入口，漏掉的新回复永远翻不到。
+ *
+ * 只有下界是首屏（`after === null`）时才能从这份响应算清区间外的权威条数
+ * （= replyCount - 响应条目数）。即便如此也只放行一条快路径：
+ * 区间外恰好一条本地条目、服务端也恰好一条、且它就是权威最新回复——
+ * 那是本机刚发表、还没进入首屏覆盖区间的那一条。
+ * 区间外一条本地条目都没有时不作判断：总数对不上由末页条数校验负责。
+ *
+ * 其余情况（下界不是首屏、响应覆盖到无穷大）无从算清，一律返回 false 交给调用方。
+ */
+export function hasUnverifiedTailItems(
+  local: readonly CommentItem[],
+  incoming: readonly CommentItem[],
+  after: number | null,
+  nextAfter: number | null,
+  replyCount: number,
+  latestReplyId: number | null,
+): boolean {
+  // 下界不是首屏：区间内有多少条权威条目，这份响应答不出来。
+  if (after !== null) return false;
+  // 响应覆盖到无穷大：区间外没有本地条目需要证明。
+  if (nextAfter === null) return false;
+  const localBeyond = local.filter((item) => item.id > nextAfter);
+  // 区间外没有本地条目：本地缺条由末页条数校验（总数不一致）负责重建。
+  if (localBeyond.length === 0) return false;
+  if (localBeyond.length !== 1) return true;
+  if (replyCount - incoming.length !== 1) return true;
+  return localBeyond[0].id !== latestReplyId;
+}
+
+/**
  * 面板内请求调度器。
  *
  * 同一请求的生命周期（发起、成功、失败、作废）只在这里更新状态：

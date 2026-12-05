@@ -17,6 +17,7 @@ import { NoteCommentCard } from "./NoteCommentCard";
 import {
   CommentThreadScheduler,
   hasReplyIdentityMismatch,
+  hasUnverifiedTailItems,
   isRootDeletedError,
   mergeReplyItems,
   toRefetchSpec,
@@ -27,7 +28,7 @@ import {
   clearCommentPendingRefresh,
   commentReplyScope,
   commentRootKey,
-  getCommentEventBufferStart,
+  getCommentEventEvictedThrough,
   getCommentRootEventsAfter,
   getCommentRootSnapshot,
   isCommentRootSummaryUncertain,
@@ -353,6 +354,8 @@ export function NoteCommentThread({
       const replacesList =
         !listReplacedSince &&
         (request.type === "rebuild" || (coversWholeThread && !superseded));
+      /** 被更新的读取取代的末页：整包丢弃并按原游标重读，不参与下面任何判定。 */
+      let discardedTailPage = false;
       if (replacesList) {
         // 这份权威响应就是全部回复：直接对账，替换本地列表与游标。
         // 「等量替换」（他人删除一条 + 他人发表一条）只比总数会漏掉已删除的条目；
@@ -376,10 +379,23 @@ export function NoteCommentThread({
       } else if (request.type === "advance" && !listReplacedSince) {
         // 独立分页：合并缺失页并推进游标。
         // 摘要令牌只管摘要——较新的摘要重试不得吞掉这次翻页的游标更新。
-        applyReplies(
-          mergeReplyItems(repliesRef.current, page.items, deletedIdsRef.current),
-        );
-        applyNextAfter(page.nextAfter);
+        //
+        // 例外：已被更晚的读取取代的**末页**不得宣告列表完整。
+        // 它读到的是旧快照：期间他人删掉尾页上的一条又补发一条，
+        // 总数与最新回复都可能恰好相同，落地后既留着已删除的回复，
+        // 又把展开入口关掉，漏掉的新回复只能重开面板才翻得到。
+        // 整包丢弃并按原游标重读一次，由新读取决定末页。
+        // 非末页仍按现有规则合并，避免吞掉用户请求的那一页。
+        if (superseded && page.nextAfter === null) {
+          discardedTailPage = true;
+          setLoadingMore(true);
+          scheduler.addPendingRefetch({ type: "advance", cursor: request.cursor });
+        } else {
+          applyReplies(
+            mergeReplyItems(repliesRef.current, page.items, deletedIdsRef.current),
+          );
+          applyNextAfter(page.nextAfter);
+        }
       }
       // 其余情况（部分页摘要刷新 / 被取代的整楼响应 / 旧列表版本的翻页）不改列表与游标
 
@@ -410,6 +426,9 @@ export function NoteCommentThread({
       if (request.type === "rebuild") {
         scheduler.setRebuildInFlight(false);
       }
+
+      // 被取代的末页整包丢弃：条目、游标与一致性判定都交给按原游标的重读。
+      if (discardedTailPage) return;
 
       // 发表目标校验：列表已完整（没有后续页）或这份权威响应已覆盖整楼时，
       // 确实没有该回复才判定为已删除。
@@ -480,6 +499,25 @@ export function NoteCommentThread({
         if (localTailId !== (page.root.latestReply?.id ?? null)) {
           requestRebuild();
         }
+      }
+
+      // 本地声称已到末页时，落在这次响应覆盖区间之外的本地条目也要能对上账：
+      // 首屏刷新只覆盖前一页，本地尾部之外若已被他人等量替换，
+      // 总数与最新回复都可能恰好相同，上面几项判定全都发现不了。
+      if (
+        mayTriggerRebuild &&
+        !stale &&
+        nextAfterRef.current === null &&
+        hasUnverifiedTailItems(
+          repliesRef.current,
+          page.items,
+          request.cursor,
+          page.nextAfter,
+          page.root.replyCount,
+          page.root.latestReply?.id ?? null,
+        )
+      ) {
+        requestRebuild();
       }
 
       if (mayTriggerRebuild) validateLastPage();
@@ -804,8 +842,11 @@ export function NoteCommentThread({
     };
     const unsubscribe = subscribeCommentRootEvents(rootKey, listener);
     const after = processedEventSeqRef.current;
-    // 补发缓冲有界：基线早于缓冲窗口说明这段历史已被丢弃，首屏要按重建对账
-    replayIncompleteRef.current = after < getCommentEventBufferStart();
+    // 补发缓冲有界：只有这栋楼自己的结算基线落在已被淘汰的区间内，才可能丢过事件。
+    // 从未结算过的楼（基线 0）没有可丢的历史——缓冲里只要有别栋楼的事件，
+    // 拿「最旧一条的序号」当水位就会把它的正常首屏误判成补发不完整。
+    replayIncompleteRef.current =
+      after > 0 && after < getCommentEventEvictedThrough();
     getCommentRootEventsAfter(rootKey, after).forEach(listener);
 
     return unsubscribe;

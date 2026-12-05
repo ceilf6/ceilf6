@@ -218,11 +218,23 @@ const events: CommentWriteEvent[] = [];
  */
 const MAX_EVENT_HISTORY = 200;
 
+/**
+ * 已被淘汰的最高事件序号：缓冲一条都没丢过时为 0。
+ *
+ * 「最旧一条仍在缓冲里的序号」不是淘汰水位：缓冲里只要有别栋楼的事件，
+ * 从未结算过的楼（基线 0）就会被误判成补发不完整。
+ * 真正的淘汰水位只在这个数大于 0 时才说明有历史被丢弃。
+ */
+let evictedThrough = 0;
+
 /** 追加一条可补发事件：超出上限时丢弃最旧的一条。 */
 function pushEvent(event: CommentWriteEvent): void {
   events.push(event);
   if (events.length > MAX_EVENT_HISTORY) {
-    events.splice(0, events.length - MAX_EVENT_HISTORY);
+    const removed = events.splice(0, events.length - MAX_EVENT_HISTORY);
+    if (removed.length > 0) {
+      evictedThrough = removed[removed.length - 1].seq;
+    }
   }
 }
 
@@ -235,6 +247,17 @@ function pushEvent(event: CommentWriteEvent): void {
 export function getCommentEventBufferStart(): number {
   const first = events[0];
   return first ? first.seq : 0;
+}
+
+/**
+ * 已被淘汰的最高事件序号（缓冲一条都没丢过时为 0）。
+ *
+ * 订阅者自己的结算基线落在 (基线, 本值] 之间才可能丢过事件：
+ * 基线为 0 的楼从未结算过，没有可丢的历史；
+ * 基线不小于本值时，它之后的全部事件都还在缓冲里。
+ */
+export function getCommentEventEvictedThrough(): number {
+  return evictedThrough;
 }
 const slugEventListeners = new Map<string, Set<(event: CommentWriteEvent) => void>>();
 const draftVersions = new Map<string, number>();
@@ -861,6 +884,7 @@ export function resetCommentWriteStore(): void {
   roots.clear();
   rootTakeoverVersions.clear();
   events.length = 0;
+  evictedThrough = 0;
   slugEventListeners.clear();
   draftVersions.clear();
   draftClearedBodies.clear();
