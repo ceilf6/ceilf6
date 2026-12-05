@@ -2258,4 +2258,138 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     expect(within(card2).getByText(/访客丙：回复正文-600/)).toBeInTheDocument();
   });
 
+  it("切换札记后旧 slug 的容器刷新迟到 200：不得写回新 slug 的同 ID 根评论摘要", async () => {
+    const api = installApi();
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+    // A、B 两篇札记都有 id=401 的根评论，摘要不同
+    api.state.list = () => {
+      const url = api.listCalls.at(-1) ?? "";
+      if (url.includes("/notes/student/")) {
+        return {
+          items: [
+            rootItem({ body: "B 札记的根评论", replyCount: 0, latestReply: null }),
+          ],
+          nextBefore: null,
+          repliesEnabled: true,
+        };
+      }
+      return { items: [rootItem()], nextBefore: null, repliesEnabled: true };
+    };
+    let repliesCount = 0;
+    const containerRefresh = deferred<Response>();
+    api.state.replies = () => {
+      repliesCount += 1;
+      // 面板首屏读取立即返回；面板关闭后的容器权威刷新挂起
+      if (repliesCount === 1) {
+        return { root: rootItem(), items: [], nextAfter: null };
+      }
+      return containerRefresh.promise;
+    };
+
+    const { rerender } = render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "A 札记的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 关闭面板后交付 201：容器接手一次权威刷新并挂起
+    await closeThread();
+    await act(async () => {
+      const reply = replyItem(500, { body: "A 札记的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(repliesCount).toBe(2);
+    });
+
+    // 切换到 B 札记：旧作用域的刷新全部过期
+    rerender(<NoteComments slug="student" />);
+    const cardB = await findCard(() => mainCommentList(), "B 札记的根评论");
+    expect(within(cardB).queryByRole("button", { name: /查看全部/ })).toBeNull();
+
+    // 交付 A 札记的迟到 200：不得把 A 的计数与预览写进 B 的同 ID 根评论
+    await act(async () => {
+      containerRefresh.resolve(
+        jsonResponse({
+          root: rootItem({ replyCount: 1, latestReply: replyItem(500) }),
+          items: [replyItem(500)],
+          nextAfter: null,
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    const cardB2 = await findCard(() => mainCommentList(), "B 札记的根评论");
+    expect(
+      within(cardB2).queryByRole("button", { name: /查看全部/ }),
+    ).toBeNull();
+  });
+
+  it("切换札记后旧 slug 的容器刷新迟到 404：不得删除新 slug 的同 ID 根评论", async () => {
+    const api = installApi();
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+    api.state.list = () => {
+      const url = api.listCalls.at(-1) ?? "";
+      if (url.includes("/notes/student/")) {
+        return {
+          items: [
+            rootItem({ body: "B 札记的根评论", replyCount: 0, latestReply: null }),
+          ],
+          nextBefore: null,
+          repliesEnabled: true,
+        };
+      }
+      return { items: [rootItem()], nextBefore: null, repliesEnabled: true };
+    };
+    let repliesCount = 0;
+    const containerRefresh = deferred<Response>();
+    api.state.replies = () => {
+      repliesCount += 1;
+      if (repliesCount === 1) {
+        return { root: rootItem(), items: [], nextAfter: null };
+      }
+      return containerRefresh.promise;
+    };
+
+    const { rerender } = render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "A 札记的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    await closeThread();
+    await act(async () => {
+      const reply = replyItem(500, { body: "A 札记的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(repliesCount).toBe(2);
+    });
+
+    rerender(<NoteComments slug="student" />);
+    await findCard(() => mainCommentList(), "B 札记的根评论");
+
+    // 交付 A 札记的迟到 404：不得移除 B 札记里相同 ID 的根评论
+    await act(async () => {
+      containerRefresh.resolve(
+        jsonResponse(
+          { code: "comment_not_found", message: "未找到对应的评论。" },
+          404,
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    const cardB = await findCard(() => mainCommentList(), "B 札记的根评论");
+    expect(cardB).toBeInTheDocument();
+  });
+
 });
