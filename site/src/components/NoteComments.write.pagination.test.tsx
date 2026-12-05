@@ -1938,4 +1938,101 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     });
   });
 
+  it("摘要重试先成功、另一游标翻页后失败：翻页错误仍可见且可重试", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    // 首屏还有后续页：翻页入口存在
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: [replyItem(402)],
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByRole("button", { name: "展开更多回复" }),
+      ).toBeInTheDocument();
+    });
+
+    // 发表回复：本轮权威读取（摘要）返回 500
+    await publishReply(dialog, "摘要读取失败的回复");
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("回复摘要暂时无法读取，请重试。"),
+      ).toBeInTheDocument();
+    });
+
+    // 先点「展开更多回复」：该游标的翻页请求在途
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+
+    // 再点「重试读取摘要」：后发的摘要请求先成功
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "重试读取摘要" }),
+    );
+    await waitFor(() => {
+      expect(queue.length).toBe(4);
+    });
+    await act(async () => {
+      queue[3].resolve({
+        root: rootItem({ replyCount: 2 }),
+        items: [replyItem(402)],
+        nextAfter: 20,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByText("回复摘要暂时无法读取，请重试。"),
+      ).toBeNull();
+    });
+
+    // 之后翻页请求才失败：翻页错误必须仍然可见
+    // （摘要已更新不等于缺失的那一页已经读到）
+    await act(async () => {
+      queue[2].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("更多回复暂时无法读取，请重试。"),
+      ).toBeInTheDocument();
+    });
+
+    // 翻页仍可重试：按钮恢复可用，再点一次会发出新的请求
+    const moreButton = within(dialog).getByRole("button", {
+      name: "展开更多回复",
+    });
+    expect(moreButton).not.toBeDisabled();
+    fireEvent.click(moreButton);
+    await waitFor(() => {
+      expect(queue.length).toBe(5);
+    });
+  });
+
 });

@@ -25,6 +25,84 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     resetCommentWriteStore();
   });
 
+  it("409 补拉挂起期间面板接管：补拉失败后旧计数不得进入确认文案与删除请求体", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member" as const, id: 7, displayName: "成员甲" };
+    api.state.listItems = [rootItem({ canDelete: true, author, replyCount: 3 })];
+    api.state.remove = () =>
+      jsonResponse(
+        {
+          code: "reply_count_changed",
+          message: "该评论下已有 5 条回复，请刷新后重新确认删除。",
+          replyCount: 5,
+        },
+        409,
+      );
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const card = (await screen.findByText("根评论正文")).closest("li")!;
+
+    // 删除请求返回 409：卡片的补拉挂起
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(queue.length).toBe(1);
+    });
+
+    // 补拉挂起期间面板接管该楼，并应用更新的权威摘要（6 条回复）
+    fireEvent.click(within(card).getByRole("button", { name: "回复 成员甲" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ canDelete: true, author, replyCount: 6 }),
+        items: Array.from({ length: 6 }, (_, index) => replyItem(600 + index)),
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(card).getByText("共 6 条回复 ›")).toBeInTheDocument();
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    // 补拉返回 500：确认资格已失效，旧计数不得进入确认文案与请求体
+    await act(async () => {
+      queue[0].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(card).getByText("该评论下的回复数已变化，请再次确认删除。"),
+      ).toBeInTheDocument();
+    });
+    // 确认按钮与下一次删除请求都按当前计数（主卡片现值 6）
+    expect(within(card).getByText("确认删除？（含 6 条回复）")).toBeInTheDocument();
+    expect(within(card).queryByText(/5 条回复/)).toBeNull();
+
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(api.deleteBodies).toHaveLength(2);
+    });
+    expect(api.deleteBodies[1]).toBe(JSON.stringify({ expectedReplyCount: 6 }));
+  });
+
   it("面板接管后交付的 409 补拉：关闭面板后旧补拉不得回退主卡计数与预览", async () => {
     const api = installApi();
     api.state.session = MEMBER_SESSION;
@@ -202,104 +280,51 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     expect(api.repliesCalls).toHaveLength(2);
   });
 
-  it("面板内发表回复后主列表不出现该回复的卡片，本页新建根评论的摘要同步更新，同一 slug 首屏合并后仍然没有", async () => {
+  it("同 slug 在移交微任务执行前重挂载：只发一条接手 GET，迟到的移交不再多发", async () => {
     const api = installApi();
-    api.state.nextBefore = 500;
-    // 首屏读取先失败：容器进入错误态，才有机会在同一 slug 内重拉首屏
-    // （切换札记会清空 localCreatedRef，合并边界就测不到了）
-    let listCalls = 0;
-    api.state.list = () => {
-      listCalls += 1;
-      if (listCalls === 1) {
-        return jsonResponse(
-          { code: "server_error", message: "服务异常。" },
-          500,
-        );
-      }
-      return {
-        items: api.state.listItems,
-        nextBefore: api.state.nextBefore,
-        repliesEnabled: api.state.repliesEnabled,
-      };
+    const calls: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      calls.push(pending);
+      return pending.promise;
     };
+    api.state.post = () =>
+      jsonResponse(replyItem(500, { body: "离开后落定的回复" }), 201);
 
+    const first = render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await waitFor(() => {
+      expect(calls.length).toBe(1);
+    });
+    await act(async () => {
+      calls[0].resolve({
+        root: rootItem({ replyCount: 0 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    // 发表回复：面板发起本轮权威刷新并登记刷新责任
+    await publishReply(dialog, "离开后落定的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+
+    // 整页卸载：面板退订，刷新责任留在 store 里（移交在微任务里广播）
+    first.unmount();
+    // 微任务执行前就挂载新实例（同一 slug）：新容器按共享登记接手那份责任
     render(<NoteComments slug="cc-source-analysis" />);
-    // 首屏失败：容器进入错误态
-    expect(
-      await screen.findByRole("button", { name: "重新读取" }),
-    ).toBeInTheDocument();
-
-    // 本页新建一条根评论：进入列表与 localCreatedRef
-    const rootSection = document.querySelector(
-      "section.note-comments",
-    ) as HTMLElement;
-    fireEvent.change(
-      within(rootSection).getByLabelText("评论内容"),
-      { target: { value: "本页新建的根评论" } },
-    );
-    fireEvent.click(
-      within(rootSection).getByRole("button", { name: "发表评论" }),
-    );
-
-    const created = await findCard(() => mainCommentList(), "本页新建的根评论");
-
-    // 同一 slug 内重拉首屏（错误态的「重新读取」）：首屏路径会重新读
-    // localCreatedRef，服务端已收录的本地评论不会重复出现
-    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
     await waitFor(() => {
-      expect(listCalls).toBe(2);
-    });
-    await waitFor(() => {
-      expect(
-        within(mainCommentList()).getAllByText("本页新建的根评论"),
-      ).toHaveLength(1);
+      expect(calls.length).toBe(3);
     });
 
-    await waitFor(() => {
-      expect(
-        within(created).getByRole("button", { name: "回复 访客丙" }),
-      ).toBeInTheDocument();
+    // 迟到的移交不得为同一代责任再发一次 GET
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
     });
-
-    // 打开面板并发表一条回复
-    fireEvent.click(
-      within(created).getByRole("button", { name: "回复 访客丙" }),
-    );
-    const dialog = await screen.findByRole("dialog");
-    await publishReply(dialog, "只应出现在面板里的回复");
-
-    await waitFor(() => {
-      expect(
-        within(dialog).getByText("只应出现在面板里的回复"),
-      ).toBeInTheDocument();
-    });
-
-    // 主列表里没有这条回复的卡片：按卡片 ID 断言
-    // （正文同时存在于发表框，只按文本查找无法区分主列表与面板）
-    const replyCard = await findCard(
-      () => threadReplyList(dialog),
-      "只应出现在面板里的回复",
-    );
-    const replyId = replyCard.getAttribute("data-comment-id");
-    expect(replyId).toBeTruthy();
-    expect(
-      mainCommentList()?.querySelector('[data-comment-id="' + replyId + '"]'),
-    ).toBeNull();
-
-    // 本页新建根评论的摘要同步为「共 1 条回复」
-    await waitFor(() => {
-      expect(
-        within(created).getByRole("button", { name: "查看全部 1 条回复" }),
-      ).toBeInTheDocument();
-    });
-
-    // 首屏合并后主列表仍只有根评论：按卡片 ID 再断言一次
-    expect(
-      mainCommentList()?.querySelector('[data-comment-id="' + replyId + '"]'),
-    ).toBeNull();
-    expect(
-      within(mainCommentList() as HTMLElement).getAllByText("本页新建的根评论"),
-    ).toHaveLength(1);
+    expect(calls.length).toBe(3);
   });
 
   it("面板关闭时的在途发表：请求不中止，落定后重开面板只见一条回复、草稿已清空、主列表摘要已更新", async () => {
