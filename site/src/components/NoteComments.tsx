@@ -29,6 +29,7 @@ import {
   getCommentRootTakeoverVersion,
   getCommentSlugEventsAfter,
   hasCommentPendingRefresh,
+  isCommentRootTerminated,
   isCommentSummaryGuardValid,
   issueCommentSummaryGuard,
   noteCommentRootSummaryApplied,
@@ -478,6 +479,9 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const refreshRootSummary = useCallback(
     (rootId: number, generation?: number) => {
       const rootKey = commentRootKey(slug, rootId);
+      // 该楼已确认不存在（终止状态记在模块级 store，跨挂载有效）：
+      // 不再为它创建或认领刷新责任
+      if (isCommentRootTerminated(slug, rootId)) return;
       // 面板已挂载并接管该楼摘要：容器不参与，避免旧响应覆盖面板的权威值
       if (getCommentRootSubscriberCount(rootKey) > 0) return;
       // 同一代责任已由本容器接手且请求仍然有效：迟到的移交不再发第二次 GET。
@@ -503,6 +507,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       const claimed = claimCommentPendingRefresh(slug, rootId, claimToken);
       const effectiveGeneration =
         claimed ?? openCommentPendingRefresh(slug, rootId, null);
+      // 该楼已确认不存在：这份刷新责任不成立
+      if (effectiveGeneration === null) return;
       claimInfoRef.current.set(rootId, {
         generation: effectiveGeneration,
         takeoverVersion: getCommentRootTakeoverVersion(rootKey),
@@ -579,9 +585,11 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       if (event.seq <= containerEventSeqRef.current) return;
       containerEventSeqRef.current = event.seq;
       // 该楼已确认不存在：不再为它安排刷新（迟到的结算也不例外）
+      // 终止状态登记在模块级 store：容器实例重新挂载后依然有效
       if (
         event.parentId !== null &&
-        deletedRootIdsRef.current.has(event.parentId)
+        (deletedRootIdsRef.current.has(event.parentId) ||
+          isCommentRootTerminated(slug, event.parentId))
       ) {
         return;
       }

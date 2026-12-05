@@ -182,6 +182,19 @@ export function NoteCommentComposer({
     charCount >= 1 &&
     !overLimit;
 
+  /**
+   * 刷新会话：回调意外拒绝时按刷新失败处理（返回 null）。
+   *
+   * 拒绝不能越过结算：提交结果由 finally 统一投递。
+   */
+  const refreshViewerSession = async (): Promise<ViewerSession | null> => {
+    try {
+      return await onRefreshViewerAfterConflict();
+    } catch {
+      return null;
+    }
+  };
+
   const handleDraftChange = (nextDraft: string) => {
     setDraft(nextDraft);
     writeCommentDraft(slug, nextDraft, scope);
@@ -206,11 +219,12 @@ export function NoteCommentComposer({
     const submitted = { parentId, replyToId, body };
     const writeTarget: CommentWriteTarget = { parentId, kind: "create" };
 
-    let settled = false;
-    const settle = (outcome: CommentWriteOutcome) => {
-      if (settled) return;
-      settled = true;
-      onWriteSettled?.(outcome);
+    // 分支只决定最终结果，结算由 finally 统一投递一次：
+    // 会话刷新回调意外拒绝时也不能跳过结算（在途表项会卡住）。
+    let outcome: CommentWriteOutcome | null = null;
+    const settle = (next: CommentWriteOutcome) => {
+      if (outcome !== null) return;
+      outcome = next;
     };
 
     onWriteStart?.(writeTarget);
@@ -257,7 +271,8 @@ export function NoteCommentComposer({
           apiError.code === "author_state_changed" ||
           apiError.code === "csrf_failed"
         ) {
-          const refreshed = await onRefreshViewerAfterConflict();
+          // 回调意外拒绝按刷新失败处理：拒绝不得越过结算。
+          const refreshed = await refreshViewerSession();
           if (ctrl.signal.aborted) {
             settle({ status: "aborted", kind: "create", parentId, submitted });
             return;
@@ -344,6 +359,16 @@ export function NoteCommentComposer({
         submitted,
       });
     } finally {
+      // 结算恰好一次：分支没给出结果时按失败结算，
+      // 在途写入表项不得因为回调意外拒绝而残留。
+      onWriteSettled?.(
+        outcome ?? {
+          status: "error",
+          kind: "create",
+          parentId,
+          submitted,
+        },
+      );
       if (submitCtrlRef.current === ctrl) {
         submitCtrlRef.current = null;
         if (mountedRef.current) setSubmitting(false);

@@ -16,6 +16,7 @@ import {
 import { NoteCommentCard } from "./NoteCommentCard";
 import {
   CommentThreadScheduler,
+  hasReplyIdentityMismatch,
   isRootDeletedError,
   mergeReplyItems,
   toRefetchSpec,
@@ -30,6 +31,7 @@ import {
   getCommentRootEventsAfter,
   getCommentRootSnapshot,
   isCommentRootSummaryUncertain,
+  markCommentRootTerminated,
   noteCommentRootSummaryApplied,
   openCommentPendingRefresh,
   subscribeCommentRoot,
@@ -210,6 +212,8 @@ export function NoteCommentThread({
     setLoadMoreError(null);
     // 刷新责任结束：关闭面板时不再把刷新移交给容器
     clearCommentPendingRefresh(slug, rootId);
+    // 终止状态登记在模块级 store：重挂载后的容器不会为这栋楼再发 GET
+    markCommentRootTerminated(slug, rootId);
     scheduler.inflightRequests().forEach((request) => scheduler.invalidate(request));
     closeRef.current?.focus();
     // 只通知容器一次：容器的回执会再广播一条终止事件，避免来回通知
@@ -257,38 +261,79 @@ export function NoteCommentThread({
   );
 
   /**
+   * 重建签名：回复数 + 本地条数 + 本地条目身份。
+   *
+   * 只用回复数与条数会把「等量替换」当成同一状态：
+   * 身份变了就必须重建，签名必须带上身份。
+   */
+  const rebuildSignature = useCallback(() => {
+    const ids = repliesRef.current.map((item) => item.id).join(",");
+    return (
+      rootStateRef.current.replyCount +
+      ":" +
+      repliesRef.current.length +
+      ":" +
+      ids
+    );
+  }, []);
+
+  /**
+   * 请求重建（替换语义，必须从第 1 页发起）：
+   * 已有重建在途、或待重发队列里已有重建时不重复发起；
+   * 同样的状态（签名相同）不重复重建。
+   */
+  const requestRebuild = useCallback(() => {
+    if (scheduler.isRebuildInFlight()) return;
+    if (scheduler.pendingRefetches().some((item) => item.type === "rebuild")) return;
+    // 签名只在重建结果成功应用后登记：被写入打断的重建仍可重发
+    if (scheduler.lastRebuildSignature() === rebuildSignature()) return;
+    issueRequest({ type: "rebuild", cursor: null });
+  }, [issueRequest, rebuildSignature, scheduler]);
+
+  /**
    * 末页条数校验：已到末页且本地条数与权威回复数不一致时，
    * 说明有回复被他人删除（本地多出来）或新增（本地少一截），
    * 使已加载分页失效并从第 1 页替换重建（保留线程草稿）。
    *
-   * 权威刷新只覆盖 root、不合并 items，缺失的回复只能靠重建取回；
+   * 权威刷新只覆盖 root，缺失的回复只能靠重建取回；
    * 重建签名去重避免同样的状态反复重建。
    */
   const validateLastPage = useCallback(() => {
     if (nextAfterRef.current !== null) return;
-    // 已有重建在途，或待重发队列里已有重建：不重复发起
-    if (scheduler.isRebuildInFlight()) return;
-    if (scheduler.pendingRefetches().some((item) => item.type === "rebuild")) return;
     const rootState = rootStateRef.current;
     const local = repliesRef.current.length;
     if (local === rootState.replyCount) return;
-    const signature = rootState.replyCount + ":" + local;
-    // 签名只在重建结果成功应用后登记：被写入打断的重建仍可重发
-    if (scheduler.lastRebuildSignature() === signature) return;
-    issueRequest({ type: "rebuild", cursor: null });
-  }, [issueRequest, scheduler]);
+    requestRebuild();
+  }, [requestRebuild]);
 
   const applyPage = useCallback(
     (request: PendingRequest, page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null }) => {
       scheduler.markApplied(request.cursor, request.id);
+      // 列表读取（首屏 / 翻页 / 重建）才登记列表身份：
+      // 摘要刷新不写列表，不能替代列表读取。
+      if (request.type !== "refresh") {
+        scheduler.markAppliedList(request.cursor, request.id);
+      }
 
-      if (request.type === "rebuild") {
+      // 权威响应是否覆盖整楼：无游标且没有后续页时，这份响应就是全部回复。
+      const coversWholeThread =
+        request.cursor === null && page.nextAfter === null;
+      if (coversWholeThread) {
+        // 这份权威响应就是全部回复：直接对账，替换本地列表与游标。
+        // 「等量替换」（他人删除一条 + 他人发表一条）只比总数会漏掉已删除的条目；
+        // 本地还留着后续页时，权威响应说没有后续页就必须把游标一并收回，
+        // 否则面板既留着已删除的回复，又会继续请求不存在的下一页。
+        applyReplies(
+          mergeReplyItems([], page.items, deletedIdsRef.current),
+        );
+        applyNextAfter(page.nextAfter);
+      } else if (request.type === "rebuild") {
         applyReplies(
           mergeReplyItems([], page.items, deletedIdsRef.current),
         );
         applyNextAfter(page.nextAfter);
       } else if (request.type === "refresh") {
-        // 权威摘要刷新只覆盖 root，绝不写 nextAfter（否则游标会回退）
+        // 部分页的权威摘要刷新只覆盖 root，绝不写 nextAfter（否则游标会回退）
       } else {
         applyReplies(
           mergeReplyItems(repliesRef.current, page.items, deletedIdsRef.current),
@@ -323,27 +368,47 @@ export function NoteCommentThread({
       if (request.type === "rebuild") {
         scheduler.setRebuildInFlight(false);
         // 重建结果成功应用后才登记签名：同样的状态不重复重建
-        scheduler.setLastRebuildSignature(
-          rootStateRef.current.replyCount + ":" + repliesRef.current.length,
-        );
+        scheduler.setLastRebuildSignature(rebuildSignature());
       }
 
-      // 发表目标校验：列表已完整（没有后续页）且确实没有该回复时才判定为已删除。
+      // 发表目标校验：列表已完整（没有后续页）或这份权威响应已覆盖整楼时，
+      // 确实没有该回复才判定为已删除。
       // 首屏缺失本身不是删除证据——目标可能仍在后续页。
       const target = replyTargetRef.current;
       if (
         target.replyToId !== null &&
-        nextAfterRef.current === null &&
+        (nextAfterRef.current === null || coversWholeThread) &&
         !repliesRef.current.some((item) => item.id === target.replyToId)
       ) {
         resetReplyTargetRef();
         setNotice("被回复的评论已被删除，已改为回复主评论，请再次确认发表。");
       }
 
+      // 部分页：已加载区间的条目身份不一致时必须重建。
+      // 只比总数会漏掉「等量替换」：总数不变但条目已经换人，
+      // 本地留着已删除的条目还能被选成回复目标。
+      // 覆盖整楼的权威响应已在上面对账，不需要重建。
+      if (
+        !coversWholeThread &&
+        hasReplyIdentityMismatch(repliesRef.current, page.items)
+      ) {
+        requestRebuild();
+      }
+
       validateLastPage();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [applyReplies, applyNextAfter, applyRoot, rootId, scheduler, slug, validateLastPage],
+    [
+      applyReplies,
+      applyNextAfter,
+      applyRoot,
+      rebuildSignature,
+      requestRebuild,
+      rootId,
+      scheduler,
+      slug,
+      validateLastPage,
+    ],
   );
 
   /** 在途写入归零后重发待重发条目：类型最强的一条先发（重建 > 合并 > 只刷新摘要）。 */
@@ -429,9 +494,11 @@ export function NoteCommentThread({
         return;
       }
       if (request.cursor === null) {
-        // 首屏读取失败：整页进入错误态，由「重新读取」重试。
-        // 更新的权威摘要已经生效时不再展示整页错误。
-        if (scheduler.isSummaryStale(request.summaryToken)) return;
+        // 首屏与重建读取失败：整页进入错误态，由「重新读取」重试。
+        // 按列表请求自身身份判定：只有能替代这次列表读取的请求才能压掉错误。
+        // 摘要令牌只管摘要响应与摘要错误——摘要已更新不代表列表已修复。
+        const appliedListId = scheduler.appliedListRequestId(request.cursor);
+        if (appliedListId !== undefined && appliedListId > request.id) return;
         // 记录失败请求的完整描述：手动重试与结算重发都沿用它，
         // 不得与上次成功游标重新组合（带游标的重建只会拿到尾页）
         scheduler.setRetrySpec(toRefetchSpec(request));

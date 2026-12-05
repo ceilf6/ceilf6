@@ -116,6 +116,37 @@ export function mergeReplyItems(
 }
 
 /**
+ * 权威响应覆盖的区间内，本地列表的条目身份是否已经变了。
+ *
+ * 只比总数会漏掉「等量替换」：他人删除一条、他人发表一条后总数不变，
+ * 但本地仍留着已删除的条目，还可能把它选成回复目标。
+ *
+ * 权威区间就是这份响应自己的 id 区间（首条到最后一条）：
+ * 服务端按 id 升序分页，区间内的条目都应当出现在这份响应里。
+ * 落在区间内、权威响应却没有的本地条目，说明这条回复已被删除：
+ * 这时必须重建（替换语义），不能只比较总数。
+ */
+export function hasReplyIdentityMismatch(
+  local: readonly CommentItem[],
+  incoming: readonly CommentItem[],
+): boolean {
+  if (incoming.length === 0) return false;
+  const incomingIds = new Set(incoming.map((item) => item.id));
+  let minIncomingId = Infinity;
+  let maxIncomingId = -Infinity;
+  incomingIds.forEach((id) => {
+    if (id < minIncomingId) minIncomingId = id;
+    if (id > maxIncomingId) maxIncomingId = id;
+  });
+  return local.some(
+    (item) =>
+      item.id >= minIncomingId &&
+      item.id <= maxIncomingId &&
+      !incomingIds.has(item.id),
+  );
+}
+
+/**
  * 面板内请求调度器。
  *
  * 同一请求的生命周期（发起、成功、失败、作废）只在这里更新状态：
@@ -130,6 +161,13 @@ export class CommentThreadScheduler {
   private readonly latestRequestIdByCursor = new Map<number | null, number>();
   /** 每个游标最近一次成功应用的请求 id。 */
   private readonly appliedCursorRequestId = new Map<number | null, number>();
+  /**
+   * 每个游标最近一次成功应用的**列表读取**请求 id（只记 advance / rebuild）。
+   *
+   * 摘要刷新不写列表，它不能替代列表读取：
+   * 摘要已更新不代表列表已修复，首屏与重建的失败不能被摘要令牌压掉。
+   */
+  private readonly appliedListRequestIds = new Map<number | null, number>();
   /** 摘要写入权令牌：发放给每个会写根摘要的请求。 */
   private summaryToken = 0;
   /** 最近一次成功写入根摘要的请求令牌：更旧的令牌不得再写。 */
@@ -248,6 +286,16 @@ export class CommentThreadScheduler {
   /** 某游标上最近一次成功应用的请求 id。 */
   appliedRequestId(cursor: number | null): number | undefined {
     return this.appliedCursorRequestId.get(cursor);
+  }
+
+  /** 记下某游标上成功应用的列表读取请求 id（只记 advance / rebuild）。 */
+  markAppliedList(cursor: number | null, id: number): void {
+    this.appliedListRequestIds.set(cursor, id);
+  }
+
+  /** 某游标上最近一次成功应用的列表读取请求 id。 */
+  appliedListRequestId(cursor: number | null): number | undefined {
+    return this.appliedListRequestIds.get(cursor);
   }
 
   /** 待重发条目：同一游标去重，类型取更强的一条（重建 > 合并 > 只刷新摘要）。 */

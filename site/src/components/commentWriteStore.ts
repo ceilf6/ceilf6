@@ -242,6 +242,14 @@ const draftVersions = new Map<string, number>();
 const draftClearedBodies = new Map<string, string | null>();
 const draftListeners = new Map<string, Set<() => void>>();
 const pendingRefreshes = new Map<string, PendingRefresh>();
+/**
+ * 已确认不存在的根评论（按 rootKey 索引）。
+ *
+ * 终止状态必须跨挂载保留：容器实例内的集合会随卸载一起丢失，
+ * 重挂载后晚到的结算会为已终止的楼重新发起 GET。
+ * 保留到该楼在途写入全部落定之后仍然有效（终态不可逆）。
+ */
+const terminatedRoots = new Set<string>();
 /** 各根评论的刷新责任代次计数：新责任代次 +1，移交不改变代次。 */
 const refreshGenerations = new Map<string, number>();
 /** 各根评论已被认领的刷新责任：认领令牌由容器生成。 */
@@ -704,6 +712,8 @@ export function forgetCommentRootSummaryUncertain(rootKey: string): void {
  */
 export function notifyCommentRootDeleted(slug: string, rootId: number): void {
   const rootKey = commentRootKey(slug, rootId);
+  // 终止状态登记在模块级 store：容器实例卸载后仍然有效
+  terminatedRoots.add(rootKey);
   const event: CommentWriteEvent = {
     seq: ++globalSeq,
     type: "root_deleted",
@@ -715,6 +725,24 @@ export function notifyCommentRootDeleted(slug: string, rootId: number): void {
   // 只做实时投递：终止信号不是写入结算，不进入可补发的事件队列
   // （否则后来挂载的面板会把早已删除的根评论当成已删除态）。
   emitEvent(event);
+}
+
+/**
+ * 记录某根评论已确认不存在：此后不再为它创建或认领刷新责任。
+ *
+ * 在途写入照常移除表项并广播结算事件，只是刷新责任不再建立。
+ */
+export function markCommentRootTerminated(slug: string, rootId: number): void {
+  terminatedRoots.add(commentRootKey(slug, rootId));
+}
+
+/**
+ * 某根评论是否已确认不存在。
+ *
+ * 跨挂载有效：容器实例里的集合会随卸载丢失，这里不会。
+ */
+export function isCommentRootTerminated(slug: string, rootId: number): boolean {
+  return terminatedRoots.has(commentRootKey(slug, rootId));
 }
 
 /** 某根评论是否仍登记着「未完成的权威刷新」。 */
@@ -767,8 +795,10 @@ export function openCommentPendingRefresh(
   slug: string,
   parentId: number | null,
   cursor: number | null,
-): number {
+): number | null {
   const rootKey = commentRootKey(slug, parentId);
+  // 已确认不存在的楼不再有刷新责任
+  if (terminatedRoots.has(rootKey)) return null;
   const generation = (refreshGenerations.get(rootKey) ?? 0) + 1;
   refreshGenerations.set(rootKey, generation);
   pendingRefreshes.set(rootKey, { slug, parentId, cursor, generation });
@@ -787,6 +817,8 @@ export function claimCommentPendingRefresh(
   token: string,
 ): number | null {
   const rootKey = commentRootKey(slug, parentId);
+  // 已确认不存在的楼不再有刷新责任：不认领
+  if (terminatedRoots.has(rootKey)) return null;
   const pending = pendingRefreshes.get(rootKey);
   if (!pending) return null;
   refreshClaims.set(rootKey, {
@@ -834,6 +866,7 @@ export function resetCommentWriteStore(): void {
   draftClearedBodies.clear();
   draftListeners.clear();
   pendingRefreshes.clear();
+  terminatedRoots.clear();
   refreshGenerations.clear();
   refreshClaims.clear();
   summaryTokens.clear();

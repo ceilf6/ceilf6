@@ -155,6 +155,19 @@ export function NoteCommentCard({
   const deleteCtrlRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
 
+  /**
+   * 刷新会话：回调意外拒绝时按刷新失败处理（返回 null）。
+   *
+   * 拒绝不能越过结算：调用方在 finally 里统一投递结算结果。
+   */
+  const refreshViewerSession = async (): Promise<ViewerSession | null> => {
+    try {
+      return (await onRefreshViewerAfterConflict?.()) ?? null;
+    } catch {
+      return null;
+    }
+  };
+
   const canDelete = canViewerDeleteComment(item, viewerStatus, viewer);
   /** 卡片当前认定的回复数：优先用 409 兜底给出的服务端计数。 */
   const currentReplyCount = replyCountOverride ?? item.replyCount;
@@ -264,6 +277,9 @@ export function NoteCommentCard({
     deleteCtrlRef.current = ctrl;
     setDeleting(true);
     setDeleteError(null);
+    // 新一轮删除开始：上一轮的 409 通知到此结束，
+    // 否则它会盖住这次删除的真实错误（确认文案所用的计数不受影响）。
+    setReplyCountNotice(null);
 
     const isRoot = variant === "root";
     const parentId = item.parentId;
@@ -272,11 +288,12 @@ export function NoteCommentCard({
       kind: "delete",
       commentId: item.id,
     };
-    let settled = false;
-    const settle = (outcome: CommentWriteOutcome) => {
-      if (settled) return;
-      settled = true;
-      onWriteSettled?.(outcome);
+    // 分支只决定最终结果，结算由 finally 统一投递一次：
+    // 会话刷新回调意外拒绝时也不能跳过结算（在途表项会卡住）。
+    let outcome: CommentWriteOutcome | null = null;
+    const settle = (next: CommentWriteOutcome) => {
+      if (outcome !== null) return;
+      outcome = next;
     };
 
     onWriteStart?.(writeTarget);
@@ -343,7 +360,7 @@ export function NoteCommentCard({
         }
 
         if (error.code === "csrf_failed") {
-          const refreshed = await onRefreshViewerAfterConflict?.();
+          const refreshed = await refreshViewerSession();
           if (ctrl.signal.aborted) {
             settle({
               status: "aborted",
@@ -375,7 +392,7 @@ export function NoteCommentCard({
         }
 
         if (error.status === 401) {
-          await onRefreshViewerAfterConflict?.();
+          await refreshViewerSession();
           if (ctrl.signal.aborted) {
             settle({
               status: "aborted",
@@ -414,6 +431,16 @@ export function NoteCommentCard({
         ...(error instanceof CommentApiError ? { error } : {}),
       });
     } finally {
+      // 结算恰好一次：分支没给出结果时按失败结算，
+      // 在途写入表项不得因为回调意外拒绝而残留。
+      onWriteSettled?.(
+        outcome ?? {
+          status: "error",
+          kind: "delete",
+          parentId,
+          commentId: item.id,
+        },
+      );
       if (deleteCtrlRef.current === ctrl) {
         deleteCtrlRef.current = null;
         if (mountedRef.current) setDeleting(false);
@@ -483,6 +510,9 @@ export function NoteCommentCard({
                   onClick={() => {
                     setConfirming(false);
                     setDeleteError(null);
+                    // 取消确认：上一轮的 409 通知到此结束，
+                    // 否则会留下一句「请再次确认删除」而当下并没有在确认。
+                    setReplyCountNotice(null);
                   }}
                   disabled={deleting}
                 >
