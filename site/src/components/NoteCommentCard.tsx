@@ -134,6 +134,15 @@ export function NoteCommentCard({
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   /**
+   * 409 计数提示的种类：文案不缓存数字，渲染时按当前确认计数派生。
+   *
+   * changed：服务端给出的回复数与用户看到的不一致（按当前计数提示）。
+   * stale：补拉结果已过期（确认资格失效），不能再用旧计数确认删除。
+   */
+  const [replyCountNotice, setReplyCountNotice] = useState<
+    "changed" | "stale" | null
+  >(null);
+  /**
    * 409 补拉失败时服务端给出的回复数。
    *
    * 只用于卡片本地：二次确认文案与下一次删除请求携带的计数。
@@ -203,19 +212,20 @@ export function NoteCommentCard({
       const page = await fetchCommentReplies(item.id, { signal: ctrl.signal });
       if (ctrl.signal.aborted) return;
       if (guard && !isCommentSummaryGuardValid(guard)) {
-        // 过期结果：只保留本地二次确认，不改写主卡片摘要
+        // 过期结果：确认资格失效，旧计数不得再用于确认删除
+        setReplyCountOverride(null);
+        setReplyCountNotice("stale");
         setConfirming(true);
-        setDeleteError("该评论下的回复数已变化，请再次确认删除。");
+        setDeleteError(null);
         return;
       }
       onRootSummaryUpdated?.(item.id, page.root, guard);
       // 权威计数直接替换旧的兜底值：确认文案与下一次删除请求必须同源，
       // 不能等主卡计数恰好变化才清除兜底。
       setReplyCountOverride(page.root.replyCount);
+      setReplyCountNotice("changed");
       setConfirming(true);
-      setDeleteError(
-        "该评论下已有 " + page.root.replyCount + " 条回复，请再次确认删除。",
-      );
+      setDeleteError(null);
     } catch (refetchError: unknown) {
       if (isAbortLike(refetchError, ctrl.signal)) return;
       if (
@@ -226,15 +236,23 @@ export function NoteCommentCard({
         onCommentDeleted?.(item.id);
         return;
       }
-      // 补拉失败：409 的计数只供卡片本地二次确认，不写回主卡片摘要。
+      // 补拉失败：确认资格同样要校验。
+      // 失效时不得再用上一次的兜底计数确认删除（请求体会带上过期计数）。
+      if (guard && !isCommentSummaryGuardValid(guard)) {
+        setReplyCountOverride(null);
+        setReplyCountNotice("stale");
+        setConfirming(true);
+        setDeleteError(null);
+        return;
+      }
+      // 409 的计数只供卡片本地二次确认，不写回主卡片摘要。
       // 写回会被当成权威读：既可能覆盖更新的摘要，
       // 也会把仍未完成的权威刷新误记为完成。
       const fallbackCount = error.replyCount ?? item.replyCount;
       setReplyCountOverride(fallbackCount);
+      setReplyCountNotice("changed");
       setConfirming(true);
-      setDeleteError(
-        "该评论下已有 " + fallbackCount + " 条回复，请再次确认删除。",
-      );
+      setDeleteError(null);
     }
   };
 
@@ -478,6 +496,7 @@ export function NoteCommentCard({
                 onClick={() => {
                   setConfirming(true);
                   setDeleteError(null);
+                  setReplyCountNotice(null);
                 }}
               >
                 删除
@@ -515,7 +534,13 @@ export function NoteCommentCard({
           </div>
         ) : null}
 
-        {deleteError ? (
+        {replyCountNotice ? (
+          <p className="note-comment-delete-error" role="alert">
+            {replyCountNotice === "stale"
+              ? "该评论下的回复数已变化，请再次确认删除。"
+              : "该评论下已有 " + currentReplyCount + " 条回复，请再次确认删除。"}
+          </p>
+        ) : deleteError ? (
           <p className="note-comment-delete-error" role="alert">
             {deleteError}
           </p>

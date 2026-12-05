@@ -1,0 +1,325 @@
+/**
+ * 楼中楼面板的请求调度（S5）。
+ *
+ * 请求的类型、游标与身份集中在这里：
+ * 请求表、每个游标最新/已应用的请求 id、摘要令牌、翻页加载锁与待重发队列
+ * 都由调度器统一记账，请求的成功、失败与作废只在这一处更新状态；
+ * 面板只消费状态与操作（发起 / 失效 / 落定 / 取待重发）。
+ */
+
+import { CommentApiError, type CommentItem } from "../data/comments";
+
+/** 面板内请求类型：advance 合并条目并独占写游标，refresh 只覆盖根摘要，rebuild 替换重建列表。 */
+export type RequestType = "advance" | "refresh" | "rebuild";
+
+/**
+ * 请求描述：类型与游标必须成对传递，不得分别取用。
+ *
+ * rebuild 的游标固定为 null：重建会替换整份列表，
+ * 而服务端按 pk > after 返回，带游标的重建只会拿到尾页（会把已加载的前几页丢掉）。
+ */
+export type RequestSpec =
+  | { type: "advance"; cursor: number | null }
+  | { type: "refresh"; cursor: number | null }
+  | { type: "rebuild"; cursor: null };
+
+/** 面板内请求：本轮身份与写入权 + 已发出的请求描述。 */
+export interface PendingRequest {
+  id: number;
+  cursor: number | null;
+  type: RequestType;
+  seqAtStart: number;
+  /** 摘要写入权令牌：更早发起的请求后到时不得覆盖更新的权威摘要。 */
+  summaryToken: number;
+  /** 已被同轮请求接管或作废：迟到响应不再写入面板状态，也不再入队。 */
+  invalidated: boolean;
+  ctrl: AbortController;
+}
+
+/** 待重发条目：与请求描述同型，重建同样只能从首屏发起。 */
+export type PendingRefetch = RequestSpec;
+
+/**
+ * 已发出的请求 → 可重发描述：类型与游标成对取出。
+ *
+ * 重建的游标恒为 null：重建会替换整份列表，
+ * 而服务端按 pk > after 返回，带游标的重建只会拿到尾页（会把已加载的前几页丢掉）。
+ */
+export function toRefetchSpec(request: PendingRequest): RequestSpec {
+  if (request.type === "rebuild") {
+    return { type: "rebuild", cursor: null };
+  }
+  if (request.type === "refresh") {
+    return { type: "refresh", cursor: request.cursor };
+  }
+  return { type: "advance", cursor: request.cursor };
+}
+
+/**
+ * 待重发条目的类型优先级：rebuild 替换整份列表 > advance 合并条目 > refresh 只覆盖摘要。
+ *
+ * 重建必须先于合并执行：重建会替换掉整份列表，先合并再重建会把后到的分页条目抹掉。
+ */
+const REFETCH_TYPE_PRIORITY: Record<PendingRefetch["type"], number> = {
+  rebuild: 3,
+  advance: 2,
+  refresh: 1,
+};
+
+/** 取待重发条目里类型最强的一条的下标。 */
+export function pickStrongestRefetch(pending: PendingRefetch[]): number {
+  let bestIndex = -1;
+  let bestPriority = 0;
+  pending.forEach((item, index) => {
+    const priority = REFETCH_TYPE_PRIORITY[item.type];
+    if (priority > bestPriority) {
+      bestPriority = priority;
+      bestIndex = index;
+    }
+  });
+  return bestIndex;
+}
+
+/** 根评论已被删除（服务端 404 comment_not_found）。 */
+export function isRootDeletedError(error: unknown): boolean {
+  return (
+    error instanceof CommentApiError &&
+    error.status === 404 &&
+    error.code === "comment_not_found"
+  );
+}
+
+/**
+ * 统一合并回复：剔除已删除 id → 清空指向已删除 id 的「回复 XXX：」前缀 → 按 id 去重 → 按 id 升序排序。
+ *
+ * 分页响应乱序到达（后一页先到）时，合并结果仍是严格升序且不丢条目；
+ * 晚到的 201 也不会把已删除回复的引用前缀复活。
+ */
+export function mergeReplyItems(
+  existing: CommentItem[],
+  incoming: CommentItem[],
+  deletedIds: ReadonlySet<number>,
+): CommentItem[] {
+  const byId = new Map<number, CommentItem>();
+  const put = (item: CommentItem) => {
+    if (deletedIds.has(item.id)) return;
+    byId.set(
+      item.id,
+      item.replyTo && deletedIds.has(item.replyTo.id)
+        ? { ...item, replyTo: null }
+        : item,
+    );
+  };
+  for (const item of existing) put(item);
+  for (const item of incoming) put(item);
+  return [...byId.values()].sort((a, b) => a.id - b.id);
+}
+
+/**
+ * 面板内请求调度器。
+ *
+ * 同一请求的生命周期（发起、成功、失败、作废）只在这里更新状态：
+ * 请求表、每个游标最新/已应用的请求 id、摘要令牌、翻页加载锁与待重发队列。
+ */
+export class CommentThreadScheduler {
+  /** 在途请求表：请求 id → 请求描述。 */
+  private readonly requests = new Map<number, PendingRequest>();
+  /** 请求 id 发放序号。 */
+  private nextRequestId = 0;
+  /** 每个游标最新发起的请求 id：更早的请求视为已被取代。 */
+  private readonly latestRequestIdByCursor = new Map<number | null, number>();
+  /** 每个游标最近一次成功应用的请求 id。 */
+  private readonly appliedCursorRequestId = new Map<number | null, number>();
+  /** 摘要写入权令牌：发放给每个会写根摘要的请求。 */
+  private summaryToken = 0;
+  /** 最近一次成功写入根摘要的请求令牌：更旧的令牌不得再写。 */
+  private appliedSummaryToken = 0;
+  /** 持有翻页加载锁的请求 id：只有它能解锁。 */
+  private loadingMoreOwner: number | null = null;
+  /** 待重发条目：与请求描述同型。 */
+  private pendingRefetch: PendingRefetch[] = [];
+  /** 是否有重建在途：避免同一状态并发发起多次重建。 */
+  private rebuildInFlight = false;
+  /** 末页重建签名：同样的状态不重复重建。 */
+  private rebuildSignature: string | null = null;
+  /** 上一次失败请求的完整描述：手动重试与结算重发都沿用它。 */
+  private failedSpec: RequestSpec | null = null;
+  /** 首屏请求是否已经发出。 */
+  private firstPageRequested = false;
+  /** 最近一次成功应用根摘要的请求游标。 */
+  private appliedCursor: number | null = null;
+
+  /**
+   * 发起一个请求：登记身份、同游标旧请求作废、按类型登记加载锁。
+   *
+   * 重建的游标恒为 null（见 RequestSpec）：重建只替换整份列表。
+   */
+  issue(
+    spec: RequestSpec,
+    ctrl: AbortController,
+    seqAtStart: number,
+  ): PendingRequest {
+    const id = ++this.nextRequestId;
+    const request: PendingRequest = {
+      id,
+      cursor: spec.cursor,
+      type: spec.type,
+      seqAtStart,
+      summaryToken: ++this.summaryToken,
+      invalidated: false,
+      ctrl,
+    };
+    // 同游标更早的请求作废：中止并移出调度表，
+    // 否则结算重发会把已加载到的游标改回首屏游标。
+    this.requests.forEach((other) => {
+      if (other.cursor !== spec.cursor) return;
+      this.invalidate(other);
+    });
+    this.requests.set(id, request);
+    // 同游标最新发起的请求取代更早的请求：旧请求不得再写入面板状态
+    this.latestRequestIdByCursor.set(spec.cursor, id);
+    if (spec.type === "rebuild") this.rebuildInFlight = true;
+    // 翻页类请求持有加载锁：只有它能解锁
+    if (spec.type === "advance" && spec.cursor !== null) {
+      this.loadingMoreOwner = id;
+    }
+    return request;
+  }
+
+  /** 作废一个请求：中止它并移出调度表，迟到的响应不再入队。 */
+  invalidate(request: PendingRequest): void {
+    request.invalidated = true;
+    request.ctrl.abort();
+    this.requests.delete(request.id);
+  }
+
+  /** 全部在途请求中止（面板卸载）：只中止，不再逐个作废。 */
+  invalidateAll(): void {
+    this.requests.forEach((request) => request.ctrl.abort());
+    this.requests.clear();
+  }
+
+  /** 请求是否仍然有效：未被作废，且同一游标没有更晚发起的请求取代它。 */
+  isCurrent(request: PendingRequest): boolean {
+    if (request.invalidated) return false;
+    return this.latestRequestIdByCursor.get(request.cursor) === request.id;
+  }
+
+  /** 在途请求快照：结算时把在途的 advance / rebuild 记入待重发。 */
+  inflightRequests(): PendingRequest[] {
+    return [...this.requests.values()];
+  }
+
+  /** 请求落定：移出调度表；返回 true 表示本次落定释放了翻页加载锁。 */
+  settle(request: PendingRequest): boolean {
+    this.requests.delete(request.id);
+    if (this.loadingMoreOwner !== request.id) return false;
+    this.loadingMoreOwner = null;
+    return true;
+  }
+
+  /** 摘要令牌是否已过期：更新的权威摘要已经生效。 */
+  isSummaryStale(token: number): boolean {
+    return token < this.appliedSummaryToken;
+  }
+
+  /** 记下一次成功的摘要应用：返回本次是否生效（更旧的令牌不再生效）。 */
+  applySummaryToken(token: number): boolean {
+    if (token <= this.appliedSummaryToken) return false;
+    this.appliedSummaryToken = token;
+    return true;
+  }
+
+  /** 最近一次成功应用根摘要的请求游标。 */
+  lastAppliedCursor(): number | null {
+    return this.appliedCursor;
+  }
+
+  /** 记下最近一次成功应用根摘要的请求游标。 */
+  setLastAppliedCursor(cursor: number | null): void {
+    this.appliedCursor = cursor;
+  }
+
+  /** 记下某游标上成功应用的请求 id。 */
+  markApplied(cursor: number | null, id: number): void {
+    this.appliedCursorRequestId.set(cursor, id);
+  }
+
+  /** 某游标上最近一次成功应用的请求 id。 */
+  appliedRequestId(cursor: number | null): number | undefined {
+    return this.appliedCursorRequestId.get(cursor);
+  }
+
+  /** 待重发条目：同一游标去重，类型取更强的一条（重建 > 合并 > 只刷新摘要）。 */
+  addPendingRefetch(entry: PendingRefetch): void {
+    const existing = this.pendingRefetch.find(
+      (item) => item.cursor === entry.cursor,
+    );
+    if (existing) {
+      if (REFETCH_TYPE_PRIORITY[entry.type] > REFETCH_TYPE_PRIORITY[existing.type]) {
+        // 换成类型更强的一条：类型与游标必须成对替换
+        const index = this.pendingRefetch.indexOf(existing);
+        this.pendingRefetch[index] = entry;
+      }
+      return;
+    }
+    this.pendingRefetch.push(entry);
+  }
+
+  /** 取待重发条目里类型最强的一条并出队（没有则返回 null）。 */
+  takeStrongestRefetch(): PendingRefetch | null {
+    const index = pickStrongestRefetch(this.pendingRefetch);
+    if (index < 0) return null;
+    return this.pendingRefetch.splice(index, 1)[0];
+  }
+
+  /** 待重发条目快照。 */
+  pendingRefetches(): PendingRefetch[] {
+    return [...this.pendingRefetch];
+  }
+
+  /** 结算后只保留符合条件的待重发条目：其余已被本轮请求覆盖。 */
+  retainPendingRefetch(keep: (entry: PendingRefetch) => boolean): void {
+    this.pendingRefetch = this.pendingRefetch.filter(keep);
+  }
+
+  /** 是否有重建在途。 */
+  isRebuildInFlight(): boolean {
+    return this.rebuildInFlight;
+  }
+
+  /** 登记/清除「重建在途」。 */
+  setRebuildInFlight(value: boolean): void {
+    this.rebuildInFlight = value;
+  }
+
+  /** 末页重建签名：同样的状态不重复重建。 */
+  lastRebuildSignature(): string | null {
+    return this.rebuildSignature;
+  }
+
+  /** 登记末页重建签名（只在重建结果成功应用后登记）。 */
+  setLastRebuildSignature(value: string | null): void {
+    this.rebuildSignature = value;
+  }
+
+  /** 上一次失败请求的完整描述（类型 + 游标成对）。 */
+  retrySpec(): RequestSpec | null {
+    return this.failedSpec;
+  }
+
+  /** 记下失败请求的完整描述：手动重试与结算重发都沿用它。 */
+  setRetrySpec(spec: RequestSpec | null): void {
+    this.failedSpec = spec;
+  }
+
+  /** 标记首屏请求已发出。 */
+  markFirstPageRequested(): void {
+    this.firstPageRequested = true;
+  }
+
+  /** 首屏请求是否已经发出。 */
+  isFirstPageRequested(): boolean {
+    return this.firstPageRequested;
+  }
+}

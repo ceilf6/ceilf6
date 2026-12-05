@@ -102,6 +102,12 @@ export interface CommentWriteEvent {
   outcome?: CommentWriteOutcome;
   /** handover 事件携带待移交的原始游标。 */
   cursor?: number | null;
+  /**
+   * handover 事件携带待移交责任的代次。
+   *
+   * 容器据此判断这份责任是否已被自己接手：已接手的迟到移交不再发第二次 GET。
+   */
+  refreshGeneration?: number;
 }
 
 /** 快照通道的内容：在途写入数 + 结算序号。 */
@@ -135,6 +141,33 @@ interface PendingRefresh {
   slug: string;
   parentId: number | null;
   cursor: number | null;
+  /**
+   * 刷新责任的代次。
+   *
+   * 同一份责任在面板与容器之间移交时代次不变；
+   * 只有「新的写入落地，需要重新读一次权威摘要」才开新代次。
+   */
+  generation: number;
+}
+
+/**
+ * 已认领的刷新责任。
+ *
+ * 认领表示「这份责任已有容器在用有效请求接手」：
+ * 登记仍存在只说明刷新未完成，不代表无人接手。
+ */
+interface RefreshClaim {
+  /** 被认领的代次。 */
+  generation: number;
+  /** 认领令牌：只有发起这次认领的请求能释放它。 */
+  token: string;
+  /**
+   * 认领时的面板接管版本。
+   *
+   * 面板此后接管过这份责任：认领方的请求已失效（不能再写摘要），
+   * 这份认领不再算「已接手」。
+   */
+  takeoverVersion: number;
 }
 
 /**
@@ -169,6 +202,8 @@ export interface CommentPendingRefresh {
   slug: string;
   parentId: number | null;
   cursor: number | null;
+  /** 刷新责任的代次：接手方据此识别「同一份责任」。 */
+  generation: number;
 }
 
 const roots = new Map<string, RootState>();
@@ -207,6 +242,10 @@ const draftVersions = new Map<string, number>();
 const draftClearedBodies = new Map<string, string | null>();
 const draftListeners = new Map<string, Set<() => void>>();
 const pendingRefreshes = new Map<string, PendingRefresh>();
+/** 各根评论的刷新责任代次计数：新责任代次 +1，移交不改变代次。 */
+const refreshGenerations = new Map<string, number>();
+/** 各根评论已被认领的刷新责任：认领令牌由容器生成。 */
+const refreshClaims = new Map<string, RefreshClaim>();
 /** 各根评论最近一次权威读取的写入令牌：发放序号。 */
 const summaryTokens = new Map<string, number>();
 /**
@@ -327,6 +366,17 @@ export function subscribeCommentRootEvents(
       if (getRootState(rootKey).eventListeners.size > 0) return;
       const pending = pendingRefreshes.get(rootKey);
       if (!pending) return;
+      // 登记仍存在只表示刷新未完成：这份责任若已被容器认领且认领仍然有效，
+      // 迟到的移交不再广播（否则容器会为同一代责任多发一次 GET）。
+      // 面板接管过这份责任时认领即失效：接管方发出的请求已经写不了摘要。
+      const claim = refreshClaims.get(rootKey);
+      if (
+        claim &&
+        claim.generation === pending.generation &&
+        (rootTakeoverVersions.get(rootKey) ?? 0) === claim.takeoverVersion
+      ) {
+        return;
+      }
       // 移交不等于完成：登记保留到权威摘要被应用或根评论确认删除，
       // 这样整页卸载（没有容器订阅者）时责任不会丢失，新容器可以接手。
       const event: CommentWriteEvent = {
@@ -337,6 +387,7 @@ export function subscribeCommentRootEvents(
         parentId: pending.parentId,
         kind: null,
         cursor: pending.cursor,
+        refreshGeneration: pending.generation,
       };
       pushEvent(event);
       emitEvent(event);
@@ -699,27 +750,78 @@ export function getCommentPendingRefreshes(slug: string): CommentPendingRefresh[
       slug: pending.slug,
       parentId: pending.parentId,
       cursor: pending.cursor,
+      generation: pending.generation,
     });
   });
   return result;
 }
 
-/** 登记某根评论「未完成的权威刷新」，供面板退订时移交给容器。 */
-export function setCommentPendingRefresh(
+/**
+ * 开一份新的「未完成的权威刷新」责任：代次 +1。
+ *
+ * 新责任只在「需要重新读一次权威摘要」时开：
+ * 面板的写入结算、容器自己发起的刷新都用它登记。
+ * 接手别人留下的责任用 claimCommentPendingRefresh（代次不变）。
+ */
+export function openCommentPendingRefresh(
   slug: string,
   parentId: number | null,
   cursor: number | null,
-): void {
+): number {
   const rootKey = commentRootKey(slug, parentId);
-  pendingRefreshes.set(rootKey, { slug, parentId, cursor });
+  const generation = (refreshGenerations.get(rootKey) ?? 0) + 1;
+  refreshGenerations.set(rootKey, generation);
+  pendingRefreshes.set(rootKey, { slug, parentId, cursor, generation });
+  return generation;
 }
 
-/** 清除某根评论已完成的权威刷新登记。 */
+/**
+ * 认领某根评论当前未完成的刷新责任：返回其代次；没有未完成责任时返回 null。
+ *
+ * 认领表示「这份责任已有容器用有效请求接手」：
+ * 迟到的移交事件据此被忽略，不会让容器多发一次 GET。
+ */
+export function claimCommentPendingRefresh(
+  slug: string,
+  parentId: number | null,
+  token: string,
+): number | null {
+  const rootKey = commentRootKey(slug, parentId);
+  const pending = pendingRefreshes.get(rootKey);
+  if (!pending) return null;
+  refreshClaims.set(rootKey, {
+    generation: pending.generation,
+    token,
+    takeoverVersion: rootTakeoverVersions.get(rootKey) ?? 0,
+  });
+  return pending.generation;
+}
+
+/**
+ * 释放认领：令牌不匹配时不动（这份认领已被更新的请求取代）。
+ *
+ * 请求失效（被面板接管、被新请求取代）后必须释放：
+ * 接管前发出、已失效的旧请求不算「已接手」。
+ */
+export function releaseCommentPendingRefreshClaim(
+  slug: string,
+  parentId: number | null,
+  token: string,
+): void {
+  const rootKey = commentRootKey(slug, parentId);
+  const claim = refreshClaims.get(rootKey);
+  if (!claim || claim.token !== token) return;
+  refreshClaims.delete(rootKey);
+}
+
+/** 清除某根评论已完成的权威刷新登记（连同它的认领）。 */
 export function clearCommentPendingRefresh(
   slug: string,
   parentId: number | null,
 ): void {
-  pendingRefreshes.delete(commentRootKey(slug, parentId));
+  const rootKey = commentRootKey(slug, parentId);
+  pendingRefreshes.delete(rootKey);
+  refreshClaims.delete(rootKey);
 }
 
 /** 仅供测试使用：重置模块状态，避免同一测试文件内多个用例互相影响。 */
@@ -732,6 +834,8 @@ export function resetCommentWriteStore(): void {
   draftClearedBodies.clear();
   draftListeners.clear();
   pendingRefreshes.clear();
+  refreshGenerations.clear();
+  refreshClaims.clear();
   summaryTokens.clear();
   summaryAppliedTokens.clear();
   summaryAppliedSeq.clear();

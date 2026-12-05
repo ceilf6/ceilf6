@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearCommentPendingRefresh, commentReplyScope, commentRootKey, getCommentDraftVersion, getCommentEventBufferStart, getCommentRootEventsAfter, getCommentRootSnapshot, hasCommentPendingRefresh, resetCommentWriteStore, setCommentPendingRefresh, settleCommentWrite, startCommentWrite, subscribeCommentDraftVersion, subscribeCommentRootEvents, subscribeCommentSlugEvents } from "./commentWriteStore";
+import { clearCommentPendingRefresh, commentReplyScope, commentRootKey, getCommentDraftVersion, getCommentEventBufferStart, getCommentRootEventsAfter, getCommentRootSnapshot, hasCommentPendingRefresh, openCommentPendingRefresh, resetCommentWriteStore, settleCommentWrite, startCommentWrite, subscribeCommentDraftVersion, subscribeCommentRootEvents, subscribeCommentSlugEvents } from "./commentWriteStore";
 import type { CommentWriteEvent } from "./commentWriteStore";
 import { replyItem } from "./noteCommentsWriteTestKit";
 import { readCommentDraft, writeCommentDraft } from "../data/comments";
@@ -68,7 +68,7 @@ describe("札记评论楼中楼写入侧（S5）· 写入侧 store 单测", () =
     );
     const baseline = getCommentRootSnapshot(rootKey).seq;
     // 未完成的权威刷新登记独立于事件缓冲
-    setCommentPendingRefresh("cc-source-analysis", 401, null);
+    openCommentPendingRefresh("cc-source-analysis", 401, null);
 
     // 其他楼的写入把缓冲撑过上限
     for (let index = 0; index < 260; index += 1) {
@@ -166,7 +166,7 @@ describe("札记评论楼中楼写入侧（S5）· 写入侧 store 单测", () =
 
     // 已登记：最后一个订阅者退订时移交仍未完成的刷新
     const unsubscribeSecond = subscribeCommentRootEvents(rootKey, () => {});
-    setCommentPendingRefresh("cc-source-analysis", 401, 20);
+    openCommentPendingRefresh("cc-source-analysis", 401, 20);
     unsubscribeSecond();
     await Promise.resolve();
     expect(handovers()).toHaveLength(1);

@@ -97,6 +97,8 @@ export interface ApiMock {
   repliesCalls: string[];
   postBodies: Record<string, unknown>[];
   deleteIds: number[];
+  /** 删除请求体（JSON 字符串）：用于断言确认时携带的回复数。 */
+  deleteBodies: string[];
 }
 
 /** 服务端状态：新增一条回复后根摘要的回复数与第一页条目都要跟着变（方案 §6.3 契约）。 */
@@ -150,6 +152,7 @@ export function installApi(): ApiMock {
     repliesCalls: [],
     postBodies: [],
     deleteIds: [],
+    deleteBodies: [],
   };
 
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -171,6 +174,7 @@ export function installApi(): ApiMock {
     if (method === "POST" && url.includes("/delete/")) {
       const id = Number(/comments\/(\d+)\/delete/.exec(url)?.[1] ?? "0");
       api.deleteIds.push(id);
+      api.deleteBodies.push(typeof init?.body === "string" ? init.body : "");
       if (api.state.remove) return api.state.remove(id, init?.signal);
       applyServerDelete(api, id);
       return new Response(null, { status: 204 });

@@ -12,13 +12,18 @@ import { NoteCommentCard } from "./NoteCommentCard";
 import { NoteCommentComposer, type ViewerLoadStatus } from "./NoteCommentComposer";
 import { NoteCommentThread } from "./NoteCommentThread";
 import {
+  compareRootListItems,
+  mergeRootList,
+  type RootListMergeInput,
+} from "./noteCommentsListMerge";
+import {
+  claimCommentPendingRefresh,
   clearCommentPendingRefresh,
   forgetCommentRootSummaryUncertain,
   commentRootKey,
   getCommentEventSeq,
   getCommentPendingRefreshes,
   getCommentRootSnapshot,
-  getCommentRootSummaryAppliedCount,
   getCommentSummaryApplyCount,
   getCommentRootSubscriberCount,
   getCommentRootTakeoverVersion,
@@ -26,10 +31,10 @@ import {
   hasCommentPendingRefresh,
   isCommentSummaryGuardValid,
   issueCommentSummaryGuard,
-  markCommentRootSummaryUncertain,
   noteCommentRootSummaryApplied,
   notifyCommentRootDeleted,
-  setCommentPendingRefresh,
+  openCommentPendingRefresh,
+  releaseCommentPendingRefreshClaim,
   settleCommentWrite,
   startCommentWrite,
   subscribeCommentSlugEvents,
@@ -46,6 +51,9 @@ interface NoteCommentsProps {
 }
 
 type ListStatus = "loading" | "ready" | "error";
+
+/** 容器实例序号：认领令牌用它区分不同实例发出的认领。 */
+let commentContainerSeq = 0;
 
 export function NoteComments({ slug }: NoteCommentsProps) {
   const {
@@ -107,6 +115,19 @@ export function NoteComments({ slug }: NoteCommentsProps) {
    */
   const listApplyBaselineRef = useRef<number>(0);
   const refreshCtrlsRef = useRef<Map<number, AbortController>>(new Map());
+  /** 本容器实例的标识：认领令牌用它区分不同实例。 */
+  const instanceTokenRef = useRef<string>("");
+  if (!instanceTokenRef.current) {
+    instanceTokenRef.current = "container-" + ++commentContainerSeq;
+  }
+  /** 认领令牌序号：同实例内每次发起刷新都用新令牌。 */
+  const refreshClaimSeqRef = useRef(0);
+  /** 各根评论本容器持有的认领：代次 + 认领时的面板接管版本。 */
+  const claimInfoRef = useRef<
+    Map<number, { generation: number; takeoverVersion: number }>
+  >(new Map());
+  /** 各根评论当前有效的认领令牌。 */
+  const claimTokenRef = useRef<Map<number, string>>(new Map());
   /** 当前 slug 下已确认删除的根评论 id：晚到的列表响应不得把它们加回来。 */
   const deletedRootIdsRef = useRef<Set<number>>(new Set());
   /** 容器挂载补发的起点序号：本次渲染读到的全局事件序号。 */
@@ -414,21 +435,64 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   );
 
   /**
+   * 释放本容器对某楼刷新责任的认领。
+   *
+   * 请求落定或失效后，认领不再代表「有在途请求接手」：
+   * 之后迟到的移交可以正常被接手（接管前发出、已失效的旧请求不算接手）。
+   */
+  const releaseClaim = useCallback(
+    (rootId: number) => {
+      const token = claimTokenRef.current.get(rootId);
+      if (token === undefined) return;
+      releaseCommentPendingRefreshClaim(slug, rootId, token);
+      claimTokenRef.current.delete(rootId);
+      claimInfoRef.current.delete(rootId);
+    },
+    [slug],
+  );
+
+  /**
    * 容器独占的权威摘要刷新：面板未打开时由它更新主卡片预览与「共 N 条回复」。
    *
    * 受 latest-wins 序号保护：记录发起时该根评论的 seq，响应到达时若 seq 已变化
    * 或仍有在途写入则丢弃；同一根评论只让最新发起的那次刷新生效。
+   *
+   * 刷新责任按代次去重：同一代责任已由本容器用有效请求接手时，
+   * 迟到的移交事件不再发第二次 GET。
    */
   const refreshRootSummary = useCallback(
-    (rootId: number) => {
+    (rootId: number, generation?: number) => {
       const rootKey = commentRootKey(slug, rootId);
       // 面板已挂载并接管该楼摘要：容器不参与，避免旧响应覆盖面板的权威值
       if (getCommentRootSubscriberCount(rootKey) > 0) return;
+      // 同一代责任已由本容器接手且请求仍然有效：迟到的移交不再发第二次 GET。
+      // 请求已结束时锁已释放；面板此后接管过这份责任时认领即失效
+      // （接管方发出的请求已经写不了摘要，这次移交要重新执行）。
+      if (generation !== undefined) {
+        const claim = claimInfoRef.current.get(rootId);
+        if (
+          claim &&
+          claim.generation === generation &&
+          refreshCtrlsRef.current.has(rootId) &&
+          claim.takeoverVersion === getCommentRootTakeoverVersion(rootKey)
+        ) {
+          return;
+        }
+      }
       // 写入守卫：令牌、接管版本与结算序号一次固定，响应到达时统一校验
       const guard = issueCommentSummaryGuard(rootKey);
-      // 登记该根评论的刷新责任：面板接管只变更负责人，不清除责任
+      // 认领该楼的刷新责任：已有未完成责任则沿用其代次，否则开一份新责任
       // （store 登记是唯一事实来源：容器与面板共用同一份）
-      setCommentPendingRefresh(slug, rootId, null);
+      const claimToken =
+        instanceTokenRef.current + "#" + ++refreshClaimSeqRef.current;
+      const claimed = claimCommentPendingRefresh(slug, rootId, claimToken);
+      const effectiveGeneration =
+        claimed ?? openCommentPendingRefresh(slug, rootId, null);
+      claimInfoRef.current.set(rootId, {
+        generation: effectiveGeneration,
+        takeoverVersion: getCommentRootTakeoverVersion(rootKey),
+      });
+      claimTokenRef.current.set(rootId, claimToken);
 
       const ctrl = new AbortController();
       refreshCtrlsRef.current.get(rootId)?.abort();
@@ -474,9 +538,12 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           if (refreshCtrlsRef.current.get(rootId) === ctrl) {
             refreshCtrlsRef.current.delete(rootId);
           }
+          // 请求结束：这份认领不再代表在途请求
+          // （失败时责任仍未完成，后续移交可以正常接手）
+          releaseClaim(rootId);
         });
     },
-    [handleRootDeleted, handleRootSummaryUpdated, slug],
+    [handleRootDeleted, handleRootSummaryUpdated, releaseClaim, slug],
   );
 
   /**
@@ -496,7 +563,11 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         return;
       }
       if (event.type === "handover") {
-        if (event.parentId !== null) refreshRootSummary(event.parentId);
+        if (event.parentId === null) return;
+        // 责任已完成（权威摘要已应用或根评论已删除）：不再补刷
+        if (!hasCommentPendingRefresh(slug, event.parentId)) return;
+        // 移交带代次：同一代已被本容器接手时不再发第二次 GET
+        refreshRootSummary(event.parentId, event.refreshGeneration);
         return;
       }
       if (event.parentId === null) return;
@@ -536,94 +607,42 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       if (pending.parentId === null) return;
       // 本实例已为该楼发起过刷新：不重复（StrictMode 重复挂载）
       if (refreshCtrlsRef.current.has(pending.parentId)) return;
-      refreshRootSummary(pending.parentId);
+      // 带代次接手：与迟到的移交事件落在同一份责任上，不会多发一次 GET
+      refreshRootSummary(pending.parentId, pending.generation);
     });
     return unsubscribe;
   }, [refreshRootSummary, slug]);
 
   /**
-   * 根列表响应按写入序号逐根比对：序号变化说明期间有写入落地，
-   * 该根评论的摘要保留现值，并在应用完列表后补一次权威刷新。
+   * 根列表合并所需的容器状态快照。
+   *
+   * 比对与合并规则在 noteCommentsListMerge 模块里：
+   * 「发表回复之后再执行根列表合并」可以直接测那份生产逻辑。
    */
-  const compareListItems = useCallback(
-    (pageItems: CommentItem[], staleRoots: number[]) =>
-      pageItems.map((item) => {
-        const rootKey = commentRootKey(slug, item.id);
-        const current = getCommentRootSnapshot(rootKey);
-        const existing = itemsRef.current.find((prev) => prev.id === item.id);
-        const cached = rootSummaryRef.current.get(item.id);
-        // 仍有在途写入：只保留现值、不发刷新，交给该写入落定后的结算刷新处理
-        // （此时发出的刷新读到的是提交前快照，可能晚于结算刷新返回并把权威值改回旧值）
-        if (current.inFlight > 0) {
-          if (!existing && !cached) {
-            // 在途写入期间读到的列表摘要：可能已包含尚未交付的写入，标记为不确定。
-            // 面板收到该写入的 201 时不得再做乐观加减，计数等权威读确认。
-            markCommentRootSummaryUncertain(rootKey);
-            return item;
-          }
-          const keepNow = cached ?? existing!;
-          return {
-            ...item,
-            replyCount: keepNow.replyCount,
-            latestReply: keepNow.latestReply,
-            canDelete: keepNow.canDelete,
-          };
-        }
-        // 列表请求之后已经应用过权威摘要：保留权威值。
-        // 较旧的列表快照不得回退计数与预览，也不再补一次刷新。
-        if (
-          getCommentRootSummaryAppliedCount(rootKey) >
-          listApplyBaselineRef.current
-        ) {
-          const keep = cached ?? existing;
-          if (!keep) return item;
-          return {
-            ...item,
-            replyCount: keep.replyCount,
-            latestReply: keep.latestReply,
-            canDelete: keep.canDelete,
-          };
-        }
-        // 请求发起之后确有结算，列表项才变陈旧
-        if (current.seq <= listBaselineSeqRef.current) return item;
-        if (!existing && !cached) return item;
-        // 序号变化且无在途写入：保留现值，应用完列表后补一次权威摘要刷新
-        staleRoots.push(item.id);
-        const keep = cached ?? existing!;
-        return {
-          ...item,
-          replyCount: keep.replyCount,
-          latestReply: keep.latestReply,
-          canDelete: keep.canDelete,
-        };
-      }),
+  const listMergeInput = useCallback(
+    (pageItems: CommentItem[]): RootListMergeInput => ({
+      slug,
+      pageItems,
+      existingItems: itemsRef.current,
+      localCreated: localCreatedRef.current,
+      cachedSummaries: rootSummaryRef.current,
+      deletedRootIds: deletedRootIdsRef.current,
+      baselineSeq: listBaselineSeqRef.current,
+      baselineApplyCount: listApplyBaselineRef.current,
+    }),
     [slug],
   );
 
   const applyListPage = useCallback(
     (page: { items: CommentItem[]; nextBefore: number | null }) => {
-      // 已确认删除的根评论不再出现在列表里（晚到的响应也不得加回来）
-      const visibleItems = page.items.filter(
-        (item) => !deletedRootIdsRef.current.has(item.id),
-      );
-      const pageIds = new Set(visibleItems.map((item) => item.id));
-      const highestPageId = visibleItems.reduce(
-        (max, item) => Math.max(max, item.id),
-        0,
-      );
-      const unsyncedLocal = localCreatedRef.current.filter(
-        (item) => !pageIds.has(item.id) && item.id > highestPageId,
-      );
-      localCreatedRef.current = unsyncedLocal;
+      const result = mergeRootList(listMergeInput(page.items));
+      localCreatedRef.current = result.localCreated;
 
-      const staleRoots: number[] = [];
-      const merged = compareListItems(visibleItems, staleRoots);
-
-      commitItems([...unsyncedLocal, ...merged]);
+      commitItems(result.items);
       setNextBefore(page.nextBefore);
-      staleRoots.forEach((rootId) => refreshRootSummary(rootId));
+      result.staleRoots.forEach((rootId) => refreshRootSummary(rootId));
     },
-    [commitItems, compareListItems, refreshRootSummary],
+    [commitItems, listMergeInput, refreshRootSummary],
   );
 
   /** 记录本次列表请求发起时的全局结算序号基线与摘要应用基线。 */
@@ -677,8 +696,10 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       .then((page) => {
         if (ctrl.signal.aborted) return;
         const staleRoots: number[] = [];
-        const compared = compareListItems(
-          page.items.filter((item) => !deletedRootIdsRef.current.has(item.id)),
+        const compared = compareRootListItems(
+          listMergeInput(
+            page.items.filter((item) => !deletedRootIdsRef.current.has(item.id)),
+          ),
           staleRoots,
         );
         commitItems((prev) => {
