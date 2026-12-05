@@ -267,6 +267,75 @@ export function deferredReplies(): {
   };
 }
 
+/**
+ * 一次回复读取请求：请求发出时捕获的服务端快照与交付手段。
+ *
+ * 快照在「请求发出」这一刻捕获，响应一律从它按后端分页契约派生。
+ * 迟到的旧响应因此天然带着旧快照（旧计数、旧游标、旧条目），
+ * 测试里不再需要「同一次请求既当新快照又当旧快照」的两套模型。
+ */
+export interface CapturedReplyRequest {
+  /** 请求游标（after 参数；首屏为 null）。 */
+  after: number | null;
+  /** 请求发出时捕获的服务端快照。 */
+  snapshot: ReplySnapshot;
+  /** 从捕获的快照按分页契约派生响应并交付。 */
+  resolve: (rootOverrides?: Record<string, unknown>) => void;
+  /**
+   * 交付一份故意违反分页契约的载荷。
+   *
+   * 只用于专门验证「服务端违约时客户端如何容错」的用例；
+   * 常规用例一律用 resolve()，避免夹具自相矛盾。
+   */
+  resolveWith: (payload: unknown) => void;
+  /** 让这次请求失败（默认 500）。 */
+  fail: (
+    status?: number,
+    body?: Record<string, unknown>,
+  ) => void;
+}
+
+/**
+ * 快照捕获式回复读取：交给 api.state.replies。
+ *
+ * getSnapshot 每次请求发出时被调用一次，测试可以在两次请求之间
+ * 改变服务端快照（他人删除 / 他人发表），以模拟「请求到达服务端时的状态」。
+ */
+export function snapshotReplies(getSnapshot: () => ReplySnapshot): {
+  calls: CapturedReplyRequest[];
+  replies: (after: number | null, rootId: number) => unknown;
+} {
+  const calls: CapturedReplyRequest[] = [];
+  return {
+    calls,
+    replies: (after: number | null) => {
+      // 请求时捕获服务端快照：这份快照就是这次请求的「服务端状态」
+      const snapshot = getSnapshot();
+      const pending = deferred<unknown>();
+      calls.push({
+        after,
+        snapshot,
+        resolve: (rootOverrides) => {
+          pending.resolve(replyPageResponse(snapshot, after, rootOverrides));
+        },
+        resolveWith: (payload) => {
+          pending.resolve(payload);
+        },
+        fail: (
+          status = 500,
+          body: Record<string, unknown> = {
+            code: "server_error",
+            message: "服务异常。",
+          },
+        ) => {
+          pending.resolve(jsonResponse(body, status));
+        },
+      });
+      return pending.promise;
+    },
+  };
+}
+
 export function installApi(): ApiMock {
   const api: ApiMock = {
     state: {
