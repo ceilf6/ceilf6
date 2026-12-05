@@ -8,7 +8,11 @@ import {
   type ViewerSession,
 } from "../data/comments";
 import { CommentAvatar } from "./CommentAvatar";
-import { isCommentSummaryGuardValid } from "./commentWriteStore";
+import {
+  commentRootKey,
+  getCommentRootSummaryAppliedCount,
+  isCommentSummaryGuardValid,
+} from "./commentWriteStore";
 import type {
   CommentSummaryGuard,
   CommentWriteOutcome,
@@ -73,6 +77,8 @@ interface NoteCommentCardBaseProps {
   onWriteSettled?: (outcome: CommentWriteOutcome) => void;
   /** 面板内传 true：卸载时不中止在途删除请求，也不记为 aborted。 */
   keepRequestOnUnmount?: boolean;
+  /** 所在札记的 slug：根卡据此读取该楼权威摘要的应用版本。 */
+  slug?: string;
 }
 
 /** 根评论卡（评论列表内）：可删除，删除相关回调在编译期必填。 */
@@ -129,6 +135,7 @@ export function NoteCommentCard({
   onWriteStart,
   onWriteSettled,
   keepRequestOnUnmount = false,
+  slug,
 }: NoteCommentCardProps) {
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -169,8 +176,21 @@ export function NoteCommentCard({
   };
 
   const canDelete = canViewerDeleteComment(item, viewerStatus, viewer);
+  /** 该楼最近一次应用权威摘要的版本（未传 slug 或非根卡时恒为 0）。 */
+  const readSummaryAppliedCount = () =>
+    slug === undefined || variant !== "root"
+      ? 0
+      : getCommentRootSummaryAppliedCount(commentRootKey(slug, item.id));
+  const summaryAppliedCount = readSummaryAppliedCount();
+  /** 兜底计数写入时的权威摘要版本：更晚的权威摘要会让它失效。 */
+  const overrideVersionRef = useRef(0);
+  const overrideStale =
+    replyCountOverride !== null &&
+    overrideVersionRef.current !== summaryAppliedCount;
   /** 卡片当前认定的回复数：优先用 409 兜底给出的服务端计数。 */
-  const currentReplyCount = replyCountOverride ?? item.replyCount;
+  const currentReplyCount = overrideStale
+    ? item.replyCount
+    : replyCountOverride ?? item.replyCount;
 
   useEffect(() => {
     // StrictMode 会模拟一次卸载再挂载：setup 必须把挂载标记恢复为 true。
@@ -190,6 +210,15 @@ export function NoteCommentCard({
   useEffect(() => {
     setReplyCountOverride(null);
   }, [item.replyCount]);
+
+  // 更新的权威摘要已经应用：即使它的计数与主卡旧值相同，旧兜底也一并失效，
+  // 否则确认文案与下一次删除请求会继续带着一个可避免的 409 计数。
+  useEffect(() => {
+    if (replyCountOverride === null) return;
+    if (overrideVersionRef.current === summaryAppliedCount) return;
+    setReplyCountOverride(null);
+    setReplyCountNotice(null);
+  }, [replyCountOverride, summaryAppliedCount]);
 
   useEffect(() => {
     return () => {
@@ -235,6 +264,8 @@ export function NoteCommentCard({
       onRootSummaryUpdated?.(item.id, page.root, guard);
       // 权威计数直接替换旧的兜底值：确认文案与下一次删除请求必须同源，
       // 不能等主卡计数恰好变化才清除兜底。
+      // 版本在写回之后取：这次写回本身就是一次权威摘要应用。
+      overrideVersionRef.current = readSummaryAppliedCount();
       setReplyCountOverride(page.root.replyCount);
       setReplyCountNotice("changed");
       setConfirming(true);
@@ -262,6 +293,7 @@ export function NoteCommentCard({
       // 写回会被当成权威读：既可能覆盖更新的摘要，
       // 也会把仍未完成的权威刷新误记为完成。
       const fallbackCount = error.replyCount ?? item.replyCount;
+      overrideVersionRef.current = readSummaryAppliedCount();
       setReplyCountOverride(fallbackCount);
       setReplyCountNotice("changed");
       setConfirming(true);

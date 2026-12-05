@@ -787,6 +787,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
             <NoteCommentCard
               key={item.id}
               item={item}
+              slug={slug}
               viewerStatus={viewerStatus}
               viewer={viewer}
               onRefreshViewerAfterConflict={handleRefreshViewerAfterConflict}

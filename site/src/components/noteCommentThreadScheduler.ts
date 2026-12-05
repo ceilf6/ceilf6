@@ -116,34 +116,29 @@ export function mergeReplyItems(
 }
 
 /**
- * 权威响应覆盖的区间内，本地列表的条目身份是否已经变了。
+ * 这份权威响应实际覆盖的区间内，本地列表的条目身份是否已经变了。
  *
  * 只比总数会漏掉「等量替换」：他人删除一条、他人发表一条后总数不变，
  * 但本地仍留着已删除的条目，还可能把它选成回复目标。
  *
- * 权威区间就是这份响应自己的 id 区间（首条到最后一条）：
- * 服务端按 id 升序分页，区间内的条目都应当出现在这份响应里。
+ * 覆盖区间按服务端契约算：响应返回 `pk > after` 的升序页，
+ * 有后续页时 `nextAfter` 是本页最后一条的 id，没有后续页时区间到无穷大。
+ * 首屏（`after === null`）没有下界——用响应首条 id 当下界会漏掉
+ * 「首条被他人删除、刷新返回 2–21」这种情况。
  * 落在区间内、权威响应却没有的本地条目，说明这条回复已被删除：
  * 这时必须重建（替换语义），不能只比较总数。
  */
 export function hasReplyIdentityMismatch(
   local: readonly CommentItem[],
   incoming: readonly CommentItem[],
+  after: number | null,
+  nextAfter: number | null,
 ): boolean {
-  if (incoming.length === 0) return false;
   const incomingIds = new Set(incoming.map((item) => item.id));
-  let minIncomingId = Infinity;
-  let maxIncomingId = -Infinity;
-  incomingIds.forEach((id) => {
-    if (id < minIncomingId) minIncomingId = id;
-    if (id > maxIncomingId) maxIncomingId = id;
-  });
-  return local.some(
-    (item) =>
-      item.id >= minIncomingId &&
-      item.id <= maxIncomingId &&
-      !incomingIds.has(item.id),
-  );
+  /** 这份响应是否覆盖某个 id：下界 after（不含），上界 nextAfter（含）。 */
+  const covers = (id: number): boolean =>
+    (after === null || id > after) && (nextAfter === null || id <= nextAfter);
+  return local.some((item) => covers(item.id) && !incomingIds.has(item.id));
 }
 
 /**
@@ -161,6 +156,8 @@ export class CommentThreadScheduler {
   private readonly latestRequestIdByCursor = new Map<number | null, number>();
   /** 每个游标最近一次成功应用的请求 id。 */
   private readonly appliedCursorRequestId = new Map<number | null, number>();
+  /** 全局最近一次成功应用的请求 id：跨游标也用它判断「已被更新读取取代」。 */
+  private latestAppliedRequestId = 0;
   /**
    * 每个游标最近一次成功应用的**列表读取**请求 id（只记 advance / rebuild）。
    *
@@ -281,6 +278,18 @@ export class CommentThreadScheduler {
   /** 记下某游标上成功应用的请求 id。 */
   markApplied(cursor: number | null, id: number): void {
     this.appliedCursorRequestId.set(cursor, id);
+    if (id > this.latestAppliedRequestId) this.latestAppliedRequestId = id;
+  }
+
+  /**
+   * 这次请求是否已被更新的读取取代：更晚发起的请求已经成功应用过。
+   *
+   * 旧响应不得再改列表、游标与发表目标——否则会把已经可见的新回复
+   * 整楼替换回旧快照，并误报「被回复的评论已被删除」。
+   * 独立分页请求合并缺失页的能力不受影响：只有整楼替换与目标校验受它约束。
+   */
+  isSupersededByApplied(request: PendingRequest): boolean {
+    return this.latestAppliedRequestId > request.id;
   }
 
   /** 某游标上最近一次成功应用的请求 id。 */

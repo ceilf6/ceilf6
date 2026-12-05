@@ -308,17 +308,29 @@ export function NoteCommentThread({
 
   const applyPage = useCallback(
     (request: PendingRequest, page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null }) => {
-      scheduler.markApplied(request.cursor, request.id);
-      // 列表读取（首屏 / 翻页 / 重建）才登记列表身份：
-      // 摘要刷新不写列表，不能替代列表读取。
-      if (request.type !== "refresh") {
-        scheduler.markAppliedList(request.cursor, request.id);
+      // 更新的读取已经成功应用过：这份旧响应不得再回退列表、游标与发表目标
+      const superseded = scheduler.isSupersededByApplied(request);
+      if (!superseded) {
+        scheduler.markApplied(request.cursor, request.id);
+        // 列表读取（首屏 / 翻页 / 重建）才登记列表身份：
+        // 摘要刷新不写列表，不能替代列表读取。
+        if (request.type !== "refresh") {
+          scheduler.markAppliedList(request.cursor, request.id);
+        }
       }
 
       // 权威响应是否覆盖整楼：无游标且没有后续页时，这份响应就是全部回复。
       const coversWholeThread =
         request.cursor === null && page.nextAfter === null;
-      if (coversWholeThread) {
+      if (superseded) {
+        // 已被更新的读取取代：整楼替换一律不做（否则会把已经可见的新回复换回旧快照）。
+        // 独立分页仍合并缺失页，但不写游标——不能把已推进的游标改回旧值。
+        if (request.type === "advance") {
+          applyReplies(
+            mergeReplyItems(repliesRef.current, page.items, deletedIdsRef.current),
+          );
+        }
+      } else if (coversWholeThread) {
         // 这份权威响应就是全部回复：直接对账，替换本地列表与游标。
         // 「等量替换」（他人删除一条 + 他人发表一条）只比总数会漏掉已删除的条目；
         // 本地还留着后续页时，权威响应说没有后续页就必须把游标一并收回，
@@ -367,8 +379,11 @@ export function NoteCommentThread({
 
       if (request.type === "rebuild") {
         scheduler.setRebuildInFlight(false);
-        // 重建结果成功应用后才登记签名：同样的状态不重复重建
-        scheduler.setLastRebuildSignature(rebuildSignature());
+        // 重建结果成功应用后才登记签名：同样的状态不重复重建。
+        // 被更新的读取取代时这次结果没有落地，不得登记——否则会压掉之后真正需要的重建。
+        if (!superseded) {
+          scheduler.setLastRebuildSignature(rebuildSignature());
+        }
       }
 
       // 发表目标校验：列表已完整（没有后续页）或这份权威响应已覆盖整楼时，
@@ -376,6 +391,7 @@ export function NoteCommentThread({
       // 首屏缺失本身不是删除证据——目标可能仍在后续页。
       const target = replyTargetRef.current;
       if (
+        !superseded &&
         target.replyToId !== null &&
         (nextAfterRef.current === null || coversWholeThread) &&
         !repliesRef.current.some((item) => item.id === target.replyToId)
@@ -389,8 +405,14 @@ export function NoteCommentThread({
       // 本地留着已删除的条目还能被选成回复目标。
       // 覆盖整楼的权威响应已在上面对账，不需要重建。
       if (
+        !superseded &&
         !coversWholeThread &&
-        hasReplyIdentityMismatch(repliesRef.current, page.items)
+        hasReplyIdentityMismatch(
+          repliesRef.current,
+          page.items,
+          request.cursor,
+          page.nextAfter,
+        )
       ) {
         requestRebuild();
       }
