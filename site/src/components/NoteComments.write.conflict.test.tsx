@@ -1017,4 +1017,88 @@ it("409 补拉失败：本地二次确认仍可用，主卡片不被兜底覆盖
     expect(api.deleteBodies[1]).toBe(JSON.stringify({ expectedReplyCount: 5 }));
   });
 
+
+  it("旧 409 晚于面板权威读取送达且补拉失败：确认文案与下一次删除都用权威计数", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member" as const, id: 7, displayName: "成员甲" };
+    api.state.listItems = [rootItem({ canDelete: true, author, replyCount: 3 })];
+    // 根评论删除在途：服务端稍后才会用 409 拒绝
+    const deleteDeferred = deferred<Response>();
+    api.state.remove = () => deleteDeferred.promise;
+    const { queue, replies } = deferredReplies();
+    api.state.replies = replies;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const card = (await screen.findByText("根评论正文")).closest("li")!;
+
+    // 发出 DELETE：这一刻的权威摘要版本被记下
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(api.deleteIds).toEqual([401]);
+    });
+
+    // 删除在途期间面板读到了更新的权威计数（6）：主卡片随之更新
+    fireEvent.click(within(card).getByRole("button", { name: "回复 成员甲" }));
+    await screen.findByRole("dialog");
+    await waitFor(() => {
+      expect(queue.length).toBe(1);
+    });
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ canDelete: true, author, replyCount: 6 }),
+        items: Array.from({ length: 6 }, (_, index) => replyItem(600 + index)),
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(card).getByText("共 6 条回复 ›")).toBeInTheDocument();
+    });
+
+    // 关闭面板：409 到达时面板已不在，这次 409 的补拉仍要按权威值判断
+    await closeThread();
+
+    // DELETE 此刻才返回 409：它携带的计数（7）已经过期
+    await act(async () => {
+      deleteDeferred.resolve(
+        jsonResponse(
+          {
+            code: "reply_count_changed",
+            message: "该评论下已有 7 条回复，请刷新后重新确认删除。",
+            replyCount: 7,
+          },
+          409,
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    // 409 的补拉失败
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+
+    // 确认资格按权威值重算：文案与下一次删除都用权威计数 6
+    await waitFor(() => {
+      expect(
+        within(card).getByText("该评论下的回复数已变化，请再次确认删除。"),
+      ).toBeInTheDocument();
+    });
+    expect(within(card).getByText("确认删除？（含 6 条回复）")).toBeInTheDocument();
+    expect(within(card).queryByText(/7 条回复/)).toBeNull();
+
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(api.deleteBodies).toHaveLength(2);
+    });
+    expect(api.deleteBodies[1]).toBe(JSON.stringify({ expectedReplyCount: 6 }));
+  });
 });

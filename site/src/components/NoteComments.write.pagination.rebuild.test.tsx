@@ -28,6 +28,7 @@ import {
   withReply,
   withoutReply,
 } from "./noteCommentsWriteTestKit";
+import type { Deferred } from "./noteCommentsWriteTestKit";
 
 describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
   setupWritePaginationTestHooks();
@@ -103,9 +104,10 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const api = installApi();
     api.state.session = MEMBER_SESSION;
     const author = { kind: "member", id: 7, displayName: "成员甲" };
-    // 服务端快照：402–422 共 21 条；403 引用 402（前缀「回复 成员甲：」）
+    // 服务端快照：402–422 共 21 条；
+    // 422 在第 2 页，它引用第 1 页的 402（前缀「回复 成员甲：」）
     let serverReplies = replyRange(402, 422).map((item) =>
-      item.id === 403
+      item.id === 422
         ? { ...item, author, replyTo: { id: 402, author } }
         : item.id === 402
           ? { ...item, author }
@@ -143,7 +145,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       calls[1].resolve();
       await Promise.resolve();
     });
-    await within(dialog).findByText("回复正文-403");
+    await within(dialog).findByText("回复正文-422");
     expect(within(dialog).getByText("回复 成员甲：")).toBeInTheDocument();
 
     // 把 A 选为发表目标
@@ -160,16 +162,46 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       within(targetCard).getByRole("button", { name: "确认删除" }),
     );
 
+    // 权威 GET 已发出但尚未返回：跨页条目的前缀必须由本地自己清理
     await waitFor(() => {
-      expect(within(dialog).queryByText("回复正文-402")).toBeNull();
+      expect(calls.length).toBe(3);
     });
-    // 引用 A 的前缀清空、发表目标复位
-    expect(within(dialog).queryByText("回复 成员甲：")).toBeNull();
+    expect(calls[2].after).toBe(421);
+    // 422 只是被清掉引用前缀，它本身仍在列表里（第 2 页）
+    expect(
+      within(threadReplyList(dialog)).getByText("回复正文-422"),
+    ).toBeInTheDocument();
+    expect(
+      within(threadReplyList(dialog)).queryByText("回复 成员甲："),
+    ).toBeNull();
+    // 被引用的 402 已删除、发表目标复位
+    expect(within(dialog).queryByText("回复正文-402")).toBeNull();
     expect(within(dialog).queryByText("回复 成员甲")).toBeNull();
+
+    // 交付权威 GET：结论与本地清理一致
+    await act(async () => {
+      calls[2].resolve();
+      await Promise.resolve();
+    });
+    expect(
+      within(threadReplyList(dialog)).getByText("回复正文-422"),
+    ).toBeInTheDocument();
+    expect(
+      within(threadReplyList(dialog)).queryByText("回复 成员甲："),
+    ).toBeNull();
+    // 最终回复 ID：422 仍在（第 2 页），被删的 402 已消失
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="422"]'),
+    ).not.toBeNull();
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="402"]'),
+    ).toBeNull();
     // 摘要刷新
     await waitFor(() => {
       expect(within(dialog).getByText("相关回复共 20 条")).toBeInTheDocument();
     });
+    // 权威 GET 与本地状态一致：不得再触发重建
+    expect(calls.length).toBe(3);
   });
 
   it("末页本地条数少于权威回复数时从第 1 页重建，缺失回复可被取回", async () => {
@@ -729,13 +761,14 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(within(dialog).getByText("回复 成员甲")).toBeInTheDocument();
     });
 
-    // 他人删除 440 与 441：本地条数与权威回复数不符，触发从第 1 页重建
+    // 他人只删除 440：441 没有被删，它仍是第 2 页上一条合法的发表目标。
+    // 结算刷新带回的覆盖区间少了 440 → 身份不一致 → 触发从第 1 页重建
     serverReplies = withoutReply(serverReplies, 440);
-    serverReplies = withoutReply(serverReplies, 441);
     await publishReply(dialog, "重建期间的回复");
     await waitFor(() => {
       expect(calls.length).toBe(3);
     });
+    expect(calls[2].after).toBe(421);
     await act(async () => {
       calls[2].resolve();
       await Promise.resolve();
@@ -760,6 +793,32 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
         "被回复的评论已被删除，已改为回复主评论，请再次确认发表。",
       ),
     ).toBeNull();
+
+    // 继续展开到第 2 页：441 仍在服务端（它没被删），已被删除的 440 不得出现
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBe(421);
+    await act(async () => {
+      calls[4].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="441"]'),
+    ).not.toBeNull();
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="440"]'),
+    ).toBeNull();
+    // 发表目标仍是 441：没有被复位
+    expect(within(dialog).getByText("回复 成员甲")).toBeInTheDocument();
+    // 权威状态已经一致：不得再重建
+    expect(calls.length).toBe(5);
   });
 
   it("多页重建后加载到末页：已删除的目标被复位，下一次提交省略 replyToId", async () => {
@@ -772,12 +831,22 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     );
     const { calls, replies } = snapshotReplies(() => serverReplies);
     api.state.replies = replies;
-    api.state.post = () => {
+    // 写入的响应延迟交付：删除与写入的先后顺序必须可控
+    const posts: Array<{
+      created: Record<string, unknown>;
+      pending: Deferred<Response>;
+    }> = [];
+    api.state.post = (body) => {
       const created = replyItem(500 + api.postBodies.length, {
-        body: "末页之后的回复",
+        body: String(body.body ?? ""),
+        ...(typeof body.replyToId === "number"
+          ? { replyTo: { id: Number(body.replyToId), author } }
+          : {}),
       });
       serverReplies = withReply(serverReplies, created);
-      return jsonResponse(created, 201);
+      const pending = deferred<Response>();
+      posts.push({ created, pending });
+      return pending.promise;
     };
 
     render(<NoteComments slug="cc-source-analysis" />);
@@ -814,12 +883,24 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(within(dialog).getByText("回复 成员甲")).toBeInTheDocument();
     });
 
-    // 他人删除 423：本地条数与权威数不符，触发从第 1 页重建
-    serverReplies = withoutReply(serverReplies, 423);
+    // 先合法写入：423 此刻还在，向它发表不会得到 404 reply_target_not_found。
+    // 写入在服务端落地后，他人并发删除 423：
+    // 本地条数与权威数不符 → 触发从第 1 页重建
     await publishReply(dialog, "重建期间的回复");
+    await waitFor(() => {
+      expect(posts).toHaveLength(1);
+    });
+    expect(posts[0].created.replyTo).toEqual({ id: 423, author });
+    serverReplies = withoutReply(serverReplies, 423);
+    await act(async () => {
+      posts[0].pending.resolve(jsonResponse(posts[0].created, 201));
+      await Promise.resolve();
+    });
+
     await waitFor(() => {
       expect(calls.length).toBe(3);
     });
+    expect(calls[2].after).toBe(421);
     await act(async () => {
       calls[2].resolve();
       await Promise.resolve();
@@ -834,8 +915,14 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     });
 
     // 重建首屏不含 423（仍在后续页）：目标先保留
-    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
     expect(within(dialog).getByText("回复 成员甲")).toBeInTheDocument();
+    // 重建用的是权威列表：指向已删除 423 的引用前缀不得复活
+    expect(
+      within(threadReplyList(dialog)).queryByText("回复 成员甲："),
+    ).toBeNull();
 
     // 继续展开到末页：列表已完整且确实没有 423 → 复位目标并提示
     fireEvent.click(
@@ -857,6 +944,19 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       ).toBeInTheDocument();
     });
     expect(within(dialog).queryByText("回复 成员甲")).toBeNull();
+
+    // 最终回复 ID：422 与本地发表的 501 在列，被他人删除的 423 已消失
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="422"]'),
+    ).not.toBeNull();
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="501"]'),
+    ).not.toBeNull();
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="423"]'),
+    ).toBeNull();
+    // 权威列表已完整：不再重建
+    expect(calls.length).toBe(5);
 
     // 下一次提交省略 replyToId
     await publishReply(dialog, "末页之后的回复");
@@ -1815,5 +1915,238 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(
       within(dialog).queryByRole("button", { name: "展开更多回复" }),
     ).toBeNull();
+  });
+
+  it("同一面板连续两次等量替换：第一次重建成功后权威证据再次确认不一致时仍会重建", async () => {
+    const api = installApi();
+    // 服务端快照：402–441 共 40 条
+    let serverReplies = replyRange(402, 441);
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    let postCount = 0;
+    api.state.post = (body) => {
+      postCount += 1;
+      if (postCount === 2) {
+        // 第二次写入失败：失败后同样要用权威读取对账
+        return jsonResponse({ code: "server_error", message: "服务异常。" }, 500);
+      }
+      const created = replyItem(500, { body: String(body.body ?? "") });
+      serverReplies = withReply(serverReplies, created);
+      return jsonResponse(created, 201);
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：402–421（游标 421）
+    await act(async () => {
+      calls[0].resolve();
+      await Promise.resolve();
+    });
+    // 第 2 页：422–441（游标 441），本地 40 条（已到末页）
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    expect(calls[1].after).toBe(421);
+    await act(async () => {
+      calls[1].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+
+    // 第一次等量替换：他人删除 440、另发表 442（总数不变，身份变了）
+    serverReplies = withoutReply(serverReplies, 440);
+    serverReplies = withReply(
+      serverReplies,
+      replyItem(442, { body: "他人发表的回复" }),
+    );
+
+    // 本地发表一条：结算刷新带回的覆盖区间少了 440 → 身份不一致 → 重建
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBe(421);
+    await act(async () => {
+      calls[2].resolve();
+      await Promise.resolve();
+    });
+
+    // 第一次重建（不带 after）
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBeNull();
+    await act(async () => {
+      calls[3].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    // 重建用的是权威首屏：已被删除的 440 不得残留
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="440"]'),
+    ).toBeNull();
+
+    // 第二次等量替换：他人删除首屏里的 415、另发表 443（总数仍不变）
+    serverReplies = withoutReply(serverReplies, 415);
+    serverReplies = withReply(
+      serverReplies,
+      replyItem(443, { body: "他人发表的回复" }),
+    );
+
+    // 第二次权威证据：一次失败写入后的权威读取（重建之后游标为空 → 不带 after）
+    await publishReply(dialog, "失败的那次写入");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(2);
+    });
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBeNull();
+    await act(async () => {
+      calls[4].resolve();
+      await Promise.resolve();
+    });
+
+    // 权威证据再次确认不一致：不得被「上次重建后的本地状态」否决
+    await waitFor(() => {
+      expect(calls.length).toBe(6);
+    });
+    expect(calls[5].after).toBeNull();
+    await act(async () => {
+      calls[5].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    // 被第二次等量替换掉的 415 必须消失
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="415"]'),
+    ).toBeNull();
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="402"]'),
+    ).not.toBeNull();
+    // 重建之后不再自我循环
+    expect(calls.length).toBe(6);
+  });
+
+  it("恰好 20 条时发表第 21 条：刚发表的回复不会从面板消失", async () => {
+    const api = installApi();
+    // 服务端快照：402–421 共 20 条（正好填满一页）
+    let serverReplies = replyRange(402, 421);
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    api.state.post = (body) => {
+      const created = replyItem(500, { body: String(body.body ?? "") });
+      serverReplies = withReply(serverReplies, created);
+      return jsonResponse(created, 201);
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：402–421 正好 20 条，服务端没有后续页（游标为空）
+    await act(async () => {
+      calls[0].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    expect(within(dialog).getByText("相关回复共 20 条")).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
+
+    // 发表一条：服务端变成 21 条（刚发表的这条在下一页之外）
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    expect(calls[1].after).toBeNull();
+    await act(async () => {
+      calls[1].resolve();
+      await Promise.resolve();
+    });
+
+    // 首屏刷新（不带游标）不得触发重建：权威总数与最新回复都已确认这条回复
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(21);
+    });
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="500"]'),
+    ).not.toBeNull();
+    expect(within(dialog).getByText("相关回复共 21 条")).toBeInTheDocument();
+    // 不得多发一次重建 GET
+    expect(calls.length).toBe(2);
+  });
+
+  it("本地删除已成功但服务端读模型仍返回该回复：替换列表后不得自我循环重建", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member" as const, id: 7, displayName: "成员甲" };
+    // 服务端快照：402–421 共 20 条（410 属于本人，可删）
+    let serverReplies = replyRange(402, 421).map((item) =>
+      item.id === 410 ? { ...item, author } : item,
+    );
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    // 服务端读模型滞后：删除已被接受（204），读路径仍返回这条回复。
+    // 这类不一致的夹具正是「刚替换过列表的响应不得再触发重建」要防住的场景。
+    api.state.remove = () => new Response(null, { status: 204 });
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：402–421 正好 20 条（游标为空）
+    await act(async () => {
+      calls[0].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+
+    // 本地删除 410：条目与指向它的前缀立即清理
+    const targetCard = (await within(dialog).findByText("回复正文-410")).closest(
+      "li",
+    )!;
+    fireEvent.click(
+      within(targetCard).getByRole("button", { name: "删除" }),
+    );
+    fireEvent.click(
+      within(targetCard).getByRole("button", { name: "确认删除" }),
+    );
+
+    // 结算刷新（不带 after）返回的仍是含 410 的整楼响应：
+    // 本地已删掉它，权威计数与本地条数因此对不上——但这份响应刚替换过列表，
+    // 不得因此再发一次重建（否则会自我循环）。
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    expect(calls[1].after).toBeNull();
+    await act(async () => {
+      calls[1].resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(19);
+    });
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="410"]'),
+    ).toBeNull();
+    // 权威计数照旧生效
+    expect(within(dialog).getByText("相关回复共 20 条")).toBeInTheDocument();
+    // 不得触发重建
+    expect(calls.length).toBe(2);
   });
 });
