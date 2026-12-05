@@ -140,6 +140,8 @@ export function NoteCommentThread({
   const replyTargetRef = useRef<NoteCommentReplyTarget>(replyTarget);
   replyTargetRef.current = replyTarget;
   const deletedIdsRef = useRef<Set<number>>(new Set());
+  /** 重建在途期间用户点过「展开更多回复」：重建生效后按新游标补发。 */
+  const expandAfterRebuildRef = useRef(false);
   const processedEventSeqRef = useRef<number>(0);
   const eventBaselineRef = useRef<number | null>(null);
   /**
@@ -325,9 +327,13 @@ export function NoteCommentThread({
       // 权威响应是否覆盖整楼：无游标且没有后续页时，这份响应就是全部回复。
       const coversWholeThread =
         request.cursor === null && page.nextAfter === null;
-      // 整楼对账与重建都会替换整份列表；被更新的读取取代或属于旧列表版本时一律不做。
+      // 整楼对账与重建都会替换整份列表。
+      // 重建不受「被更新的读取取代」约束：普通翻页先成功不得吞掉已经发出的重建
+      // （它的目的就是修正已确认的不一致，结果必须落地）。
+      // 整楼摘要刷新则仍受取代约束，否则会把已经可见的新回复换回旧快照。
       const replacesList =
-        !stale && (coversWholeThread || request.type === "rebuild");
+        !listReplacedSince &&
+        (request.type === "rebuild" || (coversWholeThread && !superseded));
       if (replacesList) {
         // 这份权威响应就是全部回复：直接对账，替换本地列表与游标。
         // 「等量替换」（他人删除一条 + 他人发表一条）只比总数会漏掉已删除的条目；
@@ -338,13 +344,15 @@ export function NoteCommentThread({
         );
         applyNextAfter(page.nextAfter);
         // 列表版本前进：旧游标属于旧列表，复用它会把中间页整页跳过。
-        // 作废旧版本的在途与排队翻页，并按这次响应的新游标重发，保留展开意图。
-        if (scheduler.replaceListVersion()) {
+        // 作废旧版本的在途与排队翻页，并按这次响应的新游标重发，保留展开意图
+        // （包括重建在途期间用户点过「展开更多回复」的那一次）。
+        if (scheduler.replaceListVersion() || expandAfterRebuildRef.current) {
           setLoadingMore(false);
           setLoadMoreError(null);
           if (page.nextAfter !== null) {
             scheduler.addPendingRefetch({ type: "advance", cursor: page.nextAfter });
           }
+          expandAfterRebuildRef.current = false;
         }
       } else if (request.type === "advance" && !listReplacedSince) {
         // 独立分页：合并缺失页并推进游标。
@@ -421,6 +429,23 @@ export function NoteCommentThread({
         )
       ) {
         requestRebuild();
+      }
+
+      // 本地自认已到末页时，权威摘要的最新回复与本地尾条不一致同样说明列表已过时：
+      // 新回复可能落在这次刷新的覆盖区间之外（下一页），
+      // 已删除的回复也可能落在更早的页——只比覆盖区间与总数都发现不了。
+      if (
+        !stale &&
+        request.type === "refresh" &&
+        nextAfterRef.current === null
+      ) {
+        const localTailId =
+          repliesRef.current.length > 0
+            ? repliesRef.current[repliesRef.current.length - 1].id
+            : null;
+        if (localTailId !== (page.root.latestReply?.id ?? null)) {
+          requestRebuild();
+        }
       }
 
       validateLastPage();
@@ -784,6 +809,13 @@ export function NoteCommentThread({
 
   const handleLoadMore = () => {
     if (nextAfter === null || loadingMore) return;
+    // 重建在途时不按旧游标发起普通翻页：旧游标属于旧列表，
+    // 先成功的翻页会让重建被判定为过期，而它修正的不一致就没有补救读取。
+    // 展开意图记下来，等重建生效后按新游标补发。
+    if (scheduler.isRebuildInFlight()) {
+      expandAfterRebuildRef.current = true;
+      return;
+    }
     setLoadingMore(true);
     setLoadMoreError(null);
     issueRequest({ type: "advance", cursor: nextAfter });
