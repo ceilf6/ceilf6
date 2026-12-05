@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { StrictMode, useLayoutEffect, useRef } from "react";
+import { StrictMode, useLayoutEffect, useRef, useState } from "react";
 import { NoteComments } from "./NoteComments";
 import {
   resetCommentWriteStore,
@@ -23,6 +23,183 @@ describe("札记评论楼中楼写入侧（S5）· 摘要交接", () => {
     vi.unstubAllGlobals();
     globalThis.sessionStorage.clear();
     resetCommentWriteStore();
+  });
+
+  it("面板接管后交付的 409 补拉：关闭面板后旧补拉不得回退主卡计数与预览", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member" as const, id: 7, displayName: "成员甲" };
+    api.state.listItems = [rootItem({ canDelete: true, author, replyCount: 3 })];
+    const deleteDeferred = deferred<Response>();
+    api.state.remove = () => deleteDeferred.promise;
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const card = (await screen.findByText("根评论正文")).closest("li")!;
+
+    // 根卡删除在途
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(api.deleteIds).toHaveLength(1);
+    });
+
+    // 打开面板：面板应用更新的权威摘要（6 条回复）
+    fireEvent.click(within(card).getByRole("button", { name: "回复 成员甲" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => {
+      expect(queue.length).toBe(1);
+    });
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({
+          canDelete: true,
+          author,
+          replyCount: 6,
+          latestReply: replyItem(605, { body: "更新的回复" }),
+        }),
+        // 条数与权威回复数一致：不触发末页重建
+        items: Array.from({ length: 6 }, (_, index) => replyItem(600 + index)),
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(card).getByText("共 6 条回复 ›")).toBeInTheDocument();
+    });
+
+    // 交付 409：卡片的补拉挂起（补拉发起时面板已接管该楼摘要）
+    await act(async () => {
+      deleteDeferred.resolve(
+        jsonResponse(
+          {
+            code: "reply_count_changed",
+            message: "该评论下已有 5 条回复，请刷新后重新确认删除。",
+            replyCount: 5,
+          },
+          409,
+        ),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+
+    // 关闭面板：容器重新接管该楼摘要
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    // 交付旧的补拉结果：主卡片计数与预览都不得回退
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({
+          canDelete: true,
+          author,
+          replyCount: 5,
+          latestReply: replyItem(599, { body: "旧摘要的回复" }),
+        }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(card).getByText("该评论下的回复数已变化，请再次确认删除。"),
+      ).toBeInTheDocument();
+    });
+    expect(within(card).getByText("共 6 条回复 ›")).toBeInTheDocument();
+    expect(within(card).queryByText(/旧摘要的回复/)).toBeNull();
+  });
+
+  it("挂载空窗：布局订阅前落定的结算由首屏读取承担，面板只发一次 GET", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+
+    // 渲染期落定一次写入：它发生在面板首帧之后、布局订阅之前，
+    // 面板只能在挂载补发里拿到这次结算。
+    let settleEnabled = false;
+    function SettleOnRender({ version }: { version: number }) {
+      const lastRef = useRef(-1);
+      if (settleEnabled && lastRef.current !== version) {
+        lastRef.current = version;
+        settleCommentWrite(
+          "cc-source-analysis",
+          { parentId: 401, kind: "create" },
+          {
+            status: "created",
+            kind: "create",
+            parentId: 401,
+            comment: replyItem(500, { body: "空窗期落定的回复" }) as CommentItem,
+          },
+        );
+      }
+      return null;
+    }
+    let bumpVersion: (() => void) | null = null;
+    function Harness() {
+      const [version, setVersion] = useState(0);
+      bumpVersion = () => setVersion((n) => n + 1);
+      return (
+        <>
+          <NoteComments slug="cc-source-analysis" />
+          <SettleOnRender version={version} />
+        </>
+      );
+    }
+
+    render(<Harness />);
+    const card = (await screen.findByText("根评论正文")).closest("li")!;
+
+    // 同一次提交里打开面板并落定写入
+    settleEnabled = true;
+    await act(async () => {
+      within(card)
+        .getByRole("button", { name: "回复 成员乙" })
+        .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      bumpVersion?.();
+      await Promise.resolve();
+    });
+    const dialog = await screen.findByRole("dialog");
+
+    // 这次结算的权威读取由首屏请求承担：面板只发一次 GET。
+    // 总计两次：容器在面板尚未订阅时的摘要刷新 + 面板的首屏读取；
+    // 挂载补发不再额外发一次 refresh。
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    expect(api.repliesCalls).toHaveLength(2);
+
+    // 首屏响应同时恢复列表并更新主卡摘要
+    await act(async () => {
+      queue.forEach((pending) => {
+        pending.resolve({
+          root: rootItem({ replyCount: 1 }),
+          items: [replyItem(500, { body: "空窗期落定的回复" })],
+          nextAfter: null,
+        });
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("空窗期落定的回复")).toBeInTheDocument();
+    });
+    expect(api.repliesCalls).toHaveLength(2);
   });
 
   it("面板内发表回复后主列表不出现该回复的卡片，本页新建根评论的摘要同步更新，同一 slug 首屏合并后仍然没有", async () => {

@@ -1567,6 +1567,67 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     expect(queue.length).toBe(2);
   });
 
+  it("末页结算后的摘要读取失败：给出重试入口，权威读取成功后提示消失", async () => {
+    const api = installApi();
+    const queue: Array<Deferred<unknown>> = [];
+    api.state.replies = () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 0 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    // 发表后结算的摘要读取返回 500
+    await publishReply(dialog, "摘要读取失败的回复");
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("回复摘要暂时无法读取，请重试。"),
+      ).toBeInTheDocument();
+    });
+    // 末页没有翻页按钮：摘要失败必须有自己的重试入口
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
+
+    // 重试成功：错误提示消失
+    fireEvent.click(within(dialog).getByRole("button", { name: "重试读取摘要" }));
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+    await act(async () => {
+      queue[2].resolve({
+        root: rootItem({ replyCount: 1 }),
+        items: [replyItem(501, { body: "摘要读取失败的回复" })],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByText("回复摘要暂时无法读取，请重试。"),
+      ).toBeNull();
+    });
+  });
+
   it("删除已被他人删除的回复（404）：不乐观减计数，权威刷新挂起时计数仍正确", async () => {
     const api = installApi();
     api.state.session = MEMBER_SESSION;

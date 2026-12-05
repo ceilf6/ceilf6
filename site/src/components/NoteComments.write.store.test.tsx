@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearCommentPendingRefresh, commentReplyScope, commentRootKey, getCommentDraftVersion, getCommentRootEventsAfter, getCommentRootSnapshot, resetCommentWriteStore, setCommentPendingRefresh, settleCommentWrite, startCommentWrite, subscribeCommentDraftVersion, subscribeCommentRootEvents, subscribeCommentSlugEvents } from "./commentWriteStore";
+import { clearCommentPendingRefresh, commentReplyScope, commentRootKey, getCommentDraftVersion, getCommentEventBufferStart, getCommentRootEventsAfter, getCommentRootSnapshot, hasCommentPendingRefresh, resetCommentWriteStore, setCommentPendingRefresh, settleCommentWrite, startCommentWrite, subscribeCommentDraftVersion, subscribeCommentRootEvents, subscribeCommentSlugEvents } from "./commentWriteStore";
 import type { CommentWriteEvent } from "./commentWriteStore";
 import { replyItem } from "./noteCommentsWriteTestKit";
 import { readCommentDraft, writeCommentDraft } from "../data/comments";
@@ -51,6 +51,44 @@ describe("札记评论楼中楼写入侧（S5）· 写入侧 store 单测", () =
     expect(seen[0].body).toBe("");
     expect(seen[0].version).toBe(1);
     expect(readCommentDraft("cc-source-analysis", scope)).toBe("");
+  });
+
+  it("补发缓冲有界：超出上限后丢弃最旧事件，在途写入与未完成刷新登记独立保留", () => {
+    const rootKey = commentRootKey("cc-source-analysis", 401);
+    // 先给 401 楼结算一次：它的序号会成为后来挂载面板的补发基线
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "created",
+        kind: "create",
+        parentId: 401,
+        comment: replyItem(500) as unknown as CommentItem,
+      },
+    );
+    const baseline = getCommentRootSnapshot(rootKey).seq;
+    // 未完成的权威刷新登记独立于事件缓冲
+    setCommentPendingRefresh("cc-source-analysis", 401, null);
+
+    // 其他楼的写入把缓冲撑过上限
+    for (let index = 0; index < 260; index += 1) {
+      settleCommentWrite(
+        "cc-source-analysis",
+        { parentId: 500 + index, kind: "create" },
+        {
+          status: "created",
+          kind: "create",
+          parentId: 500 + index,
+          comment: replyItem(600 + index) as unknown as CommentItem,
+        },
+      );
+    }
+
+    // 更早的历史已被丢弃：补发不再完整，订阅者必须走权威读取对账
+    expect(getCommentEventBufferStart()).toBeGreaterThan(baseline);
+    expect(getCommentRootEventsAfter(rootKey, baseline)).toHaveLength(0);
+    // 在途写入与未完成刷新登记不受缓冲上限影响
+    expect(hasCommentPendingRefresh("cc-source-analysis", 401)).toBe(true);
   });
 
   it("store 事件通道：补发快照序号之后的事件，事件自带完整载荷，失败与中止同样移除表项", () => {
