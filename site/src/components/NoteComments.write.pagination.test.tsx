@@ -778,61 +778,111 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
 
   it("较新的权威读取成功后旧重建失败仍显示「重新读取」，重试不带 after 且替换列表", async () => {
     const api = installApi();
-    const { queue, replies } = deferredReplies();
-    api.state.replies = replies;
+    // 夹具按服务端分页契约：每页 20 条、游标 = 本页最后一条 id
+    // 首屏 402–421（游标 421）；第 2 页 422–441（游标 441）；第 3 页 442–446（末页）
+    const range = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, index) => replyItem(from + index));
+    const page1 = range(402, 421);
+    const page2 = range(422, 441);
+    const page3 = range(442, 446);
+    const calls: Array<{ after: number | null; pending: Deferred<unknown> }> = [];
+    api.state.replies = (after: number | null) => {
+      const pending = deferred<unknown>();
+      calls.push({ after, pending });
+      return pending.promise;
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(448, { body: "本地发表的回复" }), 201);
 
     render(<NoteComments slug="cc-source-analysis" />);
     const dialog = await openThreadViaReply();
 
-    // 首屏：23 条（402–424），还有下一页
+    // 首屏：20 条（402–421），游标 421
     await act(async () => {
-      queue[0].resolve({
-        root: rootItem({ replyCount: 23 }),
-        items: Array.from({ length: 23 }, (_, index) => replyItem(402 + index)),
+      calls[0].pending.resolve({
+        root: rootItem({ replyCount: 45 }),
+        items: page1,
         nextAfter: 421,
       });
       await Promise.resolve();
     });
     await waitFor(() => {
-      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(23);
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
 
-    // 展开第 2 页：服务端已删除 424（本地还留着），区间身份不一致 → 触发重建
-    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+    // 真实翻页建立额外本地条目：第 2 页 422–441，游标 441
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
     await waitFor(() => {
-      expect(queue.length).toBe(2);
+      expect(calls.length).toBe(2);
     });
+    expect(calls[1].after).toBe(421);
     await act(async () => {
-      queue[1].resolve({
-        root: rootItem({ replyCount: 26 }),
-        items: [replyItem(422), replyItem(423), replyItem(425), replyItem(426)],
-        nextAfter: 426,
+      calls[1].pending.resolve({
+        root: rootItem({ replyCount: 45 }),
+        items: page2,
+        nextAfter: 441,
       });
       await Promise.resolve();
     });
-    // 重建在途：必须从第 1 页发起（不带 after）
     await waitFor(() => {
-      expect(queue.length).toBe(3);
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
-    expect(api.repliesCalls.at(-1)?.includes("after=")).toBe(false);
 
-    // 重建在途期间又读到更新的权威摘要：此时列表已与权威一致
-    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+    // 真实翻页到末页：第 3 页 442–446，本地到此已到末页
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
     await waitFor(() => {
-      expect(queue.length).toBe(4);
+      expect(calls.length).toBe(3);
     });
+    expect(calls[2].after).toBe(441);
     await act(async () => {
-      queue[3].resolve({
-        root: rootItem({ replyCount: 27 }),
-        items: [replyItem(427), replyItem(428)],
+      calls[2].pending.resolve({
+        root: rootItem({ replyCount: 45 }),
+        items: page3,
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(45);
+    });
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
+
+    // 他人删除首屏的 402、另发表 447；本地再发表 448。
+    // 本地 46 条 = 服务端 46 条：总数相同，只有身份变了。
+    // 末页摘要刷新带回 447、448 与第 3 页：
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBe(441);
+    await act(async () => {
+      calls[3].pending.resolve({
+        root: rootItem({ replyCount: 46 }),
+        items: [
+          ...page3,
+          replyItem(447, { body: "他人发表的回复" }),
+          replyItem(448, { body: "本地发表的回复" }),
+        ],
         nextAfter: null,
       });
       await Promise.resolve();
     });
 
+    // 末页摘要刷新比出了本地未知的 447：覆盖区间身份不一致 → 从第 1 页重建
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBeNull();
+
     // 旧重建随后失败：摘要已更新不代表列表已修复，必须给出「重新读取」
     await act(async () => {
-      queue[2].resolve(
+      calls[4].pending.resolve(
         jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
       );
       await Promise.resolve();
@@ -849,20 +899,25 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     // 重试：必须是重建（不带 after），且按替换语义整体替换列表
     fireEvent.click(within(dialog).getByRole("button", { name: "重新读取" }));
     await waitFor(() => {
-      expect(queue.length).toBe(5);
+      expect(calls.length).toBe(6);
     });
-    expect(api.repliesCalls.at(-1)?.includes("after=")).toBe(false);
+    expect(calls[5].after).toBeNull();
     await act(async () => {
-      queue[4].resolve({
-        root: rootItem({ replyCount: 25 }),
-        items: Array.from({ length: 25 }, (_, index) => replyItem(402 + index)),
-        nextAfter: null,
+      calls[5].pending.resolve({
+        root: rootItem({ replyCount: 46 }),
+        // 服务端首屏：402 已被他人删除，首屏变为 403–422（游标 422）
+        items: range(403, 422),
+        nextAfter: 422,
       });
       await Promise.resolve();
     });
     await waitFor(() => {
-      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(25);
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
+    // 已被他人删除的 402 不得残留
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="402"]'),
+    ).toBeNull();
   });
 
   it("部分页的条目身份不一致时触发重建：只比总数会漏掉「等量替换」", async () => {
@@ -2510,6 +2565,412 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     expect(
       within(threadReplyList(dialog)).getByText("回复正文-403"),
     ).toBeInTheDocument();
+  });
+
+  it("重建成功后的下一次 GET 不复用旧游标：中间页不跳过，最终回复 ID 连续且无缺失", async () => {
+    const api = installApi();
+    // 夹具按服务端分页契约：每页 20 条、游标 = 本页最后一条 id
+    // 首屏 402–421（游标 421）；第 2 页 422–441（游标 441）
+    // 第 3 页 442–461（游标 461）；第 4 页 462–466（末页）
+    const range = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, index) => replyItem(from + index));
+    const page1 = range(402, 421);
+    const page2 = range(422, 441);
+    const page3 = range(442, 461);
+    const page4 = range(462, 466);
+    const calls: Array<{ after: number | null; pending: Deferred<unknown> }> = [];
+    api.state.replies = (after: number | null) => {
+      const pending = deferred<unknown>();
+      calls.push({ after, pending });
+      return pending.promise;
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(467, { body: "本地发表的回复" }), 201);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏
+    await act(async () => {
+      calls[0].pending.resolve({
+        root: rootItem({ replyCount: 65 }),
+        items: page1,
+        nextAfter: 421,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+
+    // 真实翻页：第 2 页（游标 441）
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    expect(calls[1].after).toBe(421);
+    await act(async () => {
+      calls[1].pending.resolve({
+        root: rootItem({ replyCount: 65 }),
+        items: page2,
+        nextAfter: 441,
+      });
+      await Promise.resolve();
+    });
+
+    // 真实翻页：第 3 页（游标 461），本地已装载 60 条
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBe(441);
+    await act(async () => {
+      calls[2].pending.resolve({
+        root: rootItem({ replyCount: 65 }),
+        items: page3,
+        nextAfter: 461,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(60);
+    });
+
+    // 他人删除第 3 页里的 445；本地发表一条 → 结算刷新（游标 441）在途
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBe(441);
+
+    // 展开第 4 页（游标 461）：请求在途，与刷新是不同游标
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBe(461);
+
+    // 交付刷新：第 3 页少了已被删除的 445 → 覆盖区间身份不一致 → 从第 1 页重建
+    await act(async () => {
+      calls[3].pending.resolve({
+        root: rootItem({ replyCount: 64 }),
+        items: range(442, 444).concat(range(446, 461)),
+        nextAfter: 461,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(calls.length).toBe(6);
+    });
+    expect(calls[5].after).toBeNull();
+
+    // 交付重建：服务端首屏 402–421（游标 421），列表被整份替换
+    await act(async () => {
+      calls[5].pending.resolve({
+        root: rootItem({ replyCount: 64 }),
+        items: page1,
+        nextAfter: 421,
+      });
+      await Promise.resolve();
+    });
+
+    // 旧游标 461 属于旧列表：必须作废，并按新游标 421 重发（中间页不跳过）
+    await waitFor(() => {
+      expect(calls.length).toBe(7);
+    });
+    expect(calls[6].after).toBe(421);
+    await act(async () => {
+      calls[6].pending.resolve({
+        root: rootItem({ replyCount: 64 }),
+        items: page2,
+        nextAfter: 441,
+      });
+      await Promise.resolve();
+    });
+
+    // 旧列表版本的迟到响应（第 4 页，游标 461）不得落地
+    await act(async () => {
+      calls[4].pending.resolve({
+        root: rootItem({ replyCount: 64 }),
+        items: page4,
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    // 最终回复 ID 连续且无缺失：中间页 422–441 完整取回，旧页不得混入
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+    const ids = Array.from(
+      threadReplyList(dialog).querySelectorAll("li[data-comment-id]"),
+    ).map((el) => Number(el.getAttribute("data-comment-id")));
+    expect(ids).toEqual(range(402, 441).map((item) => item.id));
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="462"]'),
+    ).toBeNull();
+  });
+
+  it("尾页刷新遇到跨页等量替换：旧回复与引用前缀消失，新回复可见", async () => {
+    const api = installApi();
+    const author = { kind: "member" as const, id: 7, displayName: "成员甲" };
+    // 夹具按服务端分页契约：每页 20 条、游标 = 本页最后一条 id
+    // 首屏 402–421（游标 421）；第 2 页 422–440（末页）
+    const range = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, index) =>
+        replyItem(from + index, { author }),
+      );
+    const page1 = range(402, 421);
+    // 425 引用首屏的 402：402 被他人删除后，服务端把它的 replyTo 置空
+    const page2WithTarget = range(422, 440).map((item) =>
+      item.id === 425
+        ? { ...item, replyTo: { id: 402, author } }
+        : item,
+    );
+    const calls: Array<{ after: number | null; pending: Deferred<unknown> }> = [];
+    api.state.replies = (after: number | null) => {
+      const pending = deferred<unknown>();
+      calls.push({ after, pending });
+      return pending.promise;
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(442, { body: "本地发表的回复" }), 201);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏
+    await act(async () => {
+      calls[0].pending.resolve({
+        root: rootItem({ replyCount: 39 }),
+        items: page1,
+        nextAfter: 421,
+      });
+      await Promise.resolve();
+    });
+    // 真实翻页：第 2 页（末页），425 引用首屏的 402
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    expect(calls[1].after).toBe(421);
+    await act(async () => {
+      calls[1].pending.resolve({
+        root: rootItem({ replyCount: 39 }),
+        items: page2WithTarget,
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(39);
+    });
+    expect(
+      within(threadReplyList(dialog)).getByText("回复 成员甲："),
+    ).toBeInTheDocument();
+
+    // 他人删除首屏的 402、另发表 441；本地再发表 442。
+    // 本地 40 条 = 服务端 40 条：等量替换，只比总数会漏掉。
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBe(421);
+    await act(async () => {
+      calls[2].pending.resolve({
+        root: rootItem({ replyCount: 40 }),
+        // 尾页摘要刷新带回 441、442 与已清空 replyTo 的 425
+        items: range(422, 441).concat([replyItem(442, { body: "本地发表的回复" })]),
+        nextAfter: 441,
+      });
+      await Promise.resolve();
+    });
+
+    // 末页刷新比出了本地未知的 441 → 从第 1 页重建（替换语义）
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBeNull();
+    await act(async () => {
+      calls[3].pending.resolve({
+        root: rootItem({ replyCount: 40 }),
+        // 服务端首屏：402 已被他人删除，首屏变为 403–422（游标 422）
+        items: range(403, 422),
+        nextAfter: 422,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    // 旧回复 402 消失
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="402"]'),
+    ).toBeNull();
+
+    // 继续展开：第 2 页带回 441（新回复）、442（本地发表）与 425（replyTo 已清空）
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBe(422);
+    await act(async () => {
+      calls[4].pending.resolve({
+        root: rootItem({ replyCount: 40 }),
+        items: range(423, 442),
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+    // 新回复 441 与本地发表的 442 都可见
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="441"]'),
+    ).not.toBeNull();
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="442"]'),
+    ).not.toBeNull();
+    // 指向已删除的 402 的引用前缀消失
+    expect(
+      within(threadReplyList(dialog)).queryByText("回复 成员甲："),
+    ).toBeNull();
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="425"]'),
+    ).not.toBeNull();
+  });
+
+  it("摘要重试先成功：较新的摘要覆盖后，独立的翻页仍推进游标但不回写摘要", async () => {
+    const api = installApi();
+    // 夹具按服务端分页契约：每页 20 条、游标 = 本页最后一条 id
+    // 首屏 402–421（游标 421）；第 2 页 422–441（末页）
+    const range = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, index) => replyItem(from + index));
+    const page1 = range(402, 421);
+    const page2 = range(422, 441);
+    const calls: Array<{ after: number | null; pending: Deferred<unknown> }> = [];
+    api.state.replies = (after: number | null) => {
+      const pending = deferred<unknown>();
+      calls.push({ after, pending });
+      return pending.promise;
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(442, { body: "本地发表的回复" }), 201);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏
+    await act(async () => {
+      calls[0].pending.resolve({
+        root: rootItem({ replyCount: 40 }),
+        items: page1,
+        nextAfter: 421,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+
+    // 发表一条：结算摘要刷新失败 → 给出「重试读取摘要」
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    expect(calls[1].after).toBeNull();
+    await act(async () => {
+      calls[1].pending.resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("回复摘要暂时无法读取，请重试。"),
+      ).toBeInTheDocument();
+    });
+
+    // 先点「展开更多回复」：该游标的翻页请求在途
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBe(421);
+
+    // 再点「重试读取摘要」：后发的摘要请求在途
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "重试读取摘要" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBeNull();
+
+    // 摘要请求先成功：只覆盖首屏，不写列表也不写游标
+    await act(async () => {
+      calls[3].pending.resolve({
+        root: rootItem({ replyCount: 42 }),
+        items: page1,
+        nextAfter: 421,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 42 条")).toBeInTheDocument();
+    });
+    // 摘要只覆盖首屏：不得把它当成整楼响应替换列表
+    // （本地发表的 442 不在首屏里，仍必须在列）
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(21);
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="442"]'),
+    ).not.toBeNull();
+
+    // 随后成功的翻页：合并条目并推进游标，但不得回写摘要
+    await act(async () => {
+      calls[2].pending.resolve({
+        root: rootItem({ replyCount: 41 }),
+        items: page2,
+        nextAfter: 441,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(41);
+    });
+    // 摘要仍是较新的那次（42 条），没有被较旧的翻页改回 41 条
+    expect(within(dialog).getByText("相关回复共 42 条")).toBeInTheDocument();
+
+    // 游标已推进到 441：下一次翻页必须用新游标
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBe(441);
+    await act(async () => {
+      calls[4].pending.resolve({
+        root: rootItem({ replyCount: 42 }),
+        items: [],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
   });
 
 });
