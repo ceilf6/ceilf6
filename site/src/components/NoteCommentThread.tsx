@@ -310,6 +310,9 @@ export function NoteCommentThread({
     (request: PendingRequest, page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null }) => {
       // 更新的读取已经成功应用过：这份旧响应不得再回退列表、游标与发表目标
       const superseded = scheduler.isSupersededByApplied(request);
+      // 这份请求发出之后列表被替换过：旧版本的翻页响应一律不再落地
+      const listReplacedSince = scheduler.isListReplacedSince(request);
+      const stale = superseded || listReplacedSince;
       if (!superseded) {
         scheduler.markApplied(request.cursor, request.id);
         // 列表读取（首屏 / 翻页 / 重建）才登记列表身份：
@@ -322,15 +325,10 @@ export function NoteCommentThread({
       // 权威响应是否覆盖整楼：无游标且没有后续页时，这份响应就是全部回复。
       const coversWholeThread =
         request.cursor === null && page.nextAfter === null;
-      if (superseded) {
-        // 已被更新的读取取代：整楼替换一律不做（否则会把已经可见的新回复换回旧快照）。
-        // 独立分页仍合并缺失页，但不写游标——不能把已推进的游标改回旧值。
-        if (request.type === "advance") {
-          applyReplies(
-            mergeReplyItems(repliesRef.current, page.items, deletedIdsRef.current),
-          );
-        }
-      } else if (coversWholeThread) {
+      // 整楼对账与重建都会替换整份列表；被更新的读取取代或属于旧列表版本时一律不做。
+      const replacesList =
+        !stale && (coversWholeThread || request.type === "rebuild");
+      if (replacesList) {
         // 这份权威响应就是全部回复：直接对账，替换本地列表与游标。
         // 「等量替换」（他人删除一条 + 他人发表一条）只比总数会漏掉已删除的条目；
         // 本地还留着后续页时，权威响应说没有后续页就必须把游标一并收回，
@@ -339,19 +337,24 @@ export function NoteCommentThread({
           mergeReplyItems([], page.items, deletedIdsRef.current),
         );
         applyNextAfter(page.nextAfter);
-      } else if (request.type === "rebuild") {
-        applyReplies(
-          mergeReplyItems([], page.items, deletedIdsRef.current),
-        );
-        applyNextAfter(page.nextAfter);
-      } else if (request.type === "refresh") {
-        // 部分页的权威摘要刷新只覆盖 root，绝不写 nextAfter（否则游标会回退）
-      } else {
+        // 列表版本前进：旧游标属于旧列表，复用它会把中间页整页跳过。
+        // 作废旧版本的在途与排队翻页，并按这次响应的新游标重发，保留展开意图。
+        if (scheduler.replaceListVersion()) {
+          setLoadingMore(false);
+          setLoadMoreError(null);
+          if (page.nextAfter !== null) {
+            scheduler.addPendingRefetch({ type: "advance", cursor: page.nextAfter });
+          }
+        }
+      } else if (request.type === "advance" && !listReplacedSince) {
+        // 独立分页：合并缺失页并推进游标。
+        // 摘要令牌只管摘要——较新的摘要重试不得吞掉这次翻页的游标更新。
         applyReplies(
           mergeReplyItems(repliesRef.current, page.items, deletedIdsRef.current),
         );
         applyNextAfter(page.nextAfter);
       }
+      // 其余情况（部分页摘要刷新 / 被取代的整楼响应 / 旧列表版本的翻页）不改列表与游标
 
       // 摘要写入权：同一轮里更早发起的请求后到时不得覆盖更新的权威摘要，
       // 也不得把游标改回旧值（否则下一次结算刷新会从旧游标重发）。
@@ -380,8 +383,8 @@ export function NoteCommentThread({
       if (request.type === "rebuild") {
         scheduler.setRebuildInFlight(false);
         // 重建结果成功应用后才登记签名：同样的状态不重复重建。
-        // 被更新的读取取代时这次结果没有落地，不得登记——否则会压掉之后真正需要的重建。
-        if (!superseded) {
+        // 结果没有落地时不得登记——否则会压掉之后真正需要的重建。
+        if (!stale) {
           scheduler.setLastRebuildSignature(rebuildSignature());
         }
       }
@@ -391,7 +394,7 @@ export function NoteCommentThread({
       // 首屏缺失本身不是删除证据——目标可能仍在后续页。
       const target = replyTargetRef.current;
       if (
-        !superseded &&
+        !stale &&
         target.replyToId !== null &&
         (nextAfterRef.current === null || coversWholeThread) &&
         !repliesRef.current.some((item) => item.id === target.replyToId)
@@ -405,13 +408,16 @@ export function NoteCommentThread({
       // 本地留着已删除的条目还能被选成回复目标。
       // 覆盖整楼的权威响应已在上面对账，不需要重建。
       if (
-        !superseded &&
+        !stale &&
         !coversWholeThread &&
         hasReplyIdentityMismatch(
           repliesRef.current,
           page.items,
           request.cursor,
           page.nextAfter,
+          // 本地已到末页时做双向比较：权威响应多出本地未知的条目同样说明列表过时。
+          // 翻页（advance）本来就会带回未知条目，不参与这项判定。
+          request.type === "refresh" && nextAfterRef.current === null,
         )
       ) {
         requestRebuild();

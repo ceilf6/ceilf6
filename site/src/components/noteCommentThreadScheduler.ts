@@ -31,6 +31,8 @@ export interface PendingRequest {
   seqAtStart: number;
   /** 摘要写入权令牌：更早发起的请求后到时不得覆盖更新的权威摘要。 */
   summaryToken: number;
+  /** 发起时的列表版本：之后列表被替换过，这份响应就属于旧版本。 */
+  listVersionAtStart: number;
   /** 已被同轮请求接管或作废：迟到响应不再写入面板状态，也不再入队。 */
   invalidated: boolean;
   ctrl: AbortController;
@@ -133,12 +135,22 @@ export function hasReplyIdentityMismatch(
   incoming: readonly CommentItem[],
   after: number | null,
   nextAfter: number | null,
+  checkUnknown = false,
 ): boolean {
   const incomingIds = new Set(incoming.map((item) => item.id));
+  const localIds = new Set(local.map((item) => item.id));
   /** 这份响应是否覆盖某个 id：下界 after（不含），上界 nextAfter（含）。 */
   const covers = (id: number): boolean =>
     (after === null || id > after) && (nextAfter === null || id <= nextAfter);
-  return local.some((item) => covers(item.id) && !incomingIds.has(item.id));
+  if (local.some((item) => covers(item.id) && !incomingIds.has(item.id))) {
+    return true;
+  }
+  // 双向比较：权威响应在覆盖范围内多出本地未知的条目，同样说明本地列表已经过时。
+  // 只在本地已加载到末页时启用——翻页（advance）本来就会带回未知条目。
+  if (checkUnknown) {
+    return incoming.some((item) => covers(item.id) && !localIds.has(item.id));
+  }
+  return false;
 }
 
 /**
@@ -158,6 +170,8 @@ export class CommentThreadScheduler {
   private readonly appliedCursorRequestId = new Map<number | null, number>();
   /** 全局最近一次成功应用的请求 id：跨游标也用它判断「已被更新读取取代」。 */
   private latestAppliedRequestId = 0;
+  /** 列表版本：每次整楼对账或重建替换列表时 +1。 */
+  private listVersion = 0;
   /**
    * 每个游标最近一次成功应用的**列表读取**请求 id（只记 advance / rebuild）。
    *
@@ -201,6 +215,7 @@ export class CommentThreadScheduler {
       type: spec.type,
       seqAtStart,
       summaryToken: ++this.summaryToken,
+      listVersionAtStart: this.listVersion,
       invalidated: false,
       ctrl,
     };
@@ -226,6 +241,9 @@ export class CommentThreadScheduler {
     request.invalidated = true;
     request.ctrl.abort();
     this.requests.delete(request.id);
+    // 作废的请求不会再落定：它持有的翻页加载锁必须在这里释放，
+    // 否则「展开更多回复」会一直停在加载态。
+    if (this.loadingMoreOwner === request.id) this.loadingMoreOwner = null;
   }
 
   /** 全部在途请求中止（面板卸载）：只中止，不再逐个作废。 */
@@ -290,6 +308,33 @@ export class CommentThreadScheduler {
    */
   isSupersededByApplied(request: PendingRequest): boolean {
     return this.latestAppliedRequestId > request.id;
+  }
+
+  /** 这次请求发出之后列表是否被替换过：旧版本的翻页响应不得再落地。 */
+  isListReplacedSince(request: PendingRequest): boolean {
+    return this.listVersion > request.listVersionAtStart;
+  }
+
+  /**
+   * 列表被整楼对账或重建替换：作废旧版本的在途与排队翻页。
+   *
+   * 旧游标属于旧列表：复用它会把中间页整页跳过。
+   * 返回是否作废了翻页——调用方据此按新游标重发，保留用户的展开意图。
+   */
+  replaceListVersion(): boolean {
+    this.listVersion += 1;
+    let hadPagination = false;
+    this.requests.forEach((request) => {
+      if (request.type !== "advance") return;
+      hadPagination = true;
+      this.invalidate(request);
+    });
+    const queued = this.pendingRefetch.length;
+    this.pendingRefetch = this.pendingRefetch.filter(
+      (item) => item.type !== "advance",
+    );
+    if (this.pendingRefetch.length !== queued) hadPagination = true;
+    return hadPagination;
   }
 
   /** 某游标上最近一次成功应用的请求 id。 */
