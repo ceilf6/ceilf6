@@ -937,4 +937,84 @@ it("409 补拉失败：本地二次确认仍可用，主卡片不被兜底覆盖
     });
     expect(api.repliesCalls.length).toBe(callsBefore);
   });
+
+  it("409 兜底被更晚的权威摘要撤销：确认文案与删除请求体都用权威计数", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member" as const, id: 7, displayName: "成员甲" };
+    // 主卡片旧值 5 条回复；409 给出的服务端计数是 7
+    api.state.listItems = [rootItem({ canDelete: true, author, replyCount: 5 })];
+    api.state.remove = () =>
+      jsonResponse(
+        {
+          code: "reply_count_changed",
+          message: "该评论下已有 7 条回复，请刷新后重新确认删除。",
+          replyCount: 7,
+        },
+        409,
+      );
+    let repliesCalls = 0;
+    api.state.replies = () => {
+      repliesCalls += 1;
+      if (repliesCalls === 1) {
+        // 409 的补拉：服务端失败，卡片只剩兜底计数
+        return Promise.resolve(
+          jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+        );
+      }
+      // 面板的权威读取：计数与主卡片旧值相同（5 条）
+      return Promise.resolve({
+        root: rootItem({ canDelete: true, author, replyCount: 5 }),
+        items: [
+          replyItem(402),
+          replyItem(403),
+          replyItem(404),
+          replyItem(405),
+          replyItem(406),
+        ],
+        nextAfter: null,
+      });
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const card = (await screen.findByText("根评论正文")).closest("li")!;
+
+    // 删除根评论：服务端 409，补拉失败 → 只剩兜底计数 7
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(
+        within(card).getByText("该评论下已有 7 条回复，请再次确认删除。"),
+      ).toBeInTheDocument();
+    });
+    expect(within(card).getByText("确认删除？（含 7 条回复）")).toBeInTheDocument();
+
+    // 面板应用一份与主卡片旧值相同的权威计数：更晚的权威摘要让旧兜底失效
+    fireEvent.click(within(card).getByRole("button", { name: "回复 成员甲" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 5 条")).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(
+        within(card).queryByText("该评论下已有 7 条回复，请再次确认删除。"),
+      ).toBeNull();
+    });
+    expect(within(card).getByText("确认删除？（含 5 条回复）")).toBeInTheDocument();
+    expect(within(card).queryByText(/7 条回复/)).toBeNull();
+
+    // 关闭面板后确认删除：请求体按权威计数
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(api.deleteBodies).toHaveLength(2);
+    });
+    expect(api.deleteBodies[1]).toBe(JSON.stringify({ expectedReplyCount: 5 }));
+  });
+
 });
