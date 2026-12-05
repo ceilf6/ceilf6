@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { NoteComments } from "./NoteComments";
 import { resetCommentWriteStore } from "./commentWriteStore";
-import { MEMBER_SESSION, applyServerDelete, applyServerReply, deferred, findCard, installApi, jsonResponse, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem, threadReplyList } from "./noteCommentsWriteTestKit";
+import { MEMBER_SESSION, applyServerDelete, applyServerReply, deferred, deferredReplies, findCard, installApi, jsonResponse, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem, threadReplyList } from "./noteCommentsWriteTestKit";
 import type { Deferred } from "./noteCommentsWriteTestKit";
 
 describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () => {
@@ -609,12 +609,13 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
       expect(queue.length).toBe(2);
     });
 
-    // 权威刷新返回 20 条：本地 22 条 ≠ 权威 20 条 → 触发重建
+    // 权威刷新只覆盖前一页（还有后续页）：他人删除了 422 并发表了 423。
+    // 条数不是唯一判据——已加载区间的条目身份变了就必须重建。
     await act(async () => {
       queue[1].resolve({
-        root: rootItem({ replyCount: 20 }),
-        items: serverItems(),
-        nextAfter: null,
+        root: rootItem({ replyCount: 21 }),
+        items: [...serverItems(), replyItem(423)],
+        nextAfter: 99,
       });
       await Promise.resolve();
     });
@@ -629,24 +630,293 @@ describe("札记评论楼中楼写入侧（S5）· 请求失效与分页", () =>
     });
     await act(async () => {
       queue[2].resolve({
-        root: rootItem({ replyCount: 20 }),
-        items: serverItems(),
+        root: rootItem({ replyCount: 21 }),
+        items: [...serverItems(), replyItem(423)],
         nextAfter: null,
       });
       await Promise.resolve();
     });
     await act(async () => {
       queue[3].resolve({
-        root: rootItem({ replyCount: 20 }),
-        items: serverItems(),
+        root: rootItem({ replyCount: 21 }),
+        items: [...serverItems(), replyItem(423)],
         nextAfter: null,
       });
       await Promise.resolve();
     });
 
     await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(21);
+    });
+    // 已被他人删除的 422 不得残留
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="422"]'),
+    ).toBeNull();
+  });
+
+  it("权威整楼响应与本地后续页冲突：直接对账并收回游标，不残留已删除回复", async () => {
+    const api = installApi();
+    const firstPage = Array.from({ length: 20 }, (_, index) =>
+      replyItem(402 + index),
+    );
+    let calls = 0;
+    api.state.replies = () => {
+      calls += 1;
+      if (calls === 1) {
+        // 首屏：还有后续页
+        return Promise.resolve({
+          root: rootItem({ replyCount: 41 }),
+          items: firstPage,
+          nextAfter: 99,
+        });
+      }
+      // 他人删掉了后半段与 421：整楼只剩这 20 条，且没有后续页
+      return Promise.resolve({
+        root: rootItem({ replyCount: 20 }),
+        items: [...firstPage.slice(0, 19), replyItem(501)],
+        nextAfter: null,
+      });
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(501, { body: "新回复" }), 201);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await within(dialog).findByText("回复正文-402");
+    expect(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    ).toBeInTheDocument();
+
+    // 发表一条：落定后发起权威刷新（游标沿用已装载的位置：首屏 = 无游标）
+    await publishReply(dialog, "新回复");
+    await waitFor(() => {
+      expect(calls).toBe(2);
+    });
+
+    // 权威响应已覆盖整楼：本地必须直接对账，多出的后续页游标一并收回
+    await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="421"]'),
+    ).toBeNull();
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
+    // 整楼响应已经足够：不得再多发一次重建 GET
+    expect(calls).toBe(2);
+  });
+
+  it("权威读取等量替换：他人删除的回复消失、新回复出现、失效的回复目标复位", async () => {
+    const api = installApi();
+    let calls = 0;
+    api.state.replies = () => {
+      calls += 1;
+      if (calls === 1) {
+        // 首屏：单页一条回复
+        return Promise.resolve(
+          jsonResponse({
+            root: rootItem({ replyCount: 1 }),
+            items: [replyItem(402)],
+            nextAfter: null,
+          }),
+        );
+      }
+      // 权威读取：他人删除了 402、发表了 404，总数不变（等量替换）
+      return Promise.resolve(
+        jsonResponse({
+          root: rootItem({ replyCount: 2 }),
+          items: [
+            replyItem(403, { body: "本地发表的回复" }),
+            replyItem(404, { body: "他人发表的回复" }),
+          ],
+          nextAfter: null,
+        }),
+      );
+    };
+    api.state.post = () =>
+      jsonResponse(replyItem(403, { body: "本地发表的回复" }), 201);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    const cardA = await findCard(() => threadReplyList(dialog), "回复正文-402");
+
+    // 把 402 选为回复目标
+    fireEvent.click(
+      within(cardA).getByRole("button", { name: "回复 访客丙" }),
+    );
+    expect(within(dialog).getByText("回复 访客丙")).toBeInTheDocument();
+
+    // 本地发表一条：权威读取时他人已删除 402、另发表 404
+    await publishReply(dialog, "本地发表的回复");
+
+    // 等量替换：计数不变，已删除的 402 必须消失，新回复 404 必须出现
+    await waitFor(() => {
+      expect(
+        within(threadReplyList(dialog)).queryByText("回复正文-402"),
+      ).toBeNull();
+    });
+    expect(
+      within(threadReplyList(dialog)).getByText("他人发表的回复"),
+    ).toBeInTheDocument();
+
+    // 失效的回复目标复位
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText(
+          "被回复的评论已被删除，已改为回复主评论，请再次确认发表。",
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(within(dialog).queryByText("回复 访客丙")).toBeNull();
+  });
+
+  it("较新的权威读取成功后旧重建失败仍显示「重新读取」，重试不带 after 且替换列表", async () => {
+    const api = installApi();
+    const { queue, replies } = deferredReplies();
+    api.state.replies = replies;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：23 条（402–424），还有下一页
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 23 }),
+        items: Array.from({ length: 23 }, (_, index) => replyItem(402 + index)),
+        nextAfter: 421,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(23);
+    });
+
+    // 展开第 2 页：服务端已删除 424（本地还留着），区间身份不一致 → 触发重建
+    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 26 }),
+        items: [replyItem(422), replyItem(423), replyItem(425), replyItem(426)],
+        nextAfter: 426,
+      });
+      await Promise.resolve();
+    });
+    // 重建在途：必须从第 1 页发起（不带 after）
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+    expect(api.repliesCalls.at(-1)?.includes("after=")).toBe(false);
+
+    // 重建在途期间又读到更新的权威摘要：此时列表已与权威一致
+    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+    await waitFor(() => {
+      expect(queue.length).toBe(4);
+    });
+    await act(async () => {
+      queue[3].resolve({
+        root: rootItem({ replyCount: 27 }),
+        items: [replyItem(427), replyItem(428)],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+
+    // 旧重建随后失败：摘要已更新不代表列表已修复，必须给出「重新读取」
+    await act(async () => {
+      queue[2].resolve(
+        jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("回复暂时无法读取，请稍后重试。"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(dialog).getByRole("button", { name: "重新读取" }),
+    ).toBeInTheDocument();
+
+    // 重试：必须是重建（不带 after），且按替换语义整体替换列表
+    fireEvent.click(within(dialog).getByRole("button", { name: "重新读取" }));
+    await waitFor(() => {
+      expect(queue.length).toBe(5);
+    });
+    expect(api.repliesCalls.at(-1)?.includes("after=")).toBe(false);
+    await act(async () => {
+      queue[4].resolve({
+        root: rootItem({ replyCount: 25 }),
+        items: Array.from({ length: 25 }, (_, index) => replyItem(402 + index)),
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(25);
+    });
+  });
+
+  it("部分页的条目身份不一致时触发重建：只比总数会漏掉「等量替换」", async () => {
+    const api = installApi();
+    const { queue, replies } = deferredReplies();
+    api.state.replies = replies;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：23 条（402–424），还有下一页
+    await act(async () => {
+      queue[0].resolve({
+        root: rootItem({ replyCount: 23 }),
+        items: Array.from({ length: 23 }, (_, index) => replyItem(402 + index)),
+        nextAfter: 421,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(23);
+    });
+
+    // 展开第 2 页：服务端已删除 424，本地仍留着它
+    fireEvent.click(within(dialog).getByRole("button", { name: "展开更多回复" }));
+    await waitFor(() => {
+      expect(queue.length).toBe(2);
+    });
+    await act(async () => {
+      queue[1].resolve({
+        root: rootItem({ replyCount: 26 }),
+        items: [replyItem(422), replyItem(423), replyItem(425), replyItem(426)],
+        nextAfter: 426,
+      });
+      await Promise.resolve();
+    });
+
+    // 身份不一致 → 从第 1 页重建（替换语义），总数相同也不放过
+    await waitFor(() => {
+      expect(queue.length).toBe(3);
+    });
+    expect(api.repliesCalls.at(-1)?.includes("after=")).toBe(false);
+    await act(async () => {
+      queue[2].resolve({
+        root: rootItem({ replyCount: 25 }),
+        items: [
+          ...Array.from({ length: 22 }, (_, index) => replyItem(402 + index)),
+          replyItem(425),
+          replyItem(426),
+          replyItem(427),
+        ],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(25);
+    });
+    expect(within(threadReplyList(dialog)).queryByText("回复正文-424")).toBeNull();
   });
 
   it("同一轮里的旧刷新后到时不得覆盖较新的分页摘要", async () => {

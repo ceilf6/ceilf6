@@ -139,6 +139,27 @@ export function applyServerDelete(api: ApiMock, replyId: number): void {
   };
 }
 
+/**
+ * 延迟响应夹具：把每次回复读取排进队列，测试可逐个交付。
+ *
+ * 多个测试文件（分页 / 交接 / 冲突）共用同一份时序控制方式，
+ * 避免各文件重复维护同一段队列代码。
+ */
+export function deferredReplies(): {
+  queue: Array<Deferred<unknown>>;
+  replies: (after: number | null, rootId: number) => Promise<unknown>;
+} {
+  const queue: Array<Deferred<unknown>> = [];
+  return {
+    queue,
+    replies: () => {
+      const pending = deferred<unknown>();
+      queue.push(pending);
+      return pending.promise;
+    },
+  };
+}
+
 export function installApi(): ApiMock {
   const api: ApiMock = {
     state: {
