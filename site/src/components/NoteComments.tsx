@@ -128,6 +128,13 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   >(new Map());
   /** 各根评论当前有效的认领令牌。 */
   const claimTokenRef = useRef<Map<number, string>>(new Map());
+  /**
+   * 当前 slug 的代次：切换札记时 +1。
+   *
+   * 容器刷新绑定发起时的代次：旧札记的迟到响应不得写进当前列表，
+   * 也不得删除当前札记里相同 ID 的根评论。
+   */
+  const slugSeqRef = useRef(0);
   /** 当前 slug 下已确认删除的根评论 id：晚到的列表响应不得把它们加回来。 */
   const deletedRootIdsRef = useRef<Set<number>>(new Set());
   /** 容器挂载补发的起点序号：本次渲染读到的全局事件序号。 */
@@ -154,6 +161,14 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const [renderedSlug, setRenderedSlug] = useState(slug);
   if (renderedSlug !== slug) {
     setRenderedSlug(slug);
+    // 切换札记：旧作用域的请求全部过期（即使切回同一个 slug 也不会复活）
+    slugSeqRef.current += 1;
+    // 中止旧作用域仍在途的容器刷新：它们的响应已不可能落地，
+    // 继续占用在途名额只会让新札记的同 rootId 刷新被误判为「已有在途请求」。
+    for (const ctrl of refreshCtrlsRef.current.values()) {
+      ctrl.abort();
+    }
+    refreshCtrlsRef.current.clear();
     localCreatedRef.current = [];
     itemsRef.current = [];
     rootSummaryRef.current.clear();
@@ -441,9 +456,9 @@ export function NoteComments({ slug }: NoteCommentsProps) {
    * 之后迟到的移交可以正常被接手（接管前发出、已失效的旧请求不算接手）。
    */
   const releaseClaim = useCallback(
-    (rootId: number) => {
-      const token = claimTokenRef.current.get(rootId);
-      if (token === undefined) return;
+    (rootId: number, token: string) => {
+      // 只释放本次请求自己的认领：更新的请求已经换过令牌时不得清掉它的状态
+      if (claimTokenRef.current.get(rootId) !== token) return;
       releaseCommentPendingRefreshClaim(slug, rootId, token);
       claimTokenRef.current.delete(rootId);
       claimInfoRef.current.delete(rootId);
@@ -497,12 +512,16 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       const ctrl = new AbortController();
       refreshCtrlsRef.current.get(rootId)?.abort();
       refreshCtrlsRef.current.set(rootId, ctrl);
+      // 请求绑定发起时的 slug 代次：旧札记的迟到响应不得落地
+      const requestSlugSeq = slugSeqRef.current;
 
       fetchCommentReplies(rootId, { signal: ctrl.signal })
         .then((page) => {
           if (ctrl.signal.aborted) return;
           // 实例已卸载：不得写摘要，也不得清除共享的刷新登记
           if (!mountedRef.current) return;
+          // 请求作用域已过期（期间切换过札记）：旧响应不得写进当前列表
+          if (slugSeqRef.current !== requestSlugSeq) return;
           // 守卫失效：面板中途接管过、期间有写入落地或有更新的权威读取
           if (!isCommentSummaryGuardValid(guard)) return;
           // 请求期间面板重开并接管：容器不得再写摘要
@@ -520,6 +539,9 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           if (isAbortLike(error, ctrl.signal)) return;
           // 实例已卸载：不得改动该楼的状态与共享登记
           if (!mountedRef.current) return;
+          // 请求作用域已过期（期间切换过札记）：
+          // 旧札记的 404 不得删除当前札记里相同 ID 的根评论
+          if (slugSeqRef.current !== requestSlugSeq) return;
           // 成功与 404 分支共用同一有效性判断：面板接管后容器不再改动该楼
           if (getCommentRootTakeoverVersion(rootKey) !== guard.takeoverVersion) {
             return;
@@ -540,7 +562,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           }
           // 请求结束：这份认领不再代表在途请求
           // （失败时责任仍未完成，后续移交可以正常接手）
-          releaseClaim(rootId);
+          // 只释放本次请求自己的认领令牌
+          releaseClaim(rootId, claimToken);
         });
     },
     [handleRootDeleted, handleRootSummaryUpdated, releaseClaim, slug],
