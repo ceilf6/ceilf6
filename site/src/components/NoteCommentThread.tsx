@@ -265,23 +265,6 @@ export function NoteCommentThread({
   );
 
   /**
-   * 重建签名：回复数 + 本地条数 + 本地条目身份。
-   *
-   * 只用回复数与条数会把「等量替换」当成同一状态：
-   * 身份变了就必须重建，签名必须带上身份。
-   */
-  const rebuildSignature = useCallback(() => {
-    const ids = repliesRef.current.map((item) => item.id).join(",");
-    return (
-      rootStateRef.current.replyCount +
-      ":" +
-      repliesRef.current.length +
-      ":" +
-      ids
-    );
-  }, []);
-
-  /**
    * 作废旧列表上的分页：迟到的旧分页不得落地（会闪一次旧内容），
    * 排队里的旧游标重发也不得再执行（会跳过中间页）。
    *
@@ -317,11 +300,12 @@ export function NoteCommentThread({
   const requestRebuild = useCallback(() => {
     if (scheduler.isRebuildInFlight()) return;
     if (scheduler.pendingRefetches().some((item) => item.type === "rebuild")) return;
-    // 签名只在重建结果成功应用后登记：被写入打断的重建仍可重发
-    if (scheduler.lastRebuildSignature() === rebuildSignature()) return;
+    // 不用「上次重建成功后的本地签名」去重：权威响应已经给出新的不一致证据时，
+    // 历史本地状态不能否决它（否则已删除的回复会一直留在面板里）。
+    // 重复重建只靠「已有重建在途 / 已在排队」合并。
     invalidateStalePagination();
     issueRequest({ type: "rebuild", cursor: null });
-  }, [invalidateStalePagination, issueRequest, rebuildSignature, scheduler]);
+  }, [invalidateStalePagination, issueRequest, scheduler]);
 
   /**
    * 末页条数校验：已到末页且本地条数与权威回复数不一致时，
@@ -425,11 +409,6 @@ export function NoteCommentThread({
 
       if (request.type === "rebuild") {
         scheduler.setRebuildInFlight(false);
-        // 重建结果成功应用后才登记签名：同样的状态不重复重建。
-        // 结果没有落地时不得登记——否则会压掉之后真正需要的重建。
-        if (!stale) {
-          scheduler.setLastRebuildSignature(rebuildSignature());
-        }
       }
 
       // 发表目标校验：列表已完整（没有后续页）或这份权威响应已覆盖整楼时，
@@ -450,7 +429,11 @@ export function NoteCommentThread({
       // 只比总数会漏掉「等量替换」：总数不变但条目已经换人，
       // 本地留着已删除的条目还能被选成回复目标。
       // 覆盖整楼的权威响应已在上面对账，不需要重建。
+      // 刚刚用这份权威响应替换过列表：本地已经与它一致，
+      // 这份响应不得再触发重建（否则不一致的夹具/契约会让重建自我循环）。
+      const mayTriggerRebuild = !replacesList;
       if (
+        mayTriggerRebuild &&
         !stale &&
         !coversWholeThread &&
         hasReplyIdentityMismatch(
@@ -469,11 +452,15 @@ export function NoteCommentThread({
       // 本地自认已到末页时，权威摘要的最新回复与本地尾条不一致同样说明列表已过时：
       // 新回复可能落在这次刷新的覆盖区间之外（下一页），
       // 已删除的回复也可能落在更早的页——只比覆盖区间与总数都发现不了。
-      // 本地自认已到末页，但权威尾页刷新仍返回后续游标：服务端比本地多出一页。
+      // 本地自认已到末页，但权威**尾页**刷新仍返回后续游标：服务端比本地多出一页。
       // 跨页等量替换时计数与最新回复都可能恰好相同，只能靠游标不一致发现。
+      // 首屏刷新（无游标）不适用：恰好填满一页时用户刚发表的回复本来就在下一页之外，
+      // 权威总数与最新回复都能确认它，保留完整列表。
       if (
+        mayTriggerRebuild &&
         !stale &&
         request.type === "refresh" &&
+        request.cursor !== null &&
         nextAfterRef.current === null &&
         page.nextAfter !== null
       ) {
@@ -481,6 +468,7 @@ export function NoteCommentThread({
       }
 
       if (
+        mayTriggerRebuild &&
         !stale &&
         request.type === "refresh" &&
         nextAfterRef.current === null
@@ -494,14 +482,13 @@ export function NoteCommentThread({
         }
       }
 
-      validateLastPage();
+      if (mayTriggerRebuild) validateLastPage();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       applyReplies,
       applyNextAfter,
       applyRoot,
-      rebuildSignature,
       requestRebuild,
       rootId,
       scheduler,

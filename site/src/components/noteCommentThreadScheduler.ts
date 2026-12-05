@@ -189,8 +189,6 @@ export class CommentThreadScheduler {
   private pendingRefetch: PendingRefetch[] = [];
   /** 是否有重建在途：避免同一状态并发发起多次重建。 */
   private rebuildInFlight = false;
-  /** 末页重建签名：同样的状态不重复重建。 */
-  private rebuildSignature: string | null = null;
   /** 上一次失败请求的完整描述：手动重试与结算重发都沿用它。 */
   private failedSpec: RequestSpec | null = null;
   /** 首屏请求是否已经发出。 */
@@ -393,16 +391,6 @@ export class CommentThreadScheduler {
   /** 登记/清除「重建在途」。 */
   setRebuildInFlight(value: boolean): void {
     this.rebuildInFlight = value;
-  }
-
-  /** 末页重建签名：同样的状态不重复重建。 */
-  lastRebuildSignature(): string | null {
-    return this.rebuildSignature;
-  }
-
-  /** 登记末页重建签名（只在重建结果成功应用后登记）。 */
-  setLastRebuildSignature(value: string | null): void {
-    this.rebuildSignature = value;
   }
 
   /** 上一次失败请求的完整描述（类型 + 游标成对）。 */

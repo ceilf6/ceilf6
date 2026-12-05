@@ -184,6 +184,8 @@ export function NoteCommentCard({
   const summaryAppliedCount = readSummaryAppliedCount();
   /** 兜底计数写入时的权威摘要版本：更晚的权威摘要会让它失效。 */
   const overrideVersionRef = useRef(0);
+  /** 发出这次 DELETE 时的权威摘要版本：409 携带的计数只在它仍有效时可用。 */
+  const deleteVersionRef = useRef(0);
   const overrideStale =
     replyCountOverride !== null &&
     overrideVersionRef.current !== summaryAppliedCount;
@@ -289,6 +291,15 @@ export function NoteCommentCard({
         setDeleteError(null);
         return;
       }
+      // 迟到的 409：发出 DELETE 之后主卡已经应用过更新的权威摘要，
+      // 这份 409 携带的计数就过期了，不得再用于二次确认。
+      if (readSummaryAppliedCount() !== deleteVersionRef.current) {
+        setReplyCountOverride(null);
+        setReplyCountNotice("stale");
+        setConfirming(true);
+        setDeleteError(null);
+        return;
+      }
       // 409 的计数只供卡片本地二次确认，不写回主卡片摘要。
       // 写回会被当成权威读：既可能覆盖更新的摘要，
       // 也会把仍未完成的权威刷新误记为完成。
@@ -309,6 +320,8 @@ export function NoteCommentCard({
     deleteCtrlRef.current = ctrl;
     setDeleting(true);
     setDeleteError(null);
+    // 记下发出这次删除时的权威摘要版本：晚到的 409 只在这个版本仍有效时可用。
+    deleteVersionRef.current = readSummaryAppliedCount();
     // 新一轮删除开始：上一轮的 409 通知到此结束，
     // 否则它会盖住这次删除的真实错误（确认文案所用的计数不受影响）。
     setReplyCountNotice(null);
