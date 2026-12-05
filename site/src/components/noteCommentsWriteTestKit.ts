@@ -73,6 +73,113 @@ export function replyItem(id: number, overrides: Record<string, unknown> = {}) {
   };
 }
 
+/**
+ * 服务端回复快照：按 id 升序的「服务端现存的全部回复」。
+ *
+ * 快照是分页与根摘要的唯一事实来源：分页、`root.replyCount` 与
+ * `root.latestReply` 都必须从同一份快照派生，否则夹具会自相矛盾
+ * （例如 `latestReply` 为 null 而 items 里有回复，末页尾条对账会据此误判）。
+ */
+export type ReplySnapshot = Record<string, unknown>[];
+
+/** 后端分页契约：每页最多 20 条。 */
+export const REPLY_PAGE_SIZE = 20;
+
+/** 连续的回复 id 区间（按 id 升序）：便于构造服务端快照。 */
+export function replyRange(
+  from: number,
+  to: number,
+  overrides: Record<string, unknown> = {},
+): ReplySnapshot {
+  return Array.from({ length: to - from + 1 }, (_, index) =>
+    replyItem(from + index, overrides),
+  );
+}
+
+/** 从快照派生的一页：按后端分页契约切分。 */
+export interface ReplyPageView {
+  /** 本页条目（≤ 20 条，按 id 升序）。 */
+  items: Record<string, unknown>[];
+  /** 有后续页时是本页最后一条的 id；没有后续页时为 null。 */
+  nextAfter: number | null;
+  /** 该根评论的回复总数。 */
+  replyCount: number;
+  /** pk 最大的那条回复（没有回复时为 null）。 */
+  latestReply: Record<string, unknown> | null;
+}
+
+/**
+ * 从快照派生一页（后端分页契约）：
+ * 每页最多 20 条、只返回 `pk > after` 的项、按 id 升序；
+ * 有后续页时 `nextAfter` 是本页最后一条的 id，没有后续页时为 null。
+ */
+export function replyPageView(
+  snapshot: ReplySnapshot,
+  after: number | null,
+): ReplyPageView {
+  const sorted = [...snapshot].sort((a, b) => Number(a.id) - Number(b.id));
+  const eligible = sorted.filter(
+    (item) => after === null || Number(item.id) > after,
+  );
+  const items = eligible.slice(0, REPLY_PAGE_SIZE);
+  return {
+    items,
+    nextAfter:
+      eligible.length > items.length
+        ? Number(items[items.length - 1].id)
+        : null,
+    replyCount: sorted.length,
+    latestReply: sorted.length > 0 ? sorted[sorted.length - 1] : null,
+  };
+}
+
+/**
+ * 由快照生成整份回复响应负载：`root` 摘要与 `items` 来自同一份快照，
+ * 因此 `replyCount` / `latestReply` / `nextAfter` 不会互相矛盾。
+ */
+export function replyPageResponse(
+  snapshot: ReplySnapshot,
+  after: number | null,
+  rootOverrides: Record<string, unknown> = {},
+): {
+  root: Record<string, unknown>;
+  items: Record<string, unknown>[];
+  nextAfter: number | null;
+} {
+  const view = replyPageView(snapshot, after);
+  return {
+    root: rootItem({
+      replyCount: view.replyCount,
+      latestReply: view.latestReply,
+      ...rootOverrides,
+    }),
+    items: view.items,
+    nextAfter: view.nextAfter,
+  };
+}
+
+/** 服务端快照：新增一条回复（按 id 升序插入）。 */
+export function withReply(
+  snapshot: ReplySnapshot,
+  reply: Record<string, unknown>,
+): ReplySnapshot {
+  return [...snapshot, reply].sort((a, b) => Number(a.id) - Number(b.id));
+}
+
+/** 服务端快照：删除一条回复，并把指向它的「回复 XXX：」前缀置空。 */
+export function withoutReply(
+  snapshot: ReplySnapshot,
+  replyId: number,
+): ReplySnapshot {
+  return snapshot
+    .filter((item) => Number(item.id) !== replyId)
+    .map((item) =>
+      item.replyTo && Number((item.replyTo as { id: number }).id) === replyId
+        ? { ...item, replyTo: null }
+        : item,
+    );
+}
+
 export interface ApiMock {
   state: {
     listItems: Record<string, unknown>[];
