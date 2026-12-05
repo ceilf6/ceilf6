@@ -348,7 +348,7 @@ describe("札记评论楼中楼只读视图（S4）", () => {
         if (url.includes("after=99")) {
           return Promise.resolve(
             jsonResponse({
-              root: rootItem(),
+              root: rootItem({ replyCount: 40 }),
               items: replyRange(21, 40),
               nextAfter: null,
             }),
@@ -357,7 +357,7 @@ describe("札记评论楼中楼只读视图（S4）", () => {
         // 服务端游标 99 与本地最后一条 id（20）刻意不同：游标只能取服务端返回值
         return Promise.resolve(
           jsonResponse({
-            root: rootItem(),
+            root: rootItem({ replyCount: 40 }),
             items: replyRange(1, 20),
             nextAfter: 99,
           }),
@@ -400,7 +400,7 @@ describe("札记评论楼中楼只读视图（S4）", () => {
           // 迟到的第 1 页内容
           return Promise.resolve(
             jsonResponse({
-              root: rootItem(),
+              root: rootItem({ replyCount: 40 }),
               items: replyRange(1, 20),
               nextAfter: null,
             }),
@@ -409,7 +409,7 @@ describe("札记评论楼中楼只读视图（S4）", () => {
         // 先到的是后一页内容
         return Promise.resolve(
           jsonResponse({
-            root: rootItem(),
+            root: rootItem({ replyCount: 40 }),
             items: replyRange(21, 40),
             nextAfter: 40,
           }),
