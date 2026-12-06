@@ -577,9 +577,12 @@ export function settleCommentWrite(
   // 根评论已确认不存在（服务端 404）：不依赖订阅者在线，结算时就登记终止并结束刷新责任。
   // 否则整页卸载后落定的 404 只广播结果，重挂载的容器还会为已确认不存在的楼
   // 接手旧登记并发一次 GET。
+  // 只对楼中楼写入生效：parentId 为 null 时 rootKey 是整个 slug 的根级作用域，
+  // 标成终止会误伤该 slug 下其它楼的后续刷新（根级删除的 404 由事件消费者移除卡片）。
   if (
     outcome.status === "error" &&
-    outcome.error?.code === "comment_not_found"
+    outcome.error?.code === "comment_not_found" &&
+    target.parentId !== null
   ) {
     markCommentRootTerminated(slug, target.parentId);
     clearCommentPendingRefresh(slug, target.parentId);
