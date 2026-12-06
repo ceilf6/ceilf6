@@ -4,7 +4,8 @@ import { StrictMode } from "react";
 import { NoteComments } from "./NoteComments";
 import { resetCommentWriteStore, subscribeCommentSlugEvents } from "./commentWriteStore";
 import type { CommentWriteEvent } from "./commentWriteStore";
-import { MEMBER_SESSION, applyServerDelete, applyServerReply, deferred, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem, threadReplyList } from "./noteCommentsWriteTestKit";
+import { MEMBER_SESSION, applyServerDelete, applyServerReply, deferred, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, panelComposer, publishReply, replyItem, replyRange, reopenThread, rootItem, snapshotReplies, threadReplyList, withReply, withoutReply } from "./noteCommentsWriteTestKit";
+import { deliverReplyPage } from "./noteCommentsWritePaginationSetup";
 import type { Deferred } from "./noteCommentsWriteTestKit";
 
 describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
@@ -676,6 +677,83 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
       expect(within(dialog).getByText("晚到的回复")).toBeInTheDocument();
     });
     expect(within(dialog).queryByText("回复 成员甲：")).toBeNull();
+  });
+
+  it("删除目标后重开面板，再交付首屏之外的旧 201：条目出现但不带指向已删目标的引用前缀", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member", id: 7, displayName: "成员甲" };
+    // 服务端快照：402–422 共 21 条（402 属于本人，可删）
+    let serverReplies = replyRange(402, 422).map((item) =>
+      item.id === 402 ? { ...item, author } : item,
+    );
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    // 发表请求在途：201 暂不交付
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+    // 本地删除 402：服务端同步删除
+    api.state.remove = () => {
+      serverReplies = withoutReply(serverReplies, 402);
+      return new Response(null, { status: 204 });
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await deliverReplyPage(calls[0]);
+    const replyCard = (await within(dialog).findByText("回复正文-402")).closest(
+      "li",
+    )!;
+
+    // 回复 402：发表请求在途，201 暂不交付
+    fireEvent.click(
+      within(replyCard).getByRole("button", { name: "回复 成员甲" }),
+    );
+    await publishReply(dialog, "晚到的回复");
+
+    // 删除 402：删除先落定，被删 id 记进逐楼 store
+    fireEvent.click(
+      within(replyCard).getByRole("button", { name: "删除" }),
+    );
+    fireEvent.click(
+      within(replyCard).getByRole("button", { name: "确认删除" }),
+    );
+    await waitFor(() => {
+      expect(within(dialog).queryByText("回复正文-402")).toBeNull();
+    });
+
+    // 关闭并重开面板：新实例的已删除集合从 store 读出
+    const reopened = await reopenThread();
+    await waitFor(() => {
+      expect(calls.length).toBeGreaterThan(2);
+    });
+
+    // 旧 201 这时才交付：回复 B 在首屏之外（权威首屏是 403–422，覆盖不到它）
+    const beforeSettle = calls.length;
+    await act(async () => {
+      const reply = replyItem(500, {
+        body: "晚到的回复",
+        replyTo: { id: 402, author },
+      });
+      serverReplies = withReply(serverReplies, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+
+    // 结算后的权威读取：交付它，面板才有权威首屏（403–422）
+    await waitFor(() => {
+      expect(calls.length).toBe(beforeSettle + 1);
+    });
+    await deliverReplyPage(calls[beforeSettle]);
+
+    // B 出现：条目仍在列
+    await waitFor(() => {
+      expect(within(reopened).getByText("晚到的回复")).toBeInTheDocument();
+    });
+    // 指向已删目标的引用前缀不得复活
+    expect(within(reopened).queryByText("回复 成员甲：")).toBeNull();
+    // 已删回复本身不得复活
+    expect(within(reopened).queryByText("回复正文-402")).toBeNull();
   });
 
   it("存储写入失败时旧发表成功不会清掉尚未发表的新正文", async () => {

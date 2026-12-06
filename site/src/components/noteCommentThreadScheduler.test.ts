@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   CommentThreadScheduler,
+  decideReconciliation,
   mergeReplyItems,
   pickStrongestRefetch,
   toRefetchSpec,
+  type ReconciliationAction,
+  type ReconciliationInput,
 } from "./noteCommentThreadScheduler";
 import type { CommentItem } from "../data/comments";
 
@@ -172,5 +175,238 @@ describe("楼中楼面板请求调度", () => {
       ]),
     ).toBe(1);
     expect(pickStrongestRefetch([])).toBe(-1);
+  });
+});
+
+/** 连续的回复条目（按 id 升序）：便于构造对账判定的输入。 */
+function ids(from: number, to: number): CommentItem[] {
+  return Array.from({ length: to - from + 1 }, (_, index) => item(from + index));
+}
+
+/**
+ * 对账判定的表驱动用例。
+ *
+ * 每个用例只改动一处，其余输入保持不变，这样失败时能直接看出是哪一支判定出的结论。
+ * 判定顺序：已被取代/刚替换过列表 → 覆盖区间身份不一致 → 未到末页 →
+ * 尾条不一致 / 尾页返回后续游标 / 区间外尾部不可信 → 条数不一致。
+ */
+const reconciliationCases: Array<{
+  name: string;
+  input: ReconciliationInput;
+  expected: ReconciliationAction;
+}> = [
+  {
+    name: "已被取代的响应：不做任何补救读取",
+    input: {
+      local: ids(1, 3),
+      localComplete: true,
+      type: "refresh",
+      after: null,
+      items: ids(1, 2),
+      nextAfter: 3,
+      replyCount: 3,
+      latestReplyId: 3,
+      stale: true,
+      replacesList: false,
+    },
+    expected: { kind: "none" },
+  },
+  {
+    name: "刚替换过列表的响应：不做任何补救读取",
+    input: {
+      local: ids(1, 3),
+      localComplete: true,
+      type: "rebuild",
+      after: null,
+      items: ids(1, 2),
+      nextAfter: 3,
+      replyCount: 3,
+      latestReplyId: 3,
+      stale: false,
+      replacesList: true,
+    },
+    expected: { kind: "none" },
+  },
+  {
+    name: "覆盖整楼：跳过覆盖区间的身份判定",
+    input: {
+      local: [item(1), item(3)],
+      localComplete: true,
+      type: "refresh",
+      after: null,
+      items: [item(2), item(3)],
+      nextAfter: null,
+      replyCount: 2,
+      latestReplyId: 3,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "none" },
+  },
+  {
+    name: "同一份数据不是整楼：本地多出的条目触发重建",
+    input: {
+      local: [item(1), item(3)],
+      localComplete: true,
+      type: "refresh",
+      after: null,
+      items: [item(2), item(3)],
+      nextAfter: 3,
+      replyCount: 2,
+      latestReplyId: 3,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "rebuild" },
+  },
+  {
+    name: "单向身份不一致：本地多出已被删除的条目",
+    input: {
+      local: [item(1), item(2), item(5)],
+      localComplete: true,
+      type: "refresh",
+      after: null,
+      items: [item(2), item(3), item(5)],
+      nextAfter: 5,
+      replyCount: 3,
+      latestReplyId: 5,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "rebuild" },
+  },
+  {
+    name: "双向身份不一致：权威多出本地未知的条目",
+    input: {
+      local: [item(1), item(4), item(7)],
+      localComplete: true,
+      type: "refresh",
+      after: 2,
+      items: [item(4), item(5)],
+      nextAfter: 5,
+      replyCount: 3,
+      latestReplyId: 7,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "rebuild" },
+  },
+  {
+    name: "翻页不做双向比对：权威多出未知条目也不重建",
+    input: {
+      local: [item(1), item(4), item(7)],
+      localComplete: true,
+      type: "advance",
+      after: 2,
+      items: [item(4), item(5)],
+      nextAfter: 5,
+      replyCount: 3,
+      latestReplyId: 7,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "none" },
+  },
+  {
+    name: "本地未到末页：不做任何补救读取",
+    input: {
+      local: [item(2), item(3)],
+      localComplete: false,
+      type: "refresh",
+      after: null,
+      items: [item(2), item(3)],
+      nextAfter: 3,
+      replyCount: 3,
+      latestReplyId: 3,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "none" },
+  },
+  {
+    name: "尾条不是权威最新回复：重建",
+    input: {
+      local: [item(2), item(3)],
+      localComplete: true,
+      type: "refresh",
+      after: 1,
+      items: [item(2), item(3)],
+      nextAfter: 3,
+      replyCount: 4,
+      latestReplyId: 4,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "rebuild" },
+  },
+  {
+    name: "尾页刷新返回后续游标：按新游标读一次权威尾页",
+    input: {
+      local: ids(21, 41),
+      localComplete: true,
+      type: "refresh",
+      after: 20,
+      items: ids(21, 40),
+      nextAfter: 40,
+      replyCount: 41,
+      latestReplyId: 41,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "verifyTail", cursor: 40 },
+  },
+  {
+    name: "区间外尾部不可信：按新游标读一次权威尾页",
+    input: {
+      local: [...ids(1, 20), item(21), item(23)],
+      localComplete: true,
+      type: "refresh",
+      after: null,
+      items: ids(1, 20),
+      nextAfter: 20,
+      replyCount: 22,
+      latestReplyId: 23,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "verifyTail", cursor: 20 },
+  },
+  {
+    name: "区间外只有一条且正是权威最新回复：走快路径不重建",
+    input: {
+      local: [...ids(1, 20), item(21)],
+      localComplete: true,
+      type: "refresh",
+      after: null,
+      items: ids(1, 20),
+      nextAfter: 20,
+      replyCount: 21,
+      latestReplyId: 21,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "none" },
+  },
+  {
+    name: "本地条数与权威回复数不一致：重建",
+    input: {
+      local: [item(2)],
+      localComplete: true,
+      type: "refresh",
+      after: null,
+      items: [item(2)],
+      nextAfter: null,
+      replyCount: 5,
+      latestReplyId: 2,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "rebuild" },
+  },
+];
+
+describe("楼中楼对账判定（纯函数）", () => {
+  it.each(reconciliationCases)("$name", ({ input, expected }) => {
+    expect(decideReconciliation(input)).toEqual(expected);
   });
 });

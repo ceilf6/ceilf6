@@ -225,12 +225,20 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(calls[2].after).toBe(421);
     await deliverReplyPage(calls[2]);
 
-    // 本地条数少于权威回复数：从第 1 页重建
+    // 末页刷新仍返回后续游标（441）：不能直接重建，
+    // 先按新游标读一次权威尾页对账（只刷新摘要，不合并条目）
     await waitFor(() => {
       expect(calls.length).toBe(4);
     });
-    expect(calls[3].after).toBeNull();
+    expect(calls[3].after).toBe(441);
     await deliverReplyPage(calls[3]);
+
+    // 权威尾页比出本地缺的一条（442）：从第 1 页重建
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBeNull();
+    await deliverReplyPage(calls[4]);
 
     // 重建后只剩首屏 20 条，游标换成新列表的游标 421
     await waitFor(() => {
@@ -438,7 +446,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(within(dialog).queryByText("回复 访客丙")).toBeNull();
   });
 
-  it("较新的权威读取成功后旧重建失败仍显示「重新读取」，重试不带 after 且替换列表", async () => {
+  it("旧读取失败晚于较新的读取成功：迟到的失败不得改写已修复的面板", async () => {
     const api = installApi();
     // 服务端快照：402–446 共 45 条（3 页）
     let serverReplies = replyRange(402, 446);
@@ -455,77 +463,70 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
 
     // 首屏：402–421（游标 421）
     await deliverReplyPage(calls[0]);
-    await waitFor(() => {
-      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
-    });
-
-    // 真实翻页建立额外本地条目：第 2 页 422–441（游标 441）
+    // 第 2 页：422–441（游标 441）：本地还有下一页，翻页入口可见
     const page1 = await expandMoreReplies(dialog, calls, 421);
     await deliverReplyPage(page1);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
 
-    // 真实翻页到末页：第 3 页 442–446，本地到此已到末页
-    const page2 = await expandMoreReplies(dialog, calls, 441);
-    await deliverReplyPage(page2);
-    await waitFor(() => {
-      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(45);
-    });
-    expect(
-      within(dialog).queryByRole("button", { name: "展开更多回复" }),
-    ).toBeNull();
-
     // 他人删除首屏的 402、另发表 447；本地再发表 448。
-    // 本地 46 条 = 服务端 46 条：总数相同，只有身份变了。
+    // 权威计数（46）与本地条数（41）对不上，必须重建。
     serverReplies = withoutReply(serverReplies, 402);
     serverReplies = withReply(
       serverReplies,
       replyItem(447, { body: "他人发表的回复" }),
     );
     await publishReply(dialog, "本地发表的回复");
+
+    // 结算摘要刷新在途（游标 421）：这是一条较早发起的读取
     await waitFor(() => {
-      expect(calls.length).toBe(4);
+      expect(calls.length).toBe(3);
     });
-    expect(calls[3].after).toBe(441);
+    expect(calls[2].after).toBe(421);
 
-    // 末页摘要刷新带回 447、448 与第 3 页
-    await deliverReplyPage(calls[3]);
+    // 用户展开下一页：另一游标的分页在途（游标 441）
+    const page2 = await expandMoreReplies(dialog, calls, 441);
+    expect(page2.after).toBe(441);
 
-    // 末页摘要刷新比出了本地未知的 447：覆盖区间身份不一致 → 从第 1 页重建
+    // 较新的分页先到：合并后本地 47 条，与权威 46 条不符 → 重建
+    await deliverReplyPage(page2);
     await waitFor(() => {
       expect(calls.length).toBe(5);
     });
     expect(calls[4].after).toBeNull();
+    await deliverReplyPage(calls[4]);
 
-    // 旧重建随后失败：摘要已更新不代表列表已修复，必须给出「重新读取」
-    await act(async () => {
-      calls[4].fail();
-      await Promise.resolve();
-    });
-    await waitFor(() => {
-      expect(
-        within(dialog).getByText("回复暂时无法读取，请稍后重试。"),
-      ).toBeInTheDocument();
-    });
-    expect(
-      within(dialog).getByRole("button", { name: "重新读取" }),
-    ).toBeInTheDocument();
-
-    // 重试：必须是重建（不带 after），且按替换语义整体替换列表
-    fireEvent.click(within(dialog).getByRole("button", { name: "重新读取" }));
-    await waitFor(() => {
-      expect(calls.length).toBe(6);
-    });
-    expect(calls[5].after).toBeNull();
-    await deliverReplyPage(calls[5]);
+    // 重建成功：列表换成权威首屏 403–422，被删的 402 不在列
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
-    // 已被他人删除的 402 不得残留
     expect(
       threadReplyList(dialog).querySelector('li[data-comment-id="402"]'),
     ).toBeNull();
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="403"]'),
+    ).not.toBeNull();
+
+    // 较早发起的摘要刷新这时才失败（晚于两次较新的读取成功）：
+    // 更新的摘要令牌已经生效，这条失败不得再提示错误、也不得改写面板
+    await act(async () => {
+      calls[2].fail();
+      await Promise.resolve();
+    });
+    expect(
+      within(dialog).queryByText("回复摘要暂时无法读取，请重试。"),
+    ).toBeNull();
+    expect(
+      within(dialog).queryByRole("button", { name: "重试读取摘要" }),
+    ).toBeNull();
+    expect(
+      within(dialog).queryByText("回复暂时无法读取，请稍后重试。"),
+    ).toBeNull();
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    expect(within(dialog).getByText("相关回复共 46 条")).toBeInTheDocument();
+    // 不得因为这条迟到的失败再多发一次 GET
+    expect(calls.length).toBe(5);
   });
 
   it("部分页的条目身份不一致时触发重建：只比总数会漏掉「等量替换」", async () => {
@@ -1468,13 +1469,21 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     });
     expect(calls[2].after).toBe(421);
 
-    // 末页刷新仍返回后续游标（441）：必须重建
+    // 末页刷新仍返回后续游标（441）：不能直接重建，
+    // 先按新游标读一次权威尾页对账（只刷新摘要，不合并条目）
     await deliverReplyPage(calls[2]);
     await waitFor(() => {
       expect(calls.length).toBe(4);
     });
-    expect(calls[3].after).toBeNull();
+    expect(calls[3].after).toBe(441);
     await deliverReplyPage(calls[3]);
+
+    // 权威尾页比出本地未知的 442：跨页等量替换成立，必须重建
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBeNull();
+    await deliverReplyPage(calls[4]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -1649,6 +1658,67 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(within(dialog).getByText("相关回复共 21 条")).toBeInTheDocument();
     // 不得多发一次重建 GET
     expect(calls.length).toBe(2);
+  });
+
+  it("满两页后正常发表第 41 条：两页与刚发表的回复都不消失，也不触发替换重建", async () => {
+    const api = installApi();
+    // 服务端快照：1–40 共 40 条（正好两页）
+    let serverReplies = replyRange(1, 40);
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    api.state.post = () => {
+      const created = replyItem(41, { body: "本地发表的回复" });
+      serverReplies = withReply(serverReplies, created);
+      return jsonResponse(created, 201);
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：1–20（游标 20）
+    await deliverReplyPage(calls[0]);
+    // 第 2 页：21–40，本地 40 条，已到末页
+    const page1 = await expandMoreReplies(dialog, calls, 20);
+    await deliverReplyPage(page1);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
+
+    // 发表第 41 条：服务端 41 条，本地乐观插入后也是 41 条
+    // 结算按已装载的位置发一次摘要刷新（游标沿用第 2 页的 20）
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBe(20);
+    await deliverReplyPage(calls[2]);
+
+    // 末页刷新仍返回后续游标（40）：按新游标读一次权威尾页对账（只刷新摘要）
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBe(40);
+    await deliverReplyPage(calls[3]);
+
+    // 尾页与本地尾部一致：两页与刚发表的回复都还在
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(41);
+    });
+    const ids = Array.from(
+      threadReplyList(dialog).querySelectorAll("li[data-comment-id]"),
+    ).map((el) => Number(el.getAttribute("data-comment-id")));
+    expect(ids).toEqual(Array.from({ length: 41 }, (_, index) => 1 + index));
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="41"]'),
+    ).not.toBeNull();
+    expect(within(dialog).getByText("相关回复共 41 条")).toBeInTheDocument();
+
+    // 不得触发替换重建：重建只能从第 1 页发起，这里一次都没有
+    expect(calls.length).toBe(4);
+    expect(calls.slice(1).every((call) => call.after !== null)).toBe(true);
   });
 
   it("本地删除已成功但服务端读模型仍返回该回复：替换列表后不得自我循环重建", async () => {
