@@ -309,6 +309,25 @@ export function NoteCommentThread({
   }, [invalidateStalePagination, issueRequest, scheduler]);
 
   /**
+   * 请求读一次权威尾页（只刷新摘要，不合并条目），用来核对覆盖区间之外的本地尾部。
+   *
+   * 区间外有多条本地条目时不能直接重建：用户正常连续发表两条也会落进这个形态，
+   * 重建会把刚发表的回复连同已加载的后续页一起抹掉（要再点一次展开才看得到）。
+   * 读回尾页后由既有的双向身份比对、游标不一致与末页条数校验决定是否真的需要重建。
+   *
+   * 同游标已有在途请求时不抢：它落地时自己就会对账（用户展开与结算重发都算）。
+   */
+  const requestTailVerification = useCallback(
+    (cursor: number) => {
+      if (scheduler.isRebuildInFlight()) return;
+      if (scheduler.pendingRefetches().some((item) => item.type === "rebuild")) return;
+      if (scheduler.inflightRequests().some((request) => request.cursor === cursor)) return;
+      issueRequest({ type: "refresh", cursor });
+    },
+    [issueRequest, scheduler],
+  );
+
+  /**
    * 末页条数校验：已到末页且本地条数与权威回复数不一致时，
    * 说明有回复被他人删除（本地多出来）或新增（本地少一截），
    * 使已加载分页失效并从第 1 页替换重建（保留线程草稿）。
@@ -388,7 +407,8 @@ export function NoteCommentThread({
         // 非末页仍按现有规则合并，避免吞掉用户请求的那一页。
         if (superseded && page.nextAfter === null) {
           discardedTailPage = true;
-          setLoadingMore(true);
+          // 只有带游标的翻页才持有加载锁；首屏重读没有锁可接，别把加载态卡住。
+          if (request.cursor !== null) setLoadingMore(true);
           scheduler.addPendingRefetch({ type: "advance", cursor: request.cursor });
         } else {
           applyReplies(
@@ -504,10 +524,12 @@ export function NoteCommentThread({
       // 本地声称已到末页时，落在这次响应覆盖区间之外的本地条目也要能对上账：
       // 首屏刷新只覆盖前一页，本地尾部之外若已被他人等量替换，
       // 总数与最新回复都可能恰好相同，上面几项判定全都发现不了。
+      // 先读一次权威尾页再决定是否重建：直接重建会把正常连续发表的回复一起抹掉。
       if (
         mayTriggerRebuild &&
         !stale &&
         nextAfterRef.current === null &&
+        page.nextAfter !== null &&
         hasUnverifiedTailItems(
           repliesRef.current,
           page.items,
@@ -517,7 +539,7 @@ export function NoteCommentThread({
           page.root.latestReply?.id ?? null,
         )
       ) {
-        requestRebuild();
+        requestTailVerification(page.nextAfter);
       }
 
       if (mayTriggerRebuild) validateLastPage();
@@ -528,6 +550,7 @@ export function NoteCommentThread({
       applyNextAfter,
       applyRoot,
       requestRebuild,
+      requestTailVerification,
       rootId,
       scheduler,
       slug,
