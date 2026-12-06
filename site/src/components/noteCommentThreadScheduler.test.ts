@@ -340,9 +340,11 @@ const reconciliationCases: Array<{
     expected: { kind: "rebuild" },
   },
   {
-    // 已读完两页时发表第 41 条：尾页刷新仍会返回后续游标，但游标本身不是不一致。
-    // 计数（41 = 41）与尾条（41 = 41）都对得上：不再多发一次尾页核对读。
-    name: "尾页刷新返回后续游标：不再多发一次尾页核对读",
+    // 已读完两页时发表第 41 条：尾页刷新仍会返回后续游标。
+    // 计数（41 = 41）与尾条（41 = 41）都对得上，但「本地自认已完整」并没有被证明：
+    // 覆盖区间之外的更早几页可能已被他人等量替换（删一条 + 发一条）。
+    // 按该游标做一次不写摘要的尾页核对读，确认差异后再决定是否重建。
+    name: "尾页刷新返回后续游标：按新游标做一次尾页核对读",
     input: {
       local: ids(1, 41),
       localComplete: true,
@@ -355,7 +357,7 @@ const reconciliationCases: Array<{
       stale: false,
       replacesList: false,
     },
-    expected: { kind: "none" },
+    expected: { kind: "verifyTail", cursor: 40 },
   },
   {
     // 核对读只回答「已加载尾部还对不对」：覆盖区间内的条目身份不一致 → 重建。

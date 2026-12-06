@@ -517,11 +517,24 @@ describe("札记评论楼中楼写入侧（S5）· 写入重发", () => {
     });
     expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(41);
     expect(within(dialog).getByText("相关回复共 41 条")).toBeInTheDocument();
-    // 重试成功后不得再多发一次读取
-    expect(calls.length).toBe(4);
+    // 重试成功后不得再重发同一游标的读取：尾页刷新（游标 20）返回后续游标（40）时，
+    // 只多出一次 after=40 的尾页核对读
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBe(40);
+    // 游标 20 一共只被读过三次：末页翻页、失败的结算刷新、原样重试
+    expect(
+      api.repliesCalls.filter((url) => /\?after=20$/.test(url)).length,
+    ).toBe(3);
+    await deliverReplyPage(calls[4]);
+    // 核对读不写摘要、也不触发重建
+    expect(calls.length).toBe(5);
+    expect(within(dialog).getByText("相关回复共 41 条")).toBeInTheDocument();
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(41);
   });
 
-  it("尾页核对读失败静默：不提示错误也不留重试入口", async () => {
+  it("尾页核对读失败后出现重试入口：点击原样重发同一游标的核对读，成功核对不触发重建", async () => {
     const api = installApi();
     // 服务端快照：1–20 共 20 条（正好一页，首屏没有后续页）
     let serverReplies = replyRange(1, 20);
@@ -572,23 +585,41 @@ describe("札记评论楼中楼写入侧（S5）· 写入重发", () => {
     });
     expect(calls[3].after).toBe(20);
 
-    // 尾页核对读失败：核对读只是尽力而为的补救，不提示错误、不留重试入口
+    // 尾页核对读失败：它是已加载尾部唯一的补救手段，必须留下重试入口
     await act(async () => {
       calls[3].fail();
       await Promise.resolve();
     });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("回复摘要暂时无法读取，请重试。"),
+      ).toBeInTheDocument();
     });
+    expect(
+      within(dialog).getByRole("button", { name: "重试读取摘要" }),
+    ).toBeInTheDocument();
+    // 失败不补发任何读取
+    expect(calls.length).toBe(4);
+    // 本地列表不受影响
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(22);
+
+    // 点击重试：原样重发同一游标的核对读（既不是摘要刷新，也不是重建）
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "重试读取摘要" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBe(20);
+    await deliverReplyPage(calls[4]);
+
+    // 重试成功后提示消失；核对读不写摘要，摘要仍是权威读带回来的值
     expect(
       within(dialog).queryByText("回复摘要暂时无法读取，请重试。"),
     ).toBeNull();
-    expect(
-      within(dialog).queryByRole("button", { name: "重试读取摘要" }),
-    ).toBeNull();
-    // 失败也不入队：不再补发任何读取
-    expect(calls.length).toBe(4);
-    // 本地列表不受影响
+    expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
+    // 核对成功后不得触发重建
+    expect(calls.length).toBe(5);
     expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(22);
   });
 

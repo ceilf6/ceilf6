@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode, useLayoutEffect, useRef, useState } from "react";
 import { NoteComments } from "./NoteComments";
+import * as commentWriteStore from "./commentWriteStore";
 import { resetCommentWriteStore, settleCommentWrite, startCommentWrite } from "./commentWriteStore";
-import { MEMBER_SESSION, applyServerDelete, applyServerReply, closeThread, deferred, deferredReplies, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, publishReply, replyItem, rootItem } from "./noteCommentsWriteTestKit";
+import { MEMBER_SESSION, applyServerDelete, applyServerReply, closeThread, deferred, deferredReplies, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, publishReply, replyItem, replyRange, rootItem, snapshotReplies, withoutReply } from "./noteCommentsWriteTestKit";
 import { CommentApiError } from "../data/comments";
 import type { Deferred } from "./noteCommentsWriteTestKit";
 import type { CommentItem } from "../data/comments";
@@ -1155,7 +1156,7 @@ it("原 GET 在另一个写入在途时被丢弃：最后一次写入失败时�
   });
 });
 
-it("失败写入先于仍有效的容器 GET 返回：不补发第二次 GET，原 GET 成功应用摘要且没有错误提示", async () => {
+it("普通 500 失败先于仍有效的容器 GET 返回：不补发第二次 GET，原 GET 成功应用摘要且没有错误提示", async () => {
   const api = installApi();
   const calls: Array<Deferred<unknown>> = [];
   api.state.replies = () => {
@@ -1189,7 +1190,7 @@ it("失败写入先于仍有效的容器 GET 返回：不补发第二次 GET，�
     expect(calls.length).toBe(1);
   });
 
-  // 写入失败（被回复的目标已被删除）：失败不改变成功写入序号，
+  // 写入失败（普通 500）：失败不改变成功写入序号，也不提供「有回复被删除」的证据，
   // 上一次成功写入发起的 GET 仍有资格写摘要
   await act(async () => {
     startCommentWrite("cc-source-analysis", {
@@ -1203,11 +1204,7 @@ it("失败写入先于仍有效的容器 GET 返回：不补发第二次 GET，�
         status: "error",
         kind: "create",
         parentId: 401,
-        error: new CommentApiError(
-          "未找到被回复的评论。",
-          404,
-          "reply_target_not_found",
-        ),
+        error: new CommentApiError("服务异常。", 500, "server_error"),
       },
     );
     await Promise.resolve();
@@ -1235,6 +1232,103 @@ it("失败写入先于仍有效的容器 GET 返回：不补发第二次 GET，�
   });
   // 没有任何错误提示：失败写入不该把用户引向一条已经发不出的请求
   expect(document.querySelectorAll('[role="alert"]').length).toBe(0);
+});
+
+it("目标 404 先于仍有效的容器 GET 返回：中止旧 GET 并补发权威读，旧 GET 的旧计数与预览不得写回", async () => {
+  const api = installApi();
+  const calls: Array<Deferred<unknown>> = [];
+  api.state.replies = () => {
+    const pending = deferred<unknown>();
+    calls.push(pending);
+    return pending.promise;
+  };
+
+  render(<NoteComments slug="cc-source-analysis" />);
+  await findCard(() => mainCommentList(), "根评论正文");
+
+  // 写入结算触发容器发起权威刷新（挂起）
+  await act(async () => {
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "create",
+    });
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "created",
+        kind: "create",
+        parentId: 401,
+        comment: replyItem(500) as unknown as CommentItem,
+      },
+    );
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(calls.length).toBe(1);
+  });
+
+  // 目标已被他人删除（404 reply_target_not_found）：这是「有回复被删除」的证据，
+  // 早于它发出的读取已失去应用资格 → 必须中止旧 GET 并补发一次权威读
+  await act(async () => {
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "create",
+    });
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "error",
+        kind: "create",
+        parentId: 401,
+        error: new CommentApiError(
+          "未找到被回复的评论。",
+          404,
+          "reply_target_not_found",
+        ),
+      },
+    );
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(calls.length).toBe(2);
+  });
+
+  // 旧 GET 随后返回：它的响应仍带着已删目标的旧计数与预览，不得写回主卡片
+  await act(async () => {
+    calls[0].resolve({
+      root: rootItem({ replyCount: 3, latestReply: replyItem(403) }),
+      items: [],
+      nextAfter: null,
+    });
+    await Promise.resolve();
+  });
+  const card = await findCard(() => mainCommentList(), "根评论正文");
+  expect(
+    within(card).queryByRole("button", { name: "查看全部 3 条回复" }),
+  ).toBeNull();
+  expect(within(card).queryByText("访客丙：回复正文-403")).toBeNull();
+
+  // 补发的权威读返回：主卡片拿到删除之后的计数与预览
+  await act(async () => {
+    calls[1].resolve({
+      root: rootItem({ replyCount: 2, latestReply: replyItem(404) }),
+      items: [],
+      nextAfter: null,
+    });
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(
+      within(card).getByRole("button", { name: "查看全部 2 条回复" }),
+    ).toBeInTheDocument();
+  });
+  expect(
+    within(card).queryByRole("button", { name: "查看全部 3 条回复" }),
+  ).toBeNull();
+  expect(within(card).queryByText("访客丙：回复正文-403")).toBeNull();
+  expect(within(card).getByText("访客丙：回复正文-404")).toBeInTheDocument();
 });
 
 it("面板完成该楼权威读取后，关闭状态下的失败写入不再触发 GET", async () => {
@@ -1443,4 +1537,189 @@ it("切换札记后旧 slug 的容器刷新迟到 404：不得删除新 slug 的
     const cardB = await findCard(() => mainCommentList(), "B 札记的根评论");
     expect(cardB).toBeInTheDocument();
   });
+
+it("目标 404 先交付、旧容器 GET 后交付：旧 GET 的响应仍含已删目标，主卡不得保留旧计数或预览", async () => {
+  const api = installApi();
+  // 服务端快照：402–404 共 3 条；404 是稍后会被他人删掉的目标
+  let serverReplies = replyRange(402, 404);
+  const { calls, replies } = snapshotReplies(() => serverReplies);
+  api.state.replies = replies;
+
+  render(<NoteComments slug="cc-source-analysis" />);
+  await findCard(() => mainCommentList(), "根评论正文");
+
+  // 写入结算触发容器发起权威刷新（挂起）：
+  // 这份请求在发出时捕获的快照仍含后来被删掉的目标 404
+  await act(async () => {
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "create",
+    });
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "created",
+        kind: "create",
+        parentId: 401,
+        comment: replyItem(500) as unknown as CommentItem,
+      },
+    );
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(calls.length).toBe(1);
+  });
+
+  // 他人删掉了目标 404：写入因此得到 404 reply_target_not_found
+  serverReplies = withoutReply(serverReplies, 404);
+  await act(async () => {
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "create",
+    });
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "error",
+        kind: "create",
+        parentId: 401,
+        error: new CommentApiError(
+          "未找到被回复的评论。",
+          404,
+          "reply_target_not_found",
+        ),
+      },
+    );
+    await Promise.resolve();
+  });
+
+  // 目标 404 必须中止旧 GET 并补发一次权威读
+  await waitFor(() => {
+    expect(calls.length).toBe(2);
+  });
+  // 旧 GET 在发出时捕获的快照仍含已删目标；补发的读已经看不到它
+  expect(calls[0].snapshot.map((item) => Number(item.id))).toContain(404);
+  expect(calls[1].snapshot.map((item) => Number(item.id))).not.toContain(404);
+
+  // 旧 GET 后交付：它的响应仍带着已删目标的旧计数与预览，不得写回主卡片
+  await act(async () => {
+    calls[0].resolve();
+    await Promise.resolve();
+  });
+  const card = await findCard(() => mainCommentList(), "根评论正文");
+  expect(
+    within(card).queryByRole("button", { name: "查看全部 3 条回复" }),
+  ).toBeNull();
+  expect(within(card).queryByText("访客丙：回复正文-404")).toBeNull();
+
+  // 补发的权威读交付：主卡片拿到删除之后的计数与预览
+  await act(async () => {
+    calls[1].resolve();
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(
+      within(card).getByRole("button", { name: "查看全部 2 条回复" }),
+    ).toBeInTheDocument();
+  });
+  expect(within(card).queryByText("访客丙：回复正文-404")).toBeNull();
+  expect(within(card).getByText("访客丙：回复正文-403")).toBeInTheDocument();
+});
+
+it("GET 响应已丢弃、认领尚未释放时最后一笔写入失败：容器必须补发权威刷新", async () => {
+  const api = installApi();
+  const calls: Array<Deferred<unknown>> = [];
+  api.state.replies = () => {
+    const pending = deferred<unknown>();
+    calls.push(pending);
+    return pending.promise;
+  };
+
+  render(<NoteComments slug="cc-source-analysis" />);
+  await findCard(() => mainCommentList(), "根评论正文");
+
+  // 写入结算触发容器发起权威刷新（挂起）
+  await act(async () => {
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "create",
+    });
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "created",
+        kind: "create",
+        parentId: 401,
+        comment: replyItem(500) as unknown as CommentItem,
+      },
+    );
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(calls.length).toBe(1);
+  });
+
+  // 另一次写入在途：这次 GET 的响应会被整包丢弃（读到的摘要可能已经过期）
+  await act(async () => {
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "create",
+    });
+    await Promise.resolve();
+  });
+
+  // 守卫校验是容器处理响应时「结果不可应用」的第一个分支。
+  // 在它之后排队让这次写入失败落定，正好落在
+  // 「响应已丢弃、但请求的 finally 尚未执行」的窗口里：
+  // 此时这次刷新已不再有效，容器必须补发权威刷新。
+  const originalGuardCheck = commentWriteStore.isCommentSummaryGuardValid;
+  let armed = false;
+  vi.spyOn(commentWriteStore, "isCommentSummaryGuardValid").mockImplementation(
+    (guard) => {
+      const valid = originalGuardCheck(guard);
+      if (armed) {
+        armed = false;
+        queueMicrotask(() => {
+          settleCommentWrite(
+            "cc-source-analysis",
+            { parentId: 401, kind: "create" },
+            {
+              status: "error",
+              kind: "create",
+              parentId: 401,
+              error: new CommentApiError("服务异常。", 500, "server_error"),
+            },
+          );
+        });
+      }
+      return valid;
+    },
+  );
+
+  // 交付旧 GET 的响应：在途写入还在 → 整包丢弃
+  await act(async () => {
+    armed = true;
+    calls[0].resolve({
+      root: rootItem({ replyCount: 9 }),
+      items: [],
+      nextAfter: null,
+    });
+    // 让微任务队列排空：响应已处理完，但请求的 finally 尚未执行
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  // 这次 GET 没有生效：权威摘要未写回主卡片
+  const card = await findCard(() => mainCommentList(), "根评论正文");
+  expect(
+    within(card).queryByRole("button", { name: "查看全部 9 条回复" }),
+  ).toBeNull();
+
+  // 在途的写入最后失败：仍欠的权威刷新必须补发
+  await waitFor(() => {
+    expect(calls.length).toBe(2);
+  });
+});
 });

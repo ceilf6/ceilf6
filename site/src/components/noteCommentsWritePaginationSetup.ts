@@ -55,12 +55,16 @@ export async function expandMoreReplies(
  *
  * 只负责把响应交给面板并刷完这一轮 React 更新；
  * 交付顺序与交付后要断言什么由用例自己写。
+ *
+ * rootOverrides：可选的根摘要覆盖。用于制造「这份响应的摘要与权威值不同」的探针
+ * （例如核对读不得写回摘要时，用它证明摘要没有被这份响应改写）。
  */
 export async function deliverReplyPage(
   request: CapturedReplyRequest,
+  rootOverrides?: Record<string, unknown>,
 ): Promise<void> {
   await act(async () => {
-    request.resolve();
+    request.resolve(rootOverrides);
     await Promise.resolve();
   });
 }

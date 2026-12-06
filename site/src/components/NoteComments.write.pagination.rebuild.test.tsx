@@ -226,13 +226,21 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(calls[2].after).toBe(421);
     await deliverReplyPage(calls[2]);
 
-    // 末页刷新（游标 421）比出本地少一条：直接从第 1 页重建。
-    // 尾页刷新返回后续游标（441）本身不是不一致：不再多发一次 after=441 的核对读
+    // 末页刷新（游标 421）的覆盖区间与本地一致：差异落在覆盖区间之外。
+    // 尾页刷新仍返回后续游标（441）说明「本地自认已完整」没有被证明：
+    // 先按该游标做一次不写摘要的核对读，确认差异后再从第 1 页重建。
     await waitFor(() => {
       expect(calls.length).toBe(4);
     });
-    expect(calls[3].after).toBeNull();
+    expect(calls[3].after).toBe(441);
     await deliverReplyPage(calls[3]);
+
+    // 核对读发现本地未知的 442：差异确认后从第 1 页重建
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBeNull();
+    await deliverReplyPage(calls[4]);
 
     // 重建后只剩首屏 20 条，游标换成新列表的游标 421
     await waitFor(() => {
@@ -1506,15 +1514,12 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
   });
 
   /**
-   * 已知缺口（源码待修）：被删条目落在本轮权威读的游标之前时，
-   * 这份读覆盖不到它（覆盖区间从游标之后开始），
-   * 计数与尾条又恰好一致 → 当前实现不触发重建：
-   * 被删的条目留在面板里、他人新发表的那条也翻不到。
-   *
-   * 这里用 it.fails 钉住期望行为：源码修好后它会转成真正的失败，
-   * 提醒把上面的等价替换用例改回「删除游标之前的条目」这一形态。
+   * 被删条目落在本轮权威读的游标之前时，这份读覆盖不到它（覆盖区间从游标之后开始），
+   * 计数与尾条又恰好一致 → 这份读本身发现不了差异。
+   * 尾页刷新的后续游标会引出一次不写摘要的核对读：
+   * 核对读发现本地未知的他人新回复后，才从首屏替换重建。
    */
-  it.fails("他人的新回复先于本地发表：被删条目在权威读游标之前时也必须重建", async () => {
+  it("他人的新回复先于本地发表：被删条目在权威读游标之前时也必须重建", async () => {
     const api = installApi();
     const author = { kind: "member" as const, id: 7, displayName: "成员甲" };
     // 服务端快照：402–441 共 40 条；425 引用首屏的 402。
@@ -1552,9 +1557,26 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     await waitFor(() => {
       expect(calls.length).toBe(3);
     });
+    expect(calls[2].after).toBe(421);
     await deliverReplyPage(calls[2]);
 
-    // 期望：被删的 402 消失、指向它的引用前缀一并清理
+    // 末页刷新（游标 421）的覆盖区间从 421 之后开始：被删的 402 落在区间之前，
+    // 计数与尾条又恰好一致 → 这份读本身发现不了差异。
+    // 尾页刷新仍返回后续游标（441）→ 按该游标做一次不写摘要的核对读。
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBe(441);
+    await deliverReplyPage(calls[3]);
+
+    // 核对读发现本地未知的 442：差异确认后从首屏替换重建
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBeNull();
+    await deliverReplyPage(calls[4]);
+
+    // 被删的 402 消失、指向它的引用前缀一并清理
     await waitFor(() => {
       expect(
         threadReplyList(dialog).querySelector('li[data-comment-id="402"]'),
@@ -1564,16 +1586,23 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       within(threadReplyList(dialog)).queryByText("回复 成员甲："),
     ).toBeNull();
 
-    // 期望：他人新发表的 442 逐页可达
-    const page2 = await expandMoreReplies(dialog, calls, 421);
+    // 重建的首屏是权威的 403–422：按新游标 422 逐页展开
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    const page2 = await expandMoreReplies(dialog, calls, 422);
     await deliverReplyPage(page2);
-    const page3 = await expandMoreReplies(dialog, calls, 441);
+    const page3 = await expandMoreReplies(dialog, calls, 442);
     await deliverReplyPage(page3);
     await waitFor(() => {
       expect(
         threadReplyList(dialog).querySelector('li[data-comment-id="442"]'),
       ).not.toBeNull();
     });
+    // 本机发表的 500 也在列：末页已经读完
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="500"]'),
+    ).not.toBeNull();
   });
 
   it("同一面板连续两次等量替换：第一次重建成功后权威证据再次确认不一致时仍会重建", async () => {
@@ -1754,8 +1783,20 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(calls[2].after).toBe(20);
     await deliverReplyPage(calls[2]);
 
-    // 本次结算只增加一次读取：尾页刷新（游标 20）返回后续游标（40）本身不是不一致，
-    // 不再多发一次 after=40 的尾页核对读
+    // 尾页刷新（游标 20）返回后续游标（40）说明「本地自认已完整」没有被证明：
+    // 多发一次 after=40 的尾页核对读（它不写摘要，也不合并条目、不推进游标）
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBe(40);
+
+    // 核对读不得写回根摘要：它带回的预览不能覆盖主卡片的权威摘要
+    await deliverReplyPage(calls[3], {
+      latestReply: replyItem(999, {
+        body: "核对读带回的预览",
+        author: { kind: "guest", id: null, displayName: "核对读者" },
+      }),
+    });
 
     // 尾页与本地尾部一致：两页与刚发表的回复都还在
     await waitFor(() => {
@@ -1771,13 +1812,16 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(within(dialog).getByText("相关回复共 41 条")).toBeInTheDocument();
 
     // 不得触发替换重建：重建只能从第 1 页发起，这里一次都没有
-    expect(calls.length).toBe(3);
+    expect(calls.length).toBe(4);
     expect(calls.slice(1).every((call) => call.after !== null)).toBe(true);
     // 主卡片摘要同步为权威值（41 条）
     const card = await findCard(() => mainCommentList(), "根评论正文");
     expect(
       within(card).getByRole("button", { name: "查看全部 41 条回复" }),
     ).toBeInTheDocument();
+    // 核对读没有写回摘要：主卡片的预览仍是权威读带回来的那一条
+    expect(within(card).getByText("访客丙：本地发表的回复")).toBeInTheDocument();
+    expect(within(card).queryByText("核对读者：核对读带回的预览")).toBeNull();
   });
 
   it("本地删除已成功但服务端读模型仍返回该回复：替换列表后不得自我循环重建", async () => {
@@ -2162,5 +2206,184 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(
       within(dialog).getByRole("button", { name: "展开更多回复" }),
     ).toBeInTheDocument();
+  });
+
+  it("游标之前的删除与游标之后的未知新回复：核对读失败后可重试，核对成功才从首屏重建", async () => {
+    const api = installApi();
+    const author = { kind: "member" as const, id: 7, displayName: "成员甲" };
+    // 服务端快照：402–441 共 40 条；425 引用首屏的 402。
+    let serverReplies = replyRange(402, 441).map((item) =>
+      item.id === 425 ? { ...item, author, replyTo: { id: 402, author } } : item,
+    );
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    api.state.post = () => {
+      const created = replyItem(500, { body: "本地发表的回复" });
+      serverReplies = withReply(serverReplies, created);
+      return jsonResponse(created, 201);
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：402–421（游标 421）
+    await deliverReplyPage(calls[0]);
+    // 第 2 页（末页）：422–441，本地 40 条
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+
+    // 他人删除 402（落在权威读游标 421 之前）、发表 442（落在游标之后）；
+    // 本机随后发表 500：计数（41 = 41）与尾条（500 = 500）都一致。
+    serverReplies = withoutReply(serverReplies, 402);
+    serverReplies = withReply(
+      serverReplies,
+      replyItem(442, { body: "他人发表的回复" }),
+    );
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBe(421);
+    await deliverReplyPage(calls[2]);
+
+    // 末页刷新的覆盖区间从 421 之后开始：被删的 402 落在区间之外，
+    // 计数与尾条又恰好一致 → 只能靠尾页核对读把差异暴露出来。
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBe(441);
+
+    // 核对读失败：它是已加载尾部唯一的补救手段，必须留下重试入口
+    await act(async () => {
+      calls[3].fail();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("回复摘要暂时无法读取，请重试。"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(dialog).getByRole("button", { name: "重试读取摘要" }),
+    ).toBeInTheDocument();
+    // 失败不补发任何读取
+    expect(calls.length).toBe(4);
+
+    // 点重试：原样重发同一游标的核对读（不是摘要刷新，也不是重建）
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "重试读取摘要" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBe(441);
+    await deliverReplyPage(calls[4]);
+
+    // 核对读发现本地未知的 442：差异确认后从首屏替换重建
+    await waitFor(() => {
+      expect(calls.length).toBe(6);
+    });
+    expect(calls[5].after).toBeNull();
+    await deliverReplyPage(calls[5]);
+
+    // 被删的 402 消失、指向它的引用前缀一并清理
+    await waitFor(() => {
+      expect(
+        threadReplyList(dialog).querySelector('li[data-comment-id="402"]'),
+      ).toBeNull();
+    });
+    expect(
+      within(threadReplyList(dialog)).queryByText("回复 成员甲："),
+    ).toBeNull();
+
+    // 按重建首屏的新游标 422 逐页展开：他人新发表的 442 与本机的 500 都可达
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    const page2 = await expandMoreReplies(dialog, calls, 422);
+    await deliverReplyPage(page2);
+    const page3 = await expandMoreReplies(dialog, calls, 442);
+    await deliverReplyPage(page3);
+    await waitFor(() => {
+      expect(
+        threadReplyList(dialog).querySelector('li[data-comment-id="442"]'),
+      ).not.toBeNull();
+    });
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="500"]'),
+    ).not.toBeNull();
+    expect(within(dialog).getByText("相关回复共 41 条")).toBeInTheDocument();
+  });
+
+  it("重建后的自动翻页挂起时重复点击：不得重复发出同游标的 GET", async () => {
+    const api = installApi();
+    // 服务端快照：402–461 共 60 条（三页）
+    let serverReplies = replyRange(402, 461);
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    api.state.post = () => {
+      const created = replyItem(500, { body: "本地发表的回复" });
+      serverReplies = withReply(serverReplies, created);
+      return jsonResponse(created, 201);
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：402–421（游标 421）
+    await deliverReplyPage(calls[0]);
+    // 第 2 页：422–441（游标 441），本地 40 条，还有下一页
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+
+    // 他人删除 430：它落在结算刷新（游标 421）的覆盖区间内
+    serverReplies = withoutReply(serverReplies, 430);
+
+    // 发表一条：结算刷新（游标 421）在途
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBe(421);
+
+    // 用户展开下一页（游标 441）：另一游标的分页在途
+    await expandMoreReplies(dialog, calls, 441);
+
+    // 交付刷新：覆盖区间少了 430 → 从第 1 页重建
+    await deliverReplyPage(calls[2]);
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBeNull();
+
+    // 交付重建：整份列表被替换，旧游标 441 作废；
+    // 展开意图按新游标 421 自动补发一次（这一次保持挂起）
+    await deliverReplyPage(calls[4]);
+    await waitFor(() => {
+      expect(calls.length).toBe(6);
+    });
+    expect(calls[5].after).toBe(421);
+
+    // 自动补发的翻页挂起时：按钮必须进入加载态并被禁用
+    const button = within(dialog).getByRole("button", {
+      name: /展开更多回复|正在读取更多回复…/,
+    });
+    expect(button).toHaveTextContent("正在读取更多回复…");
+    expect(button).toBeDisabled();
+
+    // 重复点击不得再发一次同游标的 GET
+    const before = api.repliesCalls.length;
+    fireEvent.click(button);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(api.repliesCalls.length).toBe(before);
+    expect(calls.length).toBe(6);
   });
 });
