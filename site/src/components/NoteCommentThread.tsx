@@ -249,6 +249,11 @@ export function NoteCommentThread({
         ctrl,
         getCommentRootSnapshot(rootKey).seq,
       );
+      // 翻页类请求（含结算重发与重建后的自动补发）持有加载锁：
+      // 加载态必须跟着锁走，否则自动翻页挂起时按钮仍是可点的。
+      if (spec.type === "advance" && spec.cursor !== null) {
+        setLoadingMore(true);
+      }
 
       fetchCommentReplies(
         rootId,
@@ -585,7 +590,10 @@ export function NoteCommentThread({
       }
       if (request.type === "rebuild") scheduler.setRebuildInFlight(false);
       if (request.type === "verify") {
-        // 核对读只是尽力而为的补救：失败不写任何错误态，也不留待重试描述。
+        // 核对读失败必须留重试入口：它是已加载尾部唯一的补救手段，
+        // 失败后既不能提示成功也没有别的触发点，用户只能重开面板。
+        scheduler.setFailedSummary(toRefetchSpec(request));
+        setSummaryError("回复摘要暂时无法读取，请重试。");
         return;
       }
       if (request.type === "refresh") {
@@ -879,7 +887,8 @@ export function NoteCommentThread({
   };
 
   const handleLoadMore = () => {
-    if (nextAfter === null || loadingMore) return;
+    // 点击准入取自调度器的翻页锁：自动补发的翻页挂起时不得再发同游标 GET。
+    if (nextAfter === null || scheduler.isPaginationLocked()) return;
     // 重建在途时不按旧游标发起普通翻页：旧游标属于旧列表，
     // 先成功的翻页会让重建被判定为过期，而它修正的不一致就没有补救读取。
     // 展开意图记下来，等重建生效后按新游标补发。

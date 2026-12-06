@@ -285,8 +285,13 @@ export function decideReconciliation(
   if (type === "refresh") {
     const localTailId = local.length > 0 ? local[local.length - 1].id : null;
     if (localTailId !== latestReplyId) return { kind: "rebuild" };
-    // 尾页刷新返回后续游标本身不是不一致（已读完两页时发表第 41 条就会这样）：
-    // 不再多发一次读取，交给上面的身份比对、尾条与条数校验判断。
+    // 权威页仍有后续游标时，本地自认完整这件事没有被证明：
+    // 覆盖区间之外的更早几页可能已被他人等量替换（删一条 + 发一条），
+    // 计数与最新回复恰好相同时上面几项全都发现不了。
+    // 按该游标做一次不写摘要的核对读，确认差异后从首屏替换重建。
+    if (after !== null && nextAfter !== null) {
+      return { kind: "verifyTail", cursor: nextAfter };
+    }
     if (
       nextAfter !== null &&
       hasUnverifiedTailItems(
@@ -419,6 +424,16 @@ export class CommentThreadScheduler {
   /** 在途请求快照：结算时把在途的 advance / rebuild 记入待重发。 */
   inflightRequests(): PendingRequest[] {
     return [...this.requests.values()];
+  }
+
+  /**
+   * 翻页加载锁是否被占用。
+   *
+   * 按钮禁用与点击准入都取自这一把锁：手动翻页、结算重发与重建后的自动补发
+   * 走的是同一条路径，只看组件布尔值会让自动翻页挂起时重复发出同游标 GET。
+   */
+  isPaginationLocked(): boolean {
+    return this.loadingMoreOwner !== null;
   }
 
   /** 请求落定：移出调度表；返回 true 表示本次落定释放了翻页加载锁。 */

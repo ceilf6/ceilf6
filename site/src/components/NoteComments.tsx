@@ -468,6 +468,22 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   );
 
   /**
+   * 这次读取的结果已不可应用：立即撤销它自己的在途登记与认领。
+   *
+   * 否则在 finally 释放之前，最后一次写入若失败落定，
+   * 容器仍会把它当成「已接手刷新」而跳过补刷，之后也没有新的触发点。
+   */
+  const abandonRefresh = useCallback(
+    (rootId: number, ctrl: AbortController, claimToken: string) => {
+      if (refreshCtrlsRef.current.get(rootId) === ctrl) {
+        refreshCtrlsRef.current.delete(rootId);
+      }
+      releaseClaim(rootId, claimToken);
+    },
+    [releaseClaim],
+  );
+
+  /**
    * 容器独占的权威摘要刷新：面板未打开时由它更新主卡片预览与「共 N 条回复」。
    *
    * 受 latest-wins 序号保护：记录发起时该根评论的 seq，响应到达时若 seq 已变化
@@ -529,11 +545,20 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           // 请求作用域已过期（期间切换过札记）：旧响应不得写进当前列表
           if (slugSeqRef.current !== requestSlugSeq) return;
           // 守卫失效：面板中途接管过、期间有写入落地或有更新的权威读取
-          if (!isCommentSummaryGuardValid(guard)) return;
+          if (!isCommentSummaryGuardValid(guard)) {
+            abandonRefresh(rootId, ctrl, claimToken);
+            return;
+          }
           // 请求期间面板重开并接管：容器不得再写摘要
-          if (getCommentRootSubscriberCount(rootKey) > 0) return;
+          if (getCommentRootSubscriberCount(rootKey) > 0) {
+            abandonRefresh(rootId, ctrl, claimToken);
+            return;
+          }
           // 仍有在途写入：这次读到的摘要可能已经过期
-          if (getCommentRootSnapshot(rootKey).inFlight > 0) return;
+          if (getCommentRootSnapshot(rootKey).inFlight > 0) {
+            abandonRefresh(rootId, ctrl, claimToken);
+            return;
+          }
           // 权威摘要已生效：该根评论的刷新责任完成
           clearCommentPendingRefresh(slug, rootId);
           // 这次读取发起于写入落定之后：摘要不再「可能已包含在途写入」
@@ -572,7 +597,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           releaseClaim(rootId, claimToken);
         });
     },
-    [handleRootDeleted, handleRootSummaryUpdated, releaseClaim, slug],
+    [abandonRefresh, handleRootDeleted, handleRootSummaryUpdated, releaseClaim, slug],
   );
 
   /**
@@ -636,11 +661,10 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           return;
         }
         // 回复目标已被删除：容器没有面板可提示，改为补一次该楼的权威刷新。
-        // 已有仍有效的在途读取时不得中止它：失败写入不改变成功写入序号，它仍有权写摘要。
+        // 目标 404 是「回复已被删除」的证据：早于它发出的读取已失去应用资格，
+        // 必须中止并重发（普通 500 之类不提供删除证据的失败才复用仍有效的在途请求）。
         if (event.outcome.error?.code === "reply_target_not_found") {
-          if (!hasValidInflightRefresh(event.parentId)) {
-            refreshRootSummary(event.parentId);
-          }
+          refreshRootSummary(event.parentId);
           return;
         }
       }

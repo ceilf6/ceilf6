@@ -192,6 +192,13 @@ export interface CommentSummaryGuard {
   seq: number;
   /** 发起时的成功写入序号：只有成功写入才会让摘要过期。 */
   writeSeq: number;
+  /**
+   * 发起时的「回复目标已被删除」水位。
+   *
+   * 目标 404 不是成功写入，却是回复已被删除的证据：
+   * 早于这条证据发出的读取可能仍带着已删除目标的计数与预览，必须失去应用资格。
+   */
+  targetGoneWatermark: number;
   /** 发起时的摘要写入令牌。 */
   token: number;
 }
@@ -317,6 +324,15 @@ const uncertainSummaries = new Map<string, number>();
 
 let globalSeq = 0;
 let entryIdCounter = 0;
+/** 「回复目标已被删除」水位的发放序号。 */
+let targetGoneCounter = 0;
+/**
+ * 各根评论最近一次「回复目标已被删除」的水位。
+ *
+ * 目标 404 单独成一档失效信号：它证明有回复被删除，
+ * 早于它发出的读取即使成功写入序号没变，也不得再写回旧计数与预览。
+ */
+const targetGoneWatermarks = new Map<string, number>();
 
 /** 根评论键：在途写入表与事件通道都按它归组。 */
 export function commentRootKey(slug: string, parentId: number | null): string {
@@ -550,6 +566,14 @@ export function settleCommentWrite(
   if (outcome.status === "deleted") {
     recordCommentDeletedReplyId(rootKey, outcome.commentId);
   }
+  // 目标 404 是「回复已被删除」的证据：单独推进失效水位，
+  // 让早于它发出的读取失去写摘要的资格（普通失败不提供删除证据，不推进）。
+  if (
+    outcome.status === "error" &&
+    outcome.error?.code === "reply_target_not_found"
+  ) {
+    targetGoneWatermarks.set(rootKey, ++targetGoneCounter);
+  }
 
   // 优先精确匹配（删除按 commentId），再退回同类最早的一条，避免表项卡住
   let matchedId: number | null = null;
@@ -678,6 +702,7 @@ export function issueCommentSummaryGuard(rootKey: string): CommentSummaryGuard {
     panelOwned: getCommentRootSubscriberCount(rootKey) > 0,
     seq: getRootState(rootKey).seq,
     writeSeq: getRootState(rootKey).writeSeq,
+    targetGoneWatermark: targetGoneWatermarks.get(rootKey) ?? 0,
     token,
   };
 }
@@ -697,6 +722,10 @@ export function isCommentSummaryGuardValid(guard: CommentSummaryGuard): boolean 
   }
   // 期间有成功写入（新建或删除）才让摘要过期：失败写入不改变摘要
   if (getRootState(guard.rootKey).writeSeq !== guard.writeSeq) return false;
+  // 期间有「回复目标已被删除」的证据：早于它发起的读取不得写回旧计数与预览
+  if ((targetGoneWatermarks.get(guard.rootKey) ?? 0) !== guard.targetGoneWatermark) {
+    return false;
+  }
   // 已经有更新的读取应用过摘要：本次结果过期
   return (summaryAppliedTokens.get(guard.rootKey) ?? 0) < guard.token;
 }
@@ -936,6 +965,8 @@ export function resetCommentWriteStore(): void {
   summaryAppliedCounter.clear();
   summaryApplyCounter = 0;
   uncertainSummaries.clear();
+  targetGoneWatermarks.clear();
+  targetGoneCounter = 0;
   globalSeq = 0;
   entryIdCounter = 0;
 }
