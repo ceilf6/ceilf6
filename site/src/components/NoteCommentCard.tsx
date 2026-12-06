@@ -516,6 +516,8 @@ export function NoteCommentCard({
     !readOnly &&
     onReply !== undefined &&
     (isRoot ? repliesEnabled === true : true);
+  const showDeleteAction = !readOnly && canDelete;
+  const showActions = showReplyAction || showDeleteAction;
 
   return (
     <li className="note-comment-card" data-comment-id={item.id}>
@@ -531,63 +533,6 @@ export function NoteCommentCard({
           <time className="note-comment-time" dateTime={item.createdAt}>
             {formatCommentTime(item.createdAt)}
           </time>
-
-          {showReplyAction ? (
-            <button
-              type="button"
-              className="note-comment-reply-btn"
-              aria-label={"回复 " + item.author.displayName}
-              onClick={(event) => onReply?.(item, event.currentTarget)}
-            >
-              回复
-            </button>
-          ) : null}
-
-          {!readOnly && canDelete ? (
-            confirming ? (
-              <span className="note-comment-delete-confirm">
-                <span className="note-comment-delete-prompt">
-                  {isRoot && currentReplyCount > 0
-                    ? "确认删除？（含 " + currentReplyCount + " 条回复）"
-                    : "确认删除？"}
-                </span>
-                <button
-                  type="button"
-                  className="note-comment-danger-btn"
-                  onClick={handleConfirmDelete}
-                  disabled={deleting}
-                >
-                  {deleting ? "正在删除…" : "确认删除"}
-                </button>
-                <button
-                  type="button"
-                  className="note-comment-cancel-btn"
-                  onClick={() => {
-                    setConfirming(false);
-                    setDeleteError(null);
-                    // 取消确认：上一轮的 409 通知到此结束，
-                    // 否则会留下一句「请再次确认删除」而当下并没有在确认。
-                    setReplyCountNotice(null);
-                  }}
-                  disabled={deleting}
-                >
-                  取消
-                </button>
-              </span>
-            ) : (
-              <button
-                type="button"
-                className="note-comment-delete-trigger"
-                onClick={() => {
-                  setConfirming(true);
-                  setDeleteError(null);
-                  setReplyCountNotice(null);
-                }}
-              >
-                删除
-              </button>
-            )
-          ) : null}
         </div>
 
         <p className="note-comment-body">
@@ -598,6 +543,67 @@ export function NoteCommentCard({
           ) : null}
           {item.body}
         </p>
+
+        {showActions ? (
+          <div className="note-comment-actions">
+            {showDeleteAction ? (
+              confirming ? (
+                <span className="note-comment-delete-confirm">
+                  <span className="note-comment-delete-prompt">
+                    {isRoot && currentReplyCount > 0
+                      ? "确认删除？（含 " + currentReplyCount + " 条回复）"
+                      : "确认删除？"}
+                  </span>
+                  <button
+                    type="button"
+                    className="note-comment-danger-btn"
+                    onClick={handleConfirmDelete}
+                    disabled={deleting}
+                  >
+                    {deleting ? "正在删除…" : "确认删除"}
+                  </button>
+                  <button
+                    type="button"
+                    className="note-comment-cancel-btn"
+                    onClick={() => {
+                      setConfirming(false);
+                      setDeleteError(null);
+                      // 取消确认：上一轮的 409 通知到此结束，
+                      // 否则会留下一句「请再次确认删除」而当下并没有在确认。
+                      setReplyCountNotice(null);
+                    }}
+                    disabled={deleting}
+                  >
+                    取消
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="note-comment-delete-trigger"
+                  onClick={() => {
+                    setConfirming(true);
+                    setDeleteError(null);
+                    setReplyCountNotice(null);
+                  }}
+                >
+                  删除
+                </button>
+              )
+            ) : null}
+
+            {showReplyAction ? (
+              <button
+                type="button"
+                className="note-comment-reply-btn"
+                aria-label={"回复 " + item.author.displayName}
+                onClick={(event) => onReply?.(item, event.currentTarget)}
+              >
+                回复
+              </button>
+            ) : null}
+          </div>
+        ) : null}
 
         {showThreadEntry ? (
           <div className="note-comment-preview">

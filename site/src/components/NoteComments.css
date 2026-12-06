@@ -224,6 +224,7 @@
   gap: 8px;
   margin-bottom: 8px;
   font-size: 13px;
+  line-height: 1.4;
 }
 
 .note-comment-author {
@@ -250,19 +251,44 @@
   margin-left: auto;
   font-family: "Azeret Mono", monospace;
   font-size: 12px;
+  line-height: 1.4;
   color: var(--comment-meta-fg);
   opacity: 0.78;
 }
 
+.note-comment-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.note-comment-reply-btn,
 .note-comment-delete-trigger,
 .note-comment-cancel-btn,
 .note-comment-danger-btn {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
   background: none;
   border: none;
   padding: 0;
+  font: inherit;
   font-size: 12.5px;
+  line-height: 1.4;
   cursor: pointer;
+}
+
+.note-comment-reply-btn {
+  color: var(--comment-meta-fg);
+  opacity: 0.85;
+}
+
+.note-comment-reply-btn:hover {
+  color: var(--accent-gold);
+  opacity: 1;
 }
 
 .note-comment-delete-trigger,
@@ -286,6 +312,7 @@
 
 .note-comment-delete-prompt {
   font-size: 12px;
+  line-height: 1.4;
   color: var(--accent-dawn);
 }
 
@@ -549,22 +576,7 @@
   }
 }
 
-/* ---- 楼中楼写入侧（S5）：回复入口 + 面板内回复发表框 ---- */
-
-.note-comment-reply-btn {
-  appearance: none;
-  background: none;
-  border: none;
-  padding: 0;
-  font: inherit;
-  font-size: 12.5px;
-  color: var(--comment-meta-fg);
-  cursor: pointer;
-}
-
-.note-comment-reply-btn:hover {
-  color: var(--accent-gold);
-}
+/* ---- 楼中楼写入侧（S5）：面板内回复发表框 ---- */
 
 .note-comment-thread-composer {
   margin: 0 0 14px;
