@@ -13,6 +13,7 @@ import { act, fireEvent, render, waitFor, within } from "@testing-library/react"
 import { NoteComments } from "./NoteComments";
 import {
   deliverReplyPage,
+  expandMoreReplies,
   setupWritePaginationTestHooks,
 } from "./noteCommentsWritePaginationSetup";
 import {
@@ -451,7 +452,76 @@ describe("札记评论楼中楼写入侧（S5）· 写入重发", () => {
     expect(within(dialog).getByText("相关回复共 1 条")).toBeInTheDocument();
   });
 
-  it("尾页核对读失败后原样重试：直接请求同一游标，不重读首屏也不重复核对", async () => {
+  it("结算摘要刷新失败后原样重试：直接请求同一游标，不重读首屏也不多发一次读取", async () => {
+    const api = installApi();
+    // 服务端快照：1–40 共 40 条（正好两页）
+    let serverReplies = replyRange(1, 40);
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    api.state.post = () => {
+      const created = replyItem(41, { body: "本机发表的回复" });
+      serverReplies = withReply(serverReplies, created);
+      return jsonResponse(created, 201);
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：1–20（游标 20）
+    await deliverReplyPage(calls[0]);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    // 第 2 页：21–40，本地 40 条，已到末页
+    const page1 = await expandMoreReplies(dialog, calls, 20);
+    await deliverReplyPage(page1);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+
+    // 发表第 41 条：结算按已装载的位置发一次摘要刷新（游标沿用第 2 页的 20）
+    await publishReply(dialog, "本机发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBe(20);
+
+    // 这次摘要刷新返回 500：末页没有翻页按钮，必须给出摘要重试入口
+    await act(async () => {
+      calls[2].fail();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("回复摘要暂时无法读取，请重试。"),
+      ).toBeInTheDocument();
+    });
+
+    // 重试必须原样重发这次失败的请求：直接请求 after=20
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "重试读取摘要" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBe(20);
+    // 不得先重读无游标首屏
+    expect(calls.slice(3).every((call) => call.after !== null)).toBe(true);
+    await deliverReplyPage(calls[3]);
+
+    // 权威读取成功后提示消失：列表与摘要都与服务端一致
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByText("回复摘要暂时无法读取，请重试。"),
+      ).toBeNull();
+    });
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(41);
+    expect(within(dialog).getByText("相关回复共 41 条")).toBeInTheDocument();
+    // 重试成功后不得再多发一次读取
+    expect(calls.length).toBe(4);
+  });
+
+  it("尾页核对读失败静默：不提示错误也不留重试入口", async () => {
     const api = installApi();
     // 服务端快照：1–20 共 20 条（正好一页，首屏没有后续页）
     let serverReplies = replyRange(1, 20);
@@ -490,7 +560,7 @@ describe("札记评论楼中楼写入侧（S5）· 写入重发", () => {
     });
     expect(calls.length).toBe(2);
 
-    // 第二条：区间外变成两条 → 按权威区间上界读一次尾页对账（游标 20）
+    // 第二条：区间外变成两条 → 按权威区间上界读一次尾页核对（游标 20）
     await publishReply(dialog, "本机发表的第二条");
     await waitFor(() => {
       expect(calls.length).toBe(3);
@@ -502,38 +572,24 @@ describe("札记评论楼中楼写入侧（S5）· 写入重发", () => {
     });
     expect(calls[3].after).toBe(20);
 
-    // 尾页核对读失败：末页没有翻页按钮，必须给出摘要重试入口
+    // 尾页核对读失败：核对读只是尽力而为的补救，不提示错误、不留重试入口
     await act(async () => {
       calls[3].fail();
       await Promise.resolve();
     });
-    await waitFor(() => {
-      expect(
-        within(dialog).getByText("回复摘要暂时无法读取，请重试。"),
-      ).toBeInTheDocument();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
     });
-
-    // 重试必须原样重发这次失败的请求：直接请求 after=20
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "重试读取摘要" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(5);
-    });
-    expect(calls[4].after).toBe(20);
-    // 不得先重读无游标首屏
-    expect(calls.slice(4).every((call) => call.after !== null)).toBe(true);
-    await deliverReplyPage(calls[4]);
-
-    // 尾页对账成功：权威尾页与本地尾部一致，不得再触发一次尾页核对
-    await waitFor(() => {
-      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(22);
-    });
-    expect(calls.length).toBe(5);
     expect(
       within(dialog).queryByText("回复摘要暂时无法读取，请重试。"),
     ).toBeNull();
-    expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "重试读取摘要" }),
+    ).toBeNull();
+    // 失败也不入队：不再补发任何读取
+    expect(calls.length).toBe(4);
+    // 本地列表不受影响
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(22);
   });
 
   it("删除已被他人删除的回复（404）：不乐观减计数，权威刷新挂起时计数仍正确", async () => {

@@ -187,8 +187,8 @@ function ids(from: number, to: number): CommentItem[] {
  * 对账判定的表驱动用例。
  *
  * 每个用例只改动一处，其余输入保持不变，这样失败时能直接看出是哪一支判定出的结论。
- * 判定顺序：已被取代/刚替换过列表 → 覆盖区间身份不一致 → 未到末页 →
- * 尾条不一致 / 尾页返回后续游标 / 区间外尾部不可信 → 条数不一致。
+ * 判定顺序：已被取代/刚替换过列表 → 覆盖区间身份不一致 → 核对读分支 → 未到末页 →
+ * 尾条不一致 / 区间外尾部不可信 → 条数不一致。
  */
 const reconciliationCases: Array<{
   name: string;
@@ -340,9 +340,11 @@ const reconciliationCases: Array<{
     expected: { kind: "rebuild" },
   },
   {
-    name: "尾页刷新返回后续游标：按新游标读一次权威尾页",
+    // 已读完两页时发表第 41 条：尾页刷新仍会返回后续游标，但游标本身不是不一致。
+    // 计数（41 = 41）与尾条（41 = 41）都对得上：不再多发一次尾页核对读。
+    name: "尾页刷新返回后续游标：不再多发一次尾页核对读",
     input: {
-      local: ids(21, 41),
+      local: ids(1, 41),
       localComplete: true,
       type: "refresh",
       after: 20,
@@ -353,7 +355,58 @@ const reconciliationCases: Array<{
       stale: false,
       replacesList: false,
     },
-    expected: { kind: "verifyTail", cursor: 40 },
+    expected: { kind: "none" },
+  },
+  {
+    // 核对读只回答「已加载尾部还对不对」：覆盖区间内的条目身份不一致 → 重建。
+    name: "核对读：覆盖区间内条目身份不一致：重建",
+    input: {
+      local: ids(1, 41),
+      localComplete: true,
+      type: "verify",
+      after: 20,
+      items: ids(21, 39),
+      nextAfter: 40,
+      replyCount: 41,
+      latestReplyId: 41,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "rebuild" },
+  },
+  {
+    // 核对读的覆盖区间与本地一致：不做任何补救读取。
+    name: "核对读：覆盖区间内没有不一致：不做任何补救读取",
+    input: {
+      local: ids(1, 41),
+      localComplete: true,
+      type: "verify",
+      after: 20,
+      items: ids(21, 41),
+      nextAfter: null,
+      replyCount: 41,
+      latestReplyId: 41,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "none" },
+  },
+  {
+    // 本地自认已到末页，核对读却仍返回后续游标：服务端还有本地没有的页 → 重建。
+    name: "核对读：本地已到末页但权威读仍返回后续游标：重建",
+    input: {
+      local: ids(1, 41),
+      localComplete: true,
+      type: "verify",
+      after: 20,
+      items: ids(21, 40),
+      nextAfter: 40,
+      replyCount: 41,
+      latestReplyId: 41,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "rebuild" },
   },
   {
     name: "区间外尾部不可信：按新游标读一次权威尾页",

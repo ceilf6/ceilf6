@@ -679,7 +679,7 @@ it("面板重开后容器仍在途的旧刷新不得覆盖主卡片摘要", asyn
     ).toBeInTheDocument();
   });
 
-it("面板关闭后写入失败：仍欠的权威刷新被补做，摘要不停在旧值", async () => {
+it("面板关闭后写入失败：仍有效的在途刷新不被中止，摘要由原 GET 更新", async () => {
     const api = installApi();
     api.state.session = MEMBER_SESSION;
     const author = { kind: "member", id: 7, displayName: "成员甲" };
@@ -743,30 +743,23 @@ it("面板关闭后写入失败：仍欠的权威刷新被补做，摘要不停�
       expect(refreshQueue.length).toBe(1);
     });
 
-    // 发表失败：写入序号变化，第一次刷新被丢弃；失败结算必须补做仍欠的刷新
+    // 发表失败：失败写入不改变成功写入序号，第一次刷新仍然有效
     await act(async () => {
       postDeferred.resolve(
         jsonResponse({ code: "server_error", message: "服务异常。" }, 500),
       );
       await Promise.resolve();
     });
-    await waitFor(() => {
-      expect(refreshQueue.length).toBe(2);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
     });
+    // 不得补发第二次 GET：中止仍有效的在途读取再发一次，
+    // 第二次若失败，主卡片就停在删除前的计数与预览，而且没有任何错误提示
+    expect(refreshQueue.length).toBe(1);
 
-    // 第一次刷新的响应即便送达也不得改写摘要
+    // 原来那次 GET 继续读并成功应用权威摘要
     await act(async () => {
       refreshQueue[0].resolve({
-        root: rootItem({ replyCount: 1 }),
-        items: [],
-        nextAfter: null,
-      });
-      await Promise.resolve();
-    });
-
-    // 补做的刷新返回权威值
-    await act(async () => {
-      refreshQueue[1].resolve({
         root: rootItem({ replyCount: 2 }),
         items: [],
         nextAfter: null,
@@ -1063,7 +1056,7 @@ it("容器 GET 挂起时卸载并重挂载：旧 GET 不得清除新实例接手
       await Promise.resolve();
     });
 
-    // 一次失败写入：登记仍在 → 容器补做权威刷新
+    // 一次失败写入：新实例接手的 GET 仍在途且有效 → 不得补发第三次 GET
     await act(async () => {
       startCommentWrite("cc-source-analysis", {
         parentId: 401,
@@ -1081,10 +1074,168 @@ it("容器 GET 挂起时卸载并重挂载：旧 GET 不得清除新实例接手
       );
       await Promise.resolve();
     });
-    await waitFor(() => {
-      expect(calls.length).toBe(3);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
     });
+    expect(calls.length).toBe(2);
   });
+
+it("原 GET 在另一个写入在途时被丢弃：最后一次写入失败时必须补发权威刷新", async () => {
+  const api = installApi();
+  const calls: Array<Deferred<unknown>> = [];
+  api.state.replies = () => {
+    const pending = deferred<unknown>();
+    calls.push(pending);
+    return pending.promise;
+  };
+
+  render(<NoteComments slug="cc-source-analysis" />);
+  await findCard(() => mainCommentList(), "根评论正文");
+
+  // 写入结算触发容器发起权威刷新（挂起）
+  await act(async () => {
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "create",
+    });
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "created",
+        kind: "create",
+        parentId: 401,
+        comment: replyItem(500) as unknown as CommentItem,
+      },
+    );
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(calls.length).toBe(1);
+  });
+
+  // 另一次写入在途：这次 GET 的响应被丢弃（读到的摘要可能已经过期）
+  await act(async () => {
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "create",
+    });
+    await Promise.resolve();
+  });
+  await act(async () => {
+    calls[0].resolve({
+      root: rootItem({ replyCount: 9 }),
+      items: [],
+      nextAfter: null,
+    });
+    await Promise.resolve();
+  });
+  // 这次 GET 没有生效：权威摘要未写回主卡片
+  const card = await findCard(() => mainCommentList(), "根评论正文");
+  expect(
+    within(card).queryByRole("button", { name: "查看全部 9 条回复" }),
+  ).toBeNull();
+
+  // 在途的写入最后失败：仍欠的权威刷新必须补发
+  await act(async () => {
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "error",
+        kind: "create",
+        parentId: 401,
+        error: new CommentApiError("服务异常。", 500, "server_error"),
+      },
+    );
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(calls.length).toBe(2);
+  });
+});
+
+it("失败写入先于仍有效的容器 GET 返回：不补发第二次 GET，原 GET 成功应用摘要且没有错误提示", async () => {
+  const api = installApi();
+  const calls: Array<Deferred<unknown>> = [];
+  api.state.replies = () => {
+    const pending = deferred<unknown>();
+    calls.push(pending);
+    return pending.promise;
+  };
+
+  render(<NoteComments slug="cc-source-analysis" />);
+  await findCard(() => mainCommentList(), "根评论正文");
+
+  // 写入结算触发容器发起权威刷新（挂起）
+  await act(async () => {
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "create",
+    });
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "created",
+        kind: "create",
+        parentId: 401,
+        comment: replyItem(500) as unknown as CommentItem,
+      },
+    );
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(calls.length).toBe(1);
+  });
+
+  // 写入失败（被回复的目标已被删除）：失败不改变成功写入序号，
+  // 上一次成功写入发起的 GET 仍有资格写摘要
+  await act(async () => {
+    startCommentWrite("cc-source-analysis", {
+      parentId: 401,
+      kind: "create",
+    });
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 401, kind: "create" },
+      {
+        status: "error",
+        kind: "create",
+        parentId: 401,
+        error: new CommentApiError(
+          "未找到被回复的评论。",
+          404,
+          "reply_target_not_found",
+        ),
+      },
+    );
+    await Promise.resolve();
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+  // 不得补发第二次 GET
+  expect(calls.length).toBe(1);
+
+  // 原 GET 成功返回：权威摘要写回主卡片
+  await act(async () => {
+    calls[0].resolve({
+      root: rootItem({ replyCount: 2 }),
+      items: [],
+      nextAfter: null,
+    });
+    await Promise.resolve();
+  });
+  const card = await findCard(() => mainCommentList(), "根评论正文");
+  await waitFor(() => {
+    expect(
+      within(card).getByRole("button", { name: "查看全部 2 条回复" }),
+    ).toBeInTheDocument();
+  });
+  // 没有任何错误提示：失败写入不该把用户引向一条已经发不出的请求
+  expect(document.querySelectorAll('[role="alert"]').length).toBe(0);
+});
 
 it("面板完成该楼权威读取后，关闭状态下的失败写入不再触发 GET", async () => {
     const api = installApi();
