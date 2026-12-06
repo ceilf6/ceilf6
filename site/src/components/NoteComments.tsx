@@ -576,6 +576,26 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   );
 
   /**
+   * 该楼是否已有仍有效的在途刷新请求。
+   *
+   * 失败写入不改变成功写入序号，因此上一次成功写入发起的 GET 仍有资格写摘要：
+   * 这时为了「补做仍欠的刷新」把它中止掉再发一次，第二次若失败，
+   * 主卡片就停在删除前的计数与预览，而且没有任何错误提示。
+   */
+  const hasValidInflightRefresh = useCallback(
+    (rootId: number) => {
+      if (!refreshCtrlsRef.current.has(rootId)) return false;
+      const claim = claimInfoRef.current.get(rootId);
+      if (!claim) return false;
+      return (
+        claim.takeoverVersion ===
+        getCommentRootTakeoverVersion(commentRootKey(slug, rootId))
+      );
+    },
+    [slug],
+  );
+
+  /**
    * 容器也订阅同一个 store：没有已挂载面板订阅该根评论时，由容器做权威摘要刷新。
    * 面板退订时移交未完成的刷新也会走到这里。
    */
@@ -615,9 +635,12 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           handleRootDeleted(event.parentId);
           return;
         }
-        // 回复目标已被删除：容器没有面板可提示，改为补一次该楼的权威刷新
+        // 回复目标已被删除：容器没有面板可提示，改为补一次该楼的权威刷新。
+        // 已有仍有效的在途读取时不得中止它：失败写入不改变成功写入序号，它仍有权写摘要。
         if (event.outcome.error?.code === "reply_target_not_found") {
-          refreshRootSummary(event.parentId);
+          if (!hasValidInflightRefresh(event.parentId)) {
+            refreshRootSummary(event.parentId);
+          }
           return;
         }
       }
@@ -626,6 +649,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       // 刷新责任只看 store 的逐楼登记（面板接管后由面板完成也算完成）。
       if (!hasCommentPendingRefresh(slug, event.parentId)) return;
       if (getCommentRootSnapshot(event.rootKey).inFlight > 0) return;
+      // 仍有效的在途读取继续读，由守卫决定能否应用：不得为了补做而中止它。
+      if (hasValidInflightRefresh(event.parentId)) return;
       refreshRootSummary(event.parentId);
     };
     const unsubscribe = subscribeCommentSlugEvents(slug, listener);
@@ -642,7 +667,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       refreshRootSummary(pending.parentId, pending.generation);
     });
     return unsubscribe;
-  }, [refreshRootSummary, slug]);
+  }, [hasValidInflightRefresh, refreshRootSummary, slug]);
 
   /**
    * 根列表合并所需的容器状态快照。

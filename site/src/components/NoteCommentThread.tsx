@@ -29,6 +29,7 @@ import {
   commentRootKey,
   getCommentDeletedReplyIds,
   getCommentEventEvictedThrough,
+  getCommentEventSeq,
   getCommentRootEventsAfter,
   getCommentRootSnapshot,
   isCommentRootSummaryUncertain,
@@ -190,8 +191,11 @@ export function NoteCommentThread({
   );
 
   if (eventBaselineRef.current === null) {
-    eventBaselineRef.current = snapshot.seq;
-    processedEventSeqRef.current = snapshot.seq;
+    // 挂载补发的起点是**全局**事件序号：逐楼结算序号不能用来判断全局缓冲是否丢过事件
+    // （别的楼挤掉旧事件后，久未写入的楼会被误判成补发不完整，首屏白白走替换重建）。
+    // 逐楼 snapshot.seq 继续用于写入仲裁。
+    eventBaselineRef.current = getCommentEventSeq();
+    processedEventSeqRef.current = eventBaselineRef.current;
   }
 
   const applyRoot = useCallback((next: CommentItem) => {
@@ -331,7 +335,9 @@ export function NoteCommentThread({
       if (scheduler.isRebuildInFlight()) return;
       if (scheduler.pendingRefetches().some((item) => item.type === "rebuild")) return;
       if (scheduler.inflightRequests().some((request) => request.cursor === cursor)) return;
-      issueRequest({ type: "refresh", cursor });
+      // 核对读用 verify 类型：它无权写根摘要，也不合并条目、不推进游标。
+      // 每轮结算只有一次有权写 root 的权威读，核对读不得成为第二个写入者。
+      issueRequest({ type: "verify", cursor });
     },
     [issueRequest, scheduler],
   );
@@ -347,7 +353,8 @@ export function NoteCommentThread({
       // 这份请求发出之后列表被替换过：旧版本的翻页响应一律不再落地
       const listReplacedSince = scheduler.isListReplacedSince(request);
       const stale = superseded || listReplacedSince;
-      if (!superseded) {
+      // 核对读不是权威读：不登记请求身份，也不登记列表身份。
+      if (!superseded && request.type !== "verify") {
         scheduler.markApplied(request.cursor, request.id);
         // 列表读取（首屏 / 翻页 / 重建）才登记列表身份：
         // 摘要刷新不写列表，不能替代列表读取。
@@ -365,6 +372,7 @@ export function NoteCommentThread({
       // 整楼摘要刷新则仍受取代约束，否则会把已经可见的新回复换回旧快照。
       const replacesList =
         !listReplacedSince &&
+        request.type !== "verify" &&
         (request.type === "rebuild" || (coversWholeThread && !superseded));
       /** 被更新的读取取代的末页：整包丢弃并按原游标重读，不参与下面任何判定。 */
       let discardedTailPage = false;
@@ -414,7 +422,7 @@ export function NoteCommentThread({
 
       // 摘要写入权：同一轮里更早发起的请求后到时不得覆盖更新的权威摘要，
       // 也不得把游标改回旧值（否则下一次结算刷新会从旧游标重发）。
-      if (scheduler.applySummaryToken(request.summaryToken)) {
+      if (request.type !== "verify" && scheduler.applySummaryToken(request.summaryToken)) {
         scheduler.setLastAppliedCursor(request.cursor);
         applyRoot(page.root);
         // 这次权威读已生效：摘要刷新失败的提示消失，失败的摘要描述也一并作废
@@ -430,7 +438,11 @@ export function NoteCommentThread({
 
       // 首屏、翻页与重建成功应用后都回到就绪态：
       // 手动重试（重建）也必须结束「正在读取」的错误态展示。
-      if (request.type !== "refresh" && request.cursor === null) {
+      if (
+        request.type !== "refresh" &&
+        request.type !== "verify" &&
+        request.cursor === null
+      ) {
         setStatus("ready");
         setErrorMessage(null);
         // 列表已装载成功：失败请求的描述失效，后续结算不再沿用它
@@ -450,6 +462,7 @@ export function NoteCommentThread({
       const target = replyTargetRef.current;
       if (
         !stale &&
+        request.type !== "verify" &&
         target.replyToId !== null &&
         (nextAfterRef.current === null || coversWholeThread) &&
         !repliesRef.current.some((item) => item.id === target.replyToId)
@@ -568,6 +581,10 @@ export function NoteCommentThread({
         return;
       }
       if (request.type === "rebuild") scheduler.setRebuildInFlight(false);
+      if (request.type === "verify") {
+        // 核对读只是尽力而为的补救：失败不写任何错误态，也不留待重试描述。
+        return;
+      }
       if (request.type === "refresh") {
         // 摘要错误按摘要令牌判定是否过期：
         // 更新的权威摘要已经生效时，晚到的摘要错误只会误导用户。
@@ -686,7 +703,10 @@ export function NoteCommentThread({
     // 本轮请求已覆盖同游标的待重发条目；本轮权威读取也一并覆盖所有
     // 待重发的摘要刷新（不限游标）：否则旧刷新会在权威分页之后再发一次 GET。
     scheduler.retainPendingRefetch(
-      (item) => item.cursor !== spec.cursor && item.type !== "refresh",
+      (item) =>
+        item.cursor !== spec.cursor &&
+        item.type !== "refresh" &&
+        item.type !== "verify",
     );
 
     if (spec.type === "rebuild") {
@@ -699,7 +719,7 @@ export function NoteCommentThread({
     // 本轮选定权威请求后，在途的旧摘要刷新一并作废（不按游标区分）：
     // 否则旧刷新迟到后会因序号变化重新入队，多发一次 GET。
     scheduler.inflightRequests().forEach((request) => {
-      if (request.type !== "refresh") return;
+      if (request.type !== "refresh" && request.type !== "verify") return;
       scheduler.invalidate(request);
     });
 
@@ -803,11 +823,9 @@ export function NoteCommentThread({
     };
     const unsubscribe = subscribeCommentRootEvents(rootKey, listener);
     const after = processedEventSeqRef.current;
-    // 补发缓冲有界：只有这栋楼自己的结算基线落在已被淘汰的区间内，才可能丢过事件。
-    // 从未结算过的楼（基线 0）没有可丢的历史——缓冲里只要有别栋楼的事件，
-    // 拿「最旧一条的序号」当水位就会把它的正常首屏误判成补发不完整。
-    replayIncompleteRef.current =
-      after > 0 && after < getCommentEventEvictedThrough();
+    // 补发缓冲有界：只有这次挂载空窗跨过了淘汰水位，才可能丢过事件。
+    // 渲染时的全局序号之后的全部事件都还在缓冲里时，补发是完整的。
+    replayIncompleteRef.current = after < getCommentEventEvictedThrough();
     getCommentRootEventsAfter(rootKey, after).forEach(listener);
 
     return unsubscribe;

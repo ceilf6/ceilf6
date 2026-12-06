@@ -9,8 +9,12 @@
 
 import { CommentApiError, type CommentItem } from "../data/comments";
 
-/** 面板内请求类型：advance 合并条目并独占写游标，refresh 只覆盖根摘要，rebuild 替换重建列表。 */
-export type RequestType = "advance" | "refresh" | "rebuild";
+/**
+ * 面板内请求类型：
+ * advance 合并条目并独占写游标，refresh 只覆盖根摘要，rebuild 替换重建列表，
+ * verify 只核对已加载尾部——不写摘要、不合并条目、不推进游标。
+ */
+export type RequestType = "advance" | "refresh" | "rebuild" | "verify";
 
 /**
  * 请求描述：类型与游标必须成对传递，不得分别取用。
@@ -21,7 +25,8 @@ export type RequestType = "advance" | "refresh" | "rebuild";
 export type RequestSpec =
   | { type: "advance"; cursor: number | null }
   | { type: "refresh"; cursor: number | null }
-  | { type: "rebuild"; cursor: null };
+  | { type: "rebuild"; cursor: null }
+  | { type: "verify"; cursor: number };
 
 /** 面板内请求：本轮身份与写入权 + 已发出的请求描述。 */
 export interface PendingRequest {
@@ -54,6 +59,9 @@ export function toRefetchSpec(request: PendingRequest): RequestSpec {
   if (request.type === "refresh") {
     return { type: "refresh", cursor: request.cursor };
   }
+  if (request.type === "verify") {
+    return { type: "verify", cursor: request.cursor ?? 0 };
+  }
   return { type: "advance", cursor: request.cursor };
 }
 
@@ -66,6 +74,7 @@ const REFETCH_TYPE_PRIORITY: Record<PendingRefetch["type"], number> = {
   rebuild: 3,
   advance: 2,
   refresh: 1,
+  verify: 1,
 };
 
 /** 取待重发条目里类型最强的一条的下标。 */
@@ -256,10 +265,17 @@ export function decideReconciliation(
       nextAfter,
       // 本地已到末页时做双向比较：权威响应多出本地未知的条目同样说明列表过时。
       // 翻页（advance）本来就会带回未知条目，不参与这项判定。
-      type === "refresh" && localComplete,
+      (type === "refresh" || type === "verify") && localComplete,
     )
   ) {
     return { kind: "rebuild" };
+  }
+
+  // 核对读不写摘要、不合并条目、不推进游标：它只回答「已加载尾部还对不对」。
+  // 本地自认已到末页时它仍返回后续游标，说明服务端还有本地没有的页 → 重建。
+  if (type === "verify") {
+    if (localComplete && nextAfter !== null) return { kind: "rebuild" };
+    return { kind: "none" };
   }
 
   if (!localComplete) return { kind: "none" };
@@ -267,9 +283,8 @@ export function decideReconciliation(
   if (type === "refresh") {
     const localTailId = local.length > 0 ? local[local.length - 1].id : null;
     if (localTailId !== latestReplyId) return { kind: "rebuild" };
-    if (after !== null && nextAfter !== null) {
-      return { kind: "verifyTail", cursor: nextAfter };
-    }
+    // 尾页刷新返回后续游标本身不是不一致（已读完两页时发表第 41 条就会这样）：
+    // 不再多发一次读取，交给上面的身份比对、尾条与条数校验判断。
     if (
       nextAfter !== null &&
       hasUnverifiedTailItems(
