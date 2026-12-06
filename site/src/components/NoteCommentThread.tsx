@@ -28,6 +28,7 @@ import {
   clearCommentPendingRefresh,
   commentReplyScope,
   commentRootKey,
+  completeCommentRootSummary,
   getCommentDeletedReplyIds,
   getCommentEventEvictedThrough,
   getCommentEventSeq,
@@ -37,7 +38,6 @@ import {
   isCommentRootSummaryUncertain,
   isCommentRootTerminated,
   markCommentRootTerminated,
-  noteCommentRootSummaryApplied,
   openCommentPendingRefresh,
   recordCommentDeletedReplyId,
   subscribeCommentRoot,
@@ -47,6 +47,7 @@ import {
   type CommentWriteTarget,
 } from "./commentWriteStore";
 import {
+  formatViewerConflictMessage,
   NoteCommentComposer,
   type NoteCommentReplyTarget,
   type ViewerLoadStatus,
@@ -83,6 +84,8 @@ interface ThreadNotice {
   text: string;
   /** 本条提示对应的目标 id（null 表示已复位为回复主评论）。 */
   targetId: number | null;
+  /** 跨页会话冲突恢复失败时提供可见的重试入口。 */
+  retryViewer?: boolean;
 }
 
 const TARGET_RESET_NOTICE =
@@ -147,6 +150,22 @@ export function NoteCommentThread({
   summaryRef.current = onRootSummaryUpdated;
   const rootDeletedRef = useRef(onRootDeleted);
   rootDeletedRef.current = onRootDeleted;
+  const viewerRef = useRef(viewer);
+  viewerRef.current = viewer;
+  const onRefreshViewerRef = useRef(onRefreshViewerAfterConflict);
+  onRefreshViewerRef.current = onRefreshViewerAfterConflict;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (viewerStatus === "ready" && viewer !== null) {
+      setNotice((current) => (current?.retryViewer ? null : current));
+    }
+  }, [viewer, viewerStatus]);
 
   // —— 面板状态的同步镜像：同一 tick 内连续结算时不会读到过期值 ——
   const rootStateRef = useRef<CommentItem>(root);
@@ -405,13 +424,12 @@ export function NoteCommentThread({
         // 这次权威读已生效：摘要刷新失败的提示消失，失败的摘要描述也一并作废
         setSummaryError(null);
         scheduler.setFailedSummary(null);
-        // 仍有在途写入时，这份摘要可能已经包含它：标记为「不确定」；
-        // 落定之后发起的读取则清除该标记
-        noteCommentRootSummaryApplied(rootKey, request.seqAtStart);
+        // 由 store 统一按本次请求代次完成刷新登记并记录权威摘要应用状态
+        completeCommentRootSummary(slug, rootId, {
+          appliedSeq: request.seqAtStart,
+          refreshGeneration: request.refreshGeneration,
+        });
         summaryRef.current?.(page.root);
-        // 权威摘要已生效：只完成本次请求负责的刷新代次，
-        // 避免较早发起的跨游标响应清掉更新的重建责任。
-        clearCommentPendingRefresh(slug, rootId, request.refreshGeneration);
       }
 
       // 首屏、翻页与重建成功应用后都回到就绪态：
@@ -744,6 +762,47 @@ export function NoteCommentThread({
             setNotice((current) =>
               current && current.targetId === submittedTargetId ? null : current,
             );
+          } else if (
+            !outcome.viewerRefreshed &&
+            (error?.code === "csrf_failed" ||
+              error?.code === "author_state_changed")
+          ) {
+            // 原容器已卸载无法恢复会话：交给当前容器的去重刷新入口恢复，
+            // 保留草稿且绝不自动重发 POST。
+            const prevUserId = viewerRef.current?.user?.id ?? null;
+            const targetId = replyTargetRef.current.replyToId;
+            const conflictCode = error.code;
+            void Promise.resolve()
+              .then(() => onRefreshViewerRef.current())
+              .then(
+                (refreshed) => {
+                  if (!mountedRef.current || rootGoneRef.current) return;
+                  if (!refreshed) {
+                    setNotice({
+                      text: "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。",
+                      targetId,
+                      retryViewer: true,
+                    });
+                    return;
+                  }
+                  setNotice({
+                    text: formatViewerConflictMessage(
+                      refreshed,
+                      prevUserId,
+                      conflictCode,
+                    ),
+                    targetId,
+                  });
+                },
+                () => {
+                  if (!mountedRef.current || rootGoneRef.current) return;
+                  setNotice({
+                    text: "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。",
+                    targetId,
+                    retryViewer: true,
+                  });
+                },
+              );
           } else {
             setNotice({
               text:
@@ -933,6 +992,15 @@ export function NoteCommentThread({
                 {notice ? (
                   <p className="note-comment-thread-notice" role="status">
                     {notice.text}
+                    {notice.retryViewer && viewerStatus !== "error" ? (
+                      <button
+                        type="button"
+                        className="note-comment-link-btn"
+                        onClick={onRetryViewer}
+                      >
+                        重试连接
+                      </button>
+                    ) : null}
                   </p>
                 ) : null}
               </div>

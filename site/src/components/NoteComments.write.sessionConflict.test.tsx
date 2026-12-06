@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { NoteComments } from "./NoteComments";
 import { resetCommentWriteStore } from "./commentWriteStore";
 import { SessionProvider, useSession } from "../session/SessionProvider";
-import { deferred, installApi, jsonResponse, openThreadViaReply, publishReply } from "./noteCommentsWriteTestKit";
+import { deferred, installApi, jsonResponse, openThreadViaReply, panelComposer, publishReply } from "./noteCommentsWriteTestKit";
 import type { Deferred } from "./noteCommentsWriteTestKit";
 import type { ViewerSession } from "../data/comments";
 
@@ -135,5 +135,140 @@ it("旧札记卸载后交付写入冲突：旧容器不再新发会话 GET，也
   });
   expect(api.sessionCalls.length).toBe(sessionCallsAfterRemount);
   expect(screen.getByText("共享会话：csrf-new")).toBeInTheDocument();
+});
+
+it("真实卸载并返回同一楼后交付旧 csrf_failed：当前容器刷新会话、草稿保留且不自动重发 POST", async () => {
+  const api = installApi();
+  const OLD_SESSION: ViewerSession = {
+    user: null,
+    csrfToken: "csrf-v1",
+    guestCommentsAllowed: true,
+  };
+  const FRESH_SESSION: ViewerSession = {
+    user: null,
+    csrfToken: "csrf-v2",
+    guestCommentsAllowed: true,
+  };
+  let serverSession: ViewerSession = OLD_SESSION;
+  api.state.sessionRequest = () => serverSession;
+  const replyPost = deferred<Response>();
+  api.state.post = () => replyPost.promise;
+
+  const first = render(
+    <SessionProvider>
+      <SessionProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  const dialog = await openThreadViaReply();
+  await publishReply(dialog, "跨页冲突的草稿");
+  await waitFor(() => expect(api.postBodies).toHaveLength(1));
+
+  // 真实卸载并重新挂载同一札记（模拟生产路由切换后返回）
+  first.unmount();
+  render(
+    <SessionProvider>
+      <SessionProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  const dialog2 = await openThreadViaReply();
+  await waitFor(() => {
+    expect(screen.getByText("共享会话：csrf-v1")).toBeInTheDocument();
+  });
+
+  // 服务端令牌已轮换，旧 POST 返回 csrf_failed
+  serverSession = FRESH_SESSION;
+  const sessionCallsBefore = api.sessionCalls.length;
+  await act(async () => {
+    replyPost.resolve(
+      jsonResponse({ code: "csrf_failed", message: "安全令牌已失效。" }, 403),
+    );
+    await Promise.resolve();
+  });
+
+  // 当前容器接手刷新会话、更新共享令牌、展示提示、保留草稿且不自动重发 POST
+  await waitFor(() => {
+    expect(api.sessionCalls.length).toBe(sessionCallsBefore + 1);
+    expect(screen.getByText("共享会话：csrf-v2")).toBeInTheDocument();
+  });
+  await waitFor(() => {
+    expect(
+      within(dialog2).getByText("安全令牌已更新，草稿已保留，请再次点击发表。"),
+    ).toBeInTheDocument();
+  });
+  expect(panelComposer(dialog2)).toHaveValue("跨页冲突的草稿");
+  expect(api.postBodies).toHaveLength(1);
+});
+
+it("真实卸载并返回同一楼后交付旧 csrf_failed 且当前容器刷新失败：重试连接按钮可见且可用", async () => {
+  const api = installApi();
+  const INITIAL_SESSION: ViewerSession = {
+    user: null,
+    csrfToken: "csrf-v1",
+    guestCommentsAllowed: true,
+  };
+  const RECOVERED_SESSION: ViewerSession = {
+    user: null,
+    csrfToken: "csrf-v3",
+    guestCommentsAllowed: true,
+  };
+  let failNextSession = false;
+  let serverSession: ViewerSession = INITIAL_SESSION;
+  api.state.sessionRequest = () => {
+    if (failNextSession) {
+      failNextSession = false;
+      return jsonResponse({ code: "server_error", message: "服务异常。" }, 500);
+    }
+    return serverSession;
+  };
+  const replyPost = deferred<Response>();
+  api.state.post = () => replyPost.promise;
+
+  const first = render(
+    <SessionProvider>
+      <SessionProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  const dialog = await openThreadViaReply();
+  await publishReply(dialog, "刷新失败时保留的草稿");
+  await waitFor(() => expect(api.postBodies).toHaveLength(1));
+
+  // 真实卸载并重新挂载同一札记并重开面板
+  first.unmount();
+  render(
+    <SessionProvider>
+      <SessionProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  const dialog2 = await openThreadViaReply();
+  await waitFor(() => {
+    expect(screen.getByText("共享会话：csrf-v1")).toBeInTheDocument();
+  });
+
+  // 当前容器的冲突刷新失败：重试连接按钮可见且草稿保留
+  failNextSession = true;
+  await act(async () => {
+    replyPost.resolve(
+      jsonResponse({ code: "csrf_failed", message: "安全令牌已失效。" }, 403),
+    );
+    await Promise.resolve();
+  });
+
+  const retryBtn = await within(dialog2).findByRole("button", { name: "重试连接" });
+  expect(retryBtn).toBeEnabled();
+  expect(panelComposer(dialog2)).toHaveValue("刷新失败时保留的草稿");
+  expect(api.postBodies).toHaveLength(1);
+
+  // 点击「重试连接」恢复会话
+  serverSession = RECOVERED_SESSION;
+  fireEvent.click(retryBtn);
+  await waitFor(() => {
+    expect(screen.getByText("共享会话：csrf-v3")).toBeInTheDocument();
+  });
+  expect(panelComposer(dialog2)).toHaveValue("刷新失败时保留的草稿");
+  expect(api.postBodies).toHaveLength(1);
 });
 });

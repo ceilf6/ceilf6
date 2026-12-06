@@ -72,7 +72,11 @@ it("挂载空窗：布局订阅前落定的结算由首屏读取承担，面板�
       );
     }
 
-    render(<Harness />);
+    render(
+      <StrictMode>
+        <Harness />
+      </StrictMode>,
+    );
     const card = (await screen.findByText("根评论正文")).closest("li")!;
 
     // 同一次提交里打开面板并落定写入
@@ -86,15 +90,24 @@ it("挂载空窗：布局订阅前落定的结算由首屏读取承担，面板�
     });
     const dialog = await screen.findByRole("dialog");
 
-    // 这次结算的权威读取由首屏请求承担：面板只发一次 GET。
-    // 总计两次：容器在面板尚未订阅时的摘要刷新 + 面板的首屏读取；
-    // 挂载补发不再额外发一次 refresh。
+    // 挂起首屏 GET 之前先验证挂载补发生效：
+    // 主卡已因补发从 0 变为 1，且在 StrictMode 下不会因重复消费变成 2。
     await waitFor(() => {
-      expect(queue.length).toBe(2);
+      expect(
+        within(card).getByRole("button", { name: "查看全部 1 条回复" }),
+      ).toBeInTheDocument();
     });
-    expect(api.repliesCalls).toHaveLength(2);
+    expect(
+      within(card).queryByRole("button", { name: "查看全部 2 条回复" }),
+    ).toBeNull();
 
-    // 首屏响应同时恢复列表并更新主卡摘要
+    // 这次结算的权威读取由首屏请求承担：面板只发一次 GET（StrictMode 双挂载前一次已中止）。
+    await waitFor(() => {
+      expect(queue.length).toBeGreaterThanOrEqual(2);
+    });
+    const countBeforeResolve = api.repliesCalls.length;
+
+    // 放行挂起响应：最终列表包含新回复，不因补发额外多发一次 refresh GET
     await act(async () => {
       queue.forEach((pending) => {
         pending.resolve({
@@ -108,7 +121,8 @@ it("挂载空窗：布局订阅前落定的结算由首屏读取承担，面板�
     await waitFor(() => {
       expect(within(dialog).getByText("空窗期落定的回复")).toBeInTheDocument();
     });
-    expect(api.repliesCalls).toHaveLength(2);
+    expect(within(dialog).getByText("相关回复共 1 条")).toBeInTheDocument();
+    expect(api.repliesCalls).toHaveLength(countBeforeResolve);
   });
 
 it("同 slug 在移交微任务执行前重挂载：只发一条接手 GET，迟到的移交不再多发", async () => {
@@ -1045,5 +1059,67 @@ it("旧摘要重试与末页并行：末页触发重建、旧摘要先于重建�
     expect(within(card).getByText("最新访客：最新权威预览")).toBeInTheDocument();
   });
   expect(calls).toHaveLength(7);
+});
+
+it("真实删除按钮 → 204 → 面板权威 GET 挂起 → 关闭面板：容器恰好接手一次，主卡更新为不同于乐观值的计数与预览", async () => {
+  const api = installApi();
+  api.state.session = MEMBER_SESSION;
+  const selfAuthor = { kind: "member" as const, id: 7, displayName: "成员甲" };
+  let serverReplies: Array<Record<string, unknown>> = [
+    replyItem(402, { body: "较早的回复" }),
+    replyItem(403, { body: "待删除的回复", author: selfAuthor, canDelete: true }),
+  ];
+  const { calls, replies } = snapshotReplies(() => serverReplies);
+  api.state.replies = replies;
+  api.state.root = rootItem({
+    replyCount: 2,
+    latestReply: serverReplies[1],
+  });
+  api.state.listItems = [api.state.root];
+  api.state.remove = (id) => {
+    serverReplies = withoutReply(serverReplies, id);
+    return Promise.resolve(new Response(null, { status: 204 }));
+  };
+
+  render(<NoteComments slug="cc-source-analysis" />);
+  const dialog = await openThreadViaReply();
+  await deliverReplyPage(calls[0]);
+  await within(dialog).findByText("待删除的回复");
+
+  // 真实删除按钮触发 204：乐观摘要先更新为 1 条（预览为 402），面板权威 GET（calls[1]）挂起
+  const targetCard = (await within(dialog).findByText("待删除的回复")).closest("li")!;
+  fireEvent.click(within(targetCard).getByRole("button", { name: "删除" }));
+  fireEvent.click(within(targetCard).getByRole("button", { name: "确认删除" }));
+  await waitFor(() => expect(calls).toHaveLength(2));
+
+  const cardOptimistic = await findCard(() => mainCommentList(), "根评论正文");
+  await waitFor(() => {
+    expect(
+      within(cardOptimistic).getByRole("button", { name: "查看全部 1 条回复" }),
+    ).toBeInTheDocument();
+  });
+
+  // 服务端在容器接手前新增他人回复 404（权威计数 2 条、预览为 404，均不同于乐观值）
+  serverReplies = withReply(
+    serverReplies,
+    replyItem(404, {
+      body: "他人刚发的新回复",
+      author: { kind: "guest", id: null, displayName: "新访客" },
+    }),
+  );
+
+  // 面板权威 GET 挂起时关闭面板：容器恰好接手一次（calls[2]）
+  await closeThread();
+  await waitFor(() => expect(calls).toHaveLength(3));
+  await deliverReplyPage(calls[2]);
+
+  await waitFor(async () => {
+    const cardFinal = await findCard(() => mainCommentList(), "根评论正文");
+    expect(
+      within(cardFinal).getByRole("button", { name: "查看全部 2 条回复" }),
+    ).toBeInTheDocument();
+    expect(within(cardFinal).getByText("新访客：他人刚发的新回复")).toBeInTheDocument();
+  });
+  expect(calls).toHaveLength(3);
 });
 });

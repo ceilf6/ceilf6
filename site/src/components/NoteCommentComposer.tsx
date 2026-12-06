@@ -68,6 +68,27 @@ function countNormalizedChars(raw: string): number {
   return Array.from(normalized).length;
 }
 
+/** 根据刷新后的会话与冲突码生成面向用户的身份冲突提示。 */
+export function formatViewerConflictMessage(
+  refreshed: ViewerSession,
+  prevUserId: number | null,
+  code: string,
+): string {
+  const nextUserId = refreshed.user?.id ?? null;
+  const identityChanged =
+    prevUserId !== nextUserId || code === "author_state_changed";
+  if (!refreshed.user && !refreshed.guestCommentsAllowed) {
+    return "登录会话已过期且当前已暂停访客评论；草稿已保留，请重新登录后发表。";
+  }
+  if (!identityChanged) {
+    return "安全令牌已更新，草稿已保留，请再次点击发表。";
+  }
+  if (refreshed.user) {
+    return `登录状态已更新为「${refreshed.user.displayName}」，草稿已保留，请确认身份后再次点击发表。`;
+  }
+  return "登录状态已变化（当前为「未登录用户」），草稿已保留，请确认身份后再次点击发表。";
+}
+
 export function NoteCommentComposer({
   slug,
   viewerStatus,
@@ -290,22 +311,16 @@ export function NoteCommentComposer({
               error: apiError,
               errorMessage: message,
               handledByComposer: mountedRef.current,
+              viewerRefreshed: false,
               submitted,
             });
             return;
           }
-          const nextUserId = refreshed.user?.id ?? null;
-          const identityChanged =
-            prevUserId !== nextUserId || apiError.code === "author_state_changed";
-
-          const message =
-            !refreshed.user && !refreshed.guestCommentsAllowed
-              ? "登录会话已过期且当前已暂停访客评论；草稿已保留，请重新登录后发表。"
-              : !identityChanged
-                ? "安全令牌已更新，草稿已保留，请再次点击发表。"
-                : refreshed.user
-                  ? `登录状态已更新为「${refreshed.user.displayName}」，草稿已保留，请确认身份后再次点击发表。`
-                  : "登录状态已变化（当前为「未登录用户」），草稿已保留，请确认身份后再次点击发表。";
+          const message = formatViewerConflictMessage(
+            refreshed,
+            prevUserId,
+            apiError.code,
+          );
           if (mountedRef.current) {
             setSubmitError(message);
           }
@@ -316,6 +331,7 @@ export function NoteCommentComposer({
             error: apiError,
             errorMessage: message,
             handledByComposer: mountedRef.current,
+            viewerRefreshed: true,
             submitted,
           });
           return;

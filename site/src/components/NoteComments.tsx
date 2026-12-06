@@ -17,24 +17,24 @@ import {
   type RootListMergeInput,
 } from "./noteCommentsListMerge";
 import {
-  claimCommentPendingRefresh,
+  acquireCommentPendingRefresh,
   clearCommentPendingRefresh,
-  forgetCommentRootSummaryUncertain,
   commentRootKey,
+  completeCommentRootSummary,
+  forgetCommentRootSummaryUncertain,
   getCommentEventSeq,
   getCommentPendingRefreshes,
   getCommentRootSnapshot,
-  getCommentSummaryApplyCount,
   getCommentRootSubscriberCount,
   getCommentRootTakeoverVersion,
   getCommentSlugEventsAfter,
+  getCommentSummaryApplyCount,
   hasCommentPendingRefresh,
+  isCommentPendingRefreshClaimedBy,
   isCommentRootTerminated,
   isCommentSummaryGuardValid,
   issueCommentSummaryGuard,
-  noteCommentRootSummaryApplied,
   notifyCommentRootDeleted,
-  openCommentPendingRefresh,
   releaseCommentPendingRefreshClaim,
   settleCommentWrite,
   startCommentWrite,
@@ -124,7 +124,10 @@ export function NoteComments({ slug }: NoteCommentsProps) {
    * 请求之后应用过的权威摘要优先保留：较旧的列表快照不得回退计数与预览。
    */
   const listApplyBaselineRef = useRef<number>(0);
-  const refreshCtrlsRef = useRef<Map<number, AbortController>>(new Map());
+  /** 每楼只保留一条在途容器刷新记录；认领代次与接管校验收口在 store。 */
+  const activeRefreshesRef = useRef<
+    Map<number, { ctrl: AbortController; claimToken: string }>
+  >(new Map());
   /** 本容器实例的标识：认领令牌用它区分不同实例。 */
   const instanceTokenRef = useRef<string>("");
   if (!instanceTokenRef.current) {
@@ -132,12 +135,6 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   }
   /** 认领令牌序号：同实例内每次发起刷新都用新令牌。 */
   const refreshClaimSeqRef = useRef(0);
-  /** 各根评论本容器持有的认领：代次 + 认领时的面板接管版本。 */
-  const claimInfoRef = useRef<
-    Map<number, { generation: number; takeoverVersion: number }>
-  >(new Map());
-  /** 各根评论当前有效的认领令牌。 */
-  const claimTokenRef = useRef<Map<number, string>>(new Map());
   /**
    * 当前 slug 的代次：切换札记时 +1。
    *
@@ -176,10 +173,11 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     slugSeqRef.current += 1;
     // 中止旧作用域仍在途的容器刷新：它们的响应已不可能落地，
     // 继续占用在途名额只会让新札记的同 rootId 刷新被误判为「已有在途请求」。
-    for (const ctrl of refreshCtrlsRef.current.values()) {
-      ctrl.abort();
+    for (const [rootId, active] of activeRefreshesRef.current.entries()) {
+      active.ctrl.abort();
+      releaseCommentPendingRefreshClaim(renderedSlug, rootId, active.claimToken);
     }
-    refreshCtrlsRef.current.clear();
+    activeRefreshesRef.current.clear();
     localCreatedRef.current = [];
     itemsRef.current = [];
     rootSummaryRef.current.clear();
@@ -344,10 +342,10 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       // 该楼已打开的面板进入终止态（作废在途读取、结束刷新责任）
       notifyCommentRootDeleted(slug, rootId);
       // 取消该楼仍在途的容器刷新：已删除的楼不需要再读
-      const ctrl = refreshCtrlsRef.current.get(rootId);
-      if (ctrl) {
-        ctrl.abort();
-        refreshCtrlsRef.current.delete(rootId);
+      const active = activeRefreshesRef.current.get(rootId);
+      if (active) {
+        active.ctrl.abort();
+        activeRefreshesRef.current.delete(rootId);
       }
       handleCommentDeleted(rootId);
     },
@@ -389,14 +387,15 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       if (guard && !isCommentSummaryGuardValid(guard)) return;
       const rootKey = commentRootKey(slug, rootId);
       if (getCommentRootSubscriberCount(rootKey) > 0) return;
-      // 这次权威读已生效：只完成该守卫对应的刷新代次
+      // 这次权威读已生效：由 store 统一按守卫代次完成刷新登记并记录摘要应用
       if (guard) {
-        clearCommentPendingRefresh(slug, rootId, guard.refreshGeneration);
+        completeCommentRootSummary(slug, rootId, {
+          appliedSeq: guard.seq,
+          token: guard.token,
+          refreshGeneration: guard.refreshGeneration,
+        });
       } else {
         clearCommentPendingRefresh(slug, rootId);
-      }
-      if (guard) {
-        noteCommentRootSummaryApplied(rootKey, guard.seq, guard.token);
       }
       applyRootSummary(rootId, root);
     },
@@ -475,131 +474,81 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     [slug],
   );
 
-  /**
-   * 释放本容器对某楼刷新责任的认领。
-   *
-   * 请求落定或失效后，认领不再代表「有在途请求接手」：
-   * 之后迟到的移交可以正常被接手（接管前发出、已失效的旧请求不算接手）。
-   */
-  const releaseClaim = useCallback(
-    (rootId: number, token: string) => {
-      // 只释放本次请求自己的认领：更新的请求已经换过令牌时不得清掉它的状态
-      if (claimTokenRef.current.get(rootId) !== token) return;
-      releaseCommentPendingRefreshClaim(slug, rootId, token);
-      claimTokenRef.current.delete(rootId);
-      claimInfoRef.current.delete(rootId);
+  /** 结束本次在途刷新记录并释放其认领（只释放自己的令牌）。 */
+  const releaseActiveRefresh = useCallback(
+    (rootId: number, ctrl: AbortController, claimToken: string) => {
+      const current = activeRefreshesRef.current.get(rootId);
+      if (current && current.ctrl === ctrl) {
+        activeRefreshesRef.current.delete(rootId);
+      }
+      releaseCommentPendingRefreshClaim(slug, rootId, claimToken);
     },
     [slug],
   );
 
   /**
-   * 这次读取的结果已不可应用：立即撤销它自己的在途登记与认领。
-   *
-   * 否则在 finally 释放之前，最后一次写入若失败落定，
-   * 容器仍会把它当成「已接手刷新」而跳过补刷，之后也没有新的触发点。
-   */
-  const abandonRefresh = useCallback(
-    (rootId: number, ctrl: AbortController, claimToken: string) => {
-      if (refreshCtrlsRef.current.get(rootId) === ctrl) {
-        refreshCtrlsRef.current.delete(rootId);
-      }
-      releaseClaim(rootId, claimToken);
-    },
-    [releaseClaim],
-  );
-
-  /**
    * 容器独占的权威摘要刷新：面板未打开时由它更新主卡片预览与「共 N 条回复」。
    *
-   * 受 latest-wins 序号保护：记录发起时该根评论的 seq，响应到达时若 seq 已变化
-   * 或仍有在途写入则丢弃；同一根评论只让最新发起的那次刷新生效。
-   *
-   * 刷新责任按代次去重：同一代责任已由本容器用有效请求接手时，
-   * 迟到的移交事件不再发第二次 GET。
+   * 认领、接管版本校验与按代次完成均收口在 store；容器只保留每楼一条活跃请求记录。
    */
   const refreshRootSummary = useCallback(
     (rootId: number, generation?: number) => {
       const rootKey = commentRootKey(slug, rootId);
-      // 该楼已确认不存在（终止状态记在模块级 store，跨挂载有效）：
-      // 不再为它创建或认领刷新责任
       if (isCommentRootTerminated(slug, rootId)) return;
-      // 面板已挂载并接管该楼摘要：容器不参与，避免旧响应覆盖面板的权威值
       if (getCommentRootSubscriberCount(rootKey) > 0) return;
-      // 同一代责任已由本容器接手且请求仍然有效：迟到的移交不再发第二次 GET。
-      // 请求已结束时锁已释放；面板此后接管过这份责任时认领即失效
-      // （接管方发出的请求已经写不了摘要，这次移交要重新执行）。
-      if (generation !== undefined) {
-        const claim = claimInfoRef.current.get(rootId);
-        if (
-          claim &&
-          claim.generation === generation &&
-          refreshCtrlsRef.current.has(rootId) &&
-          claim.takeoverVersion === getCommentRootTakeoverVersion(rootKey)
-        ) {
-          return;
-        }
+      const existing = activeRefreshesRef.current.get(rootId);
+      if (
+        generation !== undefined &&
+        existing &&
+        isCommentPendingRefreshClaimedBy(
+          slug,
+          rootId,
+          existing.claimToken,
+          generation,
+        )
+      ) {
+        return;
       }
-      // 写入守卫：令牌、接管版本与结算序号一次固定，响应到达时统一校验
       const guard = issueCommentSummaryGuard(rootKey);
-      // 认领该楼的刷新责任：已有未完成责任则沿用其代次，否则开一份新责任
-      // （store 登记是唯一事实来源：容器与面板共用同一份）
       const claimToken =
         instanceTokenRef.current + "#" + ++refreshClaimSeqRef.current;
-      const claimed = claimCommentPendingRefresh(slug, rootId, claimToken);
-      const effectiveGeneration =
-        claimed ?? openCommentPendingRefresh(slug, rootId, null);
-      // 该楼已确认不存在：这份刷新责任不成立
+      const effectiveGeneration = acquireCommentPendingRefresh(
+        slug,
+        rootId,
+        claimToken,
+      );
       if (effectiveGeneration === null) return;
-      claimInfoRef.current.set(rootId, {
-        generation: effectiveGeneration,
-        takeoverVersion: getCommentRootTakeoverVersion(rootKey),
-      });
-      claimTokenRef.current.set(rootId, claimToken);
 
       const ctrl = new AbortController();
-      refreshCtrlsRef.current.get(rootId)?.abort();
-      refreshCtrlsRef.current.set(rootId, ctrl);
+      existing?.ctrl.abort();
+      activeRefreshesRef.current.set(rootId, { ctrl, claimToken });
       clearSummaryError(rootId);
-      // 请求绑定发起时的 slug 代次：旧札记的迟到响应不得落地
       const requestSlugSeq = slugSeqRef.current;
 
       fetchCommentReplies(rootId, { signal: ctrl.signal })
         .then((page) => {
           if (ctrl.signal.aborted) return;
-          // 实例已卸载：不得写摘要，也不得清除共享的刷新登记
           if (!mountedRef.current) return;
-          // 请求作用域已过期（期间切换过札记）：旧响应不得写进当前列表
           if (slugSeqRef.current !== requestSlugSeq) return;
-          // 守卫失效：面板中途接管过、期间有写入落地或有更新的权威读取
-          if (!isCommentSummaryGuardValid(guard)) {
-            abandonRefresh(rootId, ctrl, claimToken);
+          if (
+            !isCommentSummaryGuardValid(guard) ||
+            getCommentRootSubscriberCount(rootKey) > 0 ||
+            getCommentRootSnapshot(rootKey).inFlight > 0
+          ) {
+            releaseActiveRefresh(rootId, ctrl, claimToken);
             return;
           }
-          // 请求期间面板重开并接管：容器不得再写摘要
-          if (getCommentRootSubscriberCount(rootKey) > 0) {
-            abandonRefresh(rootId, ctrl, claimToken);
-            return;
-          }
-          // 仍有在途写入：这次读到的摘要可能已经过期
-          if (getCommentRootSnapshot(rootKey).inFlight > 0) {
-            abandonRefresh(rootId, ctrl, claimToken);
-            return;
-          }
-          // 权威摘要已生效：只完成本次请求认领的刷新代次
-          clearCommentPendingRefresh(slug, rootId, effectiveGeneration);
-          // 这次读取发起于写入落定之后：摘要不再「可能已包含在途写入」
-          noteCommentRootSummaryApplied(rootKey, guard.seq, guard.token);
-          // 容器自己的刷新已通过令牌、接管与序号校验，直接应用
+          completeCommentRootSummary(slug, rootId, {
+            appliedSeq: guard.seq,
+            token: guard.token,
+            refreshGeneration: effectiveGeneration,
+          });
           applyRootSummary(rootId, page.root);
         })
         .catch((error: unknown) => {
           if (isAbortLike(error, ctrl.signal)) return;
-          // 实例已卸载：不得改动该楼的状态与共享登记
           if (!mountedRef.current) return;
-          // 请求作用域已过期（期间切换过札记）：
-          // 旧札记的 404 不得删除当前札记里相同 ID 的根评论
           if (slugSeqRef.current !== requestSlugSeq) return;
-          // 成功与 404 分支共用同一有效性判断：面板接管后容器不再改动该楼
           if (getCommentRootTakeoverVersion(rootKey) !== guard.takeoverVersion) {
             return;
           }
@@ -608,41 +557,32 @@ export function NoteComments({ slug }: NoteCommentsProps) {
             error.status === 404 &&
             error.code === "comment_not_found"
           ) {
-            // 根评论已确认不存在：刷新责任同时结束
             clearCommentPendingRefresh(slug, rootId);
             handleRootDeleted(rootId);
           } else if (isCommentSummaryGuardValid(guard)) {
-            setSummaryErrors(previous => new Set(previous).add(rootId));
+            setSummaryErrors((previous) => new Set(previous).add(rootId));
           }
         })
         .finally(() => {
-          if (refreshCtrlsRef.current.get(rootId) === ctrl) {
-            refreshCtrlsRef.current.delete(rootId);
-          }
-          // 请求结束：这份认领不再代表在途请求
-          // （失败时责任仍未完成，后续移交可以正常接手）
-          // 只释放本次请求自己的认领令牌
-          releaseClaim(rootId, claimToken);
+          releaseActiveRefresh(rootId, ctrl, claimToken);
         });
     },
-    [abandonRefresh, applyRootSummary, clearSummaryError, handleRootDeleted, releaseClaim, slug],
+    [
+      applyRootSummary,
+      clearSummaryError,
+      handleRootDeleted,
+      releaseActiveRefresh,
+      slug,
+    ],
   );
 
-  /**
-   * 该楼是否已有仍有效的在途刷新请求。
-   *
-   * 失败写入不改变成功写入序号，因此上一次成功写入发起的 GET 仍有资格写摘要：
-   * 这时为了「补做仍欠的刷新」把它中止掉再发一次，第二次若失败，
-   * 主卡片就停在删除前的计数与预览，而且没有任何错误提示。
-   */
+  /** 该楼是否已有仍有效的在途刷新请求（直接由 store 校验认领与接管版本）。 */
   const hasValidInflightRefresh = useCallback(
     (rootId: number) => {
-      if (!refreshCtrlsRef.current.has(rootId)) return false;
-      const claim = claimInfoRef.current.get(rootId);
-      if (!claim) return false;
+      const active = activeRefreshesRef.current.get(rootId);
       return (
-        claim.takeoverVersion ===
-        getCommentRootTakeoverVersion(commentRootKey(slug, rootId))
+        active !== undefined &&
+        isCommentPendingRefreshClaimedBy(slug, rootId, active.claimToken)
       );
     },
     [slug],
@@ -721,7 +661,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     getCommentPendingRefreshes(slug).forEach((pending) => {
       if (pending.parentId === null) return;
       // 本实例已为该楼发起过刷新：不重复（StrictMode 重复挂载）
-      if (refreshCtrlsRef.current.has(pending.parentId)) return;
+      if (activeRefreshesRef.current.has(pending.parentId)) return;
       // 带代次接手：与迟到的移交事件落在同一份责任上，不会多发一次 GET
       refreshRootSummary(pending.parentId, pending.generation);
     });
