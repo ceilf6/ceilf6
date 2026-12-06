@@ -369,61 +369,29 @@ export function NoteCommentThread({
   );
 
   const applyPage = useCallback(
-    (request: PendingRequest, page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null }) => {
-      // 更新的读取已经成功应用过：这份旧响应不得再回退列表、游标与发表目标
-      const superseded = scheduler.isSupersededByApplied(request);
-      // 这份请求发出之后列表被替换过：旧版本的翻页响应一律不再落地
-      const listReplacedSince = scheduler.isListReplacedSince(request);
-      const stale = superseded || listReplacedSince;
+    (
+      request: PendingRequest,
+      page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null },
+    ) => {
       const previousReplies = repliesRef.current;
-      // 核对读不是权威读：不登记请求身份，也不登记列表身份。
-      if (!superseded && request.type !== "verify") {
-        scheduler.markApplied(request.cursor, request.id);
-        // 列表读取（首屏 / 翻页 / 重建）才登记列表身份：
-        // 摘要刷新不写列表，不能替代列表读取。
-        if (request.type !== "refresh") {
-          scheduler.markAppliedList(request.cursor, request.id);
-        }
-      }
+      // 响应写入权全部由调度器一次算清：面板只按决定更新状态。
+      const decision = scheduler.resolvePageResponse(request, page.nextAfter);
 
-      // 权威响应是否覆盖整楼：无游标且没有后续页时，这份响应就是全部回复。
-      const coversWholeThread =
-        request.cursor === null && page.nextAfter === null;
-      // 只有显式 rebuild 才替换整份列表与游标：
-      // refresh 只负责覆盖根摘要，不得按响应形状隐式改写列表或清空 nextAfter；
-      // 若整楼响应证明本地需要替换列表，由下方 decideReconciliation 触发显式重建。
-      const replacesList = !listReplacedSince && request.type === "rebuild";
-      /** 被更新的读取取代的末页：整包丢弃并按原游标重读，不参与下面任何判定。 */
-      let discardedTailPage = false;
-      if (replacesList) {
-        applyReplies(
-          mergeReplyItems([], page.items, deletedIdsRef.current),
-        );
+      if (decision.listOp === "replace") {
+        applyReplies(mergeReplyItems([], page.items, deletedIdsRef.current));
         applyNextAfter(page.nextAfter);
         setLoadMoreError(null);
-        scheduler.replaceListVersion(page.nextAfter);
         syncLoadingMore();
-      } else if (request.type === "advance" && !listReplacedSince) {
-        if (superseded && page.nextAfter === null) {
-          discardedTailPage = true;
-          scheduler.addPendingRefetch({ type: "advance", cursor: request.cursor });
-        } else {
-          applyReplies(
-            mergeReplyItems(repliesRef.current, page.items, deletedIdsRef.current),
-          );
-          applyNextAfter(page.nextAfter);
-        }
+      } else if (decision.listOp === "merge") {
+        applyReplies(
+          mergeReplyItems(repliesRef.current, page.items, deletedIdsRef.current),
+        );
+        applyNextAfter(page.nextAfter);
       }
-      // 其余情况（部分页摘要刷新 / 被取代的整楼响应 / 旧列表版本的翻页）不改列表与游标
 
-      // 摘要写入权：同一轮里更早发起的请求后到时不得覆盖更新的权威摘要，
-      // 也不得把游标改回旧值（否则下一次结算刷新会从旧游标重发）。
-      if (request.type !== "verify" && scheduler.applySummaryToken(request.summaryToken)) {
-        scheduler.setLastAppliedCursor(request.cursor);
+      if (decision.applySummary) {
         applyRoot(page.root);
-        // 这次权威读已生效：摘要刷新失败的提示消失，失败的摘要描述也一并作废
         setSummaryError(null);
-        scheduler.setFailedSummary(null);
         // 由 store 统一按本次请求代次完成刷新登记并记录权威摘要应用状态
         completeCommentRootSummary(slug, rootId, {
           appliedSeq: request.seqAtStart,
@@ -432,25 +400,18 @@ export function NoteCommentThread({
         summaryRef.current?.(page.root);
       }
 
-      // 首屏、翻页与重建成功应用后都回到就绪态：
-      // 手动重试（重建）也必须结束「正在读取」的错误态展示。
-      if (
-        request.type !== "refresh" &&
-        request.type !== "verify" &&
-        request.cursor === null
-      ) {
+      if (decision.markReady) {
         setStatus("ready");
         setErrorMessage(null);
-        // 列表已装载成功：失败请求的描述失效，后续结算不再沿用它
-        scheduler.setRetrySpec(null);
       }
 
-      // 被取代的末页整包丢弃：条目、游标与一致性判定都交给按原游标的重读。
-      if (discardedTailPage) return;
+      if (decision.reissueRebuild) {
+        requestRebuild();
+      }
+      if (decision.skipFollowUp) return;
 
-      // 「是否可以宣告列表完整」集中在一处纯逻辑里（见 decideReconciliation）：
-      // 覆盖区间身份不一致、尾条与权威最新回复不一致、末页条数不一致 → 替换重建；
-      // 尾页刷新返回后续游标、区间外尾部不可信 → 按新游标读一次权威尾页对账。
+      const coversWholeThread =
+        request.cursor === null && page.nextAfter === null;
       const action = decideReconciliation({
         local: repliesRef.current,
         localComplete: nextAfterRef.current === null,
@@ -460,8 +421,8 @@ export function NoteCommentThread({
         nextAfter: page.nextAfter,
         replyCount: page.root.replyCount,
         latestReplyId: page.root.latestReply?.id ?? null,
-        stale,
-        replacesList,
+        stale: decision.stale,
+        replacesList: decision.listOp === "replace",
       });
       if (action.kind === "rebuild") {
         requestRebuild();
@@ -469,7 +430,7 @@ export function NoteCommentThread({
         requestTailVerification(action.cursor);
       }
 
-      if (!stale || replacesList) {
+      if (!decision.stale) {
         // 发表目标校验：若当前目标落在服务端覆盖区间 (after, nextAfter] 内却不在响应中
         // （或整楼已读完且本地缺少它），即确认已删除——复用删除清理并保留草稿；
         // 区间外的目标继续保留，避免误清仍在后续页的合法目标。

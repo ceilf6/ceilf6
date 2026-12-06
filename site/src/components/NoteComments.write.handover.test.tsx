@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { StrictMode, useLayoutEffect, useRef, useState } from "react";
 import { NoteComments } from "./NoteComments";
 import { resetCommentWriteStore, settleCommentWrite, startCommentWrite } from "./commentWriteStore";
-import { MEMBER_SESSION, applyServerDelete, applyServerReply, closeThread, deferred, deferredReplies, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, publishReply, replyItem, replyRange, rootItem, snapshotReplies, threadReplyList, withReply, withoutReply } from "./noteCommentsWriteTestKit";
+import { MEMBER_SESSION, applyServerDelete, applyServerReply, closeThread, deferred, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, publishReply, replyItem, replyRange, rootItem, snapshotReplies, threadReplyList, withReply, withoutReply } from "./noteCommentsWriteTestKit";
 import { deliverReplyPage, expandMoreReplies } from "./noteCommentsWritePaginationSetup";
 import { CommentApiError } from "../data/comments";
 import type { Deferred } from "./noteCommentsWriteTestKit";
@@ -37,8 +37,15 @@ it("根删除发生在面板订阅之前，打开时直接显示终止态", asyn
 
 it("挂载空窗：布局订阅前落定的结算由首屏读取承担，面板只发一次 GET", async () => {
     const api = installApi();
-    const { queue, replies } = deferredReplies();
-    api.state.replies = replies;
+    const captured: Array<{
+      pending: Deferred<unknown>;
+      signal?: AbortSignal | null;
+    }> = [];
+    api.state.replies = (_after, _rootId, signal) => {
+      const pending = deferred<unknown>();
+      captured.push({ pending, signal });
+      return pending.promise;
+    };
 
     // 渲染期落定一次写入：它发生在面板首帧之后、布局订阅之前，
     // 面板只能在挂载补发里拿到这次结算。
@@ -101,15 +108,19 @@ it("挂载空窗：布局订阅前落定的结算由首屏读取承担，面板�
       within(card).queryByRole("button", { name: "查看全部 2 条回复" }),
     ).toBeNull();
 
-    // 这次结算的权威读取由首屏请求承担：面板只发一次 GET（StrictMode 双挂载前一次已中止）。
+    // 放行前核对 AbortSignal：StrictMode 首次挂载发出的面板 GET 已被取消，
+    // 面板侧恰好只有一条有效首屏 GET（另有一条容器在面板订阅前发出的刷新 GET，
+    // 挂载补发不会再额外发出第二条面板 refresh GET）。
     await waitFor(() => {
-      expect(queue.length).toBeGreaterThanOrEqual(2);
+      expect(captured.some((entry) => entry.signal?.aborted)).toBe(true);
     });
+    const active = captured.filter((entry) => !entry.signal?.aborted);
+    expect(active).toHaveLength(2);
     const countBeforeResolve = api.repliesCalls.length;
 
     // 放行挂起响应：最终列表包含新回复，不因补发额外多发一次 refresh GET
     await act(async () => {
-      queue.forEach((pending) => {
+      captured.forEach(({ pending }) => {
         pending.resolve({
           root: rootItem({ replyCount: 1 }),
           items: [replyItem(500, { body: "空窗期落定的回复" })],

@@ -98,6 +98,9 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const loadMoreCtrlRef = useRef<AbortController | null>(null);
   const conflictCtrlRef = useRef<AbortController | null>(null);
   const conflictPromiseRef = useRef<Promise<ViewerSession | null> | null>(null);
+  /** 会话读取（首屏加载、手动重试、冲突恢复）共用请求代次与控制器，防止旧首屏覆盖新令牌。 */
+  const viewerCtrlRef = useRef<AbortController | null>(null);
+  const viewerRequestSeqRef = useRef(0);
   const localCreatedRef = useRef<CommentItem[]>([]);
   /**
    * 列表项的同步镜像：根列表响应与写入摘要都要逐根比对，
@@ -199,6 +202,9 @@ export function NoteComments({ slug }: NoteCommentsProps) {
 
   useEffect(() => {
     const ctrl = new AbortController();
+    const requestSeq = ++viewerRequestSeqRef.current;
+    viewerCtrlRef.current?.abort();
+    viewerCtrlRef.current = ctrl;
     conflictCtrlRef.current?.abort();
     conflictCtrlRef.current = null;
     conflictPromiseRef.current = null;
@@ -207,7 +213,9 @@ export function NoteComments({ slug }: NoteCommentsProps) {
 
     fetchViewerSession(ctrl.signal)
       .then((session) => {
-        if (ctrl.signal.aborted) return;
+        if (ctrl.signal.aborted || viewerRequestSeqRef.current !== requestSeq) {
+          return;
+        }
         setViewer(session);
         setViewerStatus("ready");
         lastSyncedRef.current = session;
@@ -215,12 +223,20 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         syncSession(session);
       })
       .catch((error: unknown) => {
-        if (isAbortLike(error, ctrl.signal)) return;
+        if (
+          isAbortLike(error, ctrl.signal) ||
+          viewerRequestSeqRef.current !== requestSeq
+        ) {
+          return;
+        }
         setViewerStatus("error");
       });
 
     return () => {
       ctrl.abort();
+      if (viewerCtrlRef.current === ctrl) {
+        viewerCtrlRef.current = null;
+      }
       conflictCtrlRef.current?.abort();
       conflictCtrlRef.current = null;
       conflictPromiseRef.current = null;
@@ -255,6 +271,9 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     }
 
     const ctrl = new AbortController();
+    const requestSeq = ++viewerRequestSeqRef.current;
+    viewerCtrlRef.current?.abort();
+    viewerCtrlRef.current = ctrl;
     conflictCtrlRef.current = ctrl;
 
     const pending = (async () => {
@@ -262,8 +281,12 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         const refreshed = await fetchViewerSession(ctrl.signal);
         if (ctrl.signal.aborted) return null;
         // 应用前再校验一次：新页面可能已经应用了更新的会话，
-        // 旧 GET 后到不得回退它，也不得取消正在进行的 provider 刷新。
-        if (!mountedRef.current || slugSeqRef.current !== requestSlugSeq) {
+        // 或本容器已发起更晚的会话读取（手动重试/切页）。
+        if (
+          !mountedRef.current ||
+          slugSeqRef.current !== requestSlugSeq ||
+          viewerRequestSeqRef.current !== requestSeq
+        ) {
           return null;
         }
         setViewer(refreshed);
@@ -273,11 +296,18 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         syncSession(refreshed);
         return refreshed;
       } catch (error: unknown) {
-        if (!isAbortLike(error, ctrl.signal) && mountedRef.current) {
+        if (
+          !isAbortLike(error, ctrl.signal) &&
+          mountedRef.current &&
+          viewerRequestSeqRef.current === requestSeq
+        ) {
           setViewerStatus("error");
         }
         return null;
       } finally {
+        if (viewerCtrlRef.current === ctrl) {
+          viewerCtrlRef.current = null;
+        }
         if (conflictCtrlRef.current === ctrl) {
           conflictCtrlRef.current = null;
           conflictPromiseRef.current = null;

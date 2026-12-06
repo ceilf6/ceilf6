@@ -49,6 +49,27 @@ export interface PendingRequest {
 export type PendingRefetch = RequestSpec;
 
 /**
+ * 一次分页/摘要/重建/核对响应的完整写入权限决定。
+ *
+ * 所有请求类型的列表写入、游标推进、摘要回写、就绪态切换、目标校验与重读责任
+ * 全部由调度器一次算清；面板只需按决定应用状态，不再分散判断请求新旧。
+ */
+export interface PageResponseDecision {
+  /** 列表与游标更新方式：replace = 替换整份列表与游标，merge = 合并条目并推进游标，none = 不改列表与游标。 */
+  listOp: "replace" | "merge" | "none";
+  /** 是否允许写回根摘要、通知容器并按代次完成刷新登记。 */
+  applySummary: boolean;
+  /** 是否允许退出首屏/重建错误态并清空失败恢复描述。 */
+  markReady: boolean;
+  /** 本次响应是否已过期（被更新读取取代或属于旧列表版本）：供对账与目标校验使用。 */
+  stale: boolean;
+  /** 是否整包跳过后续对账与目标校验（被取代的末页或被取代的重建已安排重读）。 */
+  skipFollowUp: boolean;
+  /** 是否需要立即为被取代的重建重发一次首屏重建（保留重建责任）。 */
+  reissueRebuild: boolean;
+}
+
+/**
  * 已发出的请求 → 可重发描述：类型与游标成对取出。
  *
  * 重建的游标恒为 null：重建会替换整份列表，
@@ -640,6 +661,115 @@ export class CommentThreadScheduler {
     if (this.isRebuildInFlight()) return null;
     this.retainPendingRefetch((item) => item.type !== "verify");
     return this.takeStrongestRefetch();
+  }
+
+  /**
+   * 一次响应到达后的统一写入权仲裁：
+   * 按请求类型、是否被更新读取取代、是否跨越列表版本与摘要令牌，
+   * 一次性算出列表、游标、摘要、就绪态与补重发权限，并同步更新调度器内部状态。
+   */
+  resolvePageResponse(
+    request: PendingRequest,
+    pageNextAfter: number | null,
+  ): PageResponseDecision {
+    const superseded = this.isSupersededByApplied(request);
+    const listReplacedSince = this.isListReplacedSince(request);
+    const stale = superseded || listReplacedSince;
+
+    // 1. 核对读（verify）：无权写列表、游标、摘要或就绪态。
+    if (request.type === "verify") {
+      return {
+        listOp: "none",
+        applySummary: false,
+        markReady: false,
+        stale,
+        skipFollowUp: false,
+        reissueRebuild: false,
+      };
+    }
+
+    // 2. 重建（rebuild）：已被更新的权威读取取代时不得提交旧列表与旧游标
+    //    （否则会留下「总数 21 却只列 20 且无展开入口」），保留重建责任并重发。
+    if (request.type === "rebuild") {
+      if (stale) {
+        return {
+          listOp: "none",
+          applySummary: false,
+          markReady: false,
+          stale: true,
+          skipFollowUp: true,
+          reissueRebuild: !listReplacedSince,
+        };
+      }
+      this.markApplied(request.cursor, request.id);
+      this.markAppliedList(request.cursor, request.id);
+      this.replaceListVersion(pageNextAfter);
+      const applySummary = this.applySummaryToken(request.summaryToken);
+      if (applySummary) {
+        this.setLastAppliedCursor(request.cursor);
+        this.setFailedSummary(null);
+      }
+      this.setRetrySpec(null);
+      return {
+        listOp: "replace",
+        applySummary,
+        markReady: true,
+        stale: false,
+        skipFollowUp: false,
+        reissueRebuild: false,
+      };
+    }
+
+    // 3. 摘要刷新（refresh）：绝不改写列表或游标，只按摘要令牌争夺根摘要写入权。
+    if (request.type === "refresh") {
+      if (!superseded) {
+        this.markApplied(request.cursor, request.id);
+      }
+      const applySummary = this.applySummaryToken(request.summaryToken);
+      if (applySummary) {
+        this.setLastAppliedCursor(request.cursor);
+        this.setFailedSummary(null);
+      }
+      return {
+        listOp: "none",
+        applySummary,
+        markReady: false,
+        stale,
+        skipFollowUp: false,
+        reissueRebuild: false,
+      };
+    }
+
+    // 4. 分页/首屏读取（advance）：
+    //    已被更新读取取代的末页整包丢弃并按原游标入队重读；旧列表版本翻页不落地。
+    if (!superseded) {
+      this.markApplied(request.cursor, request.id);
+      this.markAppliedList(request.cursor, request.id);
+    }
+    const discardedTailPage =
+      !listReplacedSince && superseded && pageNextAfter === null;
+    if (discardedTailPage) {
+      this.addPendingRefetch({ type: "advance", cursor: request.cursor });
+    }
+    const listOp: PageResponseDecision["listOp"] =
+      !listReplacedSince && !discardedTailPage ? "merge" : "none";
+    const applySummary = this.applySummaryToken(request.summaryToken);
+    if (applySummary) {
+      this.setLastAppliedCursor(request.cursor);
+      this.setFailedSummary(null);
+    }
+    const markReady = request.cursor === null && !discardedTailPage;
+    if (markReady) {
+      this.setRetrySpec(null);
+    }
+    return {
+      listOp,
+      applySummary,
+      markReady,
+      stale,
+      skipFollowUp: discardedTailPage,
+      reissueRebuild: false,
+    };
   }
 
   /** 某游标上最近一次成功应用的请求 id。 */

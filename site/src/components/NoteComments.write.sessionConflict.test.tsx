@@ -271,4 +271,110 @@ it("真实卸载并返回同一楼后交付旧 csrf_failed 且当前容器刷新
   expect(panelComposer(dialog2)).toHaveValue("刷新失败时保留的草稿");
   expect(api.postBodies).toHaveLength(1);
 });
+
+it("真实卸载重挂载后挂起首屏会话 GET，旧 POST 冲突恢复先成功再交付旧会话：面板、共享会话与下次手动 POST 均使用新令牌且无自动重发", async () => {
+  const api = installApi();
+  const OLD_SESSION: ViewerSession = {
+    user: null,
+    csrfToken: "csrf-stale",
+    guestCommentsAllowed: true,
+  };
+  const FRESH_SESSION: ViewerSession = {
+    user: null,
+    csrfToken: "csrf-fresh",
+    guestCommentsAllowed: true,
+  };
+  // 重挂载后挂起首屏会话 GET（不响应 abort），随后冲突恢复直接返回 FRESH_SESSION
+  let holdInitialRemountSession = false;
+  const heldInitialSessions: Array<Deferred<unknown>> = [];
+  let serverSession: ViewerSession = OLD_SESSION;
+  api.state.sessionRequest = () => {
+    if (holdInitialRemountSession) {
+      const pending = deferred<unknown>();
+      heldInitialSessions.push(pending);
+      return pending.promise;
+    }
+    return serverSession;
+  };
+  const firstPost = deferred<Response>();
+  let postIndex = 0;
+  api.state.post = () => {
+    postIndex += 1;
+    if (postIndex === 1) return firstPost.promise;
+    return Promise.resolve(
+      jsonResponse(
+        {
+          id: 502,
+          body: "跨页冲突后手动重发",
+          createdAt: "2026-12-04T09:00:00Z",
+          canDelete: false,
+          author: { kind: "guest", id: null, displayName: "访客丙" },
+          parentId: 401,
+          replyTo: null,
+          replyCount: 0,
+          latestReply: null,
+        },
+        201,
+      ),
+    );
+  };
+
+  const first = render(
+    <SessionProvider>
+      <SessionProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  const dialog = await openThreadViaReply();
+  await publishReply(dialog, "跨页冲突后手动重发");
+  await waitFor(() => expect(api.postBodies).toHaveLength(1));
+  expect(api.postCsrfTokens[0]).toBe("csrf-stale");
+
+  // 真实卸载并重新挂载：挂起新挂载的首屏 /api/me/（含 SessionProvider 与 NoteComments 的首屏读取）
+  first.unmount();
+  holdInitialRemountSession = true;
+  render(
+    <SessionProvider>
+      <SessionProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  const dialog2 = await openThreadViaReply();
+  await waitFor(() => {
+    expect(heldInitialSessions.length).toBeGreaterThanOrEqual(1);
+  });
+
+  // 放行冲突恢复读取直接拿到新令牌，先交付旧 POST 的 csrf_failed
+  holdInitialRemountSession = false;
+  serverSession = FRESH_SESSION;
+  await act(async () => {
+    firstPost.resolve(
+      jsonResponse({ code: "csrf_failed", message: "安全令牌已失效。" }, 403),
+    );
+    await Promise.resolve();
+  });
+
+  await waitFor(() => {
+    expect(screen.getByText("共享会话：csrf-fresh")).toBeInTheDocument();
+  });
+  await waitFor(() => {
+    expect(
+      within(dialog2).getByText("安全令牌已更新，草稿已保留，请再次点击发表。"),
+    ).toBeInTheDocument();
+  });
+  // 无自动重发
+  expect(api.postBodies).toHaveLength(1);
+
+  // 现在才交付挂起的旧首屏会话响应（csrf-stale）：不得覆盖新令牌
+  await act(async () => {
+    heldInitialSessions.forEach((pending) => pending.resolve(OLD_SESSION));
+    await Promise.resolve();
+  });
+  expect(screen.getByText("共享会话：csrf-fresh")).toBeInTheDocument();
+
+  // 下一次手动 POST 必须携带新令牌 csrf-fresh
+  fireEvent.click(within(dialog2).getByRole("button", { name: "发表回复" }));
+  await waitFor(() => expect(api.postBodies).toHaveLength(2));
+  expect(api.postCsrfTokens[1]).toBe("csrf-fresh");
+});
 });

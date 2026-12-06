@@ -505,4 +505,107 @@ describe("楼中楼重建恢复", () => {
     expect(within(dialog).getByText("相关回复共 20 条")).toBeInTheDocument();
     expect(calls.length).toBe(3);
   });
+
+  it("被更新摘要取代的旧重建不得提交旧列表与空游标：只补发一次重建且第 21 条仍可达", async () => {
+    const api = installApi();
+    // 初始 41 条（402–442）：首屏 402–421（游标 421），第 2 页 422–441（游标 441），末页 442
+    let serverReplies = replyRange(402, 442);
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    api.state.post = () => {
+      const created = replyItem(500, { body: "本地发表的回复" });
+      serverReplies = withReply(serverReplies, created);
+      return jsonResponse(created, 201);
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await deliverReplyPage(calls[0]);
+    const page2 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page2);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+
+    // 发表第 42 条（500）→ 结算刷新（calls[2], after=421）失败 500，留下「重试读取摘要」
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls[2].after).toBe(421);
+    await act(async () => {
+      calls[2].fail();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByRole("button", { name: "重试读取摘要" }),
+      ).toBeInTheDocument();
+    });
+
+    // 他人删除前 22 条（402–423），服务端只剩 20 条（424–442 + 500，无后续游标）
+    serverReplies = serverReplies.filter((item) => Number(item.id) >= 424);
+
+    // 先展开末页（calls[3], after=441），再点「重试读取摘要」（calls[4], after=421，令牌更新）
+    const tailPage = await expandMoreReplies(dialog, calls, 441);
+    fireEvent.click(within(dialog).getByRole("button", { name: "重试读取摘要" }));
+    await waitFor(() => expect(calls).toHaveLength(5));
+    expect(calls[4].after).toBe(421);
+
+    // 末页（calls[3]）先返回：本地 42 条 !== 权威 20 条 → 触发首屏重建（calls[5], after=null, 捕获 20 条且 nextAfter=null）
+    await deliverReplyPage(tailPage);
+    await waitFor(() => expect(calls).toHaveLength(6));
+    expect(calls[5].after).toBeNull();
+    expect(calls[5].snapshot).toHaveLength(20);
+
+    // calls[4]（after=421，令牌大于 calls[3]）失败 500 → 重试入口重现，此时旧重建 calls[5] 仍在途
+    await act(async () => {
+      calls[4].fail();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByRole("button", { name: "重试读取摘要" }),
+      ).toBeInTheDocument();
+    });
+
+    // 服务端新增第 21 条（501）
+    serverReplies = withReply(
+      serverReplies,
+      replyItem(501, { body: "第 21 条新回复" }),
+    );
+
+    // 用户点击「重试读取摘要」发出更新的跨游标摘要刷新（calls[6], after=421, 捕获 21 条）并先于旧重建返回
+    fireEvent.click(within(dialog).getByRole("button", { name: "重试读取摘要" }));
+    await waitFor(() => expect(calls).toHaveLength(7));
+    expect(calls[6].after).toBe(421);
+    await deliverReplyPage(calls[6]);
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 21 条")).toBeInTheDocument();
+    });
+
+    // 交付被取代的旧重建（calls[5], 20 条且 nextAfter=null）：
+    // 不得提交旧列表或把 nextAfter 写为 null，必须补发恰好一次新重建（calls[7], after=null）
+    await deliverReplyPage(calls[5]);
+    await waitFor(() => expect(calls).toHaveLength(8));
+    expect(calls[7].after).toBeNull();
+    expect(calls[7].snapshot).toHaveLength(21);
+
+    // 交付新重建：首屏 20 条且仍有后续游标，展开后第 21 条可达，且不再额外重建
+    await deliverReplyPage(calls[7]);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    expect(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    ).toBeInTheDocument();
+
+    const lastPage = await expandMoreReplies(dialog, calls, 500);
+    await deliverReplyPage(lastPage);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(21);
+    });
+    expect(within(dialog).getByText("第 21 条新回复")).toBeInTheDocument();
+    expect(within(dialog).getByText("相关回复共 21 条")).toBeInTheDocument();
+    // 全程仅补发一次重建（calls[7]），随后是用户手动展开（calls[8]）
+    expect(calls).toHaveLength(9);
+  });
 });

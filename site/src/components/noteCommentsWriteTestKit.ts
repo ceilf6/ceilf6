@@ -197,7 +197,11 @@ export interface ApiMock {
     ) => Response | Promise<Response>;
     /** 可以返回 Response，也可以返回 JSON 负载（由 mock 现场构造 Response）。 */
     list?: () => unknown;
-    replies?: (after: number | null, rootId: number) => unknown;
+    replies?: (
+      after: number | null,
+      rootId: number,
+      signal?: AbortSignal | null,
+    ) => unknown;
     session?: Record<string, unknown>;
     /**
      * 会话读取的钩子：可以返回 Response，也可以返回 JSON 负载或 Promise。
@@ -205,13 +209,15 @@ export interface ApiMock {
      * 用于「同一次挂载里会话先后不同」的用例：容器与共享会话提供方各自发一次 GET，
      * 测试需要逐次决定返回哪一份会话，或把某一次挂起后择机交付。
      */
-    sessionRequest?: () => unknown;
+    sessionRequest?: (signal?: AbortSignal | null) => unknown;
   };
   listCalls: string[];
   repliesCalls: string[];
   /** 会话读取请求的 URL：用于断言「不得再发一次会话 GET」。 */
   sessionCalls: string[];
   postBodies: Record<string, unknown>[];
+  /** 每次 POST 评论携带的 X-CSRFToken 请求头。 */
+  postCsrfTokens: Array<string | null>;
   deleteIds: number[];
   /** 删除请求体（JSON 字符串）：用于断言确认时携带的回复数。 */
   deleteBodies: string[];
@@ -358,6 +364,7 @@ export function installApi(): ApiMock {
     repliesCalls: [],
     sessionCalls: [],
     postBodies: [],
+    postCsrfTokens: [],
     deleteIds: [],
     deleteBodies: [],
   };
@@ -377,7 +384,7 @@ export function installApi(): ApiMock {
     if (url === "/api/me/") {
       api.sessionCalls.push(url);
       if (api.state.sessionRequest) {
-        const result = await api.state.sessionRequest();
+        const result = await api.state.sessionRequest(init?.signal);
         return result instanceof Response ? result : jsonResponse(result);
       }
       return jsonResponse(api.state.session ?? GUEST_SESSION);
@@ -394,6 +401,8 @@ export function installApi(): ApiMock {
 
     if (method === "POST" && url.endsWith("/comments/")) {
       api.postBodies.push(body ?? {});
+      const headers = new Headers(init?.headers);
+      api.postCsrfTokens.push(headers.get("X-CSRFToken"));
       if (api.state.post) return api.state.post(body ?? {}, init?.signal);
       const bodyText = String(body?.body ?? "");
       const parentId = body?.parentId;
@@ -429,7 +438,7 @@ export function installApi(): ApiMock {
         ? Number(url.slice(url.indexOf("after=") + 6))
         : null;
       if (api.state.replies) {
-        const result = await api.state.replies(after, rootId);
+        const result = await api.state.replies(after, rootId, init?.signal);
         return result instanceof Response ? result : jsonResponse(result);
       }
       const key = after === null ? "first" : String(after);

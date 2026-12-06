@@ -256,6 +256,92 @@ describe("楼中楼面板请求调度", () => {
       cursor: 30,
     });
   });
+
+  it("响应写入权一次算清：四类请求的列表、游标、摘要与重发权限符合契约", () => {
+    const scheduler = new CommentThreadScheduler();
+    // 1. advance（首屏）正常落地：合并列表、写摘要、标记就绪
+    const first = scheduler.issue(
+      { type: "advance", cursor: null },
+      new AbortController(),
+      0,
+    );
+    expect(scheduler.resolvePageResponse(first, 20)).toEqual({
+      listOp: "merge",
+      applySummary: true,
+      markReady: true,
+      stale: false,
+      skipFollowUp: false,
+      reissueRebuild: false,
+    });
+
+    // 2. refresh 落地：绝不写列表或游标，只写摘要
+    const refresh = scheduler.issue(
+      { type: "refresh", cursor: 20 },
+      new AbortController(),
+      1,
+    );
+    expect(scheduler.resolvePageResponse(refresh, null)).toEqual({
+      listOp: "none",
+      applySummary: true,
+      markReady: false,
+      stale: false,
+      skipFollowUp: false,
+      reissueRebuild: false,
+    });
+
+    // 3. verify 落地：不写列表、游标、摘要或就绪态
+    const verify = scheduler.issue(
+      { type: "verify", cursor: 20 },
+      new AbortController(),
+      1,
+    );
+    expect(scheduler.resolvePageResponse(verify, null)).toEqual({
+      listOp: "none",
+      applySummary: false,
+      markReady: false,
+      stale: false,
+      skipFollowUp: false,
+      reissueRebuild: false,
+    });
+
+    // 4. 被更新的摘要刷新取代的重建：不得提交旧列表与旧游标，要求保留重建责任重发
+    const staleRebuild = scheduler.issue(
+      { type: "rebuild", cursor: null },
+      new AbortController(),
+      1,
+    );
+    const newerRefresh = scheduler.issue(
+      { type: "refresh", cursor: 20 },
+      new AbortController(),
+      1,
+    );
+    expect(scheduler.resolvePageResponse(newerRefresh, null).applySummary).toBe(
+      true,
+    );
+    expect(scheduler.resolvePageResponse(staleRebuild, null)).toEqual({
+      listOp: "none",
+      applySummary: false,
+      markReady: false,
+      stale: true,
+      skipFollowUp: true,
+      reissueRebuild: true,
+    });
+
+    // 5. 未被取代的新重建落地：替换列表与游标、写摘要并标记就绪
+    const freshRebuild = scheduler.issue(
+      { type: "rebuild", cursor: null },
+      new AbortController(),
+      1,
+    );
+    expect(scheduler.resolvePageResponse(freshRebuild, 20)).toEqual({
+      listOp: "replace",
+      applySummary: true,
+      markReady: true,
+      stale: false,
+      skipFollowUp: false,
+      reissueRebuild: false,
+    });
+  });
 });
 
 /** 连续的回复条目（按 id 升序）：便于构造对账判定的输入。 */
