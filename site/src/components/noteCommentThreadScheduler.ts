@@ -656,6 +656,25 @@ export class CommentThreadScheduler {
     return true;
   }
 
+  /**
+   * 成功与失败响应共用的准入、丢弃与入队判定：
+   * - 已被同游标新请求取代 → ignore；
+   * - 写入期间或写入序号已推进 → 入队待重发并返回 discard；
+   * - 其余放行并返回 apply。
+   */
+  gateResponse(
+    request: PendingRequest,
+    currentSeq: number,
+    currentInFlight: number,
+  ): "ignore" | "discard" | "apply" {
+    if (!this.isCurrent(request)) return "ignore";
+    if (request.seqAtStart !== currentSeq || currentInFlight > 0) {
+      this.enqueueDiscarded(request);
+      return "discard";
+    }
+    return "apply";
+  }
+
   /** 取出下一条待重发请求：重建在途时暂停，丢弃过时的核对读。 */
   takeNextPendingRefetch(): RequestSpec | null {
     if (this.isRebuildInFlight()) return null;
@@ -741,24 +760,24 @@ export class CommentThreadScheduler {
     }
 
     // 4. 分页/首屏读取（advance）：
-    //    已被更新读取取代的末页整包丢弃并按原游标入队重读；旧列表版本翻页不落地。
+    //    已被更新读取取代的分页（无论是否为末页）不得提交旧条目或旧游标，
+    //    整包丢弃并按原游标入队去重补读一次；旧列表版本翻页不落地。
     if (!superseded) {
       this.markApplied(request.cursor, request.id);
       this.markAppliedList(request.cursor, request.id);
     }
-    const discardedTailPage =
-      !listReplacedSince && superseded && pageNextAfter === null;
-    if (discardedTailPage) {
+    const discardedSuperseded = !listReplacedSince && superseded;
+    if (discardedSuperseded) {
       this.addPendingRefetch({ type: "advance", cursor: request.cursor });
     }
     const listOp: PageResponseDecision["listOp"] =
-      !listReplacedSince && !discardedTailPage ? "merge" : "none";
+      !listReplacedSince && !discardedSuperseded ? "merge" : "none";
     const applySummary = this.applySummaryToken(request.summaryToken);
     if (applySummary) {
       this.setLastAppliedCursor(request.cursor);
       this.setFailedSummary(null);
     }
-    const markReady = request.cursor === null && !discardedTailPage;
+    const markReady = request.cursor === null && !discardedSuperseded;
     if (markReady) {
       this.setRetrySpec(null);
     }
@@ -767,7 +786,7 @@ export class CommentThreadScheduler {
       applySummary,
       markReady,
       stale,
-      skipFollowUp: discardedTailPage,
+      skipFollowUp: discardedSuperseded,
       reissueRebuild: false,
     };
   }

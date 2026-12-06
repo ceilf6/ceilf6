@@ -417,15 +417,20 @@ export function NoteCommentCard({
             });
             return;
           }
+          const message = !refreshed
+            ? "会话状态同步受阻，请点击上方「重试连接」后再试。"
+            : canViewerDeleteComment(item, "ready", refreshed)
+              ? "安全令牌已更新，请再次点击「确认删除」。"
+              : "当前登录状态已变化，无法删除该条评论。";
           if (mountedRef.current) {
             if (!refreshed) {
-              setDeleteError("会话状态同步受阻，请点击上方「重试连接」后再试。");
+              setDeleteError(message);
             } else if (canViewerDeleteComment(item, "ready", refreshed)) {
               setConfirming(true);
-              setDeleteError("安全令牌已更新，请再次点击「确认删除」。");
+              setDeleteError(message);
             } else {
               setConfirming(false);
-              setDeleteError("当前登录状态已变化，无法删除该条评论。");
+              setDeleteError(message);
             }
           }
           settle({
@@ -434,6 +439,9 @@ export function NoteCommentCard({
             parentId,
             commentId: item.id,
             error,
+            errorMessage: message,
+            handledByComposer: mountedRef.current,
+            viewerRefreshed: refreshed !== null,
           });
           return;
         }

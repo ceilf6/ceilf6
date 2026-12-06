@@ -341,6 +341,52 @@ describe("楼中楼面板请求调度", () => {
       skipFollowUp: false,
       reissueRebuild: false,
     });
+
+    // 6. 被更新读取取代的旧中间页（nextAfter 非空）：整包丢弃并按原游标入队补读
+    const staleMidPage = scheduler.issue(
+      { type: "advance", cursor: 20 },
+      new AbortController(),
+      1,
+    );
+    const newerSummary = scheduler.issue(
+      { type: "refresh", cursor: null },
+      new AbortController(),
+      1,
+    );
+    scheduler.resolvePageResponse(newerSummary, 20);
+    expect(scheduler.resolvePageResponse(staleMidPage, 40)).toEqual({
+      listOp: "none",
+      applySummary: false,
+      markReady: false,
+      stale: true,
+      skipFollowUp: true,
+      reissueRebuild: false,
+    });
+    expect(scheduler.takeNextPendingRefetch()).toEqual({
+      type: "advance",
+      cursor: 20,
+    });
+  });
+
+  it("gateResponse 统一收口响应准入：旧同游标忽略、写入中入队丢弃、正常放行", () => {
+    const scheduler = new CommentThreadScheduler();
+    const first = scheduler.issue(
+      { type: "advance", cursor: 20 },
+      new AbortController(),
+      1,
+    );
+    const second = scheduler.issue(
+      { type: "advance", cursor: 20 },
+      new AbortController(),
+      1,
+    );
+    expect(scheduler.gateResponse(first, 1, 0)).toBe("ignore");
+    expect(scheduler.gateResponse(second, 1, 1)).toBe("discard");
+    expect(scheduler.takeNextPendingRefetch()).toEqual({
+      type: "advance",
+      cursor: 20,
+    });
+    expect(scheduler.gateResponse(second, 1, 0)).toBe("apply");
   });
 });
 

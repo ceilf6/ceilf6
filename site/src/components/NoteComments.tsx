@@ -60,6 +60,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const {
     status: providerStatus,
     session: providerSession,
+    claimSessionRequest,
     syncSession,
   } = useSession();
   const [viewerStatus, setViewerStatus] = useState<ViewerLoadStatus>("loading");
@@ -203,6 +204,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   useEffect(() => {
     const ctrl = new AbortController();
     const requestSeq = ++viewerRequestSeqRef.current;
+    const sharedSeq = claimSessionRequest();
     viewerCtrlRef.current?.abort();
     viewerCtrlRef.current = ctrl;
     conflictCtrlRef.current?.abort();
@@ -216,11 +218,11 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         if (ctrl.signal.aborted || viewerRequestSeqRef.current !== requestSeq) {
           return;
         }
+        if (!syncSession(session, sharedSeq)) return;
         setViewer(session);
         setViewerStatus("ready");
         lastSyncedRef.current = session;
         prevProviderSessionRef.current = session;
-        syncSession(session);
       })
       .catch((error: unknown) => {
         if (
@@ -241,7 +243,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       conflictCtrlRef.current = null;
       conflictPromiseRef.current = null;
     };
-  }, [slug, viewerReloadSeq, syncSession]);
+  }, [slug, viewerReloadSeq, claimSessionRequest, syncSession]);
 
   useEffect(() => {
     if (
@@ -251,6 +253,13 @@ export function NoteComments({ slug }: NoteCommentsProps) {
     ) {
       prevProviderSessionRef.current = providerSession;
       if (providerSession !== lastSyncedRef.current) {
+        // Provider 已应用更新会话：作废本容器更早的在途会话读取，防止旧响应回退会话
+        viewerRequestSeqRef.current += 1;
+        viewerCtrlRef.current?.abort();
+        viewerCtrlRef.current = null;
+        conflictCtrlRef.current?.abort();
+        conflictCtrlRef.current = null;
+        conflictPromiseRef.current = null;
         setViewer(providerSession);
         setViewerStatus("ready");
       }
@@ -272,6 +281,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
 
     const ctrl = new AbortController();
     const requestSeq = ++viewerRequestSeqRef.current;
+    const sharedSeq = claimSessionRequest();
     viewerCtrlRef.current?.abort();
     viewerCtrlRef.current = ctrl;
     conflictCtrlRef.current = ctrl;
@@ -280,8 +290,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       try {
         const refreshed = await fetchViewerSession(ctrl.signal);
         if (ctrl.signal.aborted) return null;
-        // 应用前再校验一次：新页面可能已经应用了更新的会话，
-        // 或本容器已发起更晚的会话读取（手动重试/切页）。
+        // 应用前再校验一次：新页面、手动重试或 Provider 已应用更新会话时拒绝旧响应。
         if (
           !mountedRef.current ||
           slugSeqRef.current !== requestSlugSeq ||
@@ -289,11 +298,11 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         ) {
           return null;
         }
+        if (!syncSession(refreshed, sharedSeq)) return null;
         setViewer(refreshed);
         setViewerStatus("ready");
         lastSyncedRef.current = refreshed;
         prevProviderSessionRef.current = refreshed;
-        syncSession(refreshed);
         return refreshed;
       } catch (error: unknown) {
         if (
@@ -317,7 +326,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
 
     conflictPromiseRef.current = pending;
     return pending;
-  }, [syncSession]);
+  }, [claimSessionRequest, syncSession]);
 
   const handleDisableGuestComments = useCallback(() => {
     setViewer((prev) =>

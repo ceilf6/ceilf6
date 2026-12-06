@@ -231,6 +231,7 @@ it("离开札记页后在途写入落定且不打开面板（列表响应先到�
       await Promise.resolve();
     });
 
+    // 阶段 1：先交付旧列表（0 条），验证此时主卡尚未更新为 1 条
     await act(async () => {
       listDeferred.resolve({
         items: [rootItem({ replyCount: 0 })],
@@ -238,6 +239,14 @@ it("离开札记页后在途写入落定且不打开面板（列表响应先到�
         repliesEnabled: true,
       });
       await Promise.resolve();
+    });
+    const cardMid = await findCard(() => mainCommentList(), "根评论正文");
+    expect(
+      within(cardMid).queryByRole("button", { name: "查看全部 1 条回复" }),
+    ).toBeNull();
+
+    // 阶段 2：再交付容器权威刷新（1 条），主卡更新为 1 条
+    await act(async () => {
       refreshDeferred.resolve({
         root: rootItem({ replyCount: 1 }),
         items: [],
@@ -302,6 +311,8 @@ it("离开札记页后在途写入落定且不打开面板（容器刷新先到�
       await Promise.resolve();
     });
 
+    // 阶段 1：先交付容器权威刷新（1 条），等待其彻底应用后再放行旧列表
+    const appliedCountBefore = commentWriteStore.getCommentSummaryApplyCount();
     await act(async () => {
       refreshDeferred.resolve({
         root: rootItem({ replyCount: 1 }),
@@ -309,6 +320,16 @@ it("离开札记页后在途写入落定且不打开面板（容器刷新先到�
         nextAfter: null,
       });
       await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(commentWriteStore.getCommentSummaryApplyCount()).toBeGreaterThan(
+        appliedCountBefore,
+      );
+    });
+    expect(mainCommentList()).toBeNull();
+
+    // 阶段 2：再交付较旧的列表响应（0 条），不得回退已应用的 1 条摘要
+    await act(async () => {
       listDeferred.resolve({
         items: [rootItem({ replyCount: 0 })],
         nextBefore: null,

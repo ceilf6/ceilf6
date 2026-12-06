@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { NoteComments } from "./NoteComments";
 import { resetCommentWriteStore } from "./commentWriteStore";
 import { SessionProvider, useSession } from "../session/SessionProvider";
-import { deferred, installApi, jsonResponse, openThreadViaReply, panelComposer, publishReply } from "./noteCommentsWriteTestKit";
+import { deferred, installApi, jsonResponse, openThreadViaReply, panelComposer, publishReply, replyItem, rootItem } from "./noteCommentsWriteTestKit";
 import type { Deferred } from "./noteCommentsWriteTestKit";
 import type { ViewerSession } from "../data/comments";
 
@@ -376,5 +376,184 @@ it("真实卸载重挂载后挂起首屏会话 GET，旧 POST 冲突恢复先成
   fireEvent.click(within(dialog2).getByRole("button", { name: "发表回复" }));
   await waitFor(() => expect(api.postBodies).toHaveLength(2));
   expect(api.postCsrfTokens[1]).toBe("csrf-fresh");
+});
+
+it("真实删除按钮发起请求，卸载并重开同一楼后交付 csrf_failed：只刷新一次会话、提示可见且不自动重发删除", async () => {
+  const api = installApi();
+  const OLD_MEMBER: ViewerSession = {
+    user: { id: 7, displayName: "成员甲", isCommentAdmin: true },
+    csrfToken: "csrf-del-old",
+    guestCommentsAllowed: true,
+  };
+  const FRESH_MEMBER: ViewerSession = {
+    user: { id: 7, displayName: "成员甲", isCommentAdmin: true },
+    csrfToken: "csrf-del-fresh",
+    guestCommentsAllowed: true,
+  };
+  let serverSession: ViewerSession = OLD_MEMBER;
+  api.state.sessionRequest = () => serverSession;
+  api.state.root = rootItem({ replyCount: 1 });
+  api.state.listItems = [api.state.root];
+  api.state.replyPages = {
+    first: {
+      items: [
+        replyItem(402, {
+          body: "待跨页删除的回复",
+          author: { kind: "member", id: 7, displayName: "成员甲" },
+          canDelete: true,
+        }),
+      ],
+      nextAfter: null,
+    },
+  };
+  const deleteDeferred = deferred<Response>();
+  api.state.remove = () => deleteDeferred.promise;
+
+  const first = render(
+    <SessionProvider>
+      <SessionProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  const dialog = await openThreadViaReply();
+  const replyCard = (await within(dialog).findByText("待跨页删除的回复")).closest(
+    "li",
+  )!;
+  fireEvent.click(within(replyCard).getByRole("button", { name: "删除" }));
+  fireEvent.click(within(replyCard).getByRole("button", { name: "确认删除" }));
+  await waitFor(() => expect(api.deleteIds).toEqual([402]));
+
+  // 真实卸载并重挂载同一札记，重开同一楼
+  first.unmount();
+  render(
+    <SessionProvider>
+      <SessionProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  const dialog2 = await openThreadViaReply();
+  await waitFor(() => {
+    expect(screen.getByText("共享会话：csrf-del-old")).toBeInTheDocument();
+  });
+
+  // 交付旧删除的 csrf_failed：由当前容器接手只刷新一次会话，绝不自动重发删除
+  serverSession = FRESH_MEMBER;
+  const sessionCallsBefore = api.sessionCalls.length;
+  await act(async () => {
+    deleteDeferred.resolve(
+      jsonResponse({ code: "csrf_failed", message: "安全令牌已失效。" }, 403),
+    );
+    await Promise.resolve();
+  });
+
+  await waitFor(() => {
+    expect(api.sessionCalls.length).toBe(sessionCallsBefore + 1);
+    expect(screen.getByText("共享会话：csrf-del-fresh")).toBeInTheDocument();
+  });
+  await waitFor(() => {
+    expect(
+      within(dialog2).getByText("安全令牌已更新，请再次点击删除并确认。"),
+    ).toBeInTheDocument();
+  });
+  // 不自动重发删除
+  expect(api.deleteIds).toEqual([402]);
+});
+
+it("挂起评论区冲突恢复，让 Provider 新会话先应用再交付旧响应：顶栏、面板及下次手动写入均保留新会话", async () => {
+  const api = installApi();
+  const INITIAL_SESSION: ViewerSession = {
+    user: null,
+    csrfToken: "csrf-init",
+    guestCommentsAllowed: true,
+  };
+  const STALE_CONFLICT_SESSION: ViewerSession = {
+    user: null,
+    csrfToken: "csrf-stale-recovery",
+    guestCommentsAllowed: true,
+  };
+  const PROVIDER_NEW_SESSION: ViewerSession = {
+    user: { id: 12, displayName: "新登录成员", isCommentAdmin: false },
+    csrfToken: "csrf-provider-new",
+    guestCommentsAllowed: true,
+  };
+
+  let holdConflictRecovery = false;
+  let heldConflictSession: Deferred<unknown> | null = null;
+  let serverSession: ViewerSession = INITIAL_SESSION;
+  api.state.sessionRequest = () => {
+    if (holdConflictRecovery) {
+      holdConflictRecovery = false;
+      heldConflictSession = deferred<unknown>();
+      return heldConflictSession.promise;
+    }
+    return serverSession;
+  };
+  let postIndex = 0;
+  api.state.post = () => {
+    postIndex += 1;
+    if (postIndex === 1) {
+      return Promise.resolve(
+        jsonResponse({ code: "csrf_failed", message: "安全令牌已失效。" }, 403),
+      );
+    }
+    return Promise.resolve(
+      jsonResponse(replyItem(505, { body: "等待恢复的回复" }), 201),
+    );
+  };
+
+  let triggerProviderRefresh: (() => Promise<ViewerSession | null>) | null = null;
+  function HeaderProbe() {
+    const { session, refresh } = useSession();
+    triggerProviderRefresh = refresh;
+    return (
+      <header>
+        <span>顶栏用户：{session?.user?.displayName ?? "访客"}</span>
+        <span>顶栏令牌：{session?.csrfToken ?? "无"}</span>
+      </header>
+    );
+  }
+
+  render(
+    <SessionProvider>
+      <HeaderProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  const dialog = await openThreadViaReply();
+  await waitFor(() => {
+    expect(screen.getByText("顶栏令牌：csrf-init")).toBeInTheDocument();
+  });
+
+  // 发表触发 csrf_failed → 评论区冲突恢复 GET 挂起
+  holdConflictRecovery = true;
+  await publishReply(dialog, "等待恢复的回复");
+  await waitFor(() => {
+    expect(heldConflictSession).not.toBeNull();
+  });
+
+  // 在冲突恢复挂起期间，Provider 先完成刷新并应用新身份与新令牌
+  serverSession = PROVIDER_NEW_SESSION;
+  await act(async () => {
+    await triggerProviderRefresh?.();
+  });
+  await waitFor(() => {
+    expect(screen.getByText("顶栏用户：新登录成员")).toBeInTheDocument();
+    expect(screen.getByText("顶栏令牌：csrf-provider-new")).toBeInTheDocument();
+    expect(within(dialog).getByText("新登录成员")).toBeInTheDocument();
+  });
+
+  // 旧的冲突恢复响应此时才返回：不得回退顶栏、面板或共享会话
+  await act(async () => {
+    heldConflictSession?.resolve(STALE_CONFLICT_SESSION);
+    await Promise.resolve();
+  });
+  expect(screen.getByText("顶栏用户：新登录成员")).toBeInTheDocument();
+  expect(screen.getByText("顶栏令牌：csrf-provider-new")).toBeInTheDocument();
+  expect(within(dialog).getByText("新登录成员")).toBeInTheDocument();
+
+  // 下一次手动写入携带的必须是新令牌 csrf-provider-new
+  fireEvent.click(within(dialog).getByRole("button", { name: "发表回复" }));
+  await waitFor(() => expect(api.postBodies).toHaveLength(2));
+  expect(api.postCsrfTokens[1]).toBe("csrf-provider-new");
 });
 });

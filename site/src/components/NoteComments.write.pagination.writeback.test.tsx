@@ -936,15 +936,23 @@ describe("札记评论楼中楼写入侧（S5）· 写入重发", () => {
       threadReplyList(dialog).querySelector('li[data-comment-id="442"]'),
     ).not.toBeNull();
 
-    // 随后成功的翻页：合并条目并推进游标，但不得回写摘要
+    // 随后到达的旧翻页已被更新摘要取代：不提交旧条目，按原游标 421 补读一次新页
     await act(async () => {
       calls[2].resolve();
       await Promise.resolve();
     });
     await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBe(421);
+    await act(async () => {
+      calls[4].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(41);
     });
-    // 摘要仍是较新的那次（42 条），没有被较旧的翻页改回 41 条
+    // 摘要仍是较新的那次（42 条），没有被旧翻页改回 41 条
     expect(within(dialog).getByText("相关回复共 42 条")).toBeInTheDocument();
 
     // 游标已推进到 441：下一次翻页必须用新游标
@@ -952,11 +960,11 @@ describe("札记评论楼中楼写入侧（S5）· 写入重发", () => {
       within(dialog).getByRole("button", { name: "展开更多回复" }),
     );
     await waitFor(() => {
-      expect(calls.length).toBe(5);
+      expect(calls.length).toBe(6);
     });
-    expect(calls[4].after).toBe(441);
+    expect(calls[5].after).toBe(441);
     await act(async () => {
-      calls[4].resolve();
+      calls[5].resolve();
       await Promise.resolve();
     });
   });

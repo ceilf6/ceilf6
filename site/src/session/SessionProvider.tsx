@@ -20,18 +20,23 @@ export interface SessionContextValue {
   status: SessionStatus;
   session: ViewerSession | null;
   refresh: () => Promise<ViewerSession | null>;
-  syncSession: (session: ViewerSession) => void;
+  /** 占领一个新的共享会话请求代次并中止旧的 Provider 读取，供评论区与 Provider 共用代次。 */
+  claimSessionRequest: () => number;
+  /** 提交会话快照；传入 seq 且已被更新请求取代时拒绝写入并返回 false。 */
+  syncSession: (session: ViewerSession, seq?: number) => boolean;
 }
 
 const VISIBILITY_REFRESH_THROTTLE_MS = 10_000;
 
 const noopRefresh = (): Promise<ViewerSession | null> => Promise.resolve(null);
-const noopSync = (_session: ViewerSession): void => {};
+const noopClaim = (): number => 0;
+const noopSync = (_session: ViewerSession, _seq?: number): boolean => true;
 
 const DEFAULT_SESSION_CONTEXT: SessionContextValue = {
   status: "idle",
   session: null,
   refresh: noopRefresh,
+  claimSessionRequest: noopClaim,
   syncSession: noopSync,
 };
 
@@ -82,15 +87,32 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const syncSession = useCallback((nextSession: ViewerSession): void => {
-    requestSeqRef.current += 1;
+  const claimSessionRequest = useCallback((): number => {
+    const seq = requestSeqRef.current + 1;
+    requestSeqRef.current = seq;
     activeCtrlRef.current?.abort();
     activeCtrlRef.current = null;
-    hasReadySessionRef.current = true;
-    lastFetchedAtRef.current = Date.now();
-    setSession(nextSession);
-    setStatus("ready");
+    return seq;
   }, []);
+
+  const syncSession = useCallback(
+    (nextSession: ViewerSession, seq?: number): boolean => {
+      if (seq !== undefined && seq !== requestSeqRef.current) {
+        return false;
+      }
+      if (seq === undefined) {
+        requestSeqRef.current += 1;
+      }
+      activeCtrlRef.current?.abort();
+      activeCtrlRef.current = null;
+      hasReadySessionRef.current = true;
+      lastFetchedAtRef.current = Date.now();
+      setSession(nextSession);
+      setStatus("ready");
+      return true;
+    },
+    [],
+  );
 
   useEffect(() => {
     void refresh();
@@ -120,9 +142,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       status,
       session,
       refresh,
+      claimSessionRequest,
       syncSession,
     }),
-    [status, session, refresh, syncSession],
+    [status, session, refresh, claimSessionRequest, syncSession],
   );
 
   return (

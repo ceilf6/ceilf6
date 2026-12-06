@@ -988,4 +988,74 @@ describe("札记评论楼中楼写入侧（S5）· 响应仲裁", () => {
     ).toBeNull();
     expect(within(dialog).getByText("相关回复共 40 条")).toBeInTheDocument();
   });
+
+  it("旧中间页同样整包丢弃：更新摘要先生效后，含后续游标的旧页不写入已删回复、引用前缀与旧游标", async () => {
+    const api = installApi();
+    const author = { kind: "member" as const, id: 7, displayName: "成员甲" };
+    // 服务端快照：402–450 共 49 条（3 页）；第 2 页里的 423 引用同页 422
+    let serverReplies = replyRange(402, 450).map((item) =>
+      item.id === 423 ? { ...item, replyTo: { id: 422, author } } : item,
+    );
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    api.state.post = () =>
+      jsonResponse({ code: "server_error", message: "服务异常。" }, 500);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await deliverReplyPage(calls[0]);
+    await within(dialog).findByText("回复正文-402");
+
+    // 发表失败 → 结算刷新失败 → 出现「重试读取摘要」
+    await publishReply(dialog, "触发摘要失败");
+    await waitFor(() => expect(calls).toHaveLength(2));
+    await act(async () => {
+      calls[1].fail();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByRole("button", { name: "重试读取摘要" }),
+      ).toBeInTheDocument();
+    });
+
+    // 展开第 2 页（中间页，游标 421，返回 422–441 且仍有 nextAfter=441）
+    const middlePage = await expandMoreReplies(dialog, calls, 421);
+
+    // 他人删除第 2 页首条 422（总回复数变为 48，且 423 的引用前缀清空）
+    serverReplies = withoutReply(serverReplies, 422);
+
+    // 更晚发起的摘要重试（calls[3], after=null）先落地：总数更新为 48
+    fireEvent.click(within(dialog).getByRole("button", { name: "重试读取摘要" }));
+    await waitFor(() => expect(calls).toHaveLength(4));
+    await deliverReplyPage(calls[3]);
+    await waitFor(() => {
+      expect(within(dialog).getByText("相关回复共 48 条")).toBeInTheDocument();
+    });
+
+    // 交付被取代的旧中间页（calls[2], 含 422、指向 422 的前缀与 nextAfter=441）：
+    // 必须整包丢弃，不得写入 422、旧前缀或推进游标，并按原游标 421 去重补读一次
+    await deliverReplyPage(middlePage);
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="422"]'),
+    ).toBeNull();
+    expect(within(threadReplyList(dialog)).queryByText("回复 成员甲：")).toBeNull();
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+
+    await waitFor(() => expect(calls).toHaveLength(5));
+    expect(calls[4].after).toBe(421);
+    await deliverReplyPage(calls[4]);
+
+    // 补读落地：第 2 页（423–442）合并成功，已删的 422 与旧前缀从未出现
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="422"]'),
+    ).toBeNull();
+    expect(within(threadReplyList(dialog)).queryByText("回复 成员甲：")).toBeNull();
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="442"]'),
+    ).not.toBeNull();
+  });
 });

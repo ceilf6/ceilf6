@@ -495,103 +495,72 @@ export function NoteCommentThread({
     });
   }, [issueRequest, rootId, rootKey, scheduler, slug]);
 
-  /**
-   * 写入期间到达的响应整包丢弃（成功与失败共用同一条判定）。
-   *
-   * 保留原请求类型入队，由写入结算重发：既不写摘要，也不写错误态。
-   * 首屏、翻页与重建各自保留自己的类型，重建不会被降级成合并。
-   */
-  const discardDuringWrite = useCallback(
-    (request: PendingRequest): void => {
-      if (scheduler.enqueueDiscarded(request)) {
-        processPendingRefetch();
-      }
-    },
-    [processPendingRefetch, scheduler],
-  );
-
   const handlePageResponse = useCallback(
     (
       request: PendingRequest,
       page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null },
     ) => {
-      // 已被同游标的新请求取代：旧响应不再写入面板状态
-      if (!scheduler.isCurrent(request)) return;
       const current = getCommentRootSnapshot(rootKey);
-      // 写入期间到达的分页响应整包丢弃（root / items / nextAfter 一律不应用）
-      if (request.seqAtStart !== current.seq || current.inFlight > 0) {
-        discardDuringWrite(request);
+      const gate = scheduler.gateResponse(
+        request,
+        current.seq,
+        current.inFlight,
+      );
+      if (gate === "ignore") return;
+      if (gate === "discard") {
+        processPendingRefetch();
         return;
       }
       applyPage(request, page);
-      // 本轮响应已应用：继续处理仍待重发的条目（例如先重建再补齐后续分页）
       processPendingRefetch();
     },
-    [
-      applyPage,
-      discardDuringWrite,
-      processPendingRefetch,
-      rootKey,
-      scheduler,
-    ],
+    [applyPage, processPendingRefetch, rootKey, scheduler],
   );
 
   const handlePageError = useCallback(
     (request: PendingRequest, error: unknown) => {
-      // 已被同游标的新请求取代：旧请求的错误不得改写面板状态
-      if (!scheduler.isCurrent(request)) return;
       const current = getCommentRootSnapshot(rootKey);
+      // 根评论已被删除：无论是否在写入期间都要进入终止态（显式例外）
       if (isRootDeletedError(error)) {
-        // 根评论已被删除：无论是否在写入期间都要进入终止态
-        if (request.seqAtStart === current.seq) {
+        if (scheduler.isCurrent(request) && request.seqAtStart === current.seq) {
           enterRootDeleted();
         }
         return;
       }
-      // 写入期间到达的失败响应与成功响应同一条判定：
-      // 保留原请求类型入队，由结算重发，不写错误态。
-      if (request.seqAtStart !== current.seq || current.inFlight > 0) {
-        discardDuringWrite(request);
+      const gate = scheduler.gateResponse(
+        request,
+        current.seq,
+        current.inFlight,
+      );
+      if (gate === "ignore") return;
+      if (gate === "discard") {
+        processPendingRefetch();
         return;
       }
       if (request.type === "verify") {
-        // 核对读失败必须留重试入口：它是已加载尾部唯一的补救手段，
-        // 失败后既不能提示成功也没有别的触发点，用户只能重开面板。
         scheduler.setFailedSummary(toRefetchSpec(request));
         setSummaryError("回复摘要暂时无法读取，请重试。");
         return;
       }
       if (request.type === "refresh") {
-        // 摘要错误按摘要令牌判定是否过期：
-        // 更新的权威摘要已经生效时，晚到的摘要错误只会误导用户。
         if (scheduler.isSummaryStale(request.summaryToken)) return;
-        // 摘要刷新失败不是翻页失败：末页没有「展开更多回复」按钮，
-        // 单独提示并给出重试入口，权威读取成功后提示自动消失。
-        // 记下失败请求的完整描述：重试必须原样重发，不得从摘要状态反推游标。
         scheduler.setFailedSummary(toRefetchSpec(request));
         setSummaryError("回复摘要暂时无法读取，请重试。");
         return;
       }
       if (request.cursor === null) {
-        // 首屏与重建读取失败：整页进入错误态，由「重新读取」重试。
-        // 按列表请求自身身份判定：只有能替代这次列表读取的请求才能压掉错误。
-        // 摘要令牌只管摘要响应与摘要错误——摘要已更新不代表列表已修复。
         const appliedListId = scheduler.appliedListRequestId(request.cursor);
         if (appliedListId !== undefined && appliedListId > request.id) return;
-        // 记录失败请求的完整描述：手动重试与结算重发都沿用它，
-        // 不得与上次成功游标重新组合（带游标的重建只会拿到尾页）
         scheduler.setRetrySpec(toRefetchSpec(request));
         setStatus("error");
         setErrorMessage("回复暂时无法读取，请稍后重试。");
         return;
       }
-      // 翻页错误按请求自身身份判定：同一游标上已有更新的请求成功应用时，
-      // 这次的失败不再展示（摘要是否更新与翻页是否失败是两件事）。
       const appliedId = scheduler.appliedRequestId(request.cursor);
       if (appliedId !== undefined && appliedId > request.id) return;
       setLoadMoreError("更多回复暂时无法读取，请重试。");
     },
-    [enterRootDeleted, rootKey, scheduler],
+    [enterRootDeleted, processPendingRefetch, rootKey, scheduler],
   );
 
   // 打开即拉第 1 页
@@ -717,22 +686,27 @@ export function NoteCommentThread({
         } else if (error?.code === "comment_not_found") {
           enterRootDeleted();
           rootGone = true;
-        } else if (outcome.kind === "create") {
+        } else if (outcome.kind === "create" || outcome.kind === "delete") {
           if (outcome.handledByComposer) {
-            const submittedTargetId = outcome.submitted?.replyToId ?? null;
-            setNotice((current) =>
-              current && current.targetId === submittedTargetId ? null : current,
-            );
+            if (outcome.kind === "create") {
+              const submittedTargetId = outcome.submitted?.replyToId ?? null;
+              setNotice((current) =>
+                current && current.targetId === submittedTargetId
+                  ? null
+                  : current,
+              );
+            }
           } else if (
             !outcome.viewerRefreshed &&
             (error?.code === "csrf_failed" ||
               error?.code === "author_state_changed")
           ) {
             // 原容器已卸载无法恢复会话：交给当前容器的去重刷新入口恢复，
-            // 保留草稿且绝不自动重发 POST。
+            // 保留草稿且绝不自动重发发表或删除请求。
             const prevUserId = viewerRef.current?.user?.id ?? null;
             const targetId = replyTargetRef.current.replyToId;
             const conflictCode = error.code;
+            const isDelete = outcome.kind === "delete";
             void Promise.resolve()
               .then(() => onRefreshViewerRef.current())
               .then(
@@ -740,31 +714,37 @@ export function NoteCommentThread({
                   if (!mountedRef.current || rootGoneRef.current) return;
                   if (!refreshed) {
                     setNotice({
-                      text: "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。",
+                      text: isDelete
+                        ? "会话状态同步受阻，请点击「重试连接」后再试。"
+                        : "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。",
                       targetId,
                       retryViewer: true,
                     });
                     return;
                   }
                   setNotice({
-                    text: formatViewerConflictMessage(
-                      refreshed,
-                      prevUserId,
-                      conflictCode,
-                    ),
+                    text: isDelete
+                      ? "安全令牌已更新，请再次点击删除并确认。"
+                      : formatViewerConflictMessage(
+                          refreshed,
+                          prevUserId,
+                          conflictCode,
+                        ),
                     targetId,
                   });
                 },
                 () => {
                   if (!mountedRef.current || rootGoneRef.current) return;
                   setNotice({
-                    text: "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。",
+                    text: isDelete
+                      ? "会话状态同步受阻，请点击「重试连接」后再试。"
+                      : "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。",
                     targetId,
                     retryViewer: true,
                   });
                 },
               );
-          } else {
+          } else if (outcome.kind === "create" || outcome.errorMessage) {
             setNotice({
               text:
                 outcome.errorMessage ??
