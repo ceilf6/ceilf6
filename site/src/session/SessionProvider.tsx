@@ -20,23 +20,26 @@ export interface SessionContextValue {
   status: SessionStatus;
   session: ViewerSession | null;
   refresh: () => Promise<ViewerSession | null>;
-  /** 占领一个新的共享会话请求代次并中止旧的 Provider 读取，供评论区与 Provider 共用代次。 */
-  claimSessionRequest: () => number;
-  /** 提交会话快照；传入 seq 且已被更新请求取代时拒绝写入并返回 false。 */
-  syncSession: (session: ViewerSession, seq?: number) => boolean;
+  /** 当前共享会话已提交版本号：用于拒绝早于最新提交的旧响应，不中止全站读取。 */
+  getSessionVersion: () => number;
+  /** 提交会话快照；传入 expectedVersion 且已有更新提交时拒绝写入并返回 false。 */
+  syncSession: (session: ViewerSession, expectedVersion?: number) => boolean;
 }
 
 const VISIBILITY_REFRESH_THROTTLE_MS = 10_000;
 
 const noopRefresh = (): Promise<ViewerSession | null> => Promise.resolve(null);
-const noopClaim = (): number => 0;
-const noopSync = (_session: ViewerSession, _seq?: number): boolean => true;
+const noopVersion = (): number => 0;
+const noopSync = (
+  _session: ViewerSession,
+  _expectedVersion?: number,
+): boolean => true;
 
 const DEFAULT_SESSION_CONTEXT: SessionContextValue = {
   status: "idle",
   session: null,
   refresh: noopRefresh,
-  claimSessionRequest: noopClaim,
+  getSessionVersion: noopVersion,
   syncSession: noopSync,
 };
 
@@ -49,6 +52,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<ViewerSession | null>(null);
 
   const requestSeqRef = useRef(0);
+  /** 每次成功应用共享会话时递增：失败或中止不推进，避免页面离开导致顶栏永久停在加载态。 */
+  const sessionVersionRef = useRef(0);
   const activeCtrlRef = useRef<AbortController | null>(null);
   const lastFetchedAtRef = useRef<number>(0);
   const hasReadySessionRef = useRef(false);
@@ -66,6 +71,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (seq !== requestSeqRef.current || ctrl.signal.aborted) {
         return null;
       }
+      sessionVersionRef.current += 1;
       hasReadySessionRef.current = true;
       lastFetchedAtRef.current = Date.now();
       setSession(next);
@@ -87,22 +93,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const claimSessionRequest = useCallback((): number => {
-    const seq = requestSeqRef.current + 1;
-    requestSeqRef.current = seq;
-    activeCtrlRef.current?.abort();
-    activeCtrlRef.current = null;
-    return seq;
+  const getSessionVersion = useCallback((): number => {
+    return sessionVersionRef.current;
   }, []);
 
   const syncSession = useCallback(
-    (nextSession: ViewerSession, seq?: number): boolean => {
-      if (seq !== undefined && seq !== requestSeqRef.current) {
+    (nextSession: ViewerSession, expectedVersion?: number): boolean => {
+      if (
+        expectedVersion !== undefined &&
+        expectedVersion !== sessionVersionRef.current
+      ) {
         return false;
       }
-      if (seq === undefined) {
-        requestSeqRef.current += 1;
-      }
+      sessionVersionRef.current += 1;
+      requestSeqRef.current += 1;
       activeCtrlRef.current?.abort();
       activeCtrlRef.current = null;
       hasReadySessionRef.current = true;
@@ -142,10 +146,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       status,
       session,
       refresh,
-      claimSessionRequest,
+      getSessionVersion,
       syncSession,
     }),
-    [status, session, refresh, claimSessionRequest, syncSession],
+    [status, session, refresh, getSessionVersion, syncSession],
   );
 
   return (

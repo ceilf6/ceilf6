@@ -36,7 +36,7 @@ function formatCommentTime(iso: string): string {
   return SHANGHAI_TIME_FORMATTER.format(new Date(ms)).replace(/\//g, "-");
 }
 
-function canViewerDeleteComment(
+export function canViewerDeleteComment(
   item: CommentItem,
   viewerStatus: ViewerLoadStatus,
   viewer: ViewerSession | null,

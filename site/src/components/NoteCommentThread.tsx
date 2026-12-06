@@ -13,7 +13,7 @@ import {
   type CommentItem,
   type ViewerSession,
 } from "../data/comments";
-import { NoteCommentCard } from "./NoteCommentCard";
+import { canViewerDeleteComment, NoteCommentCard } from "./NoteCommentCard";
 import {
   CommentThreadScheduler,
   decideReconciliation,
@@ -707,6 +707,7 @@ export function NoteCommentThread({
             const targetId = replyTargetRef.current.replyToId;
             const conflictCode = error.code;
             const isDelete = outcome.kind === "delete";
+            const deletedCommentId = outcome.commentId;
             void Promise.resolve()
               .then(() => onRefreshViewerRef.current())
               .then(
@@ -722,14 +723,34 @@ export function NoteCommentThread({
                     });
                     return;
                   }
+                  if (isDelete) {
+                    const targetItem =
+                      deletedCommentId !== undefined
+                        ? repliesRef.current.find(
+                            (entry) => entry.id === deletedCommentId,
+                          )
+                        : undefined;
+                    const stillDeletable =
+                      targetItem !== undefined
+                        ? canViewerDeleteComment(targetItem, "ready", refreshed)
+                        : refreshed.user !== null &&
+                          (refreshed.user.isCommentAdmin ||
+                            (prevUserId !== null &&
+                              refreshed.user.id === prevUserId));
+                    setNotice({
+                      text: stillDeletable
+                        ? "安全令牌已更新，请再次点击删除并确认。"
+                        : "当前登录状态已变化，无法删除该条评论。",
+                      targetId,
+                    });
+                    return;
+                  }
                   setNotice({
-                    text: isDelete
-                      ? "安全令牌已更新，请再次点击删除并确认。"
-                      : formatViewerConflictMessage(
-                          refreshed,
-                          prevUserId,
-                          conflictCode,
-                        ),
+                    text: formatViewerConflictMessage(
+                      refreshed,
+                      prevUserId,
+                      conflictCode,
+                    ),
                     targetId,
                   });
                 },

@@ -165,16 +165,31 @@ export function NoteCommentComposer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slug, scope]);
 
-  // 版本变化说明 store 已按「比对后清空」清掉草稿：
-  // 只有本地正文仍等于本次提交正文时才清空，不能用存储读回值覆盖更新的输入。
-  const appliedDraftVersionRef = useRef(effectiveDraftVersion);
-  useEffect(() => {
-    if (appliedDraftVersionRef.current === effectiveDraftVersion) return;
-    appliedDraftVersionRef.current = effectiveDraftVersion;
+  // 渲染期同步消费草稿版本变化：旧 201 结算与在途归零同帧发生时，
+  // 立即清空未改写的正文并同步计算 canSubmit，消除「先解锁再清空」的重复提交窗口；
+  // 用户已改写为 B（draft !== clearedBody）时保留 B。
+  const draftScopeKey = `${slug}:${scope ?? "root"}`;
+  const [appliedDraftState, setAppliedDraftState] = useState(() => ({
+    key: draftScopeKey,
+    version: effectiveDraftVersion,
+  }));
+  let visibleDraft = draft;
+  if (appliedDraftState.key !== draftScopeKey) {
+    setAppliedDraftState({
+      key: draftScopeKey,
+      version: effectiveDraftVersion,
+    });
+  } else if (appliedDraftState.version !== effectiveDraftVersion) {
+    setAppliedDraftState({
+      key: draftScopeKey,
+      version: effectiveDraftVersion,
+    });
     const clearedBody = getCommentDraftClearedBody(slug, scope);
-    if (clearedBody === null) return;
-    setDraft((prev) => (prev === clearedBody ? "" : prev));
-  }, [slug, scope, effectiveDraftVersion]);
+    if (clearedBody !== null && draft === clearedBody) {
+      visibleDraft = "";
+      setDraft("");
+    }
+  }
 
   const notePath = `/blog/${encodeURIComponent(slug)}`;
   const nextQuery = encodeURIComponent(notePath);
@@ -182,7 +197,7 @@ export function NoteCommentComposer({
   const signupHref = `/accounts/signup/?next=${nextQuery}`;
   const logoutAction = `/accounts/logout/?next=${nextQuery}`;
 
-  const charCount = countNormalizedChars(draft);
+  const charCount = countNormalizedChars(visibleDraft);
   const overLimit = charCount > MAX_COMMENT_BODY_LENGTH;
   const isGuestPaused =
     viewerStatus === "ready" &&
@@ -225,6 +240,14 @@ export function NoteCommentComposer({
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSubmit || !viewer) return;
+    // 同步兜底：在 store 已清空草稿、DOM 提交早于下一次渲染到达时直接拒绝重复提交 A
+    if (
+      getCommentDraftVersion(slug, scope) !== appliedDraftState.version &&
+      visibleDraft === getCommentDraftClearedBody(slug, scope)
+    ) {
+      setDraft("");
+      return;
+    }
 
     const ctrl = new AbortController();
     submitCtrlRef.current?.abort();
@@ -234,7 +257,7 @@ export function NoteCommentComposer({
 
     const prevUserId = viewer.user?.id ?? null;
     const expectedAuthorKind = viewer.user ? "member" : "guest";
-    const body = draft;
+    const body = visibleDraft;
     const parentId = replyTarget?.parentId ?? null;
     const replyToId = replyTarget?.replyToId ?? null;
     const submitted = { parentId, replyToId, body };
@@ -501,7 +524,7 @@ export function NoteCommentComposer({
           className="note-comment-textarea"
           rows={4}
           placeholder={placeholder}
-          value={draft}
+          value={visibleDraft}
           onChange={(event) => handleDraftChange(event.target.value)}
           disabled={submitting && inFlight === undefined}
         />

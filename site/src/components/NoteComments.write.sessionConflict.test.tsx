@@ -556,4 +556,131 @@ it("挂起评论区冲突恢复，让 Provider 新会话先应用再交付旧响
   await waitFor(() => expect(api.postBodies).toHaveLength(2));
   expect(api.postCsrfTokens[1]).toBe("csrf-provider-new");
 });
+
+it("同一 SessionProvider 下评论区首屏会话尚未返回即离页：Provider 仍完成加载且顶栏退出加载态", async () => {
+  const api = installApi();
+  const READY_SESSION: ViewerSession = {
+    user: { id: 9, displayName: "成员丙", isCommentAdmin: false },
+    csrfToken: "csrf-ok",
+    guestCommentsAllowed: true,
+  };
+  const pendingSessions: Array<Deferred<unknown>> = [];
+  api.state.sessionRequest = () => {
+    const pending = deferred<unknown>();
+    pendingSessions.push(pending);
+    return pending.promise;
+  };
+
+  function StatusProbe() {
+    const { status, session } = useSession();
+    return <span>顶栏状态：{status}/{session?.user?.displayName ?? "无"}</span>;
+  }
+
+  const { rerender } = render(
+    <SessionProvider>
+      <StatusProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  await waitFor(() => {
+    expect(pendingSessions.length).toBeGreaterThanOrEqual(2);
+  });
+
+  // 评论区迅速卸载离页：Provider 自身的请求未被评论区中止
+  rerender(
+    <SessionProvider>
+      <StatusProbe />
+    </SessionProvider>,
+  );
+
+  // Provider 自身的首屏请求返回后，顶栏正常退出加载态
+  // （React 中子组件 useEffect 先于父组件触发，因此 pendingSessions[0] 来自 NoteComments，
+  // pendingSessions[1] 来自 SessionProvider；评论区卸载只中止前者，不影响后者）
+  await act(async () => {
+    for (const pending of pendingSessions) {
+      pending.resolve(READY_SESSION);
+    }
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(screen.getByText("顶栏状态：ready/成员丙")).toBeInTheDocument();
+  });
+});
+
+it("跨页删除收到 csrf_failed 后刷新为访客：提示权限变化而非要求点击不存在的删除按钮，且不自动重发", async () => {
+  const api = installApi();
+  const OLD_MEMBER: ViewerSession = {
+    user: { id: 7, displayName: "成员甲", isCommentAdmin: true },
+    csrfToken: "csrf-del-old",
+    guestCommentsAllowed: true,
+  };
+  const LOGGED_OUT_GUEST: ViewerSession = {
+    user: null,
+    csrfToken: "csrf-guest-new",
+    guestCommentsAllowed: true,
+  };
+  let serverSession: ViewerSession = OLD_MEMBER;
+  api.state.sessionRequest = () => serverSession;
+  api.state.root = rootItem({ replyCount: 1 });
+  api.state.listItems = [api.state.root];
+  api.state.replyPages = {
+    first: {
+      items: [
+        replyItem(402, {
+          body: "登出后不可删的回复",
+          author: { kind: "member", id: 7, displayName: "成员甲" },
+          canDelete: true,
+        }),
+      ],
+      nextAfter: null,
+    },
+  };
+  const deleteDeferred = deferred<Response>();
+  api.state.remove = () => deleteDeferred.promise;
+
+  const first = render(
+    <SessionProvider>
+      <SessionProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  const dialog = await openThreadViaReply();
+  const replyCard = (await within(dialog).findByText("登出后不可删的回复")).closest(
+    "li",
+  )!;
+  fireEvent.click(within(replyCard).getByRole("button", { name: "删除" }));
+  fireEvent.click(within(replyCard).getByRole("button", { name: "确认删除" }));
+  await waitFor(() => expect(api.deleteIds).toEqual([402]));
+
+  first.unmount();
+  render(
+    <SessionProvider>
+      <SessionProbe />
+      <NoteComments slug="cc-source-analysis" />
+    </SessionProvider>,
+  );
+  const dialog2 = await openThreadViaReply();
+  await waitFor(() => {
+    expect(screen.getByText("共享会话：csrf-del-old")).toBeInTheDocument();
+  });
+
+  // 刷新后已登出为访客：应提示权限变化，不得提示「请再次点击删除并确认」
+  serverSession = LOGGED_OUT_GUEST;
+  await act(async () => {
+    deleteDeferred.resolve(
+      jsonResponse({ code: "csrf_failed", message: "安全令牌已失效。" }, 403),
+    );
+    await Promise.resolve();
+  });
+
+  await waitFor(() => {
+    expect(
+      within(dialog2).getByText("当前登录状态已变化，无法删除该条评论。"),
+    ).toBeInTheDocument();
+  });
+  expect(
+    within(dialog2).queryByText("安全令牌已更新，请再次点击删除并确认。"),
+  ).toBeNull();
+  expect(api.deleteIds).toEqual([402]);
+});
 });

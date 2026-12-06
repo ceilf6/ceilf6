@@ -47,13 +47,15 @@ it("挂载空窗：布局订阅前落定的结算由首屏读取承担，面板�
       return pending.promise;
     };
 
-    // 渲染期落定一次写入：它发生在面板首帧之后、布局订阅之前，
+    // 在位于面板之前的兄弟组件 useLayoutEffect 里落定写入：
+    // 它发生在面板首帧渲染之后、面板布局订阅之前（无渲染期副作用），
     // 面板只能在挂载补发里拿到这次结算。
     let settleEnabled = false;
-    function SettleOnRender({ version }: { version: number }) {
-      const lastRef = useRef(-1);
-      if (settleEnabled && lastRef.current !== version) {
-        lastRef.current = version;
+    let settledOnce = false;
+    function SettleBeforePanel({ version }: { version: number }) {
+      useLayoutEffect(() => {
+        if (!settleEnabled || settledOnce) return;
+        settledOnce = true;
         settleCommentWrite(
           "cc-source-analysis",
           { parentId: 401, kind: "create" },
@@ -64,7 +66,7 @@ it("挂载空窗：布局订阅前落定的结算由首屏读取承担，面板�
             comment: replyItem(500, { body: "空窗期落定的回复" }) as CommentItem,
           },
         );
-      }
+      }, [version]);
       return null;
     }
     let bumpVersion: (() => void) | null = null;
@@ -73,8 +75,8 @@ it("挂载空窗：布局订阅前落定的结算由首屏读取承担，面板�
       bumpVersion = () => setVersion((n) => n + 1);
       return (
         <>
+          <SettleBeforePanel version={version} />
           <NoteComments slug="cc-source-analysis" />
-          <SettleOnRender version={version} />
         </>
       );
     }
@@ -86,7 +88,8 @@ it("挂载空窗：布局订阅前落定的结算由首屏读取承担，面板�
     );
     const card = (await screen.findByText("根评论正文")).closest("li")!;
 
-    // 同一次提交里打开面板并落定写入
+    // 先登记真实在途写入表项，再在同一次提交里打开面板并由前置 layoutEffect 落定
+    startCommentWrite("cc-source-analysis", { parentId: 401, kind: "create" });
     settleEnabled = true;
     await act(async () => {
       within(card)

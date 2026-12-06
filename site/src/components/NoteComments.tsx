@@ -60,7 +60,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const {
     status: providerStatus,
     session: providerSession,
-    claimSessionRequest,
+    getSessionVersion,
     syncSession,
   } = useSession();
   const [viewerStatus, setViewerStatus] = useState<ViewerLoadStatus>("loading");
@@ -204,7 +204,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   useEffect(() => {
     const ctrl = new AbortController();
     const requestSeq = ++viewerRequestSeqRef.current;
-    const sharedSeq = claimSessionRequest();
+    const baseSessionVersion = getSessionVersion();
     viewerCtrlRef.current?.abort();
     viewerCtrlRef.current = ctrl;
     conflictCtrlRef.current?.abort();
@@ -218,7 +218,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         if (ctrl.signal.aborted || viewerRequestSeqRef.current !== requestSeq) {
           return;
         }
-        if (!syncSession(session, sharedSeq)) return;
+        if (!syncSession(session, baseSessionVersion)) return;
         setViewer(session);
         setViewerStatus("ready");
         lastSyncedRef.current = session;
@@ -243,7 +243,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       conflictCtrlRef.current = null;
       conflictPromiseRef.current = null;
     };
-  }, [slug, viewerReloadSeq, claimSessionRequest, syncSession]);
+  }, [slug, viewerReloadSeq, getSessionVersion, syncSession]);
 
   useEffect(() => {
     if (
@@ -281,7 +281,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
 
     const ctrl = new AbortController();
     const requestSeq = ++viewerRequestSeqRef.current;
-    const sharedSeq = claimSessionRequest();
+    const baseSessionVersion = getSessionVersion();
     viewerCtrlRef.current?.abort();
     viewerCtrlRef.current = ctrl;
     conflictCtrlRef.current = ctrl;
@@ -298,7 +298,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         ) {
           return null;
         }
-        if (!syncSession(refreshed, sharedSeq)) return null;
+        if (!syncSession(refreshed, baseSessionVersion)) return null;
         setViewer(refreshed);
         setViewerStatus("ready");
         lastSyncedRef.current = refreshed;
@@ -326,7 +326,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
 
     conflictPromiseRef.current = pending;
     return pending;
-  }, [claimSessionRequest, syncSession]);
+  }, [getSessionVersion, syncSession]);
 
   const handleDisableGuestComments = useCallback(() => {
     setViewer((prev) =>
