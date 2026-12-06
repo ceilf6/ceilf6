@@ -234,6 +234,10 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   }, [providerStatus, providerSession]);
 
   const handleRefreshViewerAfterConflict = useCallback((): Promise<ViewerSession | null> => {
+    // 写入跨卸载继续结算，但旧容器不再有权更新共享会话：
+    // 发起前就校验，否则卸载清理之后还会新发一次 GET。
+    if (!mountedRef.current) return Promise.resolve(null);
+    const requestSlugSeq = slugSeqRef.current;
     if (
       conflictPromiseRef.current &&
       conflictCtrlRef.current &&
@@ -249,6 +253,11 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       try {
         const refreshed = await fetchViewerSession(ctrl.signal);
         if (ctrl.signal.aborted) return null;
+        // 应用前再校验一次：新页面可能已经应用了更新的会话，
+        // 旧 GET 后到不得回退它，也不得取消正在进行的 provider 刷新。
+        if (!mountedRef.current || slugSeqRef.current !== requestSlugSeq) {
+          return null;
+        }
         setViewer(refreshed);
         setViewerStatus("ready");
         lastSyncedRef.current = refreshed;
@@ -256,7 +265,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         syncSession(refreshed);
         return refreshed;
       } catch (error: unknown) {
-        if (!isAbortLike(error, ctrl.signal)) {
+        if (!isAbortLike(error, ctrl.signal) && mountedRef.current) {
           setViewerStatus("error");
         }
         return null;
@@ -630,8 +639,15 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       if (event.seq <= containerEventSeqRef.current) return;
       containerEventSeqRef.current = event.seq;
       // 该楼已确认不存在：不再为它安排刷新（迟到的结算也不例外）
-      // 终止状态登记在模块级 store：容器实例重新挂载后依然有效
+      // 终止状态登记在模块级 store：容器实例重新挂载后依然有效。
+      // 例外：根评论被删除的 404 仍要更新界面（移除该楼），即使 store 已登记终止。
+      const isRootGoneEvent =
+        event.type === "error" &&
+        event.outcome !== undefined &&
+        "error" in event.outcome &&
+        event.outcome.error?.code === "comment_not_found";
       if (
+        !isRootGoneEvent &&
         event.parentId !== null &&
         (deletedRootIdsRef.current.has(event.parentId) ||
           isCommentRootTerminated(slug, event.parentId))

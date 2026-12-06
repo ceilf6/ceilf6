@@ -277,6 +277,9 @@ export function decideReconciliation(
   // 本地自认已到末页时它仍返回后续游标，说明服务端还有本地没有的页 → 重建。
   if (type === "verify") {
     if (localComplete && nextAfter !== null) return { kind: "rebuild" };
+    // 核对读与上一次摘要读不是同一份快照：两次读取之间他人可能删掉了游标之前的回复，
+    // 尾部条目相同也排除不了。权威总数与本地条数不符就走首屏替换重建。
+    if (localComplete && local.length !== replyCount) return { kind: "rebuild" };
     return { kind: "none" };
   }
 

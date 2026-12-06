@@ -393,9 +393,11 @@ export function NoteCommentThread({
         // 列表版本前进：旧游标属于旧列表，复用它会把中间页整页跳过。
         // 作废旧版本的在途与排队翻页，并按这次响应的新游标重发，保留展开意图
         // （包括重建在途期间用户点过「展开更多回复」的那一次）。
+        // 每次成功替换列表版本都清掉旧翻页错误：整楼对账后展开入口可能已经消失，
+        // 留着「请重试」既没有入口也无处可重试。是否按新游标补发只看展开意图。
+        setLoadMoreError(null);
         if (scheduler.replaceListVersion() || expandAfterRebuildRef.current) {
           setLoadingMore(false);
-          setLoadMoreError(null);
           if (page.nextAfter !== null) {
             scheduler.addPendingRefetch({ type: "advance", cursor: page.nextAfter });
           }

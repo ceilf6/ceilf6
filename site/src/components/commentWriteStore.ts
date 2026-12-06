@@ -574,6 +574,16 @@ export function settleCommentWrite(
   ) {
     targetGoneWatermarks.set(rootKey, ++targetGoneCounter);
   }
+  // 根评论已确认不存在（服务端 404）：不依赖订阅者在线，结算时就登记终止并结束刷新责任。
+  // 否则整页卸载后落定的 404 只广播结果，重挂载的容器还会为已确认不存在的楼
+  // 接手旧登记并发一次 GET。
+  if (
+    outcome.status === "error" &&
+    outcome.error?.code === "comment_not_found"
+  ) {
+    markCommentRootTerminated(slug, target.parentId);
+    clearCommentPendingRefresh(slug, target.parentId);
+  }
 
   // 优先精确匹配（删除按 commentId），再退回同类最早的一条，避免表项卡住
   let matchedId: number | null = null;
@@ -820,7 +830,10 @@ export function notifyCommentRootDeleted(slug: string, rootId: number): void {
  *
  * 在途写入照常移除表项并广播结算事件，只是刷新责任不再建立。
  */
-export function markCommentRootTerminated(slug: string, rootId: number): void {
+export function markCommentRootTerminated(
+  slug: string,
+  rootId: number | null,
+): void {
   terminatedRoots.add(commentRootKey(slug, rootId));
 }
 
@@ -829,7 +842,10 @@ export function markCommentRootTerminated(slug: string, rootId: number): void {
  *
  * 跨挂载有效：容器实例里的集合会随卸载丢失，这里不会。
  */
-export function isCommentRootTerminated(slug: string, rootId: number): boolean {
+export function isCommentRootTerminated(
+  slug: string,
+  rootId: number | null,
+): boolean {
   return terminatedRoots.has(commentRootKey(slug, rootId));
 }
 
