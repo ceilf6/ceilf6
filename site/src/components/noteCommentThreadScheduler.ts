@@ -38,6 +38,8 @@ export interface PendingRequest {
   summaryToken: number;
   /** 发起时的列表版本：之后列表被替换过，这份响应就属于旧版本。 */
   listVersionAtStart: number;
+  /** 本次请求负责完成的刷新代次：更早代次的响应不得清除更新的重建/结算登记。 */
+  refreshGeneration: number | null;
   /** 已被同轮请求接管或作废：迟到响应不再写入面板状态，也不再入队。 */
   invalidated: boolean;
   ctrl: AbortController;
@@ -385,7 +387,7 @@ export class CommentThreadScheduler {
     spec: RequestSpec,
     ctrl: AbortController,
     seqAtStart: number,
-    options?: { userExpand?: boolean },
+    options?: { userExpand?: boolean; refreshGeneration?: number | null },
   ): PendingRequest {
     const id = ++this.nextRequestId;
     const request: PendingRequest = {
@@ -395,6 +397,7 @@ export class CommentThreadScheduler {
       seqAtStart,
       summaryToken: ++this.summaryToken,
       listVersionAtStart: this.listVersion,
+      refreshGeneration: options?.refreshGeneration ?? null,
       invalidated: false,
       ctrl,
     };

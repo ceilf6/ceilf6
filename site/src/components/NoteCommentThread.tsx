@@ -31,6 +31,7 @@ import {
   getCommentDeletedReplyIds,
   getCommentEventEvictedThrough,
   getCommentEventSeq,
+  getCommentPendingRefreshGeneration,
   getCommentRootEventsAfter,
   getCommentRootSnapshot,
   isCommentRootSummaryUncertain,
@@ -253,7 +254,10 @@ export function NoteCommentThread({
   }, [rootId, scheduler, slug, syncLoadingMore]);
 
   const issueRequest = useCallback(
-    (spec: RequestSpec, options?: { userExpand?: boolean }): number => {
+    (
+      spec: RequestSpec,
+      options?: { userExpand?: boolean; refreshGeneration?: number | null },
+    ): number => {
       const ctrl = new AbortController();
       // 类型与游标必须成对使用：重建的游标恒为 null（见 RequestSpec）
       const request = scheduler.issue(
@@ -300,10 +304,10 @@ export function NoteCommentThread({
     if (plan.invalidatedPagination) {
       setLoadMoreError(null);
     }
-    issueRequest(plan.spec);
-    // 核对读或对账触发的重建同样肩负刷新主卡摘要的责任：
-    // 若面板在重建返回前关闭，由容器接手补刷，避免主卡停在过期摘要。
-    openCommentPendingRefresh(slug, rootId, plan.spec.cursor);
+    // 核对读或对账触发的重建登记新代次并绑定到本次请求：
+    // 较早发出的跨游标摘要响应不得清掉这份重建责任。
+    const generation = openCommentPendingRefresh(slug, rootId, plan.spec.cursor);
+    issueRequest(plan.spec, { refreshGeneration: generation });
   }, [issueRequest, rootId, scheduler, slug, syncLoadingMore]);
 
   /** 请求读一次不写摘要的权威尾页，核对覆盖区间之外的本地尾部。 */
@@ -405,8 +409,9 @@ export function NoteCommentThread({
         // 落定之后发起的读取则清除该标记
         noteCommentRootSummaryApplied(rootKey, request.seqAtStart);
         summaryRef.current?.(page.root);
-        // 权威摘要已生效：该根评论的刷新责任完成
-        clearCommentPendingRefresh(slug, rootId);
+        // 权威摘要已生效：只完成本次请求负责的刷新代次，
+        // 避免较早发起的跨游标响应清掉更新的重建责任。
+        clearCommentPendingRefresh(slug, rootId, request.refreshGeneration);
       }
 
       // 首屏、翻页与重建成功应用后都回到就绪态：
@@ -506,8 +511,10 @@ export function NoteCommentThread({
     if (getCommentRootSnapshot(rootKey).inFlight > 0) return;
     const entry = scheduler.takeNextPendingRefetch();
     if (entry === null) return;
-    issueRequest(entry);
-  }, [issueRequest, rootKey, scheduler]);
+    issueRequest(entry, {
+      refreshGeneration: getCommentPendingRefreshGeneration(slug, rootId),
+    });
+  }, [issueRequest, rootId, rootKey, scheduler, slug]);
 
   /**
    * 写入期间到达的响应整包丢弃（成功与失败共用同一条判定）。
@@ -621,12 +628,15 @@ export function NoteCommentThread({
         (replayIncompleteRef.current
           ? { type: "rebuild", cursor: null }
           : { type: "advance", cursor: null }),
+      {
+        refreshGeneration: getCommentPendingRefreshGeneration(slug, rootId),
+      },
     );
 
     return () => {
       scheduler.invalidateAll();
     };
-  }, [issueRequest, reloadSeq, scheduler]);
+  }, [issueRequest, reloadSeq, rootId, scheduler, slug]);
 
   // —— 结算事件处理 ————————————————————————————————————————
 
@@ -640,10 +650,10 @@ export function NoteCommentThread({
     if (plan.invalidatedPagination) {
       setLoadMoreError(null);
     }
-    issueRequest(plan.spec);
-    // 登记「未完成的权威刷新」：负责人变更（面板 ↔ 容器）不改变这项责任，
-    // 只有权威摘要成功应用或根评论确认删除才清除。
-    openCommentPendingRefresh(slug, rootId, plan.spec.cursor);
+    // 登记「未完成的权威刷新」并绑定代次到本次请求：
+    // 只有负责该代次（或更新代次）的权威响应才允许清除登记。
+    const generation = openCommentPendingRefresh(slug, rootId, plan.spec.cursor);
+    issueRequest(plan.spec, { refreshGeneration: generation });
   }, [issueRequest, rootId, scheduler, slug]);
 
   const handleWriteEvent = useCallback(
@@ -818,6 +828,9 @@ export function NoteCommentThread({
         type: "refresh",
         cursor: scheduler.lastAppliedCursor(),
       },
+      {
+        refreshGeneration: getCommentPendingRefreshGeneration(slug, rootId),
+      },
     );
   };
 
@@ -826,7 +839,10 @@ export function NoteCommentThread({
     const spec = scheduler.prepareUserExpand(nextAfter);
     if (!spec) return;
     setLoadMoreError(null);
-    issueRequest(spec, { userExpand: true });
+    issueRequest(spec, {
+      userExpand: true,
+      refreshGeneration: getCommentPendingRefreshGeneration(slug, rootId),
+    });
   };
 
   const handleReplyTarget = useCallback(

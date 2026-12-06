@@ -186,19 +186,18 @@ it("离开札记页后在途写入落定且不打开面板（列表响应先到�
       return refreshDeferred.promise;
     };
 
-    const { rerender } = render(<NoteComments slug="cc-source-analysis" />);
+    const first = render(<NoteComments slug="cc-source-analysis" />);
     const dialog = await openThreadViaReply();
     await publishReply(dialog, "离开后落定的回复");
     await waitFor(() => {
       expect(api.postBodies).toHaveLength(1);
     });
 
+    // 真实卸载并重新挂载（模拟生产路由切换后返回同一札记页且不打开面板）
     phase = "after";
-    rerender(<NoteComments slug="cc-other" />);
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).toBeNull();
-    });
-    rerender(<NoteComments slug="cc-source-analysis" />);
+    first.unmount();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    render(<NoteComments slug="cc-source-analysis" />);
 
     await act(async () => {
       const reply = replyItem(500, { body: "离开后落定的回复" });
@@ -258,19 +257,18 @@ it("离开札记页后在途写入落定且不打开面板（容器刷新先到�
       return refreshDeferred.promise;
     };
 
-    const { rerender } = render(<NoteComments slug="cc-source-analysis" />);
+    const first = render(<NoteComments slug="cc-source-analysis" />);
     const dialog = await openThreadViaReply();
     await publishReply(dialog, "离开后落定的回复");
     await waitFor(() => {
       expect(api.postBodies).toHaveLength(1);
     });
 
+    // 真实卸载并重新挂载（模拟生产路由切换后返回同一札记页且不打开面板）
     phase = "after";
-    rerender(<NoteComments slug="cc-other" />);
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).toBeNull();
-    });
-    rerender(<NoteComments slug="cc-source-analysis" />);
+    first.unmount();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    render(<NoteComments slug="cc-source-analysis" />);
 
     await act(async () => {
       const reply = replyItem(500, { body: "离开后落定的回复" });
@@ -964,5 +962,88 @@ it("核对读发现摘要已过期（41 → 40）后挂起重建并关闭面板�
     ).toBeInTheDocument();
   });
   expect(calls).toHaveLength(6);
+});
+
+it("旧摘要重试与末页并行：末页触发重建、旧摘要先于重建返回后关闭面板，容器恰好接手一次并更新为最新计数与预览", async () => {
+  const api = installApi();
+  // 41 条初始回复（402–442）：首屏 402–421（游标 421），第 2 页 422–441（游标 441），末页 442
+  let serverReplies = replyRange(402, 442);
+  const { calls, replies } = snapshotReplies(() => serverReplies);
+  api.state.replies = replies;
+  api.state.post = () => {
+    const created = replyItem(500, { body: "本地发表的回复" });
+    serverReplies = withReply(serverReplies, created);
+    return jsonResponse(created, 201);
+  };
+
+  render(<NoteComments slug="cc-source-analysis" />);
+  const dialog = await openThreadViaReply();
+  await deliverReplyPage(calls[0]);
+  const page2 = await expandMoreReplies(dialog, calls, 421);
+  await deliverReplyPage(page2);
+  await waitFor(() => {
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+  });
+
+  // 本地发表第 42 条（500）→ 结算刷新（calls[2], after=421）失败 500，留下「重试读取摘要」（gen 1 未完成）
+  await publishReply(dialog, "本地发表的回复");
+  await waitFor(() => expect(calls).toHaveLength(3));
+  expect(calls[2].after).toBe(421);
+  await act(async () => {
+    calls[2].fail();
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(
+      within(dialog).getByRole("button", { name: "重试读取摘要" }),
+    ).toBeInTheDocument();
+  });
+
+  // 他人删除首屏的 402（服务端变为 41 条：403–442 + 500）
+  serverReplies = withoutReply(serverReplies, 402);
+
+  // 先展开末页（calls[3], after=441, 绑定 gen 1），再点「重试读取摘要」（calls[4], after=421, 绑定 gen 1 且摘要令牌更新）
+  const tailPage = await expandMoreReplies(dialog, calls, 441);
+  fireEvent.click(within(dialog).getByRole("button", { name: "重试读取摘要" }));
+  await waitFor(() => expect(calls).toHaveLength(5));
+  expect(calls[4].after).toBe(421);
+
+  // 服务端在重建发起前又新增一条 501（共 42 条，最新预览变化）
+  serverReplies = withReply(
+    serverReplies,
+    replyItem(501, {
+      body: "最新权威预览",
+      author: { kind: "guest", id: null, displayName: "最新访客" },
+    }),
+  );
+
+  // 末页（calls[3], after=441）先返回：本地合并后 42 条 !== 权威 41 条 → 触发首屏重建（calls[5], after=null, 登记 gen 2）
+  await deliverReplyPage(tailPage);
+  await waitFor(() => expect(calls).toHaveLength(6));
+  expect(calls[5].after).toBeNull();
+
+  // 跨游标旧摘要重试（calls[4], after=421, 绑定 gen 1, 41 条）在重建前返回：
+  // 它的摘要令牌更新，可以写摘要，但不得清除 gen 2 的重建责任
+  await deliverReplyPage(calls[4]);
+  await waitFor(() => {
+    expect(within(dialog).getByText("相关回复共 41 条")).toBeInTheDocument();
+  });
+
+  // 在重建（calls[5]）返回前关闭面板：容器必须恰好接手 gen 2 一次（calls[6]）
+  await closeThread();
+  await waitFor(() => expect(calls).toHaveLength(7));
+  expect(calls[6].after).toBeNull();
+
+  await deliverReplyPage(calls[6]);
+
+  // 主卡最终采用最新的 42 条计数与预览，且不多发额外 GET
+  await waitFor(async () => {
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    expect(
+      within(card).getByRole("button", { name: "查看全部 42 条回复" }),
+    ).toBeInTheDocument();
+    expect(within(card).getByText("最新访客：最新权威预览")).toBeInTheDocument();
+  });
+  expect(calls).toHaveLength(7);
 });
 });

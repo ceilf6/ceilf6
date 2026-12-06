@@ -182,4 +182,25 @@ describe("札记评论楼中楼写入侧（S5）· 写入侧 store 单测", () =
 
     unsubscribeSlug();
   });
+
+  it("纯浏览未登记根评论返回共享空快照，不逐楼分配状态；代次校验防止旧请求清除新刷新登记", () => {
+    const snapA = getCommentRootSnapshot(commentRootKey("cc-source-analysis", 1001));
+    const snapB = getCommentRootSnapshot(commentRootKey("cc-source-analysis", 1002));
+    expect(Object.is(snapA, snapB)).toBe(true);
+    expect(snapA).toEqual({ inFlight: 0, createInFlight: 0, seq: 0 });
+
+    const gen1 = openCommentPendingRefresh("cc-source-analysis", 401, 20);
+    const gen2 = openCommentPendingRefresh("cc-source-analysis", 401, null);
+    expect(gen1).toBe(1);
+    expect(gen2).toBe(2);
+
+    // 未绑定代次（null）与旧代次（gen1）都不得清除 gen2
+    clearCommentPendingRefresh("cc-source-analysis", 401, null);
+    clearCommentPendingRefresh("cc-source-analysis", 401, gen1);
+    expect(hasCommentPendingRefresh("cc-source-analysis", 401)).toBe(true);
+
+    // 对应代次（gen2）才允许完成清除
+    clearCommentPendingRefresh("cc-source-analysis", 401, gen2);
+    expect(hasCommentPendingRefresh("cc-source-analysis", 401)).toBe(false);
+  });
 });

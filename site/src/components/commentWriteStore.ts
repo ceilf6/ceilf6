@@ -205,6 +205,8 @@ export interface CommentSummaryGuard {
   targetGoneWatermark: number;
   /** 发起时的摘要写入令牌。 */
   token: number;
+  /** 发起时该楼已登记的刷新代次（没有未完成刷新时为 null）。 */
+  refreshGeneration: number | null;
 }
 
 /** 未完成的权威刷新登记（按根评论索引）。 */
@@ -381,9 +383,15 @@ function refreshSnapshot(state: RootState): void {
   };
 }
 
-/** 读取某根评论的快照：面板用 useSyncExternalStore 订阅。 */
+const EMPTY_ROOT_SNAPSHOT: CommentRootSnapshot = Object.freeze({
+  inFlight: 0,
+  createInFlight: 0,
+  seq: 0,
+});
+
+/** 读取某根评论的快照：未登记的楼返回稳定空快照，不为纯浏览分配长期状态。 */
 export function getCommentRootSnapshot(rootKey: string): CommentRootSnapshot {
-  return getRootState(rootKey).snapshot;
+  return roots.get(rootKey)?.snapshot ?? EMPTY_ROOT_SNAPSHOT;
 }
 
 /** 订阅某根评论的快照变化。 */
@@ -424,7 +432,7 @@ export function subscribeCommentRootEvents(
     // 延迟一个微任务再移交：StrictMode 的重复挂载会在同一 tick 内重新订阅，
     // 那时刷新仍由面板负责，不应移交给容器。
     queueMicrotask(() => {
-      if (getRootState(rootKey).eventListeners.size > 0) return;
+      if ((roots.get(rootKey)?.eventListeners.size ?? 0) > 0) return;
       const pending = pendingRefreshes.get(rootKey);
       if (!pending) return;
       // 登记仍存在只表示刷新未完成：这份责任若已被容器认领且认领仍然有效，
@@ -500,11 +508,11 @@ export function getCommentEventSeq(): number {
 
 /** 已挂载面板订阅该根评论的数量：容器据此决定是否独占刷新摘要。 */
 export function getCommentRootSubscriberCount(rootKey: string): number {
-  return getRootState(rootKey).eventListeners.size;
+  return roots.get(rootKey)?.eventListeners.size ?? 0;
 }
 
 function emitEvent(event: CommentWriteEvent): void {
-  getRootState(event.rootKey).eventListeners.forEach((listener) => {
+  roots.get(event.rootKey)?.eventListeners.forEach((listener) => {
     listener(event);
   });
   slugEventListeners.get(event.slug)?.forEach((listener) => {
@@ -713,14 +721,16 @@ export function subscribeCommentDraftVersion(
 export function issueCommentSummaryGuard(rootKey: string): CommentSummaryGuard {
   const token = (summaryTokens.get(rootKey) ?? 0) + 1;
   summaryTokens.set(rootKey, token);
+  const state = roots.get(rootKey);
   return {
     rootKey,
     takeoverVersion: rootTakeoverVersions.get(rootKey) ?? 0,
     panelOwned: getCommentRootSubscriberCount(rootKey) > 0,
-    seq: getRootState(rootKey).seq,
-    writeSeq: getRootState(rootKey).writeSeq,
+    seq: state?.seq ?? 0,
+    writeSeq: state?.writeSeq ?? 0,
     targetGoneWatermark: targetGoneWatermarks.get(rootKey) ?? 0,
     token,
+    refreshGeneration: pendingRefreshes.get(rootKey)?.generation ?? null,
   };
 }
 
@@ -738,7 +748,7 @@ export function isCommentSummaryGuardValid(guard: CommentSummaryGuard): boolean 
     return false;
   }
   // 期间有成功写入（新建或删除）才让摘要过期：失败写入不改变摘要
-  if (getRootState(guard.rootKey).writeSeq !== guard.writeSeq) return false;
+  if ((roots.get(guard.rootKey)?.writeSeq ?? 0) !== guard.writeSeq) return false;
   // 期间有「回复目标已被删除」的证据：早于它发起的读取不得写回旧计数与预览
   if ((targetGoneWatermarks.get(guard.rootKey) ?? 0) !== guard.targetGoneWatermark) {
     return false;
@@ -766,7 +776,7 @@ export function noteCommentRootSummaryApplied(
   summaryAppliedSeq.set(rootKey, globalSeq);
   summaryApplyCounter += 1;
   summaryAppliedCounter.set(rootKey, summaryApplyCounter);
-  if (getRootState(rootKey).snapshot.inFlight > 0) {
+  if ((roots.get(rootKey)?.snapshot.inFlight ?? 0) > 0) {
     markCommentRootSummaryUncertain(rootKey);
     return;
   }
@@ -957,12 +967,32 @@ export function releaseCommentPendingRefreshClaim(
   refreshClaims.delete(rootKey);
 }
 
-/** 清除某根评论已完成的权威刷新登记（连同它的认领）。 */
+/** 读取某根评论当前未完成权威刷新的代次（无未完成刷新时为 null）。 */
+export function getCommentPendingRefreshGeneration(
+  slug: string,
+  parentId: number | null,
+): number | null {
+  return pendingRefreshes.get(commentRootKey(slug, parentId))?.generation ?? null;
+}
+
+/**
+ * 清除某根评论已完成的权威刷新登记（连同它的认领）。
+ *
+ * 传入 generation 时，由 store 统一校验代次：
+ * 未绑定代次（null）或较早代次的请求不得清除更新代次的重建/结算责任；
+ * 不传 generation 仅用于根评论确认删除（终止态）或测试清理。
+ */
 export function clearCommentPendingRefresh(
   slug: string,
   parentId: number | null,
+  generation?: number | null,
 ): void {
   const rootKey = commentRootKey(slug, parentId);
+  if (generation !== undefined) {
+    const pending = pendingRefreshes.get(rootKey);
+    if (!pending) return;
+    if (generation === null || pending.generation > generation) return;
+  }
   pendingRefreshes.delete(rootKey);
   refreshClaims.delete(rootKey);
 }

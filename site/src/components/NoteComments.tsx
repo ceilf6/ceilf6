@@ -389,8 +389,12 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       if (guard && !isCommentSummaryGuardValid(guard)) return;
       const rootKey = commentRootKey(slug, rootId);
       if (getCommentRootSubscriberCount(rootKey) > 0) return;
-      // 这次权威读已生效：该楼的刷新责任结束
-      clearCommentPendingRefresh(slug, rootId);
+      // 这次权威读已生效：只完成该守卫对应的刷新代次
+      if (guard) {
+        clearCommentPendingRefresh(slug, rootId, guard.refreshGeneration);
+      } else {
+        clearCommentPendingRefresh(slug, rootId);
+      }
       if (guard) {
         noteCommentRootSummaryApplied(rootKey, guard.seq, guard.token);
       }
@@ -581,8 +585,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
             abandonRefresh(rootId, ctrl, claimToken);
             return;
           }
-          // 权威摘要已生效：该根评论的刷新责任完成
-          clearCommentPendingRefresh(slug, rootId);
+          // 权威摘要已生效：只完成本次请求认领的刷新代次
+          clearCommentPendingRefresh(slug, rootId, effectiveGeneration);
           // 这次读取发起于写入落定之后：摘要不再「可能已包含在途写入」
           noteCommentRootSummaryApplied(rootKey, guard.seq, guard.token);
           // 容器自己的刷新已通过令牌、接管与序号校验，直接应用
