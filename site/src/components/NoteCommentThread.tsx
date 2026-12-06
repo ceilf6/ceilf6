@@ -262,19 +262,17 @@ export function NoteCommentThread({
           signal: ctrl.signal,
         },
       )
-        .then((page) => {
-          if (ctrl.signal.aborted) return;
-          handlePageResponse(request, page);
-        })
-        .catch((error: unknown) => {
-          if (isAbortLike(error, ctrl.signal)) return;
-          handlePageError(request, error);
-        })
-        .finally(() => {
-          // 只有持有加载锁的请求才能解锁：
-          // 摘要刷新（同一游标但不是翻页）先返回时不得提前解锁分页
-          if (scheduler.settle(request)) setLoadingMore(false);
-        });
+        .then(
+          (page) => {
+            if (ctrl.signal.aborted) return;
+            if (scheduler.settle(request)) setLoadingMore(false);
+            handlePageResponse(request, page);
+          },
+          (error: unknown) => {
+            if (scheduler.settle(request)) setLoadingMore(false);
+            if (!isAbortLike(error, ctrl.signal)) handlePageError(request, error);
+          },
+        );
 
       return request.id;
     },
@@ -456,10 +454,6 @@ export function NoteCommentThread({
         scheduler.setRetrySpec(null);
       }
 
-      if (request.type === "rebuild") {
-        scheduler.setRebuildInFlight(false);
-      }
-
       // 被取代的末页整包丢弃：条目、游标与一致性判定都交给按原游标的重读。
       if (discardedTailPage) return;
 
@@ -534,7 +528,6 @@ export function NoteCommentThread({
    */
   const discardDuringWrite = useCallback(
     (request: PendingRequest): void => {
-      if (request.type === "rebuild") scheduler.setRebuildInFlight(false);
       const appliedId = scheduler.appliedRequestId(request.cursor);
       if (appliedId !== undefined && appliedId > request.id) return;
       for (const other of scheduler.inflightRequests()) {
@@ -590,7 +583,6 @@ export function NoteCommentThread({
         discardDuringWrite(request);
         return;
       }
-      if (request.type === "rebuild") scheduler.setRebuildInFlight(false);
       if (request.type === "verify") {
         // 核对读失败必须留重试入口：它是已加载尾部唯一的补救手段，
         // 失败后既不能提示成功也没有别的触发点，用户只能重开面板。
@@ -698,21 +690,13 @@ export function NoteCommentThread({
       }
     });
 
-    // 本轮请求的类型与游标必须成对：默认只刷新摘要（游标沿用已装载的位置）
-    let spec: RequestSpec = {
+    // 失败的列表请求参与同一轮选择，保留恢复所需的类型与游标。
+    const failed = scheduler.retrySpec();
+    if (failed) scheduler.addPendingRefetch(failed);
+    const spec: RequestSpec = scheduler.takeStrongestRefetch() ?? {
       type: "refresh",
       cursor: scheduler.lastAppliedCursor(),
     };
-    // 待重发里类型最强的一条接管本轮摘要刷新（重建 > 合并 > 只刷新摘要）
-    const strongest = scheduler.takeStrongestRefetch();
-    if (strongest !== null) {
-      spec = strongest;
-    } else if (scheduler.retrySpec() !== null) {
-      // 首屏或重建尚未成功装载过：沿用失败请求的完整描述。
-      // 只刷新摘要无法恢复回复列表；但也不能把失败类型与上次成功游标
-      // 重新组合——带游标的重建只会拿到尾页，会把整份列表替换成尾页。
-      spec = scheduler.retrySpec() as RequestSpec;
-    }
     // 本轮请求已覆盖同游标的待重发条目；本轮权威读取也一并覆盖所有
     // 待重发的摘要刷新（不限游标）：否则旧刷新会在权威分页之后再发一次 GET。
     scheduler.retainPendingRefetch(

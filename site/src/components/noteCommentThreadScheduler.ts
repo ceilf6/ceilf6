@@ -235,10 +235,9 @@ export type ReconciliationAction =
  * 1. 已被取代 / 刚替换过列表：本地已经与权威一致，不做任何补救读取；
  * 2. 覆盖区间内条目身份不一致（含本地已到末页时的双向比较）→ 替换重建；
  * 3. 本地自认已到末页时，权威摘要逐项核对：
- *    - 尾条不是权威最新回复 → 重建；
+ *    - 条数或尾条与权威摘要不一致 → 重建；
  *    - 尾页刷新仍返回后续游标、或区间外尾部不可信 → 按新游标读一次权威尾页对账
  *      （游标本身不是不一致：已读完两页时发表第 41 条会合法多出一页）；
- * 4. 本地条数与权威回复数不一致 → 重建。
  */
 export function decideReconciliation(
   input: ReconciliationInput,
@@ -273,21 +272,19 @@ export function decideReconciliation(
     return { kind: "rebuild" };
   }
 
-  // 核对读不写摘要、不合并条目、不推进游标：它只回答「已加载尾部还对不对」。
-  // 本地自认已到末页时它仍返回后续游标，说明服务端还有本地没有的页 → 重建。
-  if (type === "verify") {
-    if (localComplete && nextAfter !== null) return { kind: "rebuild" };
-    // 核对读与上一次摘要读不是同一份快照：两次读取之间他人可能删掉了游标之前的回复，
-    // 尾部条目相同也排除不了。权威总数与本地条数不符就走首屏替换重建。
-    if (localComplete && local.length !== replyCount) return { kind: "rebuild" };
-    return { kind: "none" };
-  }
-
   if (!localComplete) return { kind: "none" };
+  if (local.length !== replyCount) return { kind: "rebuild" };
 
-  if (type === "refresh") {
+  if (type === "refresh" || type === "verify") {
     const localTailId = local.length > 0 ? local[local.length - 1].id : null;
     if (localTailId !== latestReplyId) return { kind: "rebuild" };
+    if (type === "verify") {
+      // 当前页已逐项匹配。剩余一条可用最新回复确认，多条则继续核对下一页。
+      if (nextAfter !== null && local.filter((item) => item.id > nextAfter).length !== 1) {
+        return { kind: "verifyTail", cursor: nextAfter };
+      }
+      return { kind: "none" };
+    }
     // 权威页仍有后续游标时，本地自认完整这件事没有被证明：
     // 覆盖区间之外的更早几页可能已被他人等量替换（删一条 + 发一条），
     // 计数与最新回复恰好相同时上面几项全都发现不了。
@@ -310,7 +307,6 @@ export function decideReconciliation(
     }
   }
 
-  if (local.length !== replyCount) return { kind: "rebuild" };
   return { kind: "none" };
 }
 
@@ -348,8 +344,6 @@ export class CommentThreadScheduler {
   private loadingMoreOwner: number | null = null;
   /** 待重发条目：与请求描述同型。 */
   private pendingRefetch: PendingRefetch[] = [];
-  /** 是否有重建在途：避免同一状态并发发起多次重建。 */
-  private rebuildInFlight = false;
   /** 上一次失败请求的完整描述：手动重试与结算重发都沿用它。 */
   private failedSpec: RequestSpec | null = null;
   /**
@@ -394,7 +388,6 @@ export class CommentThreadScheduler {
     this.requests.set(id, request);
     // 同游标最新发起的请求取代更早的请求：旧请求不得再写入面板状态
     this.latestRequestIdByCursor.set(spec.cursor, id);
-    if (spec.type === "rebuild") this.rebuildInFlight = true;
     // 翻页类请求持有加载锁：只有它能解锁
     if (spec.type === "advance" && spec.cursor !== null) {
       this.loadingMoreOwner = id;
@@ -414,8 +407,7 @@ export class CommentThreadScheduler {
 
   /** 全部在途请求中止（面板卸载）：只中止，不再逐个作废。 */
   invalidateAll(): void {
-    this.requests.forEach((request) => request.ctrl.abort());
-    this.requests.clear();
+    this.requests.forEach((request) => this.invalidate(request));
   }
 
   /** 请求是否仍然有效：未被作废，且同一游标没有更晚发起的请求取代它。 */
@@ -561,14 +553,18 @@ export class CommentThreadScheduler {
     this.pendingRefetch = this.pendingRefetch.filter(keep);
   }
 
-  /** 是否有重建在途。 */
+  /**
+   * 是否有重建在途：从在途请求表派生。
+   *
+   * 不再由面板在成功、失败与丢弃分支里手动清标志：
+   * 请求一旦作废或落定就移出在途表，派生状态自然跟着变，
+   * 取消在途重建后也不会留下阻塞翻页与下一次重建的旧状态。
+   */
   isRebuildInFlight(): boolean {
-    return this.rebuildInFlight;
-  }
-
-  /** 登记/清除「重建在途」。 */
-  setRebuildInFlight(value: boolean): void {
-    this.rebuildInFlight = value;
+    for (const request of this.requests.values()) {
+      if (request.type === "rebuild") return true;
+    }
+    return false;
   }
 
   /** 上一次失败请求的完整描述（类型 + 游标成对）。 */

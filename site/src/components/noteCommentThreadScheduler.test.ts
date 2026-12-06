@@ -76,6 +76,18 @@ describe("楼中楼面板请求调度", () => {
     expect(toRefetchSpec(request)).toEqual({ type: "rebuild", cursor: null });
   });
 
+  it("取消单个或全部重建后可再次加载", () => {
+    const scheduler = new CommentThreadScheduler();
+    const rebuild = () => scheduler.issue({ type: "rebuild", cursor: null }, new AbortController(), 0);
+    const first = rebuild();
+    expect(scheduler.isRebuildInFlight()).toBe(true);
+    scheduler.invalidate(first);
+    expect(scheduler.isRebuildInFlight()).toBe(false);
+    rebuild();
+    scheduler.invalidateAll();
+    expect(scheduler.isRebuildInFlight()).toBe(false);
+  });
+
   it("待重发条目按类型取最强：重建 > 合并 > 只刷新摘要", () => {
     const scheduler = new CommentThreadScheduler();
     scheduler.addPendingRefetch({ type: "refresh", cursor: 10 });
@@ -394,8 +406,7 @@ const reconciliationCases: Array<{
     expected: { kind: "none" },
   },
   {
-    // 本地自认已到末页，核对读却仍返回后续游标：服务端还有本地没有的页 → 重建。
-    name: "核对读：本地已到末页但权威读仍返回后续游标：重建",
+    name: "核对页之外仅剩权威最新回复，保留已加载的列表",
     input: {
       local: ids(1, 41),
       localComplete: true,
@@ -408,7 +419,7 @@ const reconciliationCases: Array<{
       stale: false,
       replacesList: false,
     },
-    expected: { kind: "rebuild" },
+    expected: { kind: "none" },
   },
   {
     name: "区间外尾部不可信：按新游标读一次权威尾页",
