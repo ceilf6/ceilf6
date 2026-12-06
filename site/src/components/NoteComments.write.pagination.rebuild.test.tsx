@@ -2386,4 +2386,82 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(api.repliesCalls.length).toBe(before);
     expect(calls.length).toBe(6);
   });
+
+  it("核对读之前游标前的回复被删除：核对读按权威总数触发首屏重建，被删回复消失且计数收敛", async () => {
+    const api = installApi();
+    // 服务端快照：1–40 共 40 条（正好两页）
+    let serverReplies = replyRange(1, 40);
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    api.state.post = () => {
+      const created = replyItem(41, { body: "本地发表的回复" });
+      serverReplies = withReply(serverReplies, created);
+      return jsonResponse(created, 201);
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：1–20（游标 20）
+    await deliverReplyPage(calls[0]);
+    // 第 2 页：21–40，本地 40 条，已到末页
+    const page1 = await expandMoreReplies(dialog, calls, 20);
+    await deliverReplyPage(page1);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+
+    // 发表第 41 条：结算刷新按已装载的位置发一次摘要刷新（游标沿用第 2 页的 20）
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBe(20);
+
+    // 两次读取之间：他人在服务端删掉第 1 条（游标之前，本地尾部看不见）
+    serverReplies = withoutReply(serverReplies, 1);
+
+    // 结算刷新（游标 20）用的是请求发出时捕获的快照：仍是 41 条、尾部 21–40
+    await deliverReplyPage(calls[2]);
+    // 尾页刷新返回后续游标（40）→ 多发一次 after=40 的核对读
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBe(40);
+
+    // 核对读捕获的是删除之后的快照：尾部仍是 [41]，但权威总数已是 40
+    await deliverReplyPage(calls[3]);
+
+    // 尾部相同排除不了「游标之前被删」：权威总数与本地条数不符 → 触发首屏替换重建
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBeNull();
+    await deliverReplyPage(calls[4]);
+
+    // 重建后列表是权威的首屏（2–21）：被删的第 1 条不再出现
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="1"]'),
+    ).toBeNull();
+    const ids = Array.from(
+      threadReplyList(dialog).querySelectorAll("li[data-comment-id]"),
+    ).map((el) => Number(el.getAttribute("data-comment-id")));
+    expect(ids).toEqual(Array.from({ length: 20 }, (_, index) => 2 + index));
+    // 权威首屏还有后续页：尾部（第 41 条）仍然可达
+    expect(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    ).toBeInTheDocument();
+
+    // 主卡片计数收敛到权威值 40（重建响应写回摘要）
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    await waitFor(() => {
+      expect(
+        within(card).getByRole("button", { name: "查看全部 40 条回复" }),
+      ).toBeInTheDocument();
+    });
+    expect(within(card).queryByText(/查看全部 41 条回复/)).toBeNull();
+  });
 });

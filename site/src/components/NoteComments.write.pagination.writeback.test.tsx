@@ -960,4 +960,76 @@ describe("札记评论楼中楼写入侧（S5）· 写入重发", () => {
       await Promise.resolve();
     });
   });
+
+  it("翻页 500 后删除一条回复使整楼缩为单页：旧翻页错误与展开入口同时消失", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const author = { kind: "member" as const, id: 7, displayName: "成员甲" };
+    // 服务端快照：1–21 共 21 条（第 1 条属于本人，可删）
+    let serverReplies = replyRange(1, 21).map((item) =>
+      item.id === 1 ? { ...item, author } : item,
+    );
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    // 删除立即生效：服务端快照少一条，权威总数变成 20
+    api.state.remove = (id) => {
+      serverReplies = withoutReply(serverReplies, id);
+      return new Response(null, { status: 204 });
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：1–20（还有第 21 条在下一页，游标 20）
+    await deliverReplyPage(calls[0]);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+
+    // 展开第 21 条：请求返回 500 → 翻页错误提示出现，展开入口保留
+    const page1 = await expandMoreReplies(dialog, calls, 20);
+    await act(async () => {
+      page1.fail();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("更多回复暂时无法读取，请重试。"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    ).toBeInTheDocument();
+
+    // 删除首屏里的第 1 条：结算读返回剩余 20 条（整楼，无后续页）
+    const targetCard = (await within(dialog).findByText("回复正文-1")).closest(
+      "li",
+    )!;
+    fireEvent.click(within(targetCard).getByRole("button", { name: "删除" }));
+    fireEvent.click(
+      within(targetCard).getByRole("button", { name: "确认删除" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBeNull();
+    await deliverReplyPage(calls[2]);
+
+    // 整楼替换：权威的 20 条，第 1 条已消失
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="1"]'),
+    ).toBeNull();
+    // 旧翻页错误必须随列表替换一起消失：它已经没有可重试的入口
+    expect(
+      within(dialog).queryByText("更多回复暂时无法读取，请重试。"),
+    ).toBeNull();
+    // 展开入口同样消失（整楼已读完）
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
+    expect(within(dialog).getByText("相关回复共 20 条")).toBeInTheDocument();
+  });
 });

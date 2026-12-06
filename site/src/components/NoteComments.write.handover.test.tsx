@@ -1722,4 +1722,80 @@ it("GET 响应已丢弃、认领尚未释放时最后一笔写入失败：容器
     expect(calls.length).toBe(2);
   });
 });
+
+it("旧刷新待移交时整页卸载、发表 404 在无订阅者时落定：重挂载不再为该楼补发 GET", async () => {
+  const api = installApi();
+  const calls: Array<Deferred<unknown>> = [];
+  api.state.replies = () => {
+    const pending = deferred<unknown>();
+    calls.push(pending);
+    return pending.promise;
+  };
+  // 第一次发表成功（201）：它的结算刷新会挂起 → 留下未完成的刷新登记。
+  // 第二次发表在整页卸载后才落定，落定为 404（根评论已不存在）。
+  const secondPost = deferred<Response>();
+  let postCount = 0;
+  api.state.post = () => {
+    postCount += 1;
+    if (postCount === 1) {
+      return jsonResponse(replyItem(500, { body: "第一次发表的回复" }), 201);
+    }
+    return secondPost.promise;
+  };
+
+  const first = render(<NoteComments slug="cc-source-analysis" />);
+  const dialog = await openThreadViaReply();
+  // 面板首屏
+  await waitFor(() => {
+    expect(calls.length).toBe(1);
+  });
+  await act(async () => {
+    calls[0].resolve({
+      root: rootItem({ replyCount: 0 }),
+      items: [],
+      nextAfter: null,
+    });
+    await Promise.resolve();
+  });
+
+  // 第一次发表成功：结算刷新（GET）挂起，刷新登记留在 store 里
+  await publishReply(dialog, "第一次发表的回复");
+  await waitFor(() => {
+    expect(api.postBodies).toHaveLength(1);
+  });
+  await waitFor(() => {
+    expect(calls.length).toBe(2);
+  });
+
+  // 第二次发表在途
+  await publishReply(dialog, "第二次发表的回复");
+  await waitFor(() => {
+    expect(api.postBodies).toHaveLength(2);
+  });
+
+  // 整页卸载：面板退订时没有容器订阅者，刷新责任必须留在 store 里
+  first.unmount();
+  await act(async () => {
+    await Promise.resolve();
+  });
+
+  // 第二次发表在整页卸载后落定为 404：此刻没有任何订阅者，
+  // 「根评论已不存在」只能由 store 在结算时登记
+  await act(async () => {
+    secondPost.resolve(
+      jsonResponse(
+        { code: "comment_not_found", message: "该评论已不存在。" },
+        404,
+      ),
+    );
+    await Promise.resolve();
+  });
+
+  // 重新挂载：容器不得为已确认不存在的楼接手旧登记并发 GET
+  render(<NoteComments slug="cc-source-analysis" />);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+  expect(calls.length).toBe(2);
+});
 });

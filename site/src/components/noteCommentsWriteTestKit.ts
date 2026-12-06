@@ -199,9 +199,18 @@ export interface ApiMock {
     list?: () => unknown;
     replies?: (after: number | null, rootId: number) => unknown;
     session?: Record<string, unknown>;
+    /**
+     * 会话读取的钩子：可以返回 Response，也可以返回 JSON 负载或 Promise。
+     *
+     * 用于「同一次挂载里会话先后不同」的用例：容器与共享会话提供方各自发一次 GET，
+     * 测试需要逐次决定返回哪一份会话，或把某一次挂起后择机交付。
+     */
+    sessionRequest?: () => unknown;
   };
   listCalls: string[];
   repliesCalls: string[];
+  /** 会话读取请求的 URL：用于断言「不得再发一次会话 GET」。 */
+  sessionCalls: string[];
   postBodies: Record<string, unknown>[];
   deleteIds: number[];
   /** 删除请求体（JSON 字符串）：用于断言确认时携带的回复数。 */
@@ -347,6 +356,7 @@ export function installApi(): ApiMock {
     },
     listCalls: [],
     repliesCalls: [],
+    sessionCalls: [],
     postBodies: [],
     deleteIds: [],
     deleteBodies: [],
@@ -365,6 +375,11 @@ export function installApi(): ApiMock {
     }
 
     if (url === "/api/me/") {
+      api.sessionCalls.push(url);
+      if (api.state.sessionRequest) {
+        const result = await api.state.sessionRequest();
+        return result instanceof Response ? result : jsonResponse(result);
+      }
       return jsonResponse(api.state.session ?? GUEST_SESSION);
     }
 
