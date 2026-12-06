@@ -60,6 +60,7 @@ interface NoteCommentCardBaseProps {
   viewerStatus: ViewerLoadStatus;
   viewer: ViewerSession | null;
   /** 拿到权威根摘要后写回容器（items 与 localCreatedRef）。 */
+  onRetrySummary?: (rootId: number) => void;
   onRootSummaryUpdated?: (
     rootId: number,
     root: CommentItem,
@@ -128,6 +129,7 @@ export function NoteCommentCard({
   repliesEnabled = false,
   onRefreshViewerAfterConflict,
   onCommentDeleted,
+  onRetrySummary,
   onRootSummaryUpdated,
   onRootSummaryGuard,
   onOpenThread,
@@ -608,6 +610,15 @@ export function NoteCommentCard({
             </button>
           </div>
         ) : null}
+
+        {onRetrySummary && (
+          <div role="alert" className="note-comment-delete-error">
+            回复摘要暂时无法读取。
+            <button type="button" className="note-comments-btn" onClick={() => onRetrySummary(item.id)}>
+              重试读取摘要
+            </button>
+          </div>
+        )}
 
         {replyCountNotice ? (
           <p className="note-comment-delete-error" role="alert">

@@ -345,6 +345,36 @@ export function NoteCommentThread({
     [issueRequest, scheduler],
   );
 
+  const resetReplyTargetRef = useCallback(() => {
+    const next: NoteCommentReplyTarget = {
+      parentId: rootId,
+      replyToId: null,
+      replyToName: null,
+    };
+    replyTargetRef.current = next;
+    setReplyTarget(next);
+  }, [rootId]);
+
+  /** 清理「已被删除的回复」：移除条目、清空指向它的前缀、复位发表目标。 */
+  const cleanupDeletedReply = useCallback(
+    (deletedId: number) => {
+      deletedIdsRef.current.add(deletedId);
+      // 跨面板实例保留：重开的面板合并迟到的 201 时也要过滤这条引用前缀。
+      recordCommentDeletedReplyId(rootKey, deletedId);
+      applyReplies(
+        repliesRef.current
+          .filter((item) => item.id !== deletedId)
+          .map((item) =>
+            item.replyTo?.id === deletedId ? { ...item, replyTo: null } : item,
+          ),
+      );
+      if (replyTargetRef.current.replyToId === deletedId) {
+        resetReplyTargetRef();
+      }
+    },
+    [applyReplies, resetReplyTargetRef, rootKey],
+  );
+
   const applyPage = useCallback(
     (request: PendingRequest, page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null }) => {
       if (request.id === userExpandRequestIdRef.current) {
@@ -356,6 +386,7 @@ export function NoteCommentThread({
       // 这份请求发出之后列表被替换过：旧版本的翻页响应一律不再落地
       const listReplacedSince = scheduler.isListReplacedSince(request);
       const stale = superseded || listReplacedSince;
+      const previousReplies = repliesRef.current;
       // 核对读不是权威读：不登记请求身份，也不登记列表身份。
       if (!superseded && request.type !== "verify") {
         scheduler.markApplied(request.cursor, request.id);
@@ -492,12 +523,26 @@ export function NoteCommentThread({
       } else if (action.kind === "verifyTail") {
         requestTailVerification(action.cursor);
       }
+      if (!stale) {
+        // 权威页清空了原有引用，说明另一页的目标也已删除。
+        const cleared = new Set(page.items.filter(item => item.replyTo === null).map(item => item.id));
+        for (const item of previousReplies) {
+          const targetId = item.replyTo?.id;
+          if (targetId !== undefined && cleared.has(item.id) && !deletedIdsRef.current.has(targetId)) {
+            if (replyTargetRef.current.replyToId === targetId) {
+              setNotice("被回复的评论已被删除，已改为回复主评论，请再次确认发表。");
+            }
+            cleanupDeletedReply(targetId);
+          }
+        }
+      }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       applyReplies,
       applyNextAfter,
       applyRoot,
+      cleanupDeletedReply,
       requestRebuild,
       requestTailVerification,
       rootId,
@@ -643,36 +688,6 @@ export function NoteCommentThread({
   }, [issueRequest, reloadSeq, scheduler]);
 
   // —— 结算事件处理 ————————————————————————————————————————
-
-  const resetReplyTargetRef = useCallback(() => {
-    const next: NoteCommentReplyTarget = {
-      parentId: rootId,
-      replyToId: null,
-      replyToName: null,
-    };
-    replyTargetRef.current = next;
-    setReplyTarget(next);
-  }, [rootId]);
-
-  /** 清理「已被删除的回复」：移除条目、清空指向它的前缀、复位发表目标。 */
-  const cleanupDeletedReply = useCallback(
-    (deletedId: number) => {
-      deletedIdsRef.current.add(deletedId);
-      // 跨面板实例保留：重开的面板合并迟到的 201 时也要过滤这条引用前缀。
-      recordCommentDeletedReplyId(rootKey, deletedId);
-      applyReplies(
-        repliesRef.current
-          .filter((item) => item.id !== deletedId)
-          .map((item) =>
-            item.replyTo?.id === deletedId ? { ...item, replyTo: null } : item,
-          ),
-      );
-      if (replyTargetRef.current.replyToId === deletedId) {
-        resetReplyTargetRef();
-      }
-    },
-    [applyReplies, resetReplyTargetRef, rootKey],
-  );
 
   /** 写入落定后的唯一权威刷新：本轮只发一个有权写 root 的请求。 */
   const settleAuthoritativeRefresh = useCallback(() => {

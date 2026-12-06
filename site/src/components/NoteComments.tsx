@@ -76,6 +76,15 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [summaryErrors, setSummaryErrors] = useState<ReadonlySet<number>>(() => new Set());
+  const clearSummaryError = useCallback((id: number) => {
+    setSummaryErrors(previous => {
+      if (!previous.has(id)) return previous;
+      const next = new Set(previous);
+      next.delete(id);
+      return next;
+    });
+  }, []);
   const [reloadSeq, setReloadSeq] = useState(0);
   /** 正在浏览的楼中楼根评论 id；null 表示面板未打开。 */
   const [threadRootId, setThreadRootId] = useState<number | null>(null);
@@ -162,6 +171,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
   const [renderedSlug, setRenderedSlug] = useState(slug);
   if (renderedSlug !== slug) {
     setRenderedSlug(slug);
+    setSummaryErrors(new Set());
     // 切换札记：旧作用域的请求全部过期（即使切回同一个 slug 也不会复活）
     slugSeqRef.current += 1;
     // 中止旧作用域仍在途的容器刷新：它们的响应已不可能落地，
@@ -316,12 +326,13 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       // 已确认删除：登记下来，晚到的列表响应不得把该楼加回来
       deletedRootIdsRef.current.add(commentId);
       rootSummaryRef.current.delete(commentId);
+      clearSummaryError(commentId);
       localCreatedRef.current = localCreatedRef.current.filter(
         (existing) => existing.id !== commentId,
       );
       commitItems((prev) => prev.filter((existing) => existing.id !== commentId));
     },
-    [commitItems],
+    [clearSummaryError, commitItems],
   );
 
   /** 根评论被删除（自己删除或服务端已不存在）时移除该楼。 */
@@ -358,11 +369,12 @@ export function NoteComments({ slug }: NoteCommentsProps) {
               canDelete: root.canDelete,
             }
           : item;
+      clearSummaryError(rootId);
       rootSummaryRef.current.set(rootId, root);
       localCreatedRef.current = localCreatedRef.current.map(applySummary);
       commitItems((prev) => prev.map(applySummary));
     },
-    [commitItems],
+    [clearSummaryError, commitItems],
   );
 
   /**
@@ -543,6 +555,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
       const ctrl = new AbortController();
       refreshCtrlsRef.current.get(rootId)?.abort();
       refreshCtrlsRef.current.set(rootId, ctrl);
+      clearSummaryError(rootId);
       // 请求绑定发起时的 slug 代次：旧札记的迟到响应不得落地
       const requestSlugSeq = slugSeqRef.current;
 
@@ -594,6 +607,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
             // 根评论已确认不存在：刷新责任同时结束
             clearCommentPendingRefresh(slug, rootId);
             handleRootDeleted(rootId);
+          } else if (isCommentSummaryGuardValid(guard)) {
+            setSummaryErrors(previous => new Set(previous).add(rootId));
           }
         })
         .finally(() => {
@@ -606,7 +621,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           releaseClaim(rootId, claimToken);
         });
     },
-    [abandonRefresh, handleRootDeleted, handleRootSummaryUpdated, releaseClaim, slug],
+    [abandonRefresh, applyRootSummary, clearSummaryError, handleRootDeleted, releaseClaim, slug],
   );
 
   /**
@@ -858,6 +873,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
               onRefreshViewerAfterConflict={handleRefreshViewerAfterConflict}
               repliesEnabled={repliesEnabled}
               onCommentDeleted={handleRootDeleted}
+              onRetrySummary={summaryErrors.has(item.id) ? refreshRootSummary : undefined}
               onRootSummaryUpdated={handleRootSummaryUpdated}
               onRootSummaryGuard={handleRootSummaryGuard}
               onOpenThread={handleOpenThread}

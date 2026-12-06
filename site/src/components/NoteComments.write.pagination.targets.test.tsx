@@ -29,6 +29,36 @@ import type { Deferred } from "./noteCommentsWriteTestKit";
 describe("楼中楼回复目标与引用", () => {
   setupWritePaginationTestHooks();
 
+  it("部分页刷新清空跨页引用时，移除已删目标并复位发表框", async () => {
+    const api = installApi();
+    const author = { kind: "guest" as const, id: null, displayName: "访客丙" };
+    let server = replyRange(1, 41).map(item =>
+      item.id === 22 ? { ...item, replyTo: { id: 1, author } } : item,
+    );
+    const { calls, replies } = snapshotReplies(() => server);
+    api.state.replies = replies;
+    api.state.post = () => {
+      const created = replyItem(42);
+      server = withReply(withoutReply(server, 1), created);
+      return jsonResponse(created, 201);
+    };
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await deliverReplyPage(calls[0]);
+    await deliverReplyPage(await expandMoreReplies(dialog, calls, 20));
+    const target = within(dialog).getByText("回复正文-1").closest("li")!;
+    await publishReply(dialog, "触发摘要刷新");
+    await waitFor(() => expect(calls).toHaveLength(3));
+    fireEvent.click(within(target).getByRole("button", { name: "回复 访客丙" }));
+    expect(calls[2].after).toBe(20);
+    await deliverReplyPage(calls[2]);
+    expect(within(dialog).queryByText("回复正文-1")).toBeNull();
+    expect(within(dialog).getByText("回复正文-22").closest("li")).not.toHaveTextContent("回复 访客丙：");
+    expect(within(dialog).getByText("被回复的评论已被删除，已改为回复主评论，请再次确认发表。")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "展开更多回复" })).toBeEnabled();
+    expect(calls).toHaveLength(3);
+  });
+
   it("末页他人删除：本地条数与服务端不符时从第 1 页重建，发表目标复位且线程草稿保留", async () => {
     const api = installApi();
     // 服务端快照：1–21 共 21 条
@@ -399,17 +429,14 @@ describe("楼中楼回复目标与引用", () => {
     expect(calls[3].after).toBeNull();
     await deliverReplyPage(calls[3]);
 
-    // 重建首屏不含 423（仍在后续页）：目标先保留
-    await waitFor(() => {
-      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
-    });
-    expect(within(dialog).getByText("回复 成员甲")).toBeInTheDocument();
+    // 刷新页中原有引用已被服务端清空，重建完成前即可确认 423 已删除。
+    expect(within(dialog).queryByText("回复 成员甲")).toBeNull();
     // 重建用的是权威列表：指向已删除 423 的引用前缀不得复活
     expect(
       within(threadReplyList(dialog)).queryByText("回复 成员甲："),
     ).toBeNull();
 
-    // 继续展开到末页：列表已完整且确实没有 423 → 复位目标并提示
+    // 继续展开到末页后仍保留目标已删除的提示
     const page1 = await expandMoreReplies(dialog, calls, 421);
     await deliverReplyPage(page1);
     await waitFor(() => {
