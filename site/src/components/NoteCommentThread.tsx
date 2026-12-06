@@ -16,8 +16,7 @@ import {
 import { NoteCommentCard } from "./NoteCommentCard";
 import {
   CommentThreadScheduler,
-  hasReplyIdentityMismatch,
-  hasUnverifiedTailItems,
+  decideReconciliation,
   isRootDeletedError,
   mergeReplyItems,
   toRefetchSpec,
@@ -28,6 +27,7 @@ import {
   clearCommentPendingRefresh,
   commentReplyScope,
   commentRootKey,
+  getCommentDeletedReplyIds,
   getCommentEventEvictedThrough,
   getCommentRootEventsAfter,
   getCommentRootSnapshot,
@@ -35,6 +35,7 @@ import {
   markCommentRootTerminated,
   noteCommentRootSummaryApplied,
   openCommentPendingRefresh,
+  recordCommentDeletedReplyId,
   subscribeCommentRoot,
   subscribeCommentRootEvents,
   type CommentWriteEvent,
@@ -140,7 +141,15 @@ export function NoteCommentThread({
   const nextAfterRef = useRef<number | null>(null);
   const replyTargetRef = useRef<NoteCommentReplyTarget>(replyTarget);
   replyTargetRef.current = replyTarget;
-  const deletedIdsRef = useRef<Set<number>>(new Set());
+  /**
+   * 已删除的回复 id。
+   *
+   * 初值取自逐楼 store：面板关闭重开后不会再补发到之前的删除事件，
+   * 但更早的 201 仍可能带着指向已删除目标的引用前缀迟到。
+   */
+  const deletedIdsRef = useRef<Set<number>>(
+    new Set(getCommentDeletedReplyIds(rootKey)),
+  );
   /** 重建在途期间用户点过「展开更多回复」：重建生效后按新游标补发。 */
   const expandAfterRebuildRef = useRef(false);
   /** 用户点「展开更多回复」发出的请求 id：只有它代表用户的展开意图。 */
@@ -327,22 +336,6 @@ export function NoteCommentThread({
     [issueRequest, scheduler],
   );
 
-  /**
-   * 末页条数校验：已到末页且本地条数与权威回复数不一致时，
-   * 说明有回复被他人删除（本地多出来）或新增（本地少一截），
-   * 使已加载分页失效并从第 1 页替换重建（保留线程草稿）。
-   *
-   * 权威刷新只覆盖 root，缺失的回复只能靠重建取回；
-   * 重建签名去重避免同样的状态反复重建。
-   */
-  const validateLastPage = useCallback(() => {
-    if (nextAfterRef.current !== null) return;
-    const rootState = rootStateRef.current;
-    const local = repliesRef.current.length;
-    if (local === rootState.replyCount) return;
-    requestRebuild();
-  }, [requestRebuild]);
-
   const applyPage = useCallback(
     (request: PendingRequest, page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null }) => {
       if (request.id === userExpandRequestIdRef.current) {
@@ -424,8 +417,9 @@ export function NoteCommentThread({
       if (scheduler.applySummaryToken(request.summaryToken)) {
         scheduler.setLastAppliedCursor(request.cursor);
         applyRoot(page.root);
-        // 这次权威读已生效：摘要刷新失败的提示消失
+        // 这次权威读已生效：摘要刷新失败的提示消失，失败的摘要描述也一并作废
         setSummaryError(null);
+        scheduler.setFailedSummary(null);
         // 仍有在途写入时，这份摘要可能已经包含它：标记为「不确定」；
         // 落定之后发起的读取则清除该标记
         noteCommentRootSummaryApplied(rootKey, request.seqAtStart);
@@ -464,85 +458,26 @@ export function NoteCommentThread({
         setNotice("被回复的评论已被删除，已改为回复主评论，请再次确认发表。");
       }
 
-      // 部分页：已加载区间的条目身份不一致时必须重建。
-      // 只比总数会漏掉「等量替换」：总数不变但条目已经换人，
-      // 本地留着已删除的条目还能被选成回复目标。
-      // 覆盖整楼的权威响应已在上面对账，不需要重建。
-      // 刚刚用这份权威响应替换过列表：本地已经与它一致，
-      // 这份响应不得再触发重建（否则不一致的夹具/契约会让重建自我循环）。
-      const mayTriggerRebuild = !replacesList;
-      if (
-        mayTriggerRebuild &&
-        !stale &&
-        !coversWholeThread &&
-        hasReplyIdentityMismatch(
-          repliesRef.current,
-          page.items,
-          request.cursor,
-          page.nextAfter,
-          // 本地已到末页时做双向比较：权威响应多出本地未知的条目同样说明列表过时。
-          // 翻页（advance）本来就会带回未知条目，不参与这项判定。
-          request.type === "refresh" && nextAfterRef.current === null,
-        )
-      ) {
+      // 「是否可以宣告列表完整」集中在一处纯逻辑里（见 decideReconciliation）：
+      // 覆盖区间身份不一致、尾条与权威最新回复不一致、末页条数不一致 → 替换重建；
+      // 尾页刷新返回后续游标、区间外尾部不可信 → 按新游标读一次权威尾页对账。
+      const action = decideReconciliation({
+        local: repliesRef.current,
+        localComplete: nextAfterRef.current === null,
+        type: request.type,
+        after: request.cursor,
+        items: page.items,
+        nextAfter: page.nextAfter,
+        replyCount: page.root.replyCount,
+        latestReplyId: page.root.latestReply?.id ?? null,
+        stale,
+        replacesList,
+      });
+      if (action.kind === "rebuild") {
         requestRebuild();
+      } else if (action.kind === "verifyTail") {
+        requestTailVerification(action.cursor);
       }
-
-      // 本地自认已到末页时，权威摘要的最新回复与本地尾条不一致同样说明列表已过时：
-      // 新回复可能落在这次刷新的覆盖区间之外（下一页），
-      // 已删除的回复也可能落在更早的页——只比覆盖区间与总数都发现不了。
-      // 本地自认已到末页，但权威**尾页**刷新仍返回后续游标：服务端比本地多出一页。
-      // 跨页等量替换时计数与最新回复都可能恰好相同，只能靠游标不一致发现。
-      // 首屏刷新（无游标）不适用：恰好填满一页时用户刚发表的回复本来就在下一页之外，
-      // 权威总数与最新回复都能确认它，保留完整列表。
-      if (
-        mayTriggerRebuild &&
-        !stale &&
-        request.type === "refresh" &&
-        request.cursor !== null &&
-        nextAfterRef.current === null &&
-        page.nextAfter !== null
-      ) {
-        requestRebuild();
-      }
-
-      if (
-        mayTriggerRebuild &&
-        !stale &&
-        request.type === "refresh" &&
-        nextAfterRef.current === null
-      ) {
-        const localTailId =
-          repliesRef.current.length > 0
-            ? repliesRef.current[repliesRef.current.length - 1].id
-            : null;
-        if (localTailId !== (page.root.latestReply?.id ?? null)) {
-          requestRebuild();
-        }
-      }
-
-      // 本地声称已到末页时，落在这次响应覆盖区间之外的本地条目也要能对上账：
-      // 首屏刷新只覆盖前一页，本地尾部之外若已被他人等量替换，
-      // 总数与最新回复都可能恰好相同，上面几项判定全都发现不了。
-      // 先读一次权威尾页再决定是否重建：直接重建会把正常连续发表的回复一起抹掉。
-      if (
-        mayTriggerRebuild &&
-        !stale &&
-        nextAfterRef.current === null &&
-        page.nextAfter !== null &&
-        hasUnverifiedTailItems(
-          repliesRef.current,
-          page.items,
-          request.cursor,
-          page.nextAfter,
-          page.root.replyCount,
-          page.root.latestReply?.id ?? null,
-        )
-      ) {
-        requestTailVerification(page.nextAfter);
-      }
-
-      if (mayTriggerRebuild) validateLastPage();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
@@ -554,7 +489,6 @@ export function NoteCommentThread({
       rootId,
       scheduler,
       slug,
-      validateLastPage,
     ],
   );
 
@@ -640,6 +574,8 @@ export function NoteCommentThread({
         if (scheduler.isSummaryStale(request.summaryToken)) return;
         // 摘要刷新失败不是翻页失败：末页没有「展开更多回复」按钮，
         // 单独提示并给出重试入口，权威读取成功后提示自动消失。
+        // 记下失败请求的完整描述：重试必须原样重发，不得从摘要状态反推游标。
+        scheduler.setFailedSummary(toRefetchSpec(request));
         setSummaryError("回复摘要暂时无法读取，请重试。");
         return;
       }
@@ -700,6 +636,8 @@ export function NoteCommentThread({
   const cleanupDeletedReply = useCallback(
     (deletedId: number) => {
       deletedIdsRef.current.add(deletedId);
+      // 跨面板实例保留：重开的面板合并迟到的 201 时也要过滤这条引用前缀。
+      recordCommentDeletedReplyId(rootKey, deletedId);
       applyReplies(
         repliesRef.current
           .filter((item) => item.id !== deletedId)
@@ -711,7 +649,7 @@ export function NoteCommentThread({
         resetReplyTargetRef();
       }
     },
-    [applyReplies, resetReplyTargetRef],
+    [applyReplies, resetReplyTargetRef, rootKey],
   );
 
   /** 写入落定后的唯一权威刷新：本轮只发一个有权写 root 的请求。 */
@@ -908,10 +846,15 @@ export function NoteCommentThread({
     };
   }, [focus]);
 
-  /** 重试失败的摘要刷新：沿用已装载的游标重新取一次权威摘要。 */
+  /** 重试失败的摘要读取：原样重发失败的那次请求（类型与游标成对）。 */
   const handleSummaryRetry = () => {
     setSummaryError(null);
-    issueRequest({ type: "refresh", cursor: scheduler.lastAppliedCursor() });
+    issueRequest(
+      scheduler.failedSummary() ?? {
+        type: "refresh",
+        cursor: scheduler.lastAppliedCursor(),
+      },
+    );
   };
 
   const handleLoadMore = () => {

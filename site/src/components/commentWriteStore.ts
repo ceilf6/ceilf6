@@ -273,6 +273,16 @@ const pendingRefreshes = new Map<string, PendingRefresh>();
  * 保留到该楼在途写入全部落定之后仍然有效（终态不可逆）。
  */
 const terminatedRoots = new Set<string>();
+/**
+ * 各根评论已确认删除的回复 id。
+ *
+ * 必须跨面板实例保留：面板关闭重开后，新实例的补发从当前结算序号开始，
+ * 不会再收到那条删除事件；而此时更早的 201 可能仍在途，
+ * 它携带的「回复 XXX：」前缀会复活已删除的目标。
+ */
+const deletedReplyIds = new Map<string, Set<number>>();
+/** 空集合：未删除过任何回复的楼不必分配。 */
+const NO_DELETED_REPLY_IDS: ReadonlySet<number> = new Set<number>();
 /** 各根评论的刷新责任代次计数：新责任代次 +1，移交不改变代次。 */
 const refreshGenerations = new Map<string, number>();
 /** 各根评论已被认领的刷新责任：认领令牌由容器生成。 */
@@ -482,6 +492,26 @@ function emitEvent(event: CommentWriteEvent): void {
   });
 }
 
+/** 记下某根评论下一条已确认删除的回复 id（跨面板实例保留）。 */
+export function recordCommentDeletedReplyId(
+  rootKey: string,
+  commentId: number,
+): void {
+  let ids = deletedReplyIds.get(rootKey);
+  if (!ids) {
+    ids = new Set<number>();
+    deletedReplyIds.set(rootKey, ids);
+  }
+  ids.add(commentId);
+}
+
+/** 某根评论已确认删除的回复 id：面板合并写入结果前据此过滤条目与引用前缀。 */
+export function getCommentDeletedReplyIds(
+  rootKey: string,
+): ReadonlySet<number> {
+  return deletedReplyIds.get(rootKey) ?? NO_DELETED_REPLY_IDS;
+}
+
 /** 登记一次在途写入：表项按（slug, parentId）归组。 */
 export function startCommentWrite(
   slug: string,
@@ -514,6 +544,12 @@ export function settleCommentWrite(
 ): void {
   const rootKey = commentRootKey(slug, target.parentId);
   const state = getRootState(rootKey);
+
+  // 删除一旦落定就跨面板实例记下：重开的面板不再收到这条删除事件，
+  // 但更早的 201 仍可能带着指向它的引用前缀迟到。
+  if (outcome.status === "deleted") {
+    recordCommentDeletedReplyId(rootKey, outcome.commentId);
+  }
 
   // 优先精确匹配（删除按 commentId），再退回同类最早的一条，避免表项卡住
   let matchedId: number | null = null;
@@ -891,6 +927,7 @@ export function resetCommentWriteStore(): void {
   draftListeners.clear();
   pendingRefreshes.clear();
   terminatedRoots.clear();
+  deletedReplyIds.clear();
   refreshGenerations.clear();
   refreshClaims.clear();
   summaryTokens.clear();

@@ -188,6 +188,107 @@ export function hasUnverifiedTailItems(
   return localBeyond[0].id !== latestReplyId;
 }
 
+/** 页面对账判定所需的输入：一份权威响应 + 本地状态。 */
+export interface ReconciliationInput {
+  /** 本地列表（按 id 升序）。 */
+  local: readonly CommentItem[];
+  /** 本地是否自认已到末页（没有后续页）。 */
+  localComplete: boolean;
+  /** 这份响应的请求类型与游标。 */
+  type: RequestType;
+  after: number | null;
+  /** 响应条目、后续游标与权威摘要。 */
+  items: readonly CommentItem[];
+  nextAfter: number | null;
+  replyCount: number;
+  latestReplyId: number | null;
+  /** 已被更新的读取取代，或属于已被替换的旧列表版本。 */
+  stale: boolean;
+  /** 这份响应刚刚替换过整份列表：本地已经与它一致。 */
+  replacesList: boolean;
+}
+
+/** 对账结论：什么都不做、替换重建，或按新游标读一次权威尾页。 */
+export type ReconciliationAction =
+  | { kind: "none" }
+  | { kind: "rebuild" }
+  | { kind: "verifyTail"; cursor: number };
+
+/**
+ * 一份权威响应落地后，列表是否需要补救读取——以及需要哪一种。
+ *
+ * 「是否可以宣告列表完整」集中在这一个纯函数里：摘要刷新与分页落地共用同一条规则，
+ * 不再由面板的多个分支各自放行。
+ *
+ * 判定顺序（先便宜后昂贵，且能重建就不多发一次尾页读）：
+ * 1. 已被取代 / 刚替换过列表：本地已经与权威一致，不做任何补救读取；
+ * 2. 覆盖区间内条目身份不一致（含本地已到末页时的双向比较）→ 替换重建；
+ * 3. 本地自认已到末页时，权威摘要逐项核对：
+ *    - 尾条不是权威最新回复 → 重建；
+ *    - 尾页刷新仍返回后续游标、或区间外尾部不可信 → 按新游标读一次权威尾页对账
+ *      （游标本身不是不一致：已读完两页时发表第 41 条会合法多出一页）；
+ * 4. 本地条数与权威回复数不一致 → 重建。
+ */
+export function decideReconciliation(
+  input: ReconciliationInput,
+): ReconciliationAction {
+  const {
+    local,
+    localComplete,
+    type,
+    after,
+    items,
+    nextAfter,
+    replyCount,
+    latestReplyId,
+    stale,
+    replacesList,
+  } = input;
+  if (stale || replacesList) return { kind: "none" };
+
+  const coversWholeThread = after === null && nextAfter === null;
+  if (
+    !coversWholeThread &&
+    hasReplyIdentityMismatch(
+      local,
+      items,
+      after,
+      nextAfter,
+      // 本地已到末页时做双向比较：权威响应多出本地未知的条目同样说明列表过时。
+      // 翻页（advance）本来就会带回未知条目，不参与这项判定。
+      type === "refresh" && localComplete,
+    )
+  ) {
+    return { kind: "rebuild" };
+  }
+
+  if (!localComplete) return { kind: "none" };
+
+  if (type === "refresh") {
+    const localTailId = local.length > 0 ? local[local.length - 1].id : null;
+    if (localTailId !== latestReplyId) return { kind: "rebuild" };
+    if (after !== null && nextAfter !== null) {
+      return { kind: "verifyTail", cursor: nextAfter };
+    }
+    if (
+      nextAfter !== null &&
+      hasUnverifiedTailItems(
+        local,
+        items,
+        after,
+        nextAfter,
+        replyCount,
+        latestReplyId,
+      )
+    ) {
+      return { kind: "verifyTail", cursor: nextAfter };
+    }
+  }
+
+  if (local.length !== replyCount) return { kind: "rebuild" };
+  return { kind: "none" };
+}
+
 /**
  * 面板内请求调度器。
  *
@@ -226,6 +327,13 @@ export class CommentThreadScheduler {
   private rebuildInFlight = false;
   /** 上一次失败请求的完整描述：手动重试与结算重发都沿用它。 */
   private failedSpec: RequestSpec | null = null;
+  /**
+   * 上一次失败的摘要读取的完整描述。
+   *
+   * 「重试读取摘要」必须原样重发这次失败请求：从摘要状态反推游标会让
+   * 尾页核对失败后的重试先重读无游标的首屏，再触发一次尾页核对。
+   */
+  private failedSummarySpec: RequestSpec | null = null;
   /** 首屏请求是否已经发出。 */
   private firstPageRequested = false;
   /** 最近一次成功应用根摘要的请求游标。 */
@@ -436,6 +544,16 @@ export class CommentThreadScheduler {
   /** 记下失败请求的完整描述：手动重试与结算重发都沿用它。 */
   setRetrySpec(spec: RequestSpec | null): void {
     this.failedSpec = spec;
+  }
+
+  /** 上一次失败的摘要读取的完整描述（类型 + 游标成对）。 */
+  failedSummary(): RequestSpec | null {
+    return this.failedSummarySpec;
+  }
+
+  /** 记下失败的摘要读取的完整描述；更晚的权威读成功应用后清空。 */
+  setFailedSummary(spec: RequestSpec | null): void {
+    this.failedSummarySpec = spec;
   }
 
   /** 标记首屏请求已发出。 */
