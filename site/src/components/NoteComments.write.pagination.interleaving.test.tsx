@@ -423,7 +423,11 @@ describe("楼中楼分页与写入交错", () => {
         expect(calls[before + 1].after).toBe(20);
         await deliverReplyPage(calls[before + 1]);
       }
-      expect(calls).toHaveLength(before + (id === 21 ? 1 : 2));
+      if (id === 41) {
+        expect(calls[before + 2].after).toBe(40);
+        await deliverReplyPage(calls[before + 2]);
+      }
+      expect(calls).toHaveLength(before + (id === 21 ? 1 : id === 41 ? 3 : 2));
       expect(within(threadReplyList(dialog)).getByText("本机回复-" + id)).toBeInTheDocument();
     }
     expect(threadReplyList(dialog).querySelectorAll("li")).toHaveLength(41);

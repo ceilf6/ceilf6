@@ -1,3 +1,4 @@
+import * as commentWriteStore from "./commentWriteStore";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode, useLayoutEffect, useRef, useState } from "react";
@@ -20,6 +21,18 @@ describe("札记评论楼中楼写入侧（S5）· 刷新移交", () => {
     globalThis.sessionStorage.clear();
     resetCommentWriteStore();
   });
+
+it("根删除发生在面板订阅之前，打开时直接显示终止态", async () => {
+  const api = installApi();
+  render(<NoteComments slug="cc-source-analysis" />);
+  const card = await findCard(() => mainCommentList(), "根评论正文");
+  commentWriteStore.notifyCommentRootDeleted("cc-source-analysis", 401);
+  fireEvent.click(within(card).getByRole("button", { name: "回复 成员乙" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(await within(dialog).findByText("该评论已被删除")).toBeInTheDocument();
+  expect(within(dialog).queryByRole("button", { name: "发表回复" })).toBeNull();
+  expect(api.repliesCalls).toHaveLength(0);
+});
 
 it("挂载空窗：布局订阅前落定的结算由首屏读取承担，面板只发一次 GET", async () => {
     const api = installApi();

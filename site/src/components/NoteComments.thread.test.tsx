@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { resetCommentWriteStore } from "./commentWriteStore";
 import { NoteComments } from "./NoteComments";
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -60,6 +61,7 @@ function replyIdsIn(dialog: HTMLElement): number[] {
 
 describe("札记评论楼中楼只读视图（S4）", () => {
   afterEach(() => {
+    resetCommentWriteStore();
     vi.restoreAllMocks();
     globalThis.sessionStorage.clear();
   });

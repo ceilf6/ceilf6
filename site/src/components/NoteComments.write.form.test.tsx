@@ -445,6 +445,33 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
     });
   });
 
+  it("切换回复对象后收到旧目标 404，下一条草稿仍发给新对象", async () => {
+    const api = installApi();
+    api.state.root = rootItem({ replyCount: 2 });
+    api.state.replyPages = { first: { items: [replyItem(402), replyItem(403)], nextAfter: null } };
+    const post = deferred<Response>();
+    api.state.post = () => post.promise;
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    const choose = async (id: number) => {
+      const card = (await within(dialog).findByText("回复正文-" + id)).closest("li")!;
+      fireEvent.click(within(card).getByRole("button", { name: "回复 访客丙" }));
+    };
+    await choose(402);
+    await publishReply(dialog, "给 A");
+    await waitFor(() => expect(api.postBodies).toHaveLength(1));
+    await choose(403);
+    fireEvent.change(panelComposer(dialog), { target: { value: "给 B" } });
+    applyServerDelete(api, 402);
+    await act(async () => post.resolve(jsonResponse({ code: "reply_target_not_found" }, 404)));
+    expect(panelComposer(dialog)).toHaveValue("给 B");
+    expect(within(dialog).queryByText("回复正文-402")).toBeNull();
+    expect(within(dialog).queryByText(/已改为回复主评论/)).toBeNull();
+    api.state.post = () => jsonResponse(replyItem(500), 201);
+    fireEvent.click(within(dialog).getByRole("button", { name: "发表回复" }));
+    await waitFor(() => expect(api.postBodies[1]?.replyToId).toBe(403));
+  });
+
   it("他人删除 A 后本地发表回复 A 得到 404 reply_target_not_found：草稿保留、A 移除、前缀消失、摘要刷新", async () => {
     const api = installApi();
     const author = { kind: "member", id: 3, displayName: "被回复者" };
@@ -870,14 +897,14 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
     await waitFor(() => {
       expect(
         within(dialog2).getByText(
-          "被回复的评论已被删除，已改为回复主评论，请再次确认发表。",
+          "先前回复的评论已被删除，该次发表未成功。",
         ),
       ).toBeInTheDocument();
     });
     // 完整提示只出现一次
     expect(
       within(dialog2).getAllByText(
-        "被回复的评论已被删除，已改为回复主评论，请再次确认发表。",
+        "先前回复的评论已被删除，该次发表未成功。",
       ),
     ).toHaveLength(1);
     expect(within(dialog2).queryByText("回复 成员甲")).toBeNull();

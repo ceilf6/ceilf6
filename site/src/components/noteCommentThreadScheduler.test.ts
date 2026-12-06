@@ -406,7 +406,7 @@ const reconciliationCases: Array<{
     expected: { kind: "none" },
   },
   {
-    name: "核对页之外仅剩权威最新回复，保留已加载的列表",
+    name: "本地仅剩一条时仍沿服务端游标核对下一页",
     input: {
       local: ids(1, 41),
       localComplete: true,
@@ -419,7 +419,7 @@ const reconciliationCases: Array<{
       stale: false,
       replacesList: false,
     },
-    expected: { kind: "none" },
+    expected: { kind: "verifyTail", cursor: 40 },
   },
   {
     name: "区间外尾部不可信：按新游标读一次权威尾页",

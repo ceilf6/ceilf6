@@ -279,8 +279,8 @@ export function decideReconciliation(
     const localTailId = local.length > 0 ? local[local.length - 1].id : null;
     if (localTailId !== latestReplyId) return { kind: "rebuild" };
     if (type === "verify") {
-      // 当前页已逐项匹配。剩余一条可用最新回复确认，多条则继续核对下一页。
-      if (nextAfter !== null && local.filter((item) => item.id > nextAfter).length !== 1) {
+      // 非空游标之后仍有服务端条目，继续读取才能确认区间外没有等量替换。
+      if (nextAfter !== null) {
         return { kind: "verifyTail", cursor: nextAfter };
       }
       return { kind: "none" };

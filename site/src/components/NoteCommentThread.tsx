@@ -33,6 +33,7 @@ import {
   getCommentRootEventsAfter,
   getCommentRootSnapshot,
   isCommentRootSummaryUncertain,
+  isCommentRootTerminated,
   markCommentRootTerminated,
   noteCommentRootSummaryApplied,
   openCommentPendingRefresh,
@@ -670,6 +671,7 @@ export function NoteCommentThread({
 
   // 打开即拉第 1 页
   useEffect(() => {
+    if (rootGoneRef.current) return;
     setStatus("loading");
     setErrorMessage(null);
     scheduler.markFirstPageRequested();
@@ -804,10 +806,12 @@ export function NoteCommentThread({
         const error = outcome.error;
         if (error?.code === "reply_target_not_found") {
           const targetId = outcome.submitted?.replyToId ?? null;
+          const wasSelected = targetId !== null && replyTargetRef.current.replyToId === targetId;
           if (targetId !== null) cleanupDeletedReply(targetId);
-          resetReplyTargetRef();
-          // 提示由当前面板的结算订阅统一负责：原发表框可能已卸载
-          setNotice("被回复的评论已被删除，已改为回复主评论，请再次确认发表。");
+          setNotice(wasSelected
+            ? "被回复的评论已被删除，已改为回复主评论，请再次确认发表。"
+            : "先前回复的评论已被删除，该次发表未成功。");
+
         } else if (error?.code === "comment_not_found") {
           enterRootDeleted();
           rootGone = true;
@@ -823,7 +827,6 @@ export function NoteCommentThread({
       applyRoot,
       cleanupDeletedReply,
       enterRootDeleted,
-      resetReplyTargetRef,
       settleAuthoritativeRefresh,
     ],
   );
@@ -834,6 +837,10 @@ export function NoteCommentThread({
       handleWriteEvent(event);
     };
     const unsubscribe = subscribeCommentRootEvents(rootKey, listener);
+    if (isCommentRootTerminated(slug, rootId)) {
+      enterRootDeleted();
+      return unsubscribe;
+    }
     const after = processedEventSeqRef.current;
     // 补发缓冲有界：只有这次挂载空窗跨过了淘汰水位，才可能丢过事件。
     // 渲染时的全局序号之后的全部事件都还在缓冲里时，补发是完整的。
@@ -841,7 +848,7 @@ export function NoteCommentThread({
     getCommentRootEventsAfter(rootKey, after).forEach(listener);
 
     return unsubscribe;
-  }, [handleWriteEvent, rootKey]);
+  }, [enterRootDeleted, handleWriteEvent, rootId, rootKey, slug]);
 
   // 面板范式（复用看图弹层）：portal 到 body + 背景 inert + Esc 关闭 + 焦点还原
   useEffect(() => {
@@ -914,6 +921,7 @@ export function NoteCommentThread({
       };
       replyTargetRef.current = next;
       setReplyTarget(next);
+      setNotice(null);
       textareaRef.current?.focus();
     },
     [rootId],
