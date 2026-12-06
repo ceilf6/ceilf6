@@ -1,69 +1,124 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { createPortal } from "react-dom";
 import {
-  CommentApiError,
   fetchCommentReplies,
   isAbortLike,
   type CommentItem,
   type ViewerSession,
 } from "../data/comments";
-import { NoteCommentCard } from "./NoteCommentCard";
-import type { ViewerLoadStatus } from "./NoteCommentComposer";
+import { canViewerDeleteComment, NoteCommentCard } from "./NoteCommentCard";
+import {
+  CommentThreadScheduler,
+  decideReconciliation,
+  isIdInCoveredRange,
+  isRootDeletedError,
+  mergeReplyItems,
+  toRefetchSpec,
+  type PendingRequest,
+  type RequestSpec,
+} from "./noteCommentThreadScheduler";
+import {
+  clearCommentPendingRefresh,
+  commentReplyScope,
+  commentRootKey,
+  completeCommentRootSummary,
+  getCommentDeletedReplyIds,
+  getCommentEventEvictedThrough,
+  getCommentEventSeq,
+  getCommentPendingRefreshGeneration,
+  getCommentRootEventsAfter,
+  getCommentRootSnapshot,
+  isCommentRootSummaryUncertain,
+  isCommentRootTerminated,
+  markCommentRootTerminated,
+  openCommentPendingRefresh,
+  recordCommentDeletedReplyId,
+  subscribeCommentRoot,
+  subscribeCommentRootEvents,
+  type CommentWriteEvent,
+  type CommentWriteOutcome,
+  type CommentWriteTarget,
+} from "./commentWriteStore";
+import {
+  formatViewerConflictMessage,
+  NoteCommentComposer,
+  type NoteCommentReplyTarget,
+  type ViewerLoadStatus,
+} from "./NoteCommentComposer";
 
 export interface NoteCommentThreadProps {
+  /** 当前札记 slug：在途写入表按（slug, parentId）归组。 */
+  slug: string;
   /** 打开面板时锁存的根评论快照；面板存续期间外部列表变化不会覆盖它。 */
   root: CommentItem;
   /** 打开面板的触发入口元素：关闭时把焦点还原到它；元素已卸载则回退到评论区标题。 */
   trigger?: HTMLElement | null;
+  /** 打开面板时的焦点落点：close = 关闭按钮，composer = 面板内回复输入框。 */
+  focus?: "close" | "composer";
   viewerStatus: ViewerLoadStatus;
   viewer: ViewerSession | null;
   onClose: () => void;
+  onRetryViewer: () => void;
+  onRefreshViewerAfterConflict: () => Promise<ViewerSession | null>;
+  onDisableGuestComments: () => void;
   /** 每次成功应用分页响应时，用响应里的权威根摘要回写容器。 */
   onRootSummaryUpdated?: (root: CommentItem) => void;
   /** 根评论已被他人删除（服务端 404）时通知容器移除该楼。 */
   onRootDeleted?: (rootId: number) => void;
+  /** 写入开始：交给容器持有的稳定回调（只写 store）。 */
+  onWriteStart?: (target: CommentWriteTarget) => void;
+  /** 写入落定：交给容器持有的稳定回调（只写 store）。 */
+  onWriteSettled?: (outcome: CommentWriteOutcome) => void;
 }
 
 type ThreadStatus = "loading" | "ready" | "error";
 
-/** 根评论已被删除（服务端 404 comment_not_found）。 */
-function isRootDeletedError(error: unknown): boolean {
-  return (
-    error instanceof CommentApiError &&
-    error.status === 404 &&
-    error.code === "comment_not_found"
-  );
+interface ThreadNotice {
+  text: string;
+  /** 本条提示对应的目标 id（null 表示已复位为回复主评论）。 */
+  targetId: number | null;
+  /** 跨页会话冲突恢复失败时提供可见的重试入口。 */
+  retryViewer?: boolean;
 }
 
-/**
- * 统一合并回复：按 id 去重后按 id 升序排序。
- * 分页响应乱序到达（后一页先到）时，合并结果仍是严格升序且不丢条目。
- */
-function mergeReplyItems(
-  existing: CommentItem[],
-  incoming: CommentItem[],
-): CommentItem[] {
-  const byId = new Map<number, CommentItem>();
-  for (const item of existing) byId.set(item.id, item);
-  for (const item of incoming) byId.set(item.id, item);
-  return [...byId.values()].sort((a, b) => a.id - b.id);
-}
+const TARGET_RESET_NOTICE =
+  "被回复的评论已被删除，已改为回复主评论，请再次确认发表。";
+
 
 /**
- * 札记评论「评论详情」面板（楼中楼只读视图）。
+ * 札记评论「评论详情」面板（楼中楼）。
  *
- * 本步只读：不提供回复按钮、发表框与删除能力，这些属于后续步骤。
+ * 写入侧契约（S5）：
+ * - 面板只通过 store 订阅拿到在途计数、结算序号与结算事件，不接收容器转发；
+ * - 写入成功后先应用乐观摘要，再由「每轮结算唯一一次」的权威刷新覆盖为服务端值；
+ * - 分页响应在写入期间到达时整包丢弃并记入待重发，绝不复活已删除回复的「回复 XXX：」前缀。
  */
 export function NoteCommentThread({
+  slug,
   root,
   trigger = null,
+  focus = "close",
   viewerStatus,
   viewer,
   onClose,
+  onRetryViewer,
+  onRefreshViewerAfterConflict,
+  onDisableGuestComments,
   onRootSummaryUpdated,
   onRootDeleted,
+  onWriteStart,
+  onWriteSettled,
 }: NoteCommentThreadProps) {
   const rootId = root.id;
+  const rootKey = commentRootKey(slug, rootId);
+
   // 打开时锁存的根评论快照：外部列表变化不覆盖，服务端返回的权威摘要会更新它
   const [rootSnapshot, setRootSnapshot] = useState<CommentItem>(root);
   const [replies, setReplies] = useState<CommentItem[]>([]);
@@ -72,102 +127,686 @@ export function NoteCommentThread({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  /** 摘要刷新失败：与翻页失败分开提示，末页没有翻页按钮时也能重试。 */
+  const [summaryError, setSummaryError] = useState<string | null>(null);
   const [rootDeleted, setRootDeleted] = useState(false);
+  /** 根评论已确认不存在：终止该楼的后续摘要与刷新处理。 */
+  const rootGoneRef = useRef(false);
   const [reloadSeq, setReloadSeq] = useState(0);
+  const [replyTarget, setReplyTarget] = useState<NoteCommentReplyTarget>({
+    parentId: rootId,
+    replyToId: null,
+    replyToName: null,
+  });
+  const [notice, setNotice] = useState<ThreadNotice | null>(null);
 
   const closeRef = useRef<HTMLButtonElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLElement | null>(trigger);
-  const loadMoreCtrlRef = useRef<AbortController | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const summaryRef = useRef(onRootSummaryUpdated);
   summaryRef.current = onRootSummaryUpdated;
   const rootDeletedRef = useRef(onRootDeleted);
   rootDeletedRef.current = onRootDeleted;
+  const viewerRef = useRef(viewer);
+  viewerRef.current = viewer;
+  const onRefreshViewerRef = useRef(onRefreshViewerAfterConflict);
+  onRefreshViewerRef.current = onRefreshViewerAfterConflict;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (viewerStatus === "ready" && viewer !== null) {
+      setNotice((current) => (current?.retryViewer ? null : current));
+    }
+  }, [viewer, viewerStatus]);
 
-  /** 根评论已被删除：面板保持挂载、隐藏回复列表、焦点移到关闭按钮。 */
+  // —— 面板状态的同步镜像：同一 tick 内连续结算时不会读到过期值 ——
+  const rootStateRef = useRef<CommentItem>(root);
+  const repliesRef = useRef<CommentItem[]>([]);
+  const nextAfterRef = useRef<number | null>(null);
+  const replyTargetRef = useRef<NoteCommentReplyTarget>(replyTarget);
+  replyTargetRef.current = replyTarget;
+  /**
+   * 已删除的回复 id。
+   *
+   * 初值取自逐楼 store：面板关闭重开后不会再补发到之前的删除事件，
+   * 但更早的 201 仍可能带着指向已删除目标的引用前缀迟到。
+   */
+  const deletedIdsRef = useRef<Set<number>>(
+    new Set(getCommentDeletedReplyIds(rootKey)),
+  );
+  const processedEventSeqRef = useRef<number>(0);
+  const eventBaselineRef = useRef<number | null>(null);
+  /**
+   * 挂载补发是否完整。
+   *
+   * 补发缓冲有界：基线早于缓冲窗口时，这段历史已被丢弃，
+   * 首屏必须按重建（替换整份列表）对账，而不是合并。
+   */
+  const replayIncompleteRef = useRef(false);
+  /**
+   * 请求调度器：请求表、游标索引、摘要令牌、翻页加载锁与待重发队列都在它那里。
+   *
+   * 面板只消费状态与操作：请求的成功、失败与作废只更新调度器一处状态。
+   */
+  const schedulerRef = useRef<CommentThreadScheduler | null>(null);
+  if (schedulerRef.current === null) {
+    schedulerRef.current = new CommentThreadScheduler();
+  }
+  const scheduler = schedulerRef.current;
+
+  // 快照通道：在途写入数与结算序号（面板不自己递增）
+  const subscribeSnapshot = useCallback(
+    (listener: () => void) => subscribeCommentRoot(rootKey, listener),
+    [rootKey],
+  );
+  const readSnapshot = useCallback(
+    () => getCommentRootSnapshot(rootKey),
+    [rootKey],
+  );
+  const snapshot = useSyncExternalStore(
+    subscribeSnapshot,
+    readSnapshot,
+    readSnapshot,
+  );
+
+  if (eventBaselineRef.current === null) {
+    // 挂载补发的起点是**全局**事件序号：逐楼结算序号不能用来判断全局缓冲是否丢过事件
+    // （别的楼挤掉旧事件后，久未写入的楼会被误判成补发不完整，首屏白白走替换重建）。
+    // 逐楼 snapshot.seq 继续用于写入仲裁。
+    eventBaselineRef.current = getCommentEventSeq();
+    processedEventSeqRef.current = eventBaselineRef.current;
+  }
+
+  const applyRoot = useCallback((next: CommentItem) => {
+    rootStateRef.current = next;
+    setRootSnapshot(next);
+  }, []);
+
+  const applyReplies = useCallback((next: CommentItem[]) => {
+    repliesRef.current = next;
+    setReplies(next);
+  }, []);
+
+  const applyNextAfter = useCallback((next: number | null) => {
+    nextAfterRef.current = next;
+    setNextAfter(next);
+  }, []);
+
+  const syncLoadingMore = useCallback(() => {
+    setLoadingMore(scheduler.isPaginationLocked());
+  }, [scheduler]);
+
+  // —— 分页请求 ——————————————————————————————————————————————
+
+  /**
+   * 根评论已被删除：面板保持挂载、隐藏回复列表、焦点移到关闭按钮。
+   *
+   * 该楼进入终止状态：刷新责任就此结束、在途读取一律作废，
+   * 后续结算事件也不再为它安排刷新或写摘要。
+   */
   const enterRootDeleted = useCallback(() => {
+    // 只在首次进入终止态时通知容器：容器的回执会再广播一条终止事件
+    const firstTime = !rootGoneRef.current;
     setRootDeleted(true);
+    rootGoneRef.current = true;
     setStatus("ready");
     setLoadMoreError(null);
+    // 刷新责任结束：关闭面板时不再把刷新移交给容器
+    clearCommentPendingRefresh(slug, rootId);
+    // 终止状态登记在模块级 store：重挂载后的容器不会为这栋楼再发 GET
+    markCommentRootTerminated(slug, rootId);
+    scheduler.invalidateAll();
+    syncLoadingMore();
     closeRef.current?.focus();
-    rootDeletedRef.current?.(rootId);
+    // 只通知容器一次：容器的回执会再广播一条终止事件，避免来回通知
+    if (firstTime) {
+      rootDeletedRef.current?.(rootId);
+    }
+  }, [rootId, scheduler, slug, syncLoadingMore]);
+
+  const issueRequest = useCallback(
+    (
+      spec: RequestSpec,
+      options?: { userExpand?: boolean; refreshGeneration?: number | null },
+    ): number => {
+      const ctrl = new AbortController();
+      // 类型与游标必须成对使用：重建的游标恒为 null（见 RequestSpec）
+      const request = scheduler.issue(
+        spec,
+        ctrl,
+        getCommentRootSnapshot(rootKey).seq,
+        options,
+      );
+      syncLoadingMore();
+
+      fetchCommentReplies(
+        rootId,
+        {
+          ...(request.cursor === null ? {} : { after: request.cursor }),
+          signal: ctrl.signal,
+        },
+      )
+        .then(
+          (page) => {
+            if (ctrl.signal.aborted) return;
+            scheduler.settle(request);
+            syncLoadingMore();
+            handlePageResponse(request, page);
+          },
+          (error: unknown) => {
+            scheduler.settle(request);
+            syncLoadingMore();
+            if (!isAbortLike(error, ctrl.signal)) handlePageError(request, error);
+          },
+        );
+
+      return request.id;
+    },
+    // handlePageResponse / handlePageError 通过调度器读取最新状态，保持函数稳定
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rootId, rootKey, scheduler, syncLoadingMore],
+  );
+
+  /** 请求重建（替换语义，必须从第 1 页发起）；具体作废与去重由调度器仲裁。 */
+  const requestRebuild = useCallback(() => {
+    const plan = scheduler.prepareRebuild();
+    if (!plan) return;
+    syncLoadingMore();
+    if (plan.invalidatedPagination) {
+      setLoadMoreError(null);
+    }
+    // 核对读或对账触发的重建登记新代次并绑定到本次请求：
+    // 较早发出的跨游标摘要响应不得清掉这份重建责任。
+    const generation = openCommentPendingRefresh(slug, rootId, plan.spec.cursor);
+    issueRequest(plan.spec, { refreshGeneration: generation });
+  }, [issueRequest, rootId, scheduler, slug, syncLoadingMore]);
+
+  /** 请求读一次不写摘要的权威尾页，核对覆盖区间之外的本地尾部。 */
+  const requestTailVerification = useCallback(
+    (cursor: number) => {
+      const spec = scheduler.prepareTailVerification(cursor);
+      if (spec) issueRequest(spec);
+    },
+    [issueRequest, scheduler],
+  );
+
+  const resetReplyTargetRef = useCallback(() => {
+    const next: NoteCommentReplyTarget = {
+      parentId: rootId,
+      replyToId: null,
+      replyToName: null,
+    };
+    replyTargetRef.current = next;
+    setReplyTarget(next);
   }, [rootId]);
+
+  /** 清理「已被删除的回复」：移除条目、清空指向它的前缀、复位发表目标。 */
+  const cleanupDeletedReply = useCallback(
+    (deletedId: number) => {
+      deletedIdsRef.current.add(deletedId);
+      // 跨面板实例保留：重开的面板合并迟到的 201 时也要过滤这条引用前缀。
+      recordCommentDeletedReplyId(rootKey, deletedId);
+      applyReplies(
+        repliesRef.current
+          .filter((item) => item.id !== deletedId)
+          .map((item) =>
+            item.replyTo?.id === deletedId ? { ...item, replyTo: null } : item,
+          ),
+      );
+      if (replyTargetRef.current.replyToId === deletedId) {
+        resetReplyTargetRef();
+      }
+    },
+    [applyReplies, resetReplyTargetRef, rootKey],
+  );
+
+  const applyPage = useCallback(
+    (
+      request: PendingRequest,
+      page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null },
+    ) => {
+      const previousReplies = repliesRef.current;
+      // 响应写入权全部由调度器一次算清：面板只按决定更新状态。
+      const decision = scheduler.resolvePageResponse(request, page.nextAfter);
+
+      if (decision.listOp === "replace") {
+        applyReplies(mergeReplyItems([], page.items, deletedIdsRef.current));
+        applyNextAfter(page.nextAfter);
+        setLoadMoreError(null);
+        syncLoadingMore();
+      } else if (decision.listOp === "merge") {
+        applyReplies(
+          mergeReplyItems(repliesRef.current, page.items, deletedIdsRef.current),
+        );
+        applyNextAfter(page.nextAfter);
+      }
+
+      if (decision.applySummary) {
+        applyRoot(page.root);
+        setSummaryError(null);
+        // 由 store 统一按本次请求代次完成刷新登记并记录权威摘要应用状态
+        completeCommentRootSummary(slug, rootId, {
+          appliedSeq: request.seqAtStart,
+          refreshGeneration: request.refreshGeneration,
+        });
+        summaryRef.current?.(page.root);
+      }
+
+      if (decision.markReady) {
+        setStatus("ready");
+        setErrorMessage(null);
+      }
+
+      if (decision.reissueRebuild) {
+        requestRebuild();
+      }
+      if (decision.skipFollowUp) return;
+
+      const coversWholeThread =
+        request.cursor === null && page.nextAfter === null;
+      const action = decideReconciliation({
+        local: repliesRef.current,
+        localComplete: nextAfterRef.current === null,
+        type: request.type,
+        after: request.cursor,
+        items: page.items,
+        nextAfter: page.nextAfter,
+        replyCount: page.root.replyCount,
+        latestReplyId: page.root.latestReply?.id ?? null,
+        stale: decision.stale,
+        replacesList: decision.listOp === "replace",
+      });
+      if (action.kind === "rebuild") {
+        requestRebuild();
+      } else if (action.kind === "verifyTail") {
+        requestTailVerification(action.cursor);
+      }
+
+      if (!decision.stale) {
+        // 发表目标校验：若当前目标落在服务端覆盖区间 (after, nextAfter] 内却不在响应中
+        // （或整楼已读完且本地缺少它），即确认已删除——复用删除清理并保留草稿；
+        // 区间外的目标继续保留，避免误清仍在后续页的合法目标。
+        const targetId = replyTargetRef.current.replyToId;
+        if (targetId !== null) {
+          const missingInCoveredPage =
+            isIdInCoveredRange(targetId, request.cursor, page.nextAfter) &&
+            !page.items.some((item) => item.id === targetId);
+          const missingInCompleteList =
+            request.type !== "verify" &&
+            (nextAfterRef.current === null || coversWholeThread) &&
+            !repliesRef.current.some((item) => item.id === targetId);
+          if (missingInCoveredPage || missingInCompleteList) {
+            cleanupDeletedReply(targetId);
+            setNotice({ text: TARGET_RESET_NOTICE, targetId: null });
+          }
+        }
+
+        // 权威页清空了原有引用，说明另一页的目标也已删除。
+        const cleared = new Set(
+          page.items
+            .filter((item) => item.replyTo === null)
+            .map((item) => item.id),
+        );
+        for (const item of previousReplies) {
+          const targetId = item.replyTo?.id;
+          if (
+            targetId !== undefined &&
+            cleared.has(item.id) &&
+            !deletedIdsRef.current.has(targetId)
+          ) {
+            if (replyTargetRef.current.replyToId === targetId) {
+              setNotice({ text: TARGET_RESET_NOTICE, targetId: null });
+            }
+            cleanupDeletedReply(targetId);
+          }
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      applyReplies,
+      applyNextAfter,
+      applyRoot,
+      cleanupDeletedReply,
+      requestRebuild,
+      requestTailVerification,
+      rootId,
+      scheduler,
+      slug,
+      syncLoadingMore,
+    ],
+  );
+
+  /** 在途写入归零后重发待重发条目：类型最强的一条先发（重建 > 合并 > 只刷新摘要）。 */
+  const processPendingRefetch = useCallback(() => {
+    if (getCommentRootSnapshot(rootKey).inFlight > 0) return;
+    const entry = scheduler.takeNextPendingRefetch();
+    if (entry === null) return;
+    issueRequest(entry, {
+      refreshGeneration: getCommentPendingRefreshGeneration(slug, rootId),
+    });
+  }, [issueRequest, rootId, rootKey, scheduler, slug]);
+
+  const handlePageResponse = useCallback(
+    (
+      request: PendingRequest,
+      page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null },
+    ) => {
+      const current = getCommentRootSnapshot(rootKey);
+      const gate = scheduler.gateResponse(
+        request,
+        current.seq,
+        current.inFlight,
+      );
+      if (gate === "ignore") return;
+      if (gate === "discard") {
+        processPendingRefetch();
+        return;
+      }
+      applyPage(request, page);
+      processPendingRefetch();
+    },
+    [applyPage, processPendingRefetch, rootKey, scheduler],
+  );
+
+  const handlePageError = useCallback(
+    (request: PendingRequest, error: unknown) => {
+      const current = getCommentRootSnapshot(rootKey);
+      // 根评论已被删除：无论是否在写入期间都要进入终止态（显式例外）
+      if (isRootDeletedError(error)) {
+        if (scheduler.isCurrent(request) && request.seqAtStart === current.seq) {
+          enterRootDeleted();
+        }
+        return;
+      }
+      const gate = scheduler.gateResponse(
+        request,
+        current.seq,
+        current.inFlight,
+      );
+      if (gate === "ignore") return;
+      if (gate === "discard") {
+        processPendingRefetch();
+        return;
+      }
+      if (request.type === "verify") {
+        scheduler.setFailedSummary(toRefetchSpec(request));
+        setSummaryError("回复摘要暂时无法读取，请重试。");
+        return;
+      }
+      if (request.type === "refresh") {
+        if (scheduler.isSummaryStale(request.summaryToken)) return;
+        scheduler.setFailedSummary(toRefetchSpec(request));
+        setSummaryError("回复摘要暂时无法读取，请重试。");
+        return;
+      }
+      if (request.cursor === null) {
+        const appliedListId = scheduler.appliedListRequestId(request.cursor);
+        if (appliedListId !== undefined && appliedListId > request.id) return;
+        scheduler.setRetrySpec(toRefetchSpec(request));
+        setStatus("error");
+        setErrorMessage("回复暂时无法读取，请稍后重试。");
+        return;
+      }
+      const appliedId = scheduler.appliedRequestId(request.cursor);
+      if (appliedId !== undefined && appliedId > request.id) return;
+      setLoadMoreError("更多回复暂时无法读取，请重试。");
+    },
+    [enterRootDeleted, processPendingRefetch, rootKey, scheduler],
+  );
 
   // 打开即拉第 1 页
   useEffect(() => {
-    const ctrl = new AbortController();
+    if (rootGoneRef.current) return;
     setStatus("loading");
     setErrorMessage(null);
-
-    fetchCommentReplies(rootId, { signal: ctrl.signal })
-      .then((page) => {
-        if (ctrl.signal.aborted) return;
-        setRootSnapshot(page.root);
-        setReplies((prev) => mergeReplyItems(prev, page.items));
-        // 游标只取服务端返回值，不用本地最后一条 id 推算，避免漏页
-        setNextAfter(page.nextAfter);
-        setStatus("ready");
-        summaryRef.current?.(page.root);
-      })
-      .catch((error: unknown) => {
-        if (isAbortLike(error, ctrl.signal)) return;
-        // 根评论已被删除：面板保持挂载，由用户关闭
-        if (isRootDeletedError(error)) {
-          enterRootDeleted();
-          return;
-        }
-        setStatus("error");
-        setErrorMessage("回复暂时无法读取，请稍后重试。");
-      });
+    scheduler.markFirstPageRequested();
+    // 手动重试沿用上次失败请求的完整描述：重建失败后仍发重建（替换而非合并）。
+    // 补发不完整时首屏按重建对账：合并会保留已经不该在列表里的旧条目。
+    issueRequest(
+      scheduler.retrySpec() ??
+        (replayIncompleteRef.current
+          ? { type: "rebuild", cursor: null }
+          : { type: "advance", cursor: null }),
+      {
+        refreshGeneration: getCommentPendingRefreshGeneration(slug, rootId),
+      },
+    );
 
     return () => {
-      ctrl.abort();
+      scheduler.invalidateAll();
     };
-  }, [rootId, reloadSeq, enterRootDeleted]);
+  }, [issueRequest, reloadSeq, rootId, scheduler, slug]);
 
-  useEffect(() => {
-    return () => {
-      loadMoreCtrlRef.current?.abort();
-      loadMoreCtrlRef.current = null;
-    };
-  }, []);
+  // —— 结算事件处理 ————————————————————————————————————————
 
-  const handleLoadMore = () => {
-    if (nextAfter === null || loadingMore) return;
+  /** 写入落定后的唯一权威刷新：选请求、清队列与作废均由调度器仲裁。 */
+  const settleAuthoritativeRefresh = useCallback(() => {
+    const plan = scheduler.prepareSettlement();
+    if (!plan) {
+      openCommentPendingRefresh(slug, rootId, null);
+      return;
+    }
+    if (plan.invalidatedPagination) {
+      setLoadMoreError(null);
+    }
+    // 登记「未完成的权威刷新」并绑定代次到本次请求：
+    // 只有负责该代次（或更新代次）的权威响应才允许清除登记。
+    const generation = openCommentPendingRefresh(slug, rootId, plan.spec.cursor);
+    issueRequest(plan.spec, { refreshGeneration: generation });
+  }, [issueRequest, rootId, scheduler, slug]);
 
-    const ctrl = new AbortController();
-    loadMoreCtrlRef.current?.abort();
-    loadMoreCtrlRef.current = ctrl;
-    setLoadingMore(true);
-    setLoadMoreError(null);
+  const handleWriteEvent = useCallback(
+    (event: CommentWriteEvent) => {
+      if (event.type === "handover") return;
+      // 按事件序号去重：兼容 StrictMode 的重复订阅
+      if (event.seq <= processedEventSeqRef.current) return;
+      processedEventSeqRef.current = event.seq;
 
-    fetchCommentReplies(rootId, { after: nextAfter, signal: ctrl.signal })
-      .then((page) => {
-        if (ctrl.signal.aborted) return;
-        setRootSnapshot(page.root);
-        setReplies((prev) => mergeReplyItems(prev, page.items));
-        setNextAfter(page.nextAfter);
-        summaryRef.current?.(page.root);
-      })
-      .catch((error: unknown) => {
-        if (isAbortLike(error, ctrl.signal)) return;
-        // 翻页途中根评论被他人删除：与首屏一致进入已删除态
-        if (isRootDeletedError(error)) {
+      // 根评论已被删除：该楼的面板进入终止态
+      if (event.type === "root_deleted") {
+        enterRootDeleted();
+        return;
+      }
+      const outcome = event.outcome;
+      if (!outcome) return;
+      // 该楼已确认不存在：不再写摘要，也不再为它安排刷新
+      if (rootGoneRef.current) return;
+      let rootGone = false;
+
+      if (outcome.status === "created") {
+        const comment = outcome.comment;
+        const submittedTargetId = outcome.submitted?.replyToId ?? null;
+        // 仅清除本次重试对应目标的旧提示，不清理由后来选中的目标产生的新提示。
+        setNotice((current) =>
+          current && current.targetId === submittedTargetId ? null : current,
+        );
+        applyReplies(
+          mergeReplyItems(repliesRef.current, [comment], deletedIdsRef.current),
+        );
+        // 摘要可能已包含本次写入（重挂载后读到的列表摘要）：
+        // 此时不做乐观加减，计数等权威读确认。
+        if (!isCommentRootSummaryUncertain(rootKey)) {
+          const rootState = rootStateRef.current;
+          applyRoot({
+            ...rootState,
+            replyCount: rootState.replyCount + 1,
+            latestReply: comment,
+          });
+          summaryRef.current?.(rootStateRef.current);
+        }
+      } else if (outcome.status === "deleted") {
+        const deletedId = outcome.commentId;
+        const remaining = repliesRef.current.filter(
+          (item) => item.id !== deletedId,
+        );
+        cleanupDeletedReply(deletedId);
+        // 目标已被他人删除（404 幂等命中）：回复数已被权威读扣过，
+        // 再乐观减一就会多扣一次；只清理条目，计数等权威读确认。
+        if (!outcome.alreadyGone && !isCommentRootSummaryUncertain(rootKey)) {
+          const rootState = rootStateRef.current;
+          const fullyLoaded = nextAfterRef.current === null;
+          const wasLatest =
+            rootState.latestReply !== null &&
+            rootState.latestReply.id === deletedId;
+          applyRoot({
+            ...rootState,
+            replyCount: Math.max(0, rootState.replyCount - 1),
+            latestReply: wasLatest
+              ? fullyLoaded
+                ? remaining[remaining.length - 1] ?? null
+                : null
+              : rootState.latestReply,
+          });
+          summaryRef.current?.(rootStateRef.current);
+        }
+      } else if (outcome.status === "error") {
+        const error = outcome.error;
+        if (error?.code === "reply_target_not_found") {
+          const targetId = outcome.submitted?.replyToId ?? null;
+          const wasSelected =
+            targetId !== null && replyTargetRef.current.replyToId === targetId;
+          if (targetId !== null) cleanupDeletedReply(targetId);
+          setNotice(
+            wasSelected
+              ? { text: TARGET_RESET_NOTICE, targetId: null }
+              : {
+                  text: "先前回复的评论已被删除，该次发表未成功。",
+                  targetId: replyTargetRef.current.replyToId,
+                },
+          );
+        } else if (error?.code === "comment_not_found") {
           enterRootDeleted();
-          return;
+          rootGone = true;
+        } else if (outcome.kind === "create" || outcome.kind === "delete") {
+          if (outcome.handledByComposer) {
+            if (outcome.kind === "create") {
+              const submittedTargetId = outcome.submitted?.replyToId ?? null;
+              setNotice((current) =>
+                current && current.targetId === submittedTargetId
+                  ? null
+                  : current,
+              );
+            }
+          } else if (
+            !outcome.viewerRefreshed &&
+            (error?.code === "csrf_failed" ||
+              error?.code === "author_state_changed")
+          ) {
+            // 原容器已卸载无法恢复会话：交给当前容器的去重刷新入口恢复，
+            // 保留草稿且绝不自动重发发表或删除请求。
+            const prevUserId = viewerRef.current?.user?.id ?? null;
+            const targetId = replyTargetRef.current.replyToId;
+            const conflictCode = error.code;
+            const isDelete = outcome.kind === "delete";
+            const deletedCommentId = outcome.commentId;
+            void Promise.resolve()
+              .then(() => onRefreshViewerRef.current())
+              .then(
+                (refreshed) => {
+                  if (!mountedRef.current || rootGoneRef.current) return;
+                  if (!refreshed) {
+                    setNotice({
+                      text: isDelete
+                        ? "会话状态同步受阻，请点击「重试连接」后再试。"
+                        : "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。",
+                      targetId,
+                      retryViewer: true,
+                    });
+                    return;
+                  }
+                  if (isDelete) {
+                    const targetItem =
+                      deletedCommentId !== undefined
+                        ? repliesRef.current.find(
+                            (entry) => entry.id === deletedCommentId,
+                          )
+                        : undefined;
+                    const stillDeletable =
+                      targetItem !== undefined
+                        ? canViewerDeleteComment(targetItem, "ready", refreshed)
+                        : refreshed.user !== null &&
+                          (refreshed.user.isCommentAdmin ||
+                            (prevUserId !== null &&
+                              refreshed.user.id === prevUserId));
+                    setNotice({
+                      text: stillDeletable
+                        ? "安全令牌已更新，请再次点击删除并确认。"
+                        : "当前登录状态已变化，无法删除该条评论。",
+                      targetId,
+                    });
+                    return;
+                  }
+                  setNotice({
+                    text: formatViewerConflictMessage(
+                      refreshed,
+                      prevUserId,
+                      conflictCode,
+                    ),
+                    targetId,
+                  });
+                },
+                () => {
+                  if (!mountedRef.current || rootGoneRef.current) return;
+                  setNotice({
+                    text: isDelete
+                      ? "会话状态同步受阻，请点击「重试连接」后再试。"
+                      : "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。",
+                    targetId,
+                    retryViewer: true,
+                  });
+                },
+              );
+          } else if (outcome.kind === "create" || outcome.errorMessage) {
+            setNotice({
+              text:
+                outcome.errorMessage ??
+                "回复发表未成功，草稿已保留，请稍后重试。",
+              targetId: replyTargetRef.current.replyToId,
+            });
+          }
         }
-        setLoadMoreError("更多回复暂时无法读取，请重试。");
-      })
-      .finally(() => {
-        if (ctrl.signal.aborted) return;
-        if (loadMoreCtrlRef.current === ctrl) {
-          loadMoreCtrlRef.current = null;
-        }
-        setLoadingMore(false);
-      });
-  };
+      }
+
+      // 根评论已被删除：该楼不再需要权威刷新
+      if (rootGone) return;
+      settleAuthoritativeRefresh();
+    },
+    [
+      applyReplies,
+      applyRoot,
+      cleanupDeletedReply,
+      enterRootDeleted,
+      settleAuthoritativeRefresh,
+    ],
+  );
+
+  // 事件通道：挂载后订阅，并补发「快照序号之后」的事件覆盖挂载空窗
+  useLayoutEffect(() => {
+    const listener = (event: CommentWriteEvent) => {
+      handleWriteEvent(event);
+    };
+    const unsubscribe = subscribeCommentRootEvents(rootKey, listener);
+    if (isCommentRootTerminated(slug, rootId)) {
+      enterRootDeleted();
+      return unsubscribe;
+    }
+    const after = processedEventSeqRef.current;
+    // 补发缓冲有界：只有这次挂载空窗跨过了淘汰水位，才可能丢过事件。
+    // 渲染时的全局序号之后的全部事件都还在缓冲里时，补发是完整的。
+    replayIncompleteRef.current = after < getCommentEventEvictedThrough();
+    getCommentRootEventsAfter(rootKey, after).forEach(listener);
+
+    return unsubscribe;
+  }, [enterRootDeleted, handleWriteEvent, rootId, rootKey, slug]);
 
   // 面板范式（复用看图弹层）：portal 到 body + 背景 inert + Esc 关闭 + 焦点还原
   useEffect(() => {
@@ -178,7 +817,11 @@ export function NoteCommentThread({
     );
     background.forEach((el) => el.setAttribute("inert", ""));
 
-    closeRef.current?.focus();
+    if (focus === "composer") {
+      textareaRef.current?.focus();
+    } else {
+      closeRef.current?.focus();
+    }
 
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") onCloseRef.current();
@@ -196,7 +839,55 @@ export function NoteCommentThread({
         document.getElementById("note-comments-heading")?.focus();
       }
     };
+  }, [focus]);
+
+  /** 重试失败的摘要读取：原样重发失败的那次请求（类型与游标成对）。 */
+  const handleSummaryRetry = () => {
+    setSummaryError(null);
+    issueRequest(
+      scheduler.failedSummary() ?? {
+        type: "refresh",
+        cursor: scheduler.lastAppliedCursor(),
+      },
+      {
+        refreshGeneration: getCommentPendingRefreshGeneration(slug, rootId),
+      },
+    );
+  };
+
+  const handleLoadMore = () => {
+    if (nextAfter === null) return;
+    const spec = scheduler.prepareUserExpand(nextAfter);
+    if (!spec) return;
+    setLoadMoreError(null);
+    issueRequest(spec, {
+      userExpand: true,
+      refreshGeneration: getCommentPendingRefreshGeneration(slug, rootId),
+    });
+  };
+
+  const handleReplyTarget = useCallback(
+    (item: CommentItem) => {
+      const next: NoteCommentReplyTarget = {
+        parentId: rootId,
+        replyToId: item.id,
+        replyToName: item.author.displayName,
+      };
+      replyTargetRef.current = next;
+      setReplyTarget(next);
+      setNotice(null);
+      textareaRef.current?.focus();
+    },
+    [rootId],
+  );
+
+  /** 面板发表框的成功回调：回复绝不进入根列表与 localCreatedRef。 */
+  const handleThreadCommentCreated = useCallback(() => {
+    // 草稿清理由容器持有的稳定回调按「比对后清空」统一执行
   }, []);
+
+  // 发表框只关心「发表」类在途写入：删除在途时提交按钮仍可用
+  const createInFlight = snapshot.createInFlight > 0;
 
   return createPortal(
     <div
@@ -242,6 +933,40 @@ export function NoteCommentThread({
                 />
               </ul>
 
+              <div className="note-comment-thread-composer">
+                <NoteCommentComposer
+                  slug={slug}
+                  scope={commentReplyScope(rootId)}
+                  replyTarget={replyTarget}
+                  onResetReplyTarget={resetReplyTargetRef}
+                  textareaRef={textareaRef}
+                  viewerStatus={viewerStatus}
+                  viewer={viewer}
+                  onRetryViewer={onRetryViewer}
+                  onRefreshViewerAfterConflict={onRefreshViewerAfterConflict}
+                  onDisableGuestComments={onDisableGuestComments}
+                  onCommentCreated={handleThreadCommentCreated}
+                  inFlight={createInFlight}
+                  onWriteStart={onWriteStart}
+                  onWriteSettled={onWriteSettled}
+                  keepRequestOnUnmount
+                />
+                {notice ? (
+                  <p className="note-comment-thread-notice" role="status">
+                    {notice.text}
+                    {notice.retryViewer && viewerStatus !== "error" ? (
+                      <button
+                        type="button"
+                        className="note-comment-link-btn"
+                        onClick={onRetryViewer}
+                      >
+                        重试连接
+                      </button>
+                    ) : null}
+                  </p>
+                ) : null}
+              </div>
+
               {status === "loading" ? (
                 <p className="note-comment-thread-state" role="status">
                   正在读取回复…
@@ -274,6 +999,11 @@ export function NoteCommentThread({
                         variant="reply"
                         viewerStatus={viewerStatus}
                         viewer={viewer}
+                        onReply={handleReplyTarget}
+                        onRefreshViewerAfterConflict={onRefreshViewerAfterConflict}
+                        onWriteStart={onWriteStart}
+                        onWriteSettled={onWriteSettled}
+                        keepRequestOnUnmount
                       />
                     ))}
                   </ol>
@@ -282,6 +1012,19 @@ export function NoteCommentThread({
                     <p className="note-comment-thread-error" role="alert">
                       {loadMoreError}
                     </p>
+                  ) : null}
+
+                  {summaryError ? (
+                    <div className="note-comment-thread-error" role="alert">
+                      <p>{summaryError}</p>
+                      <button
+                        type="button"
+                        className="note-comments-btn"
+                        onClick={handleSummaryRetry}
+                      >
+                        重试读取摘要
+                      </button>
+                    </div>
                   ) : null}
 
                   {nextAfter !== null ? (
