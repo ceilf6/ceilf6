@@ -111,10 +111,15 @@ describe("NoteCommentCard 操作行布局", () => {
     const buttons = within(actions).getAllByRole("button");
     expect(buttons.map((btn) => btn.textContent)).toEqual(["删除", "回复"]);
 
-    // 展开删除确认仍在操作行内，不挤压顶部时间行
+    // 展开删除确认仍在操作行内，不挤压顶部时间行，且「回复」仍固定在最右侧
     fireEvent.click(buttons[0]);
     expect(within(meta).queryByRole("button")).toBeNull();
     expect(within(actions).getByText("确认删除？（含 2 条回复）")).toBeInTheDocument();
+    expect(
+      within(actions)
+        .getAllByRole("button")
+        .map((btn) => btn.textContent),
+    ).toEqual(["确认删除", "取消", "回复"]);
   });
 
   it("只读摘要卡或无可用操作时不渲染空的操作行", () => {
