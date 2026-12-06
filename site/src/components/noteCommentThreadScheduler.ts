@@ -74,7 +74,9 @@ const REFETCH_TYPE_PRIORITY: Record<PendingRefetch["type"], number> = {
   rebuild: 3,
   advance: 2,
   refresh: 1,
-  verify: 1,
+  // 核对读永远不得被选成本轮结算的权威读：它无权写 root 摘要，
+  // 顶替权威读会让主卡片摘要停在乐观值。取用前还会被显式丢弃。
+  verify: 0,
 };
 
 /** 取待重发条目里类型最强的一条的下标。 */

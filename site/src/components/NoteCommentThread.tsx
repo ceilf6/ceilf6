@@ -511,6 +511,9 @@ export function NoteCommentThread({
     // 重建在途时不重发任何待重发条目：迟到的旧分页不得用旧游标再发一次 GET，
     // 重建自己也不得重复发起。展开意图等重建生效后按新游标补发。
     if (scheduler.isRebuildInFlight()) return;
+    // 核对读是尽力而为的补救：写入期间被丢弃的核对读不再补发，
+    // 本轮结算的权威读会重新判定尾部是否一致。
+    scheduler.retainPendingRefetch((item) => item.type !== "verify");
     const entry = scheduler.takeStrongestRefetch();
     if (entry === null) return;
     issueRequest(entry);
