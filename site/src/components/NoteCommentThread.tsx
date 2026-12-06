@@ -301,7 +301,10 @@ export function NoteCommentThread({
       setLoadMoreError(null);
     }
     issueRequest(plan.spec);
-  }, [issueRequest, scheduler, syncLoadingMore]);
+    // 核对读或对账触发的重建同样肩负刷新主卡摘要的责任：
+    // 若面板在重建返回前关闭，由容器接手补刷，避免主卡停在过期摘要。
+    openCommentPendingRefresh(slug, rootId, plan.spec.cursor);
+  }, [issueRequest, rootId, scheduler, slug, syncLoadingMore]);
 
   /** 请求读一次不写摘要的权威尾页，核对覆盖区间之外的本地尾部。 */
   const requestTailVerification = useCallback(
@@ -363,14 +366,10 @@ export function NoteCommentThread({
       // 权威响应是否覆盖整楼：无游标且没有后续页时，这份响应就是全部回复。
       const coversWholeThread =
         request.cursor === null && page.nextAfter === null;
-      // 整楼对账与重建都会替换整份列表。
-      // 重建不受「被更新的读取取代」约束：普通翻页先成功不得吞掉已经发出的重建
-      // （它的目的就是修正已确认的不一致，结果必须落地）。
-      // 整楼摘要刷新则仍受取代约束，否则会把已经可见的新回复换回旧快照。
-      const replacesList =
-        !listReplacedSince &&
-        request.type !== "verify" &&
-        (request.type === "rebuild" || (coversWholeThread && !superseded));
+      // 只有显式 rebuild 才替换整份列表与游标：
+      // refresh 只负责覆盖根摘要，不得按响应形状隐式改写列表或清空 nextAfter；
+      // 若整楼响应证明本地需要替换列表，由下方 decideReconciliation 触发显式重建。
+      const replacesList = !listReplacedSince && request.type === "rebuild";
       /** 被更新的读取取代的末页：整包丢弃并按原游标重读，不参与下面任何判定。 */
       let discardedTailPage = false;
       if (replacesList) {
@@ -729,6 +728,20 @@ export function NoteCommentThread({
         } else if (error?.code === "comment_not_found") {
           enterRootDeleted();
           rootGone = true;
+        } else if (outcome.kind === "create") {
+          if (outcome.handledByComposer) {
+            const submittedTargetId = outcome.submitted?.replyToId ?? null;
+            setNotice((current) =>
+              current && current.targetId === submittedTargetId ? null : current,
+            );
+          } else {
+            setNotice({
+              text:
+                outcome.errorMessage ??
+                "回复发表未成功，草稿已保留，请稍后重试。",
+              targetId: replyTargetRef.current.replyToId,
+            });
+          }
         }
       }
 

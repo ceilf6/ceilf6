@@ -238,6 +238,13 @@ describe("楼中楼回复目标与引用", () => {
     });
     await deliverReplyPage(calls[1]);
 
+    // 摘要刷新不直接改写列表，发现等量替换后由显式重建替换列表
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBeNull();
+    await deliverReplyPage(calls[2]);
+
     // 等量替换：计数不变，已删除的 402 必须消失，新回复 404 必须出现
     await waitFor(() => {
       expect(

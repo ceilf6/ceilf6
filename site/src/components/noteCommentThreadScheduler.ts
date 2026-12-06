@@ -265,17 +265,24 @@ export function decideReconciliation(
 
   const coversWholeThread = after === null && nextAfter === null;
   if (
-    !coversWholeThread &&
     hasReplyIdentityMismatch(
       local,
       items,
       after,
       nextAfter,
-      // 本地已到末页时做双向比较：权威响应多出本地未知的条目同样说明列表过时。
+      // 本地已到末页或权威响应覆盖整楼时做双向比较：
+      // 权威响应多出本地未知的条目同样说明列表过时。
       // 翻页（advance）本来就会带回未知条目，不参与这项判定。
-      (type === "refresh" || type === "verify") && localComplete,
+      (type === "refresh" || type === "verify") &&
+        (localComplete || coversWholeThread),
     )
   ) {
+    return { kind: "rebuild" };
+  }
+
+  // 权威响应覆盖整楼（无游标且无后续页）但本地仍有后续游标时，
+  // 摘要刷新无权直接收回游标，交由显式重建替换列表并清空分页入口。
+  if (coversWholeThread && !localComplete) {
     return { kind: "rebuild" };
   }
 

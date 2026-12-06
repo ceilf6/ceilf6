@@ -278,16 +278,18 @@ export function NoteCommentComposer({
             return;
           }
           if (!refreshed) {
+            const message =
+              "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。";
             if (mountedRef.current) {
-              setSubmitError(
-                "发言身份同步受阻，草稿已保留，请点击「重试连接」后再试。",
-              );
+              setSubmitError(message);
             }
             settle({
               status: "error",
               kind: "create",
               parentId,
               error: apiError,
+              errorMessage: message,
+              handledByComposer: mountedRef.current,
               submitted,
             });
             return;
@@ -296,28 +298,24 @@ export function NoteCommentComposer({
           const identityChanged =
             prevUserId !== nextUserId || apiError.code === "author_state_changed";
 
+          const message =
+            !refreshed.user && !refreshed.guestCommentsAllowed
+              ? "登录会话已过期且当前已暂停访客评论；草稿已保留，请重新登录后发表。"
+              : !identityChanged
+                ? "安全令牌已更新，草稿已保留，请再次点击发表。"
+                : refreshed.user
+                  ? `登录状态已更新为「${refreshed.user.displayName}」，草稿已保留，请确认身份后再次点击发表。`
+                  : "登录状态已变化（当前为「未登录用户」），草稿已保留，请确认身份后再次点击发表。";
           if (mountedRef.current) {
-            if (!refreshed.user && !refreshed.guestCommentsAllowed) {
-              setSubmitError(
-                "登录会话已过期且当前已暂停访客评论；草稿已保留，请重新登录后发表。",
-              );
-            } else if (!identityChanged) {
-              setSubmitError("安全令牌已更新，草稿已保留，请再次点击发表。");
-            } else if (refreshed.user) {
-              setSubmitError(
-                `登录状态已更新为「${refreshed.user.displayName}」，草稿已保留，请确认身份后再次点击发表。`,
-              );
-            } else {
-              setSubmitError(
-                "登录状态已变化（当前为「未登录用户」），草稿已保留，请确认身份后再次点击发表。",
-              );
-            }
+            setSubmitError(message);
           }
           settle({
             status: "error",
             kind: "create",
             parentId,
             error: apiError,
+            errorMessage: message,
+            handledByComposer: mountedRef.current,
             submitted,
           });
           return;
@@ -344,17 +342,31 @@ export function NoteCommentComposer({
           apiError.status === 429 && apiError.retryAfterSeconds
             ? `（建议 ${apiError.retryAfterSeconds} 秒后重试）`
             : "";
+        const message = `${apiError.message}${retryHint}`;
         if (mountedRef.current) {
-          setSubmitError(`${apiError.message}${retryHint}`);
+          setSubmitError(message);
         }
-      } else if (mountedRef.current) {
-        setSubmitError("评论提交未成功，草稿已保留，请稍后重试。");
+        settle({
+          status: "error",
+          kind: "create",
+          parentId,
+          error: apiError,
+          errorMessage: message,
+          handledByComposer: mountedRef.current,
+          submitted,
+        });
+        return;
+      }
+      const message = "评论提交未成功，草稿已保留，请稍后重试。";
+      if (mountedRef.current) {
+        setSubmitError(message);
       }
       settle({
         status: "error",
         kind: "create",
         parentId,
-        ...(apiError ? { error: apiError } : {}),
+        errorMessage: message,
+        handledByComposer: mountedRef.current,
         submitted,
       });
     } finally {

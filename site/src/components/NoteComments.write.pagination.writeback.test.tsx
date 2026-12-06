@@ -1015,7 +1015,17 @@ describe("札记评论楼中楼写入侧（S5）· 写入重发", () => {
     expect(calls[2].after).toBeNull();
     await deliverReplyPage(calls[2]);
 
-    // 整楼替换：权威的 20 条，第 1 条已消失
+    // refresh 只写摘要、不直接改写列表或收回游标；发现整楼缩为单页后触发显式重建
+    expect(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBeNull();
+    await deliverReplyPage(calls[3]);
+
+    // 显式重建替换：权威的 20 条，第 1 条已消失
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });

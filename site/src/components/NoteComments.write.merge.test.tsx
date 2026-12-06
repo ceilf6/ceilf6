@@ -185,4 +185,81 @@ describe("札记评论楼中楼写入侧（S5）· 根列表合并", () => {
     // 服务端已收录的根评论按服务端摘要合并
     expect(result.items[1].id).toBe(401);
   });
+
+  it("同一容器实例内新建根评论并发表回复后触发列表读取：主列表与本地新建缓存不含回复，根评论摘要不回退", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const olderRoot = rootItem({ id: 399, body: "更早的根评论", replyCount: 0 });
+    let listCalls = 0;
+    api.state.list = () => {
+      listCalls += 1;
+      if (listCalls >= 2) {
+        return {
+          items: [olderRoot],
+          nextBefore: null,
+          repliesEnabled: true,
+        };
+      }
+      return {
+        items: api.state.listItems,
+        nextBefore: 400,
+        repliesEnabled: true,
+      };
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    await findCard(() => mainCommentList(), "根评论正文");
+    expect(listCalls).toBe(1);
+
+    // 同一容器实例内新建根评论：进入 items 与真实 localCreatedRef
+    const rootSection = document.querySelector(
+      "section.note-comments",
+    ) as HTMLElement;
+    fireEvent.change(within(rootSection).getByLabelText("评论内容"), {
+      target: { value: "同实例新建根评论" },
+    });
+    fireEvent.click(
+      within(rootSection).getByRole("button", { name: "发表评论" }),
+    );
+    const createdRoot = await findCard(
+      () => mainCommentList(),
+      "同实例新建根评论",
+    );
+
+    // 打开该根评论的面板并发表一条回复
+    fireEvent.click(
+      within(createdRoot).getByRole("button", { name: "回复 访客丙" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await publishReply(dialog, "不应进入根列表的回复");
+    const replyCard = await findCard(
+      () => threadReplyList(dialog),
+      "不应进入根列表的回复",
+    );
+    const replyId = replyCard.getAttribute("data-comment-id");
+    expect(replyId).toBeTruthy();
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    // 不卸载容器：直接触发同一容器实例内的后续列表读取（读取更多评论）
+    fireEvent.click(screen.getByRole("button", { name: "读取更多评论" }));
+    await waitFor(() => {
+      expect(listCalls).toBe(2);
+    });
+    await findCard(() => mainCommentList(), "更早的根评论");
+
+    // 楼中楼回复未进入主列表或本地新建缓存，新建根评论摘要仍为 1 条回复
+    expect(
+      mainCommentList()?.querySelector('[data-comment-id="' + replyId + '"]'),
+    ).toBeNull();
+    const keptRoot = await findCard(() => mainCommentList(), "同实例新建根评论");
+    expect(
+      within(keptRoot).getByRole("button", { name: "查看全部 1 条回复" }),
+    ).toBeInTheDocument();
+  });
 });

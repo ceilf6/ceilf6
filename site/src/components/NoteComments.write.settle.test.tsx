@@ -2,15 +2,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { NoteCommentCard } from "./NoteCommentCard";
 import { NoteCommentComposer } from "./NoteCommentComposer";
+import { NoteComments } from "./NoteComments";
 import {
   commentRootKey,
   getCommentRootSnapshot,
   resetCommentWriteStore,
   settleCommentWrite,
   startCommentWrite,
+  subscribeCommentSlugEvents,
+  type CommentWriteEvent,
   type CommentWriteOutcome,
 } from "./commentWriteStore";
-import { GUEST_SESSION, installApi, jsonResponse } from "./noteCommentsWriteTestKit";
+import {
+  GUEST_SESSION,
+  findCard,
+  installApi,
+  jsonResponse,
+  mainCommentList,
+} from "./noteCommentsWriteTestKit";
 import type { CommentItem } from "../data/comments";
 
 const MEMBER_VIEWER = {
@@ -154,5 +163,154 @@ describe("札记评论楼中楼写入侧（S5）· 写入结算", () => {
       getCommentRootSnapshot(commentRootKey("cc-source-analysis", null))
         .inFlight,
     ).toBe(0);
+  });
+
+  it("发表请求被中止时恰好结算一次（真实表单提交后卸载）", async () => {
+    const api = installApi();
+    api.state.post = (_body, signal) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          reject(new DOMException("请求已中止", "AbortError"));
+        });
+      });
+
+    const events: CommentWriteEvent[] = [];
+    const unsubscribe = subscribeCommentSlugEvents(
+      "cc-source-analysis",
+      (event) => events.push(event),
+    );
+
+    const { unmount } = render(<NoteComments slug="cc-source-analysis" />);
+    const composer = await screen.findByLabelText("评论内容");
+    fireEvent.change(composer, { target: { value: "将被中止的发表" } });
+    fireEvent.click(screen.getByRole("button", { name: "发表评论" }));
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    unmount();
+
+    await waitFor(() => {
+      expect(events.filter((event) => event.type === "aborted")).toHaveLength(1);
+    });
+    expect(
+      events.filter(
+        (event) =>
+          event.type === "created" ||
+          event.type === "deleted" ||
+          event.type === "error",
+      ),
+    ).toHaveLength(0);
+    unsubscribe();
+  });
+
+  it("删除请求被中止时恰好结算一次（真实删除按钮后卸载）", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_VIEWER;
+    api.state.remove = (_id, signal) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          reject(new DOMException("请求已中止", "AbortError"));
+        });
+      });
+
+    const events: CommentWriteEvent[] = [];
+    const unsubscribe = subscribeCommentSlugEvents(
+      "cc-source-analysis",
+      (event) => events.push(event),
+    );
+
+    const { unmount } = render(<NoteComments slug="cc-source-analysis" />);
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(api.deleteIds).toEqual([401]);
+    });
+
+    unmount();
+
+    await waitFor(() => {
+      expect(events.filter((event) => event.type === "aborted")).toHaveLength(1);
+    });
+    expect(
+      events.filter(
+        (event) =>
+          event.type === "created" ||
+          event.type === "deleted" ||
+          event.type === "error",
+      ),
+    ).toHaveLength(0);
+    unsubscribe();
+  });
+
+  it("安全令牌失效时刷新会话后恰好结算一次（真实表单提交）", async () => {
+    const api = installApi();
+    let postCalls = 0;
+    api.state.post = () => {
+      postCalls += 1;
+      return jsonResponse(
+        { code: "csrf_failed", message: "安全令牌已失效。" },
+        403,
+      );
+    };
+
+    const events: CommentWriteEvent[] = [];
+    const unsubscribe = subscribeCommentSlugEvents(
+      "cc-source-analysis",
+      (event) => events.push(event),
+    );
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const composer = await screen.findByLabelText("评论内容");
+    fireEvent.change(composer, { target: { value: "令牌失效的发表" } });
+    fireEvent.click(screen.getByRole("button", { name: "发表评论" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/安全令牌已更新/)).toBeInTheDocument();
+    });
+    const settled = events.filter(
+      (event) =>
+        event.type === "created" ||
+        event.type === "deleted" ||
+        event.type === "error" ||
+        event.type === "aborted",
+    );
+    expect(settled).toHaveLength(1);
+    expect(settled[0].type).toBe("error");
+    expect(postCalls).toBe(1);
+    unsubscribe();
+  });
+
+  it("删除时安全令牌失效：刷新会话后恰好结算一次（真实删除按钮）", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_VIEWER;
+    api.state.remove = () =>
+      jsonResponse({ code: "csrf_failed", message: "安全令牌已失效。" }, 403);
+
+    const events: CommentWriteEvent[] = [];
+    const unsubscribe = subscribeCommentSlugEvents(
+      "cc-source-analysis",
+      (event) => events.push(event),
+    );
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const card = await findCard(() => mainCommentList(), "根评论正文");
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认删除" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/安全令牌已更新，请再次点击/)).toBeInTheDocument();
+    });
+    const settled = events.filter(
+      (event) =>
+        event.type === "created" ||
+        event.type === "deleted" ||
+        event.type === "error" ||
+        event.type === "aborted",
+    );
+    expect(settled).toHaveLength(1);
+    expect(settled[0].type).toBe("error");
+    unsubscribe();
   });
 });

@@ -308,7 +308,7 @@ const reconciliationCases: Array<{
     expected: { kind: "none" },
   },
   {
-    name: "覆盖整楼：跳过覆盖区间的身份判定",
+    name: "整楼摘要刷新发现身份不一致：交由显式重建替换列表",
     input: {
       local: [item(1), item(3)],
       localComplete: true,
@@ -321,7 +321,23 @@ const reconciliationCases: Array<{
       stale: false,
       replacesList: false,
     },
-    expected: { kind: "none" },
+    expected: { kind: "rebuild" },
+  },
+  {
+    name: "整楼摘要刷新但本地仍有后续游标：交由显式重建收回游标",
+    input: {
+      local: [item(1), item(2)],
+      localComplete: false,
+      type: "refresh",
+      after: null,
+      items: [item(1), item(2)],
+      nextAfter: null,
+      replyCount: 2,
+      latestReplyId: 2,
+      stale: false,
+      replacesList: false,
+    },
+    expected: { kind: "rebuild" },
   },
   {
     name: "同一份数据不是整楼：本地多出的条目触发重建",

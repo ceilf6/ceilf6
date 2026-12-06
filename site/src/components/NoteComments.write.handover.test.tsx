@@ -4,7 +4,8 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { StrictMode, useLayoutEffect, useRef, useState } from "react";
 import { NoteComments } from "./NoteComments";
 import { resetCommentWriteStore, settleCommentWrite, startCommentWrite } from "./commentWriteStore";
-import { MEMBER_SESSION, applyServerDelete, applyServerReply, closeThread, deferred, deferredReplies, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, publishReply, replyItem, rootItem, snapshotReplies } from "./noteCommentsWriteTestKit";
+import { MEMBER_SESSION, applyServerDelete, applyServerReply, closeThread, deferred, deferredReplies, findCard, installApi, jsonResponse, mainCommentList, openThreadViaReply, publishReply, replyItem, replyRange, rootItem, snapshotReplies, threadReplyList, withReply, withoutReply } from "./noteCommentsWriteTestKit";
+import { deliverReplyPage, expandMoreReplies } from "./noteCommentsWritePaginationSetup";
 import { CommentApiError } from "../data/comments";
 import type { Deferred } from "./noteCommentsWriteTestKit";
 import type { CommentItem } from "../data/comments";
@@ -900,5 +901,68 @@ it("旧刷新待移交时整页卸载、发表 404 在无订阅者时落定：�
     await new Promise((resolve) => setTimeout(resolve, 50));
   });
   expect(calls.length).toBe(2);
+});
+
+it("核对读发现摘要已过期（41 → 40）后挂起重建并关闭面板：容器恰好接手一次，主卡更新为 40 条", async () => {
+  const api = installApi();
+  let serverReplies = replyRange(1, 40);
+  const { calls, replies } = snapshotReplies(() => serverReplies);
+  api.state.replies = replies;
+  api.state.post = () => {
+    const created = replyItem(41, { body: "本地发表的回复" });
+    serverReplies = withReply(serverReplies, created);
+    return jsonResponse(created, 201);
+  };
+
+  render(<NoteComments slug="cc-source-analysis" />);
+  const dialog = await openThreadViaReply();
+
+  // 首屏 1–20 + 第 2 页 21–40
+  await deliverReplyPage(calls[0]);
+  const page1 = await expandMoreReplies(dialog, calls, 20);
+  await deliverReplyPage(page1);
+  await waitFor(() => {
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+  });
+
+  // 发表第 41 条 → 结算刷新（after=20）已捕获 41 条快照；
+  // 此时他人删除第 1 条，使随后的核对读（after=40）与重建读看到 40 条
+  await publishReply(dialog, "本地发表的回复");
+  await waitFor(() => expect(calls).toHaveLength(3));
+  expect(calls[2].after).toBe(20);
+  serverReplies = withoutReply(serverReplies, 1);
+  await deliverReplyPage(calls[2]);
+
+  await waitFor(() => expect(calls).toHaveLength(4));
+  expect(calls[3].after).toBe(40);
+
+  // 主卡此刻显示 41 条（结算刷新写入 41 并清除了首轮刷新登记）
+  const cardBefore = await findCard(() => mainCommentList(), "根评论正文");
+  expect(
+    within(cardBefore).getByRole("button", { name: "查看全部 41 条回复" }),
+  ).toBeInTheDocument();
+
+  // 核对读带回 40 条 → 触发首屏重建并重新登记待完成刷新
+  await deliverReplyPage(calls[3]);
+
+  // 重建 GET（calls[4], after=null）发出并保持挂起
+  await waitFor(() => expect(calls).toHaveLength(5));
+  expect(calls[4].after).toBeNull();
+
+  // 重建返回前关闭面板：容器恰好接手一次（calls[5]）
+  await closeThread();
+  await waitFor(() => expect(calls).toHaveLength(6));
+  expect(calls[5].after).toBeNull();
+
+  await deliverReplyPage(calls[5]);
+
+  // 主卡更新为权威的 40 条，不再多发 GET
+  await waitFor(async () => {
+    const cardAfter = await findCard(() => mainCommentList(), "根评论正文");
+    expect(
+      within(cardAfter).getByRole("button", { name: "查看全部 40 条回复" }),
+    ).toBeInTheDocument();
+  });
+  expect(calls).toHaveLength(6);
 });
 });

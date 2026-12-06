@@ -69,6 +69,10 @@ export type CommentWriteOutcome =
       kind: CommentWriteKind;
       parentId: number | null;
       error?: CommentApiError;
+      /** 面向用户的失败文案：原发表框卸载后由当前面板补展示。 */
+      errorMessage?: string;
+      /** 原发表框实例是否仍在挂载并已展示该错误（避免同实例重复提示）。 */
+      handledByComposer?: boolean;
       commentId?: number;
       submitted?: CommentSubmittedTarget;
     }

@@ -350,4 +350,156 @@ it("写入已提交但 201 未交付时重挂载：主卡片从未出现 N+2", a
     });
     expect(within(dialog2).queryByText("相关回复共 3 条")).toBeNull();
   });
+
+  it("存储写入失败时旧发表成功不会清掉尚未发表的新正文", async () => {
+    const api = installApi();
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+    // 可控存储：B 的写入因配额失败，存储里仍留着 A
+    const storageData = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => storageData.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (value === "存储写不进去的新正文") {
+          throw new Error("QuotaExceededError");
+        }
+        storageData.set(key, value);
+      },
+      removeItem: (key: string) => {
+        storageData.delete(key);
+      },
+      clear: () => {
+        storageData.clear();
+      },
+      key: () => null,
+      length: 0,
+    });
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // A 已持久化并提交
+    fireEvent.change(panelComposer(dialog), {
+      target: { value: "先发表的正文" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "发表回复" }));
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+    expect(
+      storageData.get(
+        "wangjinghong:note-comment-draft:cc-source-analysis:reply:401",
+      ),
+    ).toBe("先发表的正文");
+
+    // 用户改写为 B：存储写入失败，B 只存在于输入框
+    fireEvent.change(panelComposer(dialog), {
+      target: { value: "存储写不进去的新正文" },
+    });
+    expect(panelComposer(dialog).value).toBe("存储写不进去的新正文");
+    expect(
+      storageData.get(
+        "wangjinghong:note-comment-draft:cc-source-analysis:reply:401",
+      ),
+    ).toBe("先发表的正文");
+
+    // A 的 201 到达：不得清掉 B
+    await act(async () => {
+      const reply = replyItem(500, { body: "先发表的正文" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(panelComposer(dialog).value).toBe("存储写不进去的新正文");
+    });
+  });
+
+  it("关闭并重开面板后才交付旧 201：回复只出现一次且计数不翻倍", async () => {
+    const api = installApi();
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "迟到才送达的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 关闭并重开同一楼
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    const dialog2 = await openThreadViaReply();
+
+    // 旧 201 此刻才送达
+    await act(async () => {
+      const reply = replyItem(500, { body: "迟到才送达的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(within(dialog2).getByText("迟到才送达的回复")).toBeInTheDocument();
+    });
+    expect(within(dialog2).getByText("相关回复共 1 条")).toBeInTheDocument();
+    expect(threadReplyList(dialog2).querySelectorAll("li").length).toBe(1);
+    // 空表单不再触发二次 POST
+    expect(panelComposer(dialog2)).toHaveValue("");
+    expect(api.postBodies).toHaveLength(1);
+  });
+
+  it("重开的面板内改写草稿为 B：再次关闭重开仍保留 B", async () => {
+    const api = installApi();
+    const postDeferred = deferred<Response>();
+    api.state.post = () => postDeferred.promise;
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+    await publishReply(dialog, "先提交的回复");
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+
+    // 关闭并重开同一楼
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    const dialog2 = await openThreadViaReply();
+
+    // 在重开的面板内把草稿改成 B
+    fireEvent.change(panelComposer(dialog2), {
+      target: { value: "改写后的草稿 B" },
+    });
+    expect(panelComposer(dialog2)).toHaveValue("改写后的草稿 B");
+
+    // 旧 201 此刻才送达：不得清掉 B
+    await act(async () => {
+      const reply = replyItem(500, { body: "先提交的回复" });
+      applyServerReply(api, reply);
+      postDeferred.resolve(jsonResponse(reply, 201));
+      await Promise.resolve();
+    });
+
+    // 再关闭重开：B 仍在
+    fireEvent.click(
+      within(dialog2).getByRole("button", { name: "关闭评论详情" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    const dialog3 = await openThreadViaReply();
+    await waitFor(() => {
+      expect(panelComposer(dialog3)).toHaveValue("改写后的草稿 B");
+    });
+  });
 });
