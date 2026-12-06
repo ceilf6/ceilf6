@@ -97,16 +97,17 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
         nextAfter: null,
       },
     };
-    api.state.post = () =>
-      Promise.resolve(
-        jsonResponse(
-          replyItem(503, {
-            body: "回复被回复者",
-            replyTo: { id: 402, author: { kind: "member", id: 3, displayName: "被回复者" } },
-          }),
-          201,
-        ),
-      );
+    api.state.post = () => {
+      const created = replyItem(503, {
+        body: "回复被回复者",
+        replyTo: {
+          id: 402,
+          author: { kind: "member", id: 3, displayName: "被回复者" },
+        },
+      });
+      applyServerReply(api, created);
+      return Promise.resolve(jsonResponse(created, 201));
+    };
 
     render(<NoteComments slug="cc-source-analysis" />);
     const dialog = await openThreadViaReply();
@@ -122,6 +123,7 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
       expect(within(dialog).getByText("回复 被回复者")).toBeInTheDocument();
     });
 
+    const beforeReplies = api.repliesCalls.length;
     await publishReply(dialog, "回复被回复者");
 
     await waitFor(() => {
@@ -129,6 +131,18 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
     });
     expect(api.postBodies[0].parentId).toBe(401);
     expect(api.postBodies[0].replyToId).toBe(402);
+
+    // 权威 GET 落地后，新建回复卡渲染「回复 XXX：」前缀与正文
+    await waitFor(() => {
+      expect(api.repliesCalls.length).toBeGreaterThan(beforeReplies);
+      expect(within(dialog).getByText("相关回复共 2 条")).toBeInTheDocument();
+    });
+    const createdCard = threadReplyList(dialog).querySelector(
+      'li[data-comment-id="503"]',
+    ) as HTMLElement | null;
+    expect(createdCard).not.toBeNull();
+    expect(within(createdCard!).getByText("回复 被回复者：")).toBeInTheDocument();
+    expect(within(createdCard!).getByText("回复被回复者")).toBeInTheDocument();
   });
 
   it("一次写入恰好触发一次结算处理且只发一次重发 GET，落定后提交按钮恢复可用", async () => {
@@ -538,12 +552,26 @@ describe("札记评论楼中楼写入侧（S5）· 表单与草稿", () => {
     expect(within(dialog).queryByText("回复 被回复者")).toBeNull();
 
     // 下一次提交通过真实表单发出：请求体不再携带 replyToId
+    const beforeRetryGet = api.repliesCalls.length;
     await publishReply(dialog, "回复已删除的 A");
     await waitFor(() => {
       expect(api.postBodies).toHaveLength(2);
     });
     expect(api.postBodies[1].replyToId).toBeUndefined();
     expect(api.postBodies[1].parentId).toBe(401);
+
+    // 201 结算并完成权威刷新后：新回复可见，旧的「请再次确认发表」提示消失
+    await waitFor(() => {
+      expect(api.repliesCalls.length).toBeGreaterThan(beforeRetryGet);
+      expect(
+        within(threadReplyList(dialog)).getByText("回复已删除的 A"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(dialog).queryByText(
+        "被回复的评论已被删除，已改为回复主评论，请再次确认发表。",
+      ),
+    ).toBeNull();
   });
 
   it("根评论已被删除（发表 404）：面板保活、焦点移到关闭按钮，关闭后焦点回退到评论区标题", async () => {

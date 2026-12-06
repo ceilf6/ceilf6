@@ -128,6 +128,15 @@ export function mergeReplyItems(
   return [...byId.values()].sort((a, b) => a.id - b.id);
 }
 
+/** 这份响应是否覆盖某个 id：下界 after（不含），上界 nextAfter（含）。 */
+export function isIdInCoveredRange(
+  id: number,
+  after: number | null,
+  nextAfter: number | null,
+): boolean {
+  return (after === null || id > after) && (nextAfter === null || id <= nextAfter);
+}
+
 /**
  * 这份权威响应实际覆盖的区间内，本地列表的条目身份是否已经变了。
  *
@@ -150,9 +159,7 @@ export function hasReplyIdentityMismatch(
 ): boolean {
   const incomingIds = new Set(incoming.map((item) => item.id));
   const localIds = new Set(local.map((item) => item.id));
-  /** 这份响应是否覆盖某个 id：下界 after（不含），上界 nextAfter（含）。 */
-  const covers = (id: number): boolean =>
-    (after === null || id > after) && (nextAfter === null || id <= nextAfter);
+  const covers = (id: number): boolean => isIdInCoveredRange(id, after, nextAfter);
   if (local.some((item) => covers(item.id) && !incomingIds.has(item.id))) {
     return true;
   }
@@ -357,6 +364,10 @@ export class CommentThreadScheduler {
   private firstPageRequested = false;
   /** 最近一次成功应用根摘要的请求游标。 */
   private appliedCursor: number | null = null;
+  /** 重建在途期间用户点过「展开更多回复」：重建生效后按新游标补发。 */
+  private expandAfterRebuild = false;
+  /** 用户点「展开更多回复」发出的请求 id：只有它代表用户的展开意图。 */
+  private userExpandRequestId: number | null = null;
 
   /**
    * 发起一个请求：登记身份、同游标旧请求作废、按类型登记加载锁。
@@ -367,6 +378,7 @@ export class CommentThreadScheduler {
     spec: RequestSpec,
     ctrl: AbortController,
     seqAtStart: number,
+    options?: { userExpand?: boolean },
   ): PendingRequest {
     const id = ++this.nextRequestId;
     const request: PendingRequest = {
@@ -392,6 +404,9 @@ export class CommentThreadScheduler {
     if (spec.type === "advance" && spec.cursor !== null) {
       this.loadingMoreOwner = id;
     }
+    if (options?.userExpand) {
+      this.userExpandRequestId = id;
+    }
     return request;
   }
 
@@ -403,6 +418,7 @@ export class CommentThreadScheduler {
     // 作废的请求不会再落定：它持有的翻页加载锁必须在这里释放，
     // 否则「展开更多回复」会一直停在加载态。
     if (this.loadingMoreOwner === request.id) this.loadingMoreOwner = null;
+    if (this.userExpandRequestId === request.id) this.userExpandRequestId = null;
   }
 
   /** 全部在途请求中止（面板卸载）：只中止，不再逐个作废。 */
@@ -434,6 +450,9 @@ export class CommentThreadScheduler {
   /** 请求落定：移出调度表；返回 true 表示本次落定释放了翻页加载锁。 */
   settle(request: PendingRequest): boolean {
     this.requests.delete(request.id);
+    if (this.userExpandRequestId === request.id) {
+      this.userExpandRequestId = null;
+    }
     if (this.loadingMoreOwner !== request.id) return false;
     this.loadingMoreOwner = null;
     return true;
@@ -484,25 +503,133 @@ export class CommentThreadScheduler {
   }
 
   /**
-   * 列表被整楼对账或重建替换：作废旧版本的在途与排队翻页。
+   * 作废旧列表上的分页：迟到的旧分页不得落地，排队里的旧游标重发也不得再执行。
    *
-   * 旧游标属于旧列表：复用它会把中间页整页跳过。
-   * 返回是否作废了翻页——调用方据此按新游标重发，保留用户的展开意图。
+   * 只保留**仍在途的用户展开意图**（点过「展开更多回复」），
+   * 结算内部重发的翻页不记为展开意图，避免重建后多发一页。
    */
-  replaceListVersion(): boolean {
-    this.listVersion += 1;
-    let hadPagination = false;
-    this.requests.forEach((request) => {
-      if (request.type !== "advance") return;
-      hadPagination = true;
+  invalidateStalePagination(): boolean {
+    let hadInflight = false;
+    for (const request of [...this.requests.values()]) {
+      if (request.type !== "advance") continue;
+      hadInflight = true;
+      if (request.id === this.userExpandRequestId) {
+        this.expandAfterRebuild = true;
+      }
       this.invalidate(request);
-    });
-    const queued = this.pendingRefetch.length;
+    }
     this.pendingRefetch = this.pendingRefetch.filter(
       (item) => item.type !== "advance",
     );
-    if (this.pendingRefetch.length !== queued) hadPagination = true;
-    return hadPagination;
+    return hadInflight;
+  }
+
+  /**
+   * 列表被整楼对账或重建替换：作废旧版本的在途与排队翻页，
+   * 并按新游标排队补发尚未满足的展开意图。
+   */
+  replaceListVersion(nextAfter?: number | null): boolean {
+    this.listVersion += 1;
+    const hadQueued = this.pendingRefetch.some((item) => item.type === "advance");
+    const hadInflight = this.invalidateStalePagination();
+    const shouldExpand = hadInflight || hadQueued || this.expandAfterRebuild;
+    this.expandAfterRebuild = false;
+    if (shouldExpand && nextAfter !== undefined && nextAfter !== null) {
+      this.addPendingRefetch({ type: "advance", cursor: nextAfter });
+    }
+    return shouldExpand;
+  }
+
+  /** 安排一次替换重建；已有重建在途或排队时不重复发起。 */
+  prepareRebuild(): {
+    spec: { type: "rebuild"; cursor: null };
+    invalidatedPagination: boolean;
+  } | null {
+    if (this.isRebuildInFlight()) return null;
+    if (this.pendingRefetch.some((item) => item.type === "rebuild")) return null;
+    const invalidatedPagination = this.invalidateStalePagination();
+    return { spec: { type: "rebuild", cursor: null }, invalidatedPagination };
+  }
+
+  /** 安排一次不写摘要的尾页核对读；重建中或同游标已在途时不抢发。 */
+  prepareTailVerification(
+    cursor: number,
+  ): { type: "verify"; cursor: number } | null {
+    if (this.isRebuildInFlight()) return null;
+    if (this.pendingRefetch.some((item) => item.type === "rebuild")) return null;
+    for (const request of this.requests.values()) {
+      if (request.cursor === cursor) return null;
+    }
+    return { type: "verify", cursor };
+  }
+
+  /** 处理用户点击「展开更多回复」：重建在途时记录意图，锁占用时忽略。 */
+  prepareUserExpand(
+    cursor: number,
+  ): { type: "advance"; cursor: number } | null {
+    if (this.isPaginationLocked()) return null;
+    if (this.isRebuildInFlight()) {
+      this.expandAfterRebuild = true;
+      return null;
+    }
+    return { type: "advance", cursor };
+  }
+
+  /**
+   * 写入结算仲裁：选出本轮唯一权威请求、清理被覆盖队列、作废被替代请求。
+   *
+   * 首屏尚未发出时返回 null（挂载空窗由随后的首屏请求承担权威读）。
+   */
+  prepareSettlement(): {
+    spec: RequestSpec;
+    invalidatedPagination: boolean;
+  } | null {
+    if (!this.firstPageRequested) return null;
+    for (const request of this.requests.values()) {
+      if (request.type === "advance" || request.type === "rebuild") {
+        this.addPendingRefetch(toRefetchSpec(request));
+      }
+    }
+    if (this.failedSpec) {
+      this.addPendingRefetch(this.failedSpec);
+    }
+    const spec: RequestSpec = this.takeStrongestRefetch() ?? {
+      type: "refresh",
+      cursor: this.appliedCursor,
+    };
+    this.retainPendingRefetch(
+      (item) =>
+        item.cursor !== spec.cursor &&
+        item.type !== "refresh" &&
+        item.type !== "verify",
+    );
+    const invalidatedPagination =
+      spec.type === "rebuild" ? this.invalidateStalePagination() : false;
+    for (const request of [...this.requests.values()]) {
+      if (request.type !== "refresh" && request.type !== "verify") continue;
+      this.invalidate(request);
+    }
+    return { spec, invalidatedPagination };
+  }
+
+  /** 写入期间被丢弃的响应入队待重发；同游标已有更新应用或在途请求时忽略。 */
+  enqueueDiscarded(request: PendingRequest): boolean {
+    const appliedId = this.appliedCursorRequestId.get(request.cursor);
+    if (appliedId !== undefined && appliedId > request.id) return false;
+    for (const other of this.requests.values()) {
+      if (other.id !== request.id && other.cursor === request.cursor) {
+        return false;
+      }
+    }
+    this.addPendingRefetch(toRefetchSpec(request));
+    return true;
+  }
+
+  /** 取出下一条待重发请求：重建在途时暂停，丢弃过时的核对读。 */
+  takeNextPendingRefetch(): RequestSpec | null {
+    if (this.isRebuildInFlight()) return null;
+    this.retainPendingRefetch((item) => item.type !== "verify");
+    return this.takeStrongestRefetch();
   }
 
   /** 某游标上最近一次成功应用的请求 id。 */

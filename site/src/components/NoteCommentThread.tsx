@@ -17,6 +17,7 @@ import { NoteCommentCard } from "./NoteCommentCard";
 import {
   CommentThreadScheduler,
   decideReconciliation,
+  isIdInCoveredRange,
   isRootDeletedError,
   mergeReplyItems,
   toRefetchSpec,
@@ -77,6 +78,15 @@ export interface NoteCommentThreadProps {
 
 type ThreadStatus = "loading" | "ready" | "error";
 
+interface ThreadNotice {
+  text: string;
+  /** 本条提示对应的目标 id（null 表示已复位为回复主评论）。 */
+  targetId: number | null;
+}
+
+const TARGET_RESET_NOTICE =
+  "被回复的评论已被删除，已改为回复主评论，请再次确认发表。";
+
 
 /**
  * 札记评论「评论详情」面板（楼中楼）。
@@ -124,7 +134,7 @@ export function NoteCommentThread({
     replyToId: null,
     replyToName: null,
   });
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<ThreadNotice | null>(null);
 
   const closeRef = useRef<HTMLButtonElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
@@ -152,10 +162,6 @@ export function NoteCommentThread({
   const deletedIdsRef = useRef<Set<number>>(
     new Set(getCommentDeletedReplyIds(rootKey)),
   );
-  /** 重建在途期间用户点过「展开更多回复」：重建生效后按新游标补发。 */
-  const expandAfterRebuildRef = useRef(false);
-  /** 用户点「展开更多回复」发出的请求 id：只有它代表用户的展开意图。 */
-  const userExpandRequestIdRef = useRef<number | null>(null);
   const processedEventSeqRef = useRef<number>(0);
   const eventBaselineRef = useRef<number | null>(null);
   /**
@@ -214,6 +220,10 @@ export function NoteCommentThread({
     setNextAfter(next);
   }, []);
 
+  const syncLoadingMore = useCallback(() => {
+    setLoadingMore(scheduler.isPaginationLocked());
+  }, [scheduler]);
+
   // —— 分页请求 ——————————————————————————————————————————————
 
   /**
@@ -233,28 +243,26 @@ export function NoteCommentThread({
     clearCommentPendingRefresh(slug, rootId);
     // 终止状态登记在模块级 store：重挂载后的容器不会为这栋楼再发 GET
     markCommentRootTerminated(slug, rootId);
-    scheduler.inflightRequests().forEach((request) => scheduler.invalidate(request));
+    scheduler.invalidateAll();
+    syncLoadingMore();
     closeRef.current?.focus();
     // 只通知容器一次：容器的回执会再广播一条终止事件，避免来回通知
     if (firstTime) {
       rootDeletedRef.current?.(rootId);
     }
-  }, [rootId, scheduler, slug]);
+  }, [rootId, scheduler, slug, syncLoadingMore]);
 
   const issueRequest = useCallback(
-    (spec: RequestSpec): number => {
+    (spec: RequestSpec, options?: { userExpand?: boolean }): number => {
       const ctrl = new AbortController();
       // 类型与游标必须成对使用：重建的游标恒为 null（见 RequestSpec）
       const request = scheduler.issue(
         spec,
         ctrl,
         getCommentRootSnapshot(rootKey).seq,
+        options,
       );
-      // 翻页类请求（含结算重发与重建后的自动补发）持有加载锁：
-      // 加载态必须跟着锁走，否则自动翻页挂起时按钮仍是可点的。
-      if (spec.type === "advance" && spec.cursor !== null) {
-        setLoadingMore(true);
-      }
+      syncLoadingMore();
 
       fetchCommentReplies(
         rootId,
@@ -266,11 +274,13 @@ export function NoteCommentThread({
         .then(
           (page) => {
             if (ctrl.signal.aborted) return;
-            if (scheduler.settle(request)) setLoadingMore(false);
+            scheduler.settle(request);
+            syncLoadingMore();
             handlePageResponse(request, page);
           },
           (error: unknown) => {
-            if (scheduler.settle(request)) setLoadingMore(false);
+            scheduler.settle(request);
+            syncLoadingMore();
             if (!isAbortLike(error, ctrl.signal)) handlePageError(request, error);
           },
         );
@@ -279,69 +289,25 @@ export function NoteCommentThread({
     },
     // handlePageResponse / handlePageError 通过调度器读取最新状态，保持函数稳定
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rootId, rootKey, scheduler],
+    [rootId, rootKey, scheduler, syncLoadingMore],
   );
 
-  /**
-   * 作废旧列表上的分页：迟到的旧分页不得落地（会闪一次旧内容），
-   * 排队里的旧游标重发也不得再执行（会跳过中间页）。
-   *
-   * 只保留**用户点过「展开更多回复」**的意图——结算内部重发的翻页不算，
-   * 否则重建成功后会把用户没要的那一页也补发一次。
-   */
-  const invalidateStalePagination = useCallback(() => {
-    let invalidated = false;
-    scheduler.inflightRequests().forEach((request) => {
-      if (request.type !== "advance") return;
-      invalidated = true;
-      // 只有**仍在途**的用户翻页才代表尚未满足的展开意图；
-      // 已经落地的翻页在 applyPage 里清掉了这个标记。
-      if (request.id === userExpandRequestIdRef.current) {
-        expandAfterRebuildRef.current = true;
-      }
-      scheduler.invalidate(request);
-    });
-    scheduler.retainPendingRefetch((item) => item.type !== "advance");
-    if (invalidated) {
-      // 被作废的请求不会再落定：加载态必须在这里释放，
-      // 否则「展开更多回复」会一直停在加载中。
-      setLoadingMore(false);
+  /** 请求重建（替换语义，必须从第 1 页发起）；具体作废与去重由调度器仲裁。 */
+  const requestRebuild = useCallback(() => {
+    const plan = scheduler.prepareRebuild();
+    if (!plan) return;
+    syncLoadingMore();
+    if (plan.invalidatedPagination) {
       setLoadMoreError(null);
     }
-  }, [scheduler]);
+    issueRequest(plan.spec);
+  }, [issueRequest, scheduler, syncLoadingMore]);
 
-  /**
-   * 请求重建（替换语义，必须从第 1 页发起）：
-   * 已有重建在途、或待重发队列里已有重建时不重复发起；
-   * 同样的状态（签名相同）不重复重建。
-   */
-  const requestRebuild = useCallback(() => {
-    if (scheduler.isRebuildInFlight()) return;
-    if (scheduler.pendingRefetches().some((item) => item.type === "rebuild")) return;
-    // 不用「上次重建成功后的本地签名」去重：权威响应已经给出新的不一致证据时，
-    // 历史本地状态不能否决它（否则已删除的回复会一直留在面板里）。
-    // 重复重建只靠「已有重建在途 / 已在排队」合并。
-    invalidateStalePagination();
-    issueRequest({ type: "rebuild", cursor: null });
-  }, [invalidateStalePagination, issueRequest, scheduler]);
-
-  /**
-   * 请求读一次权威尾页（只刷新摘要，不合并条目），用来核对覆盖区间之外的本地尾部。
-   *
-   * 区间外有多条本地条目时不能直接重建：用户正常连续发表两条也会落进这个形态，
-   * 重建会把刚发表的回复连同已加载的后续页一起抹掉（要再点一次展开才看得到）。
-   * 读回尾页后由既有的双向身份比对、游标不一致与末页条数校验决定是否真的需要重建。
-   *
-   * 同游标已有在途请求时不抢：它落地时自己就会对账（用户展开与结算重发都算）。
-   */
+  /** 请求读一次不写摘要的权威尾页，核对覆盖区间之外的本地尾部。 */
   const requestTailVerification = useCallback(
     (cursor: number) => {
-      if (scheduler.isRebuildInFlight()) return;
-      if (scheduler.pendingRefetches().some((item) => item.type === "rebuild")) return;
-      if (scheduler.inflightRequests().some((request) => request.cursor === cursor)) return;
-      // 核对读用 verify 类型：它无权写根摘要，也不合并条目、不推进游标。
-      // 每轮结算只有一次有权写 root 的权威读，核对读不得成为第二个写入者。
-      issueRequest({ type: "verify", cursor });
+      const spec = scheduler.prepareTailVerification(cursor);
+      if (spec) issueRequest(spec);
     },
     [issueRequest, scheduler],
   );
@@ -378,10 +344,6 @@ export function NoteCommentThread({
 
   const applyPage = useCallback(
     (request: PendingRequest, page: { root: CommentItem; items: CommentItem[]; nextAfter: number | null }) => {
-      if (request.id === userExpandRequestIdRef.current) {
-        // 用户的展开已经落地：不再有待满足的展开意图
-        userExpandRequestIdRef.current = null;
-      }
       // 更新的读取已经成功应用过：这份旧响应不得再回退列表、游标与发表目标
       const superseded = scheduler.isSupersededByApplied(request);
       // 这份请求发出之后列表被替换过：旧版本的翻页响应一律不再落地
@@ -412,41 +374,16 @@ export function NoteCommentThread({
       /** 被更新的读取取代的末页：整包丢弃并按原游标重读，不参与下面任何判定。 */
       let discardedTailPage = false;
       if (replacesList) {
-        // 这份权威响应就是全部回复：直接对账，替换本地列表与游标。
-        // 「等量替换」（他人删除一条 + 他人发表一条）只比总数会漏掉已删除的条目；
-        // 本地还留着后续页时，权威响应说没有后续页就必须把游标一并收回，
-        // 否则面板既留着已删除的回复，又会继续请求不存在的下一页。
         applyReplies(
           mergeReplyItems([], page.items, deletedIdsRef.current),
         );
         applyNextAfter(page.nextAfter);
-        // 列表版本前进：旧游标属于旧列表，复用它会把中间页整页跳过。
-        // 作废旧版本的在途与排队翻页，并按这次响应的新游标重发，保留展开意图
-        // （包括重建在途期间用户点过「展开更多回复」的那一次）。
-        // 每次成功替换列表版本都清掉旧翻页错误：整楼对账后展开入口可能已经消失，
-        // 留着「请重试」既没有入口也无处可重试。是否按新游标补发只看展开意图。
         setLoadMoreError(null);
-        if (scheduler.replaceListVersion() || expandAfterRebuildRef.current) {
-          setLoadingMore(false);
-          if (page.nextAfter !== null) {
-            scheduler.addPendingRefetch({ type: "advance", cursor: page.nextAfter });
-          }
-          expandAfterRebuildRef.current = false;
-        }
+        scheduler.replaceListVersion(page.nextAfter);
+        syncLoadingMore();
       } else if (request.type === "advance" && !listReplacedSince) {
-        // 独立分页：合并缺失页并推进游标。
-        // 摘要令牌只管摘要——较新的摘要重试不得吞掉这次翻页的游标更新。
-        //
-        // 例外：已被更晚的读取取代的**末页**不得宣告列表完整。
-        // 它读到的是旧快照：期间他人删掉尾页上的一条又补发一条，
-        // 总数与最新回复都可能恰好相同，落地后既留着已删除的回复，
-        // 又把展开入口关掉，漏掉的新回复只能重开面板才翻得到。
-        // 整包丢弃并按原游标重读一次，由新读取决定末页。
-        // 非末页仍按现有规则合并，避免吞掉用户请求的那一页。
         if (superseded && page.nextAfter === null) {
           discardedTailPage = true;
-          // 只有带游标的翻页才持有加载锁；首屏重读没有锁可接，别把加载态卡住。
-          if (request.cursor !== null) setLoadingMore(true);
           scheduler.addPendingRefetch({ type: "advance", cursor: request.cursor });
         } else {
           applyReplies(
@@ -489,21 +426,6 @@ export function NoteCommentThread({
       // 被取代的末页整包丢弃：条目、游标与一致性判定都交给按原游标的重读。
       if (discardedTailPage) return;
 
-      // 发表目标校验：列表已完整（没有后续页）或这份权威响应已覆盖整楼时，
-      // 确实没有该回复才判定为已删除。
-      // 首屏缺失本身不是删除证据——目标可能仍在后续页。
-      const target = replyTargetRef.current;
-      if (
-        !stale &&
-        request.type !== "verify" &&
-        target.replyToId !== null &&
-        (nextAfterRef.current === null || coversWholeThread) &&
-        !repliesRef.current.some((item) => item.id === target.replyToId)
-      ) {
-        resetReplyTargetRef();
-        setNotice("被回复的评论已被删除，已改为回复主评论，请再次确认发表。");
-      }
-
       // 「是否可以宣告列表完整」集中在一处纯逻辑里（见 decideReconciliation）：
       // 覆盖区间身份不一致、尾条与权威最新回复不一致、末页条数不一致 → 替换重建；
       // 尾页刷新返回后续游标、区间外尾部不可信 → 按新游标读一次权威尾页对账。
@@ -524,14 +446,41 @@ export function NoteCommentThread({
       } else if (action.kind === "verifyTail") {
         requestTailVerification(action.cursor);
       }
-      if (!stale) {
+
+      if (!stale || replacesList) {
+        // 发表目标校验：若当前目标落在服务端覆盖区间 (after, nextAfter] 内却不在响应中
+        // （或整楼已读完且本地缺少它），即确认已删除——复用删除清理并保留草稿；
+        // 区间外的目标继续保留，避免误清仍在后续页的合法目标。
+        const targetId = replyTargetRef.current.replyToId;
+        if (targetId !== null) {
+          const missingInCoveredPage =
+            isIdInCoveredRange(targetId, request.cursor, page.nextAfter) &&
+            !page.items.some((item) => item.id === targetId);
+          const missingInCompleteList =
+            request.type !== "verify" &&
+            (nextAfterRef.current === null || coversWholeThread) &&
+            !repliesRef.current.some((item) => item.id === targetId);
+          if (missingInCoveredPage || missingInCompleteList) {
+            cleanupDeletedReply(targetId);
+            setNotice({ text: TARGET_RESET_NOTICE, targetId: null });
+          }
+        }
+
         // 权威页清空了原有引用，说明另一页的目标也已删除。
-        const cleared = new Set(page.items.filter(item => item.replyTo === null).map(item => item.id));
+        const cleared = new Set(
+          page.items
+            .filter((item) => item.replyTo === null)
+            .map((item) => item.id),
+        );
         for (const item of previousReplies) {
           const targetId = item.replyTo?.id;
-          if (targetId !== undefined && cleared.has(item.id) && !deletedIdsRef.current.has(targetId)) {
+          if (
+            targetId !== undefined &&
+            cleared.has(item.id) &&
+            !deletedIdsRef.current.has(targetId)
+          ) {
             if (replyTargetRef.current.replyToId === targetId) {
-              setNotice("被回复的评论已被删除，已改为回复主评论，请再次确认发表。");
+              setNotice({ text: TARGET_RESET_NOTICE, targetId: null });
             }
             cleanupDeletedReply(targetId);
           }
@@ -549,19 +498,14 @@ export function NoteCommentThread({
       rootId,
       scheduler,
       slug,
+      syncLoadingMore,
     ],
   );
 
   /** 在途写入归零后重发待重发条目：类型最强的一条先发（重建 > 合并 > 只刷新摘要）。 */
   const processPendingRefetch = useCallback(() => {
     if (getCommentRootSnapshot(rootKey).inFlight > 0) return;
-    // 重建在途时不重发任何待重发条目：迟到的旧分页不得用旧游标再发一次 GET，
-    // 重建自己也不得重复发起。展开意图等重建生效后按新游标补发。
-    if (scheduler.isRebuildInFlight()) return;
-    // 核对读是尽力而为的补救：写入期间被丢弃的核对读不再补发，
-    // 本轮结算的权威读会重新判定尾部是否一致。
-    scheduler.retainPendingRefetch((item) => item.type !== "verify");
-    const entry = scheduler.takeStrongestRefetch();
+    const entry = scheduler.takeNextPendingRefetch();
     if (entry === null) return;
     issueRequest(entry);
   }, [issueRequest, rootKey, scheduler]);
@@ -574,13 +518,9 @@ export function NoteCommentThread({
    */
   const discardDuringWrite = useCallback(
     (request: PendingRequest): void => {
-      const appliedId = scheduler.appliedRequestId(request.cursor);
-      if (appliedId !== undefined && appliedId > request.id) return;
-      for (const other of scheduler.inflightRequests()) {
-        if (other.id !== request.id && other.cursor === request.cursor) return;
+      if (scheduler.enqueueDiscarded(request)) {
+        processPendingRefetch();
       }
-      scheduler.addPendingRefetch(toRefetchSpec(request));
-      processPendingRefetch();
     },
     [processPendingRefetch, scheduler],
   );
@@ -691,56 +631,20 @@ export function NoteCommentThread({
 
   // —— 结算事件处理 ————————————————————————————————————————
 
-  /** 写入落定后的唯一权威刷新：本轮只发一个有权写 root 的请求。 */
+  /** 写入落定后的唯一权威刷新：选请求、清队列与作废均由调度器仲裁。 */
   const settleAuthoritativeRefresh = useCallback(() => {
-    // 首屏还没发出（挂载补发场景）：这次权威读取由随后的首屏请求承担，
-    // 否则同一次结算会发两次 GET（补发的 refresh + 首屏 advance）。
-    if (!scheduler.isFirstPageRequested()) {
+    const plan = scheduler.prepareSettlement();
+    if (!plan) {
       openCommentPendingRefresh(slug, rootId, null);
       return;
     }
-    // 结算时仍在途的 advance / rebuild 请求一律整包丢弃并记入待重发：
-    // rebuild 必须保留替换语义，不能降级成 advance。
-    scheduler.inflightRequests().forEach((request) => {
-      if (request.type === "advance" || request.type === "rebuild") {
-        scheduler.addPendingRefetch(toRefetchSpec(request));
-      }
-    });
-
-    // 失败的列表请求参与同一轮选择，保留恢复所需的类型与游标。
-    const failed = scheduler.retrySpec();
-    if (failed) scheduler.addPendingRefetch(failed);
-    const spec: RequestSpec = scheduler.takeStrongestRefetch() ?? {
-      type: "refresh",
-      cursor: scheduler.lastAppliedCursor(),
-    };
-    // 本轮请求已覆盖同游标的待重发条目；本轮权威读取也一并覆盖所有
-    // 待重发的摘要刷新（不限游标）：否则旧刷新会在权威分页之后再发一次 GET。
-    scheduler.retainPendingRefetch(
-      (item) =>
-        item.cursor !== spec.cursor &&
-        item.type !== "refresh" &&
-        item.type !== "verify",
-    );
-
-    if (spec.type === "rebuild") {
-      // 选中重建：旧列表上的分页一律作废，只保留用户点过「展开更多回复」的意图。
-      // 否则迟到的旧分页会先按旧游标重发（多一次 GET），
-      // 重建替换列表后也无法再按新游标补发。
-      invalidateStalePagination();
+    if (plan.invalidatedPagination) {
+      setLoadMoreError(null);
     }
-
-    // 本轮选定权威请求后，在途的旧摘要刷新一并作废（不按游标区分）：
-    // 否则旧刷新迟到后会因序号变化重新入队，多发一次 GET。
-    scheduler.inflightRequests().forEach((request) => {
-      if (request.type !== "refresh" && request.type !== "verify") return;
-      scheduler.invalidate(request);
-    });
-
-    issueRequest(spec);
+    issueRequest(plan.spec);
     // 登记「未完成的权威刷新」：负责人变更（面板 ↔ 容器）不改变这项责任，
     // 只有权威摘要成功应用或根评论确认删除才清除。
-    openCommentPendingRefresh(slug, rootId, spec.cursor);
+    openCommentPendingRefresh(slug, rootId, plan.spec.cursor);
   }, [issueRequest, rootId, scheduler, slug]);
 
   const handleWriteEvent = useCallback(
@@ -763,6 +667,11 @@ export function NoteCommentThread({
 
       if (outcome.status === "created") {
         const comment = outcome.comment;
+        const submittedTargetId = outcome.submitted?.replyToId ?? null;
+        // 仅清除本次重试对应目标的旧提示，不清理由后来选中的目标产生的新提示。
+        setNotice((current) =>
+          current && current.targetId === submittedTargetId ? null : current,
+        );
         applyReplies(
           mergeReplyItems(repliesRef.current, [comment], deletedIdsRef.current),
         );
@@ -806,12 +715,17 @@ export function NoteCommentThread({
         const error = outcome.error;
         if (error?.code === "reply_target_not_found") {
           const targetId = outcome.submitted?.replyToId ?? null;
-          const wasSelected = targetId !== null && replyTargetRef.current.replyToId === targetId;
+          const wasSelected =
+            targetId !== null && replyTargetRef.current.replyToId === targetId;
           if (targetId !== null) cleanupDeletedReply(targetId);
-          setNotice(wasSelected
-            ? "被回复的评论已被删除，已改为回复主评论，请再次确认发表。"
-            : "先前回复的评论已被删除，该次发表未成功。");
-
+          setNotice(
+            wasSelected
+              ? { text: TARGET_RESET_NOTICE, targetId: null }
+              : {
+                  text: "先前回复的评论已被删除，该次发表未成功。",
+                  targetId: replyTargetRef.current.replyToId,
+                },
+          );
         } else if (error?.code === "comment_not_found") {
           enterRootDeleted();
           rootGone = true;
@@ -895,21 +809,11 @@ export function NoteCommentThread({
   };
 
   const handleLoadMore = () => {
-    // 点击准入取自调度器的翻页锁：自动补发的翻页挂起时不得再发同游标 GET。
-    if (nextAfter === null || scheduler.isPaginationLocked()) return;
-    // 重建在途时不按旧游标发起普通翻页：旧游标属于旧列表，
-    // 先成功的翻页会让重建被判定为过期，而它修正的不一致就没有补救读取。
-    // 展开意图记下来，等重建生效后按新游标补发。
-    if (scheduler.isRebuildInFlight()) {
-      expandAfterRebuildRef.current = true;
-      return;
-    }
-    setLoadingMore(true);
+    if (nextAfter === null) return;
+    const spec = scheduler.prepareUserExpand(nextAfter);
+    if (!spec) return;
     setLoadMoreError(null);
-    userExpandRequestIdRef.current = issueRequest({
-      type: "advance",
-      cursor: nextAfter,
-    });
+    issueRequest(spec, { userExpand: true });
   };
 
   const handleReplyTarget = useCallback(
@@ -999,7 +903,7 @@ export function NoteCommentThread({
                 />
                 {notice ? (
                   <p className="note-comment-thread-notice" role="status">
-                    {notice}
+                    {notice.text}
                   </p>
                 ) : null}
               </div>

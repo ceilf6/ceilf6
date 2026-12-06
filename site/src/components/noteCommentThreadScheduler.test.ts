@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   CommentThreadScheduler,
   decideReconciliation,
+  isIdInCoveredRange,
   mergeReplyItems,
   pickStrongestRefetch,
   toRefetchSpec,
@@ -187,6 +188,73 @@ describe("楼中楼面板请求调度", () => {
       ]),
     ).toBe(1);
     expect(pickStrongestRefetch([])).toBe(-1);
+  });
+
+  it("覆盖区间判定遵循 (after, nextAfter] 游标契约", () => {
+    expect(isIdInCoveredRange(1, null, 20)).toBe(true);
+    expect(isIdInCoveredRange(20, null, 20)).toBe(true);
+    expect(isIdInCoveredRange(21, null, 20)).toBe(false);
+    expect(isIdInCoveredRange(20, 20, 40)).toBe(false);
+    expect(isIdInCoveredRange(21, 20, 40)).toBe(true);
+    expect(isIdInCoveredRange(40, 20, 40)).toBe(true);
+    expect(isIdInCoveredRange(41, 20, 40)).toBe(false);
+    expect(isIdInCoveredRange(20, 20, null)).toBe(false);
+    expect(isIdInCoveredRange(999, 20, null)).toBe(true);
+    expect(isIdInCoveredRange(1, null, null)).toBe(true);
+  });
+
+  it("结算仲裁集中选请求、作废旧分页并保留用户展开意图", () => {
+    const scheduler = new CommentThreadScheduler();
+    scheduler.markFirstPageRequested();
+    // 失败的重建 + 在途摘要刷新 + 用户点击的展开请求同时存在
+    scheduler.setRetrySpec({ type: "rebuild", cursor: null });
+    const oldRefresh = scheduler.issue(
+      { type: "refresh", cursor: 20 },
+      new AbortController(),
+      0,
+    );
+    const userExpandSpec = scheduler.prepareUserExpand(20);
+    expect(userExpandSpec).toEqual({ type: "advance", cursor: 20 });
+    const userExpand = scheduler.issue(
+      userExpandSpec!,
+      new AbortController(),
+      0,
+      { userExpand: true },
+    );
+    expect(scheduler.isPaginationLocked()).toBe(true);
+
+    // 结算仲裁选中重建，作废在途摘要与旧分页，释放翻页锁
+    const plan = scheduler.prepareSettlement();
+    expect(plan).toEqual({
+      spec: { type: "rebuild", cursor: null },
+      invalidatedPagination: true,
+    });
+    expect(oldRefresh.invalidated).toBe(true);
+    expect(userExpand.invalidated).toBe(true);
+    expect(scheduler.isPaginationLocked()).toBe(false);
+
+    // 重建落地替换列表版本后，用户展开意图按新游标排队补发
+    expect(scheduler.replaceListVersion(25)).toBe(true);
+    expect(scheduler.takeNextPendingRefetch()).toEqual({
+      type: "advance",
+      cursor: 25,
+    });
+  });
+
+  it("重建在途时点击展开记录意图，重建落地后按新游标补发", () => {
+    const scheduler = new CommentThreadScheduler();
+    const rebuild = scheduler.issue(
+      { type: "rebuild", cursor: null },
+      new AbortController(),
+      0,
+    );
+    expect(scheduler.prepareUserExpand(20)).toBeNull();
+    scheduler.settle(rebuild);
+    expect(scheduler.replaceListVersion(30)).toBe(true);
+    expect(scheduler.takeNextPendingRefetch()).toEqual({
+      type: "advance",
+      cursor: 30,
+    });
   });
 });
 

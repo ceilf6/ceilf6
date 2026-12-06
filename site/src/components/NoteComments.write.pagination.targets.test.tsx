@@ -701,4 +701,97 @@ describe("楼中楼回复目标与引用", () => {
       within(dialog).queryByRole("button", { name: "展开更多回复" }),
     ).toBeNull();
   });
+
+  it("多页重建首屏仍有后续游标、选中的首屏目标已被删除且无引用：无需翻页即复位目标并保留草稿", async () => {
+    const api = installApi();
+    api.state.session = MEMBER_SESSION;
+    const targetAuthor = { kind: "member" as const, id: 3, displayName: "被回复者" };
+    const selfAuthor = { kind: "member" as const, id: 7, displayName: "成员甲" };
+    // 23 条回复（402–424），无任何回复引用 402；末条 424 属于本人可删除
+    let serverReplies = replyRange(402, 424).map((item) => {
+      if (item.id === 402) return { ...item, author: targetAuthor };
+      if (item.id === 424) return { ...item, author: selfAuthor, canDelete: true };
+      return item;
+    });
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    api.state.remove = () => {
+      serverReplies = withoutReply(serverReplies, 424);
+      return Promise.resolve(new Response(null, { status: 204 }));
+    };
+    api.state.post = () => {
+      const created = replyItem(501, { body: "保留的草稿" });
+      serverReplies = withReply(serverReplies, created);
+      return Promise.resolve(jsonResponse(created, 201));
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：402–421（游标 421）
+    await deliverReplyPage(calls[0]);
+    // 展开到末页：422–424（本地 23 条，lastAppliedCursor = 421）
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(23);
+    });
+
+    // 选中首屏 402 作为回复目标，输入草稿
+    const cardA = (await within(dialog).findByText("回复正文-402")).closest("li")!;
+    fireEvent.click(within(cardA).getByRole("button", { name: "回复 被回复者" }));
+    await waitFor(() => {
+      expect(within(dialog).getByText("回复 被回复者")).toBeInTheDocument();
+    });
+    fireEvent.change(panelComposer(dialog), { target: { value: "保留的草稿" } });
+
+    // 他人删除首屏 402，本地删除末页 424
+    serverReplies = withoutReply(serverReplies, 402);
+    const cardB = (await within(dialog).findByText("回复正文-424")).closest("li")!;
+    fireEvent.click(within(cardB).getByRole("button", { name: "删除" }));
+    fireEvent.click(within(cardB).getByRole("button", { name: "确认删除" }));
+
+    // 结算刷新按游标 421 读回 422–423（不覆盖 402），条数 22 !== 21 触发首屏重建
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBe(421);
+    await deliverReplyPage(calls[2]);
+
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBeNull();
+    // 交付重建首屏：403–422（nextAfter=422，仍有后续页 423）
+    await deliverReplyPage(calls[3]);
+
+    // 无需继续翻页：首屏已越过 402，立即复位目标、展示提示并保留草稿
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText(
+          "被回复的评论已被删除，已改为回复主评论，请再次确认发表。",
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(within(dialog).queryByText("回复 被回复者")).toBeNull();
+    expect(panelComposer(dialog)).toHaveValue("保留的草稿");
+    expect(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    ).toBeInTheDocument();
+
+    // 下一次提交省略 replyToId，201 成功后旧提示消失
+    fireEvent.click(within(dialog).getByRole("button", { name: "发表回复" }));
+    await waitFor(() => {
+      expect(api.postBodies).toHaveLength(1);
+    });
+    expect(api.postBodies[0].replyToId).toBeUndefined();
+    expect(api.postBodies[0].parentId).toBe(401);
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByText(
+          "被回复的评论已被删除，已改为回复主评论，请再次确认发表。",
+        ),
+      ).toBeNull();
+    });
+  });
 });
