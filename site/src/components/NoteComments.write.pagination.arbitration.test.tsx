@@ -12,7 +12,11 @@
 import { describe, expect, it } from "vitest";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { NoteComments } from "./NoteComments";
-import { setupWritePaginationTestHooks } from "./noteCommentsWritePaginationSetup";
+import {
+  deliverReplyPage,
+  expandMoreReplies,
+  setupWritePaginationTestHooks,
+} from "./noteCommentsWritePaginationSetup";
 import {
   MEMBER_SESSION,
   deferred,
@@ -890,5 +894,98 @@ describe("札记评论楼中楼写入侧（S5）· 响应仲裁", () => {
     ).toBeNull();
     // 不得追加重建 GET
     expect(calls.length).toBe(3);
+  });
+
+  it("旧末页整包丢弃：更新的首屏摘要先生效后，迟到的尾页不并入条目也不关掉分页入口", async () => {
+    const api = installApi();
+    const author = { kind: "member" as const, id: 7, displayName: "成员甲" };
+    // 服务端快照：402–441 共 40 条；441 引用 440（尾页里的「回复 成员甲：」前缀）
+    let serverReplies = replyRange(402, 441).map((item) =>
+      item.id === 441 ? { ...item, replyTo: { id: 440, author } } : item,
+    );
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    // 本机这次发表失败：服务端没有新回复，结算照常发生（权威刷新照发）
+    api.state.post = () =>
+      jsonResponse({ code: "server_error", message: "服务异常。" }, 500);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：402–421（游标 421）
+    await act(async () => {
+      calls[0].resolve();
+      await Promise.resolve();
+    });
+    await within(dialog).findByText("回复正文-402");
+
+    // 写入落定：结算刷新（首屏游标）也失败，面板给出「重试读取摘要」入口
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    expect(calls[1].after).toBeNull();
+    await act(async () => {
+      calls[1].fail();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(dialog).getByRole("button", { name: "重试读取摘要" }),
+      ).toBeInTheDocument();
+    });
+
+    // 展开更多回复：尾页请求在途（游标 421），它冻结的是删除发生前的快照
+    const tailPage = await expandMoreReplies(dialog, calls, 421);
+
+    // 期间他人删除只在尾页出现的 440，并补发一条新回复 600
+    serverReplies = withoutReply(serverReplies, 440);
+    serverReplies = withReply(
+      serverReplies,
+      replyItem(600, { body: "他人发表的回复" }),
+    );
+
+    // 「重试读取摘要」是更晚发起的读取：它先返回并应用
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "重试读取摘要" }),
+    );
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBeNull();
+    await deliverReplyPage(calls[3]);
+
+    // 旧尾页此刻才到：已被更新的读取取代，整包丢弃
+    await deliverReplyPage(tailPage);
+
+    // 按原游标重读一次：由新的读取决定末页
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBe(421);
+    await deliverReplyPage(calls[4]);
+
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
+    });
+    // 最终回复 ID：已被删除的 440 不得残留（旧尾页整包丢弃，而不是合并进来），
+    // 漏掉的他人新回复 600 靠重读落地
+    const ids = Array.from(
+      threadReplyList(dialog).querySelectorAll("li[data-comment-id]"),
+    ).map((el) => Number(el.getAttribute("data-comment-id")));
+    expect(ids).toEqual([
+      ...Array.from({ length: 38 }, (_, index) => 402 + index),
+      441,
+      600,
+    ]);
+    // 指向 440 的「回复 XXX：」前缀不得复活
+    expect(
+      within(threadReplyList(dialog)).queryByText("回复 成员甲："),
+    ).toBeNull();
+    // 末页判定由重读决定：列表完整，分页入口关闭
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
+    expect(within(dialog).getByText("相关回复共 40 条")).toBeInTheDocument();
   });
 });

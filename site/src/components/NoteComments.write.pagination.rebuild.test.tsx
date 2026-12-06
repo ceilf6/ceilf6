@@ -11,7 +11,18 @@
 import { describe, expect, it } from "vitest";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { NoteComments } from "./NoteComments";
-import { setupWritePaginationTestHooks } from "./noteCommentsWritePaginationSetup";
+import {
+  deliverReplyPage,
+  expandMoreReplies,
+  setupWritePaginationTestHooks,
+} from "./noteCommentsWritePaginationSetup";
+import {
+  commentRootKey,
+  getCommentEventBufferStart,
+  getCommentEventEvictedThrough,
+  getCommentRootSnapshot,
+  settleCommentWrite,
+} from "./commentWriteStore";
 import {
   MEMBER_SESSION,
   deferred,
@@ -29,6 +40,7 @@ import {
   withoutReply,
 } from "./noteCommentsWriteTestKit";
 import type { Deferred } from "./noteCommentsWriteTestKit";
+import type { CommentItem } from "../data/comments";
 
 describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
   setupWritePaginationTestHooks();
@@ -44,10 +56,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：1–20（游标 20）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     const firstReply = (await within(dialog).findByText("回复正文-1")).closest(
       "li",
     )!;
@@ -62,27 +71,15 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     serverReplies = withoutReply(serverReplies, 1);
 
     // 展开末页：服务端说 20 条，本地合并后 21 条
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(2);
-    });
-    expect(calls[1].after).toBe(20);
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 20);
+    await deliverReplyPage(page1);
 
     // 本地条数与服务端不符：从第 1 页重建
     await waitFor(() => {
       expect(calls.length).toBe(3);
     });
     expect(calls[2].after).toBeNull();
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
 
     // 重建后条目数与服务端一致
     expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
@@ -125,26 +122,14 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     const targetCard = (await within(dialog).findByText("回复正文-402")).closest(
       "li",
     )!;
 
     // 展开到第 2 页：B 引用 A
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(2);
-    });
-    expect(calls[1].after).toBe(421);
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
     await within(dialog).findByText("回复正文-422");
     expect(within(dialog).getByText("回复 成员甲：")).toBeInTheDocument();
 
@@ -179,10 +164,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(within(dialog).queryByText("回复 成员甲")).toBeNull();
 
     // 交付权威 GET：结论与本地清理一致
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
     expect(
       within(threadReplyList(dialog)).getByText("回复正文-422"),
     ).toBeInTheDocument();
@@ -220,22 +202,10 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     // 展开到末页：422–441，本地 40 条
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(2);
-    });
-    expect(calls[1].after).toBe(421);
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -253,20 +223,14 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(3);
     });
     expect(calls[2].after).toBe(421);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
 
     // 本地条数少于权威回复数：从第 1 页重建
     await waitFor(() => {
       expect(calls.length).toBe(4);
     });
     expect(calls[3].after).toBeNull();
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
 
     // 重建后只剩首屏 20 条，游标换成新列表的游标 421
     await waitFor(() => {
@@ -278,28 +242,10 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     ).toBeNull();
 
     // 缺失的回复可以逐页取回：422–441，然后是 442 与本地发表的 500
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(5);
-    });
-    expect(calls[4].after).toBe(421);
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(6);
-    });
-    expect(calls[5].after).toBe(441);
-    await act(async () => {
-      calls[5].resolve();
-      await Promise.resolve();
-    });
+    const page2 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page2);
+    const page3 = await expandMoreReplies(dialog, calls, 441);
+    await deliverReplyPage(page3);
 
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(42);
@@ -331,10 +277,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     // 展开到第 3 页：本地 41 条
     fireEvent.click(
       within(dialog).getByRole("button", { name: "展开更多回复" }),
@@ -342,10 +285,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     await waitFor(() => {
       expect(calls.length).toBe(2);
     });
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[1]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -359,10 +299,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(3);
     });
     expect(calls[2].after).toBe(421);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
 
     // 重建在途
     await waitFor(() => {
@@ -376,14 +313,8 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(5);
     });
     expect(calls[4].after).toBeNull();
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
+    await deliverReplyPage(calls[4]);
 
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
@@ -407,10 +338,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421），服务端还有 422–441
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     await within(dialog).findByText("回复正文-402");
     expect(
       within(dialog).getByRole("button", { name: "展开更多回复" }),
@@ -436,10 +364,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(calls[1].after).toBeNull();
 
     // 权威响应已覆盖整楼：本地必须直接对账，多出的后续页游标一并收回
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[1]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -467,10 +392,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：单页一条回复
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     const cardA = await findCard(() => threadReplyList(dialog), "回复正文-402");
 
     // 把 402 选为回复目标
@@ -493,10 +415,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     await waitFor(() => {
       expect(calls.length).toBe(2);
     });
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[1]);
 
     // 等量替换：计数不变，已删除的 402 必须消失，新回复 404 必须出现
     await waitFor(() => {
@@ -535,42 +454,21 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
 
     // 真实翻页建立额外本地条目：第 2 页 422–441（游标 441）
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(2);
-    });
-    expect(calls[1].after).toBe(421);
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
 
     // 真实翻页到末页：第 3 页 442–446，本地到此已到末页
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(3);
-    });
-    expect(calls[2].after).toBe(441);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    const page2 = await expandMoreReplies(dialog, calls, 441);
+    await deliverReplyPage(page2);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(45);
     });
@@ -592,10 +490,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(calls[3].after).toBe(441);
 
     // 末页摘要刷新带回 447、448 与第 3 页
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
 
     // 末页摘要刷新比出了本地未知的 447：覆盖区间身份不一致 → 从第 1 页重建
     await waitFor(() => {
@@ -623,10 +518,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(6);
     });
     expect(calls[5].after).toBeNull();
-    await act(async () => {
-      calls[5].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[5]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -652,27 +544,15 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：每页最多 20 条，402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
     expect(within(dialog).getByText("相关回复共 40 条")).toBeInTheDocument();
 
     // 展开第 2 页：422–441（末页），本地 40 条
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(2);
-    });
-    expect(calls[1].after).toBe(421);
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
     expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
 
     // 服务端已删除 424 并发表了 442：总数不变，身份变了
@@ -685,10 +565,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(3);
     });
     expect(calls[2].after).toBe(421);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
     // 只比总数看不出差异：本地 41 条 = 服务端 41 条
     await waitFor(() => {
       expect(within(dialog).getByText("相关回复共 41 条")).toBeInTheDocument();
@@ -700,10 +577,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(4);
     });
     expect(calls[3].after).toBeNull();
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -731,10 +605,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     // 展开到第 2 页：422–441（游标 441）
     fireEvent.click(
       within(dialog).getByRole("button", { name: "展开更多回复" }),
@@ -742,10 +613,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     await waitFor(() => {
       expect(calls.length).toBe(2);
     });
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[1]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -769,18 +637,12 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(3);
     });
     expect(calls[2].after).toBe(421);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
     await waitFor(() => {
       expect(calls.length).toBe(4);
     });
     expect(calls[3].after).toBeNull();
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
 
     // 重建首屏仍不含 441（它在后续页）：不得据此判定删除并复位目标
     await waitFor(() => {
@@ -795,17 +657,8 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     ).toBeNull();
 
     // 继续展开到第 2 页：441 仍在服务端（它没被删），已被删除的 440 不得出现
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(5);
-    });
-    expect(calls[4].after).toBe(421);
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -853,10 +706,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     // 展开到末页：422–423，本地 22 条
     fireEvent.click(
       within(dialog).getByRole("button", { name: "展开更多回复" }),
@@ -864,10 +714,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     await waitFor(() => {
       expect(calls.length).toBe(2);
     });
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[1]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(22);
     });
@@ -901,18 +748,12 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(3);
     });
     expect(calls[2].after).toBe(421);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
     await waitFor(() => {
       expect(calls.length).toBe(4);
     });
     expect(calls[3].after).toBeNull();
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
 
     // 重建首屏不含 423（仍在后续页）：目标先保留
     await waitFor(() => {
@@ -925,17 +766,8 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     ).toBeNull();
 
     // 继续展开到末页：列表已完整且确实没有 423 → 复位目标并提示
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(5);
-    });
-    expect(calls[4].after).toBe(421);
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
     await waitFor(() => {
       expect(
         within(dialog).getByText(
@@ -983,27 +815,15 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：400–419（游标 419）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
 
     // 他人删除 419：展开到末页时服务端只剩 20 条
     serverReplies = withoutReply(serverReplies, 419);
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(2);
-    });
-    expect(calls[1].after).toBe(419);
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 419);
+    await deliverReplyPage(page1);
 
     // 末页条数与权威回复数不符：触发从第 1 页替换重建
     await waitFor(() => {
@@ -1035,10 +855,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(calls[3].after).toBeNull();
 
     // 恢复请求返回：错误态退出，列表按重建语义整体替换
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
     await waitFor(() => {
       expect(within(dialog).getByText("相关回复共 21 条")).toBeInTheDocument();
     });
@@ -1069,10 +886,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     // 展开到末页：422–441，本地 40 条
     fireEvent.click(
       within(dialog).getByRole("button", { name: "展开更多回复" }),
@@ -1080,10 +894,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     await waitFor(() => {
       expect(calls.length).toBe(2);
     });
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[1]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -1095,10 +906,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(3);
     });
     expect(calls[2].after).toBe(421);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
 
     // 重建失败：错误态给出「重新读取」
     await waitFor(() => {
@@ -1121,10 +929,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(5);
     });
     expect(calls[4].after).toBeNull();
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[4]);
     await waitFor(() => {
       expect(within(dialog).queryByText("回复正文-441")).toBeNull();
     });
@@ -1153,10 +958,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     await within(dialog).findByText("回复正文-402");
     // 403 引用 402：前缀先在列
     expect(within(dialog).getByText("回复 成员甲：")).toBeInTheDocument();
@@ -1172,18 +974,12 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
 
     // 交付刷新响应：覆盖区间按服务端契约判定，
     // 首条落在区间内却不在权威响应里 → 必须重建
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[1]);
     await waitFor(() => {
       expect(calls.length).toBe(3);
     });
     expect(calls[2].after).toBeNull();
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
     await waitFor(() => {
       expect(
         within(threadReplyList(dialog)).queryByText("回复正文-402"),
@@ -1212,39 +1008,18 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
 
     // 真实翻页：第 2 页 422–441（游标 441）
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(2);
-    });
-    expect(calls[1].after).toBe(421);
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
 
     // 真实翻页：第 3 页 442–461（游标 461），本地已装载 60 条
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(3);
-    });
-    expect(calls[2].after).toBe(441);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    const page2 = await expandMoreReplies(dialog, calls, 441);
+    await deliverReplyPage(page2);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(60);
     });
@@ -1258,45 +1033,27 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(calls[3].after).toBe(441);
 
     // 展开第 4 页（游标 461）：请求在途，与刷新是不同游标
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(5);
-    });
-    expect(calls[4].after).toBe(461);
+    const page3 = await expandMoreReplies(dialog, calls, 461);
 
     // 交付刷新：第 3 页少了已被删除的 445 → 覆盖区间身份不一致 → 从第 1 页重建
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
     await waitFor(() => {
       expect(calls.length).toBe(6);
     });
     expect(calls[5].after).toBeNull();
 
     // 交付重建：服务端首屏 402–421（游标 421），列表被整份替换
-    await act(async () => {
-      calls[5].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[5]);
 
     // 旧游标 461 属于旧列表：必须作废，并按新游标 421 重发（中间页不跳过）
     await waitFor(() => {
       expect(calls.length).toBe(7);
     });
     expect(calls[6].after).toBe(421);
-    await act(async () => {
-      calls[6].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[6]);
 
     // 旧列表版本的迟到响应（第 4 页，游标 461）不得落地
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(page3);
 
     // 最终回复 ID 连续且无缺失：中间页 422–441 完整取回，旧页不得混入
     await waitFor(() => {
@@ -1332,22 +1089,10 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     // 真实翻页：第 2 页（末页），425 引用首屏的 402
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(2);
-    });
-    expect(calls[1].after).toBe(421);
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -1367,10 +1112,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(3);
     });
     expect(calls[2].after).toBe(421);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
 
     // 刷新页的条目与总数都没暴露差异（422–441 逐条一致、41 = 41），
     // 只有尾页刷新仍返回后续游标才暴露差异 → 必须重建（替换语义）
@@ -1378,10 +1120,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(4);
     });
     expect(calls[3].after).toBeNull();
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -1391,17 +1130,8 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     ).toBeNull();
 
     // 继续展开：第 2 页带回 442（本地发表）与 425（replyTo 已清空）
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(5);
-    });
-    expect(calls[4].after).toBe(422);
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
+    const page2 = await expandMoreReplies(dialog, calls, 422);
+    await deliverReplyPage(page2);
 
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
@@ -1418,17 +1148,8 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     ).not.toBeNull();
 
     // 再展开一次：他人发表的新回复 443（此前落在刷新页之外）此时可达
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(6);
-    });
-    expect(calls[5].after).toBe(442);
-    await act(async () => {
-      calls[5].resolve();
-      await Promise.resolve();
-    });
+    const page3 = await expandMoreReplies(dialog, calls, 442);
+    await deliverReplyPage(page3);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(41);
     });
@@ -1456,26 +1177,14 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
 
     // 第 2 页：422–441（游标 441）
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(2);
-    });
-    expect(calls[1].after).toBe(421);
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -1489,10 +1198,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(3);
     });
     expect(calls[2].after).toBe(421);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
 
     // 覆盖区间身份不一致 → 从第 1 页重建（重建在途）
     await waitFor(() => {
@@ -1513,10 +1219,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(calls.length).toBe(4);
 
     // 交付重建：整份列表被替换，游标换成新列表的游标
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -1530,10 +1233,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(5);
     });
     expect(calls[4].after).toBe(421);
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[4]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -1559,31 +1259,16 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 三页全部装载：本地已到末页（60 条，游标停在第 3 页）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     fireEvent.click(
       within(dialog).getByRole("button", { name: "展开更多回复" }),
     );
     await waitFor(() => {
       expect(calls.length).toBe(2);
     });
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(3);
-    });
-    expect(calls[2].after).toBe(441);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[1]);
+    const page1 = await expandMoreReplies(dialog, calls, 441);
+    await deliverReplyPage(page1);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(60);
     });
@@ -1603,10 +1288,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(4);
     });
     expect(calls[3].after).toBe(441);
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
 
     // 刷新页的条目与总数都没暴露差异（442–461 逐条一致、61 = 61），
     // 只有尾页刷新仍返回后续游标才暴露差异 → 必须重建
@@ -1614,10 +1296,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(5);
     });
     expect(calls[4].after).toBeNull();
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[4]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -1627,41 +1306,14 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     ).toBeNull();
 
     // 逐页展开：中间页不得跳过（422 → 442 → 462）
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(6);
-    });
-    expect(calls[5].after).toBe(422);
-    await act(async () => {
-      calls[5].resolve();
-      await Promise.resolve();
-    });
+    const page2 = await expandMoreReplies(dialog, calls, 422);
+    await deliverReplyPage(page2);
 
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(7);
-    });
-    expect(calls[6].after).toBe(442);
-    await act(async () => {
-      calls[6].resolve();
-      await Promise.resolve();
-    });
+    const page3 = await expandMoreReplies(dialog, calls, 442);
+    await deliverReplyPage(page3);
 
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(8);
-    });
-    expect(calls[7].after).toBe(462);
-    await act(async () => {
-      calls[7].resolve();
-      await Promise.resolve();
-    });
+    const page4 = await expandMoreReplies(dialog, calls, 462);
+    await deliverReplyPage(page4);
 
     // 本地发表的 462 与他人发表的 463 都可达，末页不再有「展开更多回复」
     // （服务端共 61 条：403–461 与 462、463）
@@ -1699,10 +1351,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     // 第 2 页：422–441（游标 441），本地 40 条
     fireEvent.click(
       within(dialog).getByRole("button", { name: "展开更多回复" }),
@@ -1710,10 +1359,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     await waitFor(() => {
       expect(calls.length).toBe(2);
     });
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[1]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -1729,19 +1375,10 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(calls[2].after).toBe(421);
 
     // 展开更多回复：旧分页（游标 441）在途
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(4);
-    });
-    expect(calls[3].after).toBe(441);
+    const page1 = await expandMoreReplies(dialog, calls, 441);
 
     // 交付刷新：覆盖区间少了已被删除的 430 → 从第 1 页重建
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
     await waitFor(() => {
       expect(calls.length).toBe(5);
     });
@@ -1752,10 +1389,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     await waitFor(() => {
       expect(api.postBodies).toHaveLength(2);
     });
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[4]);
 
     // 写入落定：本轮选中重建（旧的翻页一律作废）
     await act(async () => {
@@ -1770,10 +1404,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(calls[5].after).toBeNull();
 
     // 旧分页先于本轮重建返回：不得用旧游标再发一次 GET，也不得落地
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(page1);
     expect(calls.length).toBe(6);
     expect(
       api.repliesCalls.filter((url) => url.includes("after=441")).length,
@@ -1782,10 +1413,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(42);
 
     // 交付重建：列表被整份替换，游标换成新列表的游标 421
-    await act(async () => {
-      calls[5].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[5]);
     await waitFor(() => {
       expect(calls.length).toBe(7);
     });
@@ -1815,22 +1443,10 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     // 第 2 页（末页）：422–441，本地 40 条
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(2);
-    });
-    expect(calls[1].after).toBe(421);
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -1853,18 +1469,12 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(calls[2].after).toBe(421);
 
     // 末页刷新仍返回后续游标（441）：必须重建
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
     await waitFor(() => {
       expect(calls.length).toBe(4);
     });
     expect(calls[3].after).toBeNull();
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -1877,17 +1487,8 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     ).toBeNull();
 
     // 逐页展开：缺失的新回复 442 可达
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(5);
-    });
-    expect(calls[4].after).toBe(422);
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
+    const page2 = await expandMoreReplies(dialog, calls, 422);
+    await deliverReplyPage(page2);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -1895,17 +1496,8 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       threadReplyList(dialog).querySelector('li[data-comment-id="442"]'),
     ).not.toBeNull();
 
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(6);
-    });
-    expect(calls[5].after).toBe(442);
-    await act(async () => {
-      calls[5].resolve();
-      await Promise.resolve();
-    });
+    const page3 = await expandMoreReplies(dialog, calls, 442);
+    await deliverReplyPage(page3);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(41);
     });
@@ -1939,22 +1531,10 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421（游标 421）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     // 第 2 页：422–441（游标 441），本地 40 条（已到末页）
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "展开更多回复" }),
-    );
-    await waitFor(() => {
-      expect(calls.length).toBe(2);
-    });
-    expect(calls[1].after).toBe(421);
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    const page1 = await expandMoreReplies(dialog, calls, 421);
+    await deliverReplyPage(page1);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(40);
     });
@@ -1972,20 +1552,14 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(3);
     });
     expect(calls[2].after).toBe(421);
-    await act(async () => {
-      calls[2].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[2]);
 
     // 第一次重建（不带 after）
     await waitFor(() => {
       expect(calls.length).toBe(4);
     });
     expect(calls[3].after).toBeNull();
-    await act(async () => {
-      calls[3].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[3]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -2010,20 +1584,14 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(5);
     });
     expect(calls[4].after).toBeNull();
-    await act(async () => {
-      calls[4].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[4]);
 
     // 权威证据再次确认不一致：不得被「上次重建后的本地状态」否决
     await waitFor(() => {
       expect(calls.length).toBe(6);
     });
     expect(calls[5].after).toBeNull();
-    await act(async () => {
-      calls[5].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[5]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -2054,10 +1622,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421 正好 20 条，服务端没有后续页（游标为空）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -2072,10 +1637,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(2);
     });
     expect(calls[1].after).toBeNull();
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[1]);
 
     // 首屏刷新（不带游标）不得触发重建：权威总数与最新回复都已确认这条回复
     await waitFor(() => {
@@ -2107,10 +1669,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     const dialog = await openThreadViaReply();
 
     // 首屏：402–421 正好 20 条（游标为空）
-    await act(async () => {
-      calls[0].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[0]);
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
     });
@@ -2133,10 +1692,7 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
       expect(calls.length).toBe(2);
     });
     expect(calls[1].after).toBeNull();
-    await act(async () => {
-      calls[1].resolve();
-      await Promise.resolve();
-    });
+    await deliverReplyPage(calls[1]);
 
     await waitFor(() => {
       expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(19);
@@ -2148,5 +1704,256 @@ describe("札记评论楼中楼写入侧（S5）· 重建恢复", () => {
     expect(within(dialog).getByText("相关回复共 20 条")).toBeInTheDocument();
     // 不得触发重建
     expect(calls.length).toBe(2);
+  });
+
+  it("首屏之外的等量替换：本地尾部不止一条时先读权威尾页再重建，被删除的回复消失、他人新发表的可达", async () => {
+    const api = installApi();
+    // 服务端快照：1–20 共 20 条（正好填满一页，首屏没有后续页）
+    let serverReplies = replyRange(1, 20);
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    // 本机两次发表：第 21 条与第 23 条（第 22 条由他人发表）
+    const localReplyIds = [21, 23];
+    let localPublishCount = 0;
+    api.state.post = (body) => {
+      const created = replyItem(localReplyIds[localPublishCount], {
+        body: String(body.body ?? ""),
+      });
+      localPublishCount += 1;
+      serverReplies = withReply(serverReplies, created);
+      return jsonResponse(created, 201);
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：1–20 正好一页，服务端没有后续页（游标为空）
+    await deliverReplyPage(calls[0]);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
+
+    // 本机发表第 21 条：乐观插入后本地 21 条、游标仍为空；
+    // 首屏刷新走「区间外唯一一条即权威最新回复」的快路径，不重建
+    await publishReply(dialog, "本机发表的第一条");
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    expect(calls[1].after).toBeNull();
+    await deliverReplyPage(calls[1]);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(21);
+    });
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="21"]'),
+    ).not.toBeNull();
+    // 快路径：不得多发一次重建 GET
+    expect(calls.length).toBe(2);
+
+    // 他人删除第 21 条并发表第 22 条，本机再发表第 23 条。
+    // 权威首屏仍是 1–20（游标 20），总数 22、最新回复 23 与本地一致，
+    // 只有本地尾部 {21, 23} 暴露了这次等量替换。
+    serverReplies = withoutReply(serverReplies, 21);
+    serverReplies = withReply(
+      serverReplies,
+      replyItem(22, { body: "他人发表的回复" }),
+    );
+    await publishReply(dialog, "本机发表的第三条");
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBeNull();
+    await deliverReplyPage(calls[2]);
+
+    // 本地尾部不止一条：总数与最新回复都证明不了尾部完整。
+    // 不得直接重建（正常连续发表也落进这个形态，重建会抹掉刚发表的回复）：
+    // 先按权威区间上界读一次尾页（只刷新摘要），由双向身份比对决定是否重建。
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    expect(calls[3].after).toBe(20);
+    await deliverReplyPage(calls[3]);
+
+    // 权威尾页缺少本地的第 21 条、又多出本机没见过的第 22 条 → 重建
+    await waitFor(() => {
+      expect(calls.length).toBe(5);
+    });
+    expect(calls[4].after).toBeNull();
+    await deliverReplyPage(calls[4]);
+
+    // 重建后是权威首屏 1–20（游标 20）：展开入口重新出现
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+    expect(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    ).toBeInTheDocument();
+
+    // 展开权威尾页：第 22 条（他人发表）与第 23 条（本机发表）都可达
+    const page1 = await expandMoreReplies(dialog, calls, 20);
+    await deliverReplyPage(page1);
+
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(22);
+    });
+    // 最终回复 ID：1–20、22、23（第 21 条已被他人删除，不得残留）
+    const ids = Array.from(
+      threadReplyList(dialog).querySelectorAll("li[data-comment-id]"),
+    ).map((el) => Number(el.getAttribute("data-comment-id")));
+    expect(ids).toEqual([
+      ...Array.from({ length: 20 }, (_, index) => 1 + index),
+      22,
+      23,
+    ]);
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="21"]'),
+    ).toBeNull();
+    // 末页判定由权威尾页决定：列表完整，分页入口关闭
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
+    expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
+  });
+
+  it("正常连续发表两条：只读一次权威尾页对账，不得重建、刚发表的两条都留在面板里", async () => {
+    const api = installApi();
+    // 服务端快照：1–20 共 20 条（正好填满一页，首屏没有后续页）
+    let serverReplies = replyRange(1, 20);
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    // 本机连续发表两条：第 21 条与第 22 条
+    const localReplyIds = [21, 22];
+    let localPublishCount = 0;
+    api.state.post = (body) => {
+      const created = replyItem(localReplyIds[localPublishCount], {
+        body: String(body.body ?? ""),
+      });
+      localPublishCount += 1;
+      serverReplies = withReply(serverReplies, created);
+      return jsonResponse(created, 201);
+    };
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏：1–20 正好一页，服务端没有后续页
+    await deliverReplyPage(calls[0]);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(20);
+    });
+
+    // 第一条：区间外唯一一条即权威最新回复 → 快路径，不多发 GET
+    await publishReply(dialog, "本机发表的第一条");
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    expect(calls[1].after).toBeNull();
+    await deliverReplyPage(calls[1]);
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(21);
+    });
+    expect(calls.length).toBe(2);
+
+    // 第二条：区间外变成两条，但这是正常发表，不是等量替换。
+    // 不得直接重建（重建会把刚发表的两条连同已加载的页一起抹掉），
+    // 只按权威区间上界读一次尾页对账。
+    await publishReply(dialog, "本机发表的第二条");
+    await waitFor(() => {
+      expect(calls.length).toBe(3);
+    });
+    expect(calls[2].after).toBeNull();
+    await deliverReplyPage(calls[2]);
+
+    await waitFor(() => {
+      expect(calls.length).toBe(4);
+    });
+    // 尾页对账读的是带游标的请求，不是无游标的重建
+    expect(calls[3].after).toBe(20);
+    await deliverReplyPage(calls[3]);
+
+    // 权威尾页与本地尾部一致：两条都在，没有重建
+    await waitFor(() => {
+      expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(22);
+    });
+    expect(calls.length).toBe(4);
+    const ids = Array.from(
+      threadReplyList(dialog).querySelectorAll("li[data-comment-id]"),
+    ).map((el) => Number(el.getAttribute("data-comment-id")));
+    expect(ids).toEqual(Array.from({ length: 22 }, (_, index) => 1 + index));
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="21"]'),
+    ).not.toBeNull();
+    expect(
+      threadReplyList(dialog).querySelector('li[data-comment-id="22"]'),
+    ).not.toBeNull();
+    expect(
+      within(dialog).queryByRole("button", { name: "展开更多回复" }),
+    ).toBeNull();
+    expect(within(dialog).getByText("相关回复共 22 条")).toBeInTheDocument();
+  });
+
+  it("其他楼的结算事件不得让正常首屏误走替换重建：刚乐观插入的回复不被首屏抹掉", async () => {
+    const api = installApi();
+    // 服务端快照：402–421 共 20 条（正好填满一页）
+    let serverReplies = replyRange(402, 421);
+    const { calls, replies } = snapshotReplies(() => serverReplies);
+    api.state.replies = replies;
+    api.state.post = () => {
+      const created = replyItem(422, { body: "本地发表的回复" });
+      serverReplies = withReply(serverReplies, created);
+      return jsonResponse(created, 201);
+    };
+
+    // 另一栋楼先结算一次：全局事件缓冲里有它的事件，但一条都没被淘汰。
+    // 本楼从未结算过（快照序号 0），不能因此被当成「补发不完整」。
+    settleCommentWrite(
+      "cc-source-analysis",
+      { parentId: 999, kind: "create" },
+      {
+        status: "created",
+        kind: "create",
+        parentId: 999,
+        comment: replyItem(900) as unknown as CommentItem,
+        submitted: { parentId: 999, replyToId: null, body: "另一栋楼的结算" },
+      },
+    );
+    expect(getCommentEventBufferStart()).toBeGreaterThan(0);
+    expect(getCommentEventEvictedThrough()).toBe(0);
+    expect(
+      getCommentRootSnapshot(commentRootKey("cc-source-analysis", 401)).seq,
+    ).toBe(0);
+
+    render(<NoteComments slug="cc-source-analysis" />);
+    const dialog = await openThreadViaReply();
+
+    // 首屏读取在途（挂起）
+    await waitFor(() => {
+      expect(calls.length).toBe(1);
+    });
+    expect(calls[0].after).toBeNull();
+
+    // 首屏挂起期间发表一条：乐观插入后本地就有这条回复
+    await publishReply(dialog, "本地发表的回复");
+    await waitFor(() => {
+      expect(calls.length).toBe(2);
+    });
+    // 结算按同一游标重发首屏读取
+    expect(calls[1].after).toBeNull();
+    await deliverReplyPage(calls[1]);
+
+    // 正常首屏按合并语义落地：刚乐观插入的回复仍在列表里
+    await waitFor(() => {
+      expect(
+        threadReplyList(dialog).querySelector('li[data-comment-id="422"]'),
+      ).not.toBeNull();
+    });
+    expect(threadReplyList(dialog).querySelectorAll("li").length).toBe(21);
+    // 它在下一页之外：分页入口指向下一页，而不是把它从列表里抹掉
+    expect(
+      within(dialog).getByRole("button", { name: "展开更多回复" }),
+    ).toBeInTheDocument();
   });
 });
