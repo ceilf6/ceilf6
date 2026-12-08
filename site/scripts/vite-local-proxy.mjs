@@ -14,6 +14,8 @@ const RESERVED_FRONTEND_ROOTS = new Set([
   "blog",
   "vlog",
   "viewer",
+  "workshop",
+  "tokensig",
   "harness",
   "resume-awards",
   "notes",

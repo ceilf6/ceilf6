@@ -91,7 +91,7 @@ describe("SiteHeader 全站单行顶栏", () => {
     vi.restoreAllMocks();
   });
 
-  it("移除「王景宏」站名，主导航按顺序渲染「首页 · 博客论坛 · 项目视频 · 证书画廊」四项链接且保留 GitHub 外链", () => {
+  it("主导航按顺序渲染「首页 · 博客论坛 · 项目视频 · 证书画廊 · 数字工坊」五项链接且保留 GitHub 外链", () => {
     expect(GITHUB_URL).toBe("https://github.com/ceilf6");
     expect(readmeCards[0].href).toBe(GITHUB_URL);
 
@@ -111,12 +111,14 @@ describe("SiteHeader 全站单行顶栏", () => {
       "博客论坛",
       "项目视频",
       "证书画廊",
+      "数字工坊",
     ]);
     expect(navLinks.map((el) => el.getAttribute("href"))).toEqual([
       "/",
       "/blog",
       "/vlog",
       "/awards",
+      "/workshop",
     ]);
     for (const link of navLinks) {
       expect(link).toHaveClass("site-header-nav-link");
@@ -213,6 +215,8 @@ describe("SiteHeader 全站单行顶栏", () => {
       { path: "/blog/harness-cold-start", activeName: "博客论坛" },
       { path: "/vlog", activeName: "项目视频" },
       { path: "/awards", activeName: "证书画廊" },
+      { path: "/workshop", activeName: "数字工坊" },
+      { path: "/tokensig", activeName: "数字工坊" },
     ];
 
     for (const { path, activeName } of cases) {
@@ -223,7 +227,7 @@ describe("SiteHeader 全站单行顶栏", () => {
       );
 
       const nav = screen.getByRole("navigation", { name: "主导航" });
-      for (const label of ["首页", "博客论坛", "项目视频", "证书画廊"]) {
+      for (const label of ["首页", "博客论坛", "项目视频", "证书画廊", "数字工坊"]) {
         const link = within(nav).getByRole("link", { name: label });
         if (label === activeName) {
           expect(link).toHaveAttribute("aria-current", "page");

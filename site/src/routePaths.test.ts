@@ -39,7 +39,7 @@ describe("routePaths", () => {
 describe("装饰相关路由判断", () => {
   it("hasPageTransition：内容页有退场动画，重定向与未知路径没有", async () => {
     const { hasPageTransition } = await import("./routePaths");
-    for (const p of ["/", "/awards", "/blog", "/vlog", "/viewer", "/viewer/", "/blog/student"]) {
+    for (const p of ["/", "/awards", "/blog", "/vlog", "/viewer", "/viewer/", "/workshop", "/tokensig", "/blog/student"]) {
       expect(hasPageTransition(p)).toBe(true);
     }
     for (const p of ["/viewer.html", "/index.html", "/blog.html", "/vlog.html", "/notes/x", "/blog/a/b"]) {
@@ -49,7 +49,7 @@ describe("装饰相关路由判断", () => {
 
   it("showsGlobalDecor：首页与查看器不显示二级页全局装饰层", async () => {
     const { showsGlobalDecor } = await import("./routePaths");
-    for (const p of ["/blog", "/awards", "/vlog", "/blog/student"]) expect(showsGlobalDecor(p)).toBe(true);
+    for (const p of ["/blog", "/awards", "/vlog", "/workshop", "/tokensig", "/blog/student"]) expect(showsGlobalDecor(p)).toBe(true);
     for (const p of ["/", "/index.html", "/viewer", "/viewer.html"]) expect(showsGlobalDecor(p)).toBe(false);
   });
 });

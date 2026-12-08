@@ -72,6 +72,15 @@ const NAV_ITEMS: readonly NavItem[] = [
     matches: (pathname) =>
       pathname === "/awards" || pathname.startsWith("/awards/"),
   },
+  {
+    label: "数字工坊",
+    to: "/workshop",
+    matches: (pathname) =>
+      pathname === "/workshop" ||
+      pathname.startsWith("/workshop/") ||
+      pathname === "/tokensig" ||
+      pathname.startsWith("/tokensig/"),
+  },
 ];
 
 export function SiteHeader() {

@@ -18,6 +18,8 @@ import Awards from "./pages/Awards";
 import Blog from "./pages/Blog";
 import Vlog from "./pages/Vlog";
 import Viewer from "./pages/Viewer";
+import Workshop from "./pages/Workshop";
+import TokenSig from "./pages/TokenSig";
 
 const Note = lazy(() => import("./pages/Note"));
 
@@ -39,6 +41,8 @@ export function AppRoutes({ location }: { location?: Location }) {
       <Route path="/blog" element={<Blog />} />
       <Route path="/vlog" element={<Vlog />} />
       <Route path="/viewer" element={<Viewer />} />
+      <Route path="/workshop" element={<Workshop />} />
+      <Route path="/tokensig" element={<TokenSig />} />
       <Route
         path="/blog/:slug"
         element={

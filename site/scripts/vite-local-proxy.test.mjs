@@ -73,6 +73,8 @@ test("resolveApiOrigin 与 resolveAdminProxyPrefix 支持合法自定义并拒�
     "///",
     "/blog/",
     "/awards/",
+    "/workshop/",
+    "/tokensig/",
     "/notes/",
     "/api/",
     "/assets/",
