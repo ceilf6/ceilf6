@@ -25,6 +25,16 @@ ALLOWED_HOSTS = _RUNTIME.allowed_hosts
 DJANGO_ADMIN_PATH = _RUNTIME.admin_path
 ALLAUTH_TRUSTED_PROXY_COUNT = _RUNTIME.trusted_proxy_count
 ALLOW_GUEST_COMMENTS = _RUNTIME.allow_guest_comments
+TOKENSIG_ENABLED = _RUNTIME.tokensig_enabled
+TOKENSIG_DISABLE_FILE = _RUNTIME.tokensig_disable_file
+TOKENSIG_EXTRA_REDIRECT_HOSTS = _RUNTIME.tokensig_extra_redirect_hosts
+TOKENSIG_FEISHU_VERIFICATION_TOKENS = _RUNTIME.tokensig_feishu_verification_tokens
+TOKENSIG_REPORT_RATE_LIMITS = {
+    "device": ((2, 60),),
+    "profile": ((40, 60),),
+    "ip": ((60, 60),),
+}
+TOKENSIG_ROTATE_RATE_LIMITS = ((5, 3600),)
 COMMENT_RATE_LIMITS = {
     "guest_ip": (
         (5, 60),
@@ -47,6 +57,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "accounts.apps.AccountsConfig",
     "comments.apps.CommentsConfig",
+    "tokensig.apps.TokenSigConfig",
     "allauth",
     "allauth.account",
 ]

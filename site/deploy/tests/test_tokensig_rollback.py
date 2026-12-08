@@ -1,0 +1,110 @@
+"""Regression tests verifying tokensig's db_constraint=False allows code-only rollback."""
+
+from __future__ import annotations
+
+import shutil
+import unittest
+
+from deploy import remote_server
+from deploy.runtime import DeployConfig, DeployError
+from deploy.tests.helpers import DeploySandbox
+
+
+def _strip_tokensig_from_server(staged_server) -> None:
+    """Turn a cloned server directory into a pre-tokensig release (v1)."""
+    settings_py = staged_server / "config" / "settings.py"
+    settings_py.write_text(
+        settings_py.read_text(encoding="utf-8").replace(
+            '    "tokensig.apps.TokenSigConfig",\n', ""
+        ),
+        encoding="utf-8",
+    )
+    urls_py = staged_server / "config" / "urls.py"
+    urls_py.write_text(
+        urls_py.read_text(encoding="utf-8").replace(
+            '    path("api/tokensig/", include("tokensig.urls")),\n', ""
+        ),
+        encoding="utf-8",
+    )
+    tokensig_dir = staged_server / "tokensig"
+    if tokensig_dir.exists():
+        shutil.rmtree(tokensig_dir)
+
+
+class TokenSigRollbackTests(unittest.TestCase):
+    def test_tokensig_db_constraint_false_allows_code_only_rollback_and_default_fk_rejects(
+        self,
+    ) -> None:
+        sbx = DeploySandbox()
+        self.addCleanup(sbx.close)
+
+        cfg = DeployConfig(
+            app_root=sbx.app_root,
+            etc_env=sbx.etc_env,
+            var_dir=sbx.var_dir,
+            lock_file=sbx.lock_file,
+            systemctl_bin=str(sbx.systemctl_bin),
+            health_url=sbx.health_url,
+            keep_releases=10,
+            health_retries=10,
+            health_interval=0.1,
+            health_timeout=2.0,
+        )
+
+        # 1. Deploy pre-tokensig release (v1)
+        staged_v1 = sbx.clone_staged_server("v1-no-tokensig")
+        _strip_tokensig_from_server(staged_v1)
+        remote_server.deploy_release(cfg, staged_server=staged_v1, release_id="v1-no-tokensig")
+
+        # 2. Deploy current release with tokensig (db_constraint=False on TokenSigProfile.user)
+        staged_v2 = sbx.clone_staged_server("v2-with-tokensig")
+        remote_server.deploy_release(cfg, staged_server=staged_v2, release_id="v2-with-tokensig")
+
+        # Code-only rollback to v1 MUST succeed without --restore-db!
+        remote_server.rollback_release(cfg, to_release="v1-no-tokensig")
+        self.assertEqual(
+            (sbx.app_root / "current").resolve(),
+            (sbx.app_root / "releases" / "v1-no-tokensig").resolve(),
+        )
+
+        # 3. Negative control: changing TokenSigProfile.user to default db_constraint=True
+        #    adds an inbound NO ACTION FK to accounts_user -> code-only rollback MUST be rejected!
+        staged_v3_bad = sbx.clone_staged_server("v3-tokensig-bad-fk")
+        for rel in (
+            "tokensig/models.py",
+            "tokensig/migrations/0001_initial.py",
+        ):
+            p = staged_v3_bad / rel
+            p.write_text(
+                p.read_text(encoding="utf-8").replace("db_constraint=False, ", "").replace("db_constraint=False,\n", ""),
+                encoding="utf-8",
+            )
+        # Drop previous tokensig tables via a fresh sandbox for clean negative assertion
+        sbx_neg = DeploySandbox()
+        self.addCleanup(sbx_neg.close)
+        cfg_neg = DeployConfig(
+            app_root=sbx_neg.app_root,
+            etc_env=sbx_neg.etc_env,
+            var_dir=sbx_neg.var_dir,
+            lock_file=sbx_neg.lock_file,
+            systemctl_bin=str(sbx_neg.systemctl_bin),
+            health_url=sbx_neg.health_url,
+            keep_releases=10,
+            health_retries=10,
+            health_interval=0.1,
+            health_timeout=2.0,
+        )
+        neg_v1 = sbx_neg.clone_staged_server("neg-v1")
+        _strip_tokensig_from_server(neg_v1)
+        remote_server.deploy_release(cfg_neg, staged_server=neg_v1, release_id="neg-v1")
+        remote_server.deploy_release(cfg_neg, staged_server=staged_v3_bad, release_id="neg-v2-bad-fk")
+
+        with self.assertRaisesRegex(
+            DeployError,
+            r"Extra table tokensig_tokensigprofile has NO ACTION FK referencing accounts_user",
+        ):
+            remote_server.rollback_release(cfg_neg, to_release="neg-v1")
+        self.assertEqual(
+            (sbx_neg.app_root / "current").resolve(),
+            (sbx_neg.app_root / "releases" / "neg-v2-bad-fk").resolve(),
+        )

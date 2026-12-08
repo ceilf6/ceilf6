@@ -2,22 +2,18 @@
 
 from __future__ import annotations
 
-import hashlib
 import ipaddress
-import math
-import os
 import threading
 import time
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
 
 from django.conf import settings
-from django.core.cache import caches
-from django.core.cache.backends.base import BaseCache
-from django.core.cache.backends.filebased import FileBasedCache
-from django.core.files import locks
 from django.http import HttpRequest
 from django.http.request import split_domain_port
+
+from config.ratelimit import (
+    consume_rate_limit_buckets,
+    sorted_rate_limit_rules,
+)
 
 _PROCESS_LOCK = threading.Lock()
 
@@ -72,48 +68,6 @@ def get_client_ip(request: HttpRequest) -> str:
     return remote_ip or "unknown"
 
 
-def _build_cache_key(scope: str, subject: str, window: int) -> str:
-    digest = hashlib.sha256(subject.encode("utf-8")).hexdigest()[:32]
-    return f"comments_rl_{scope}_{digest}_{window}"
-
-
-def _sorted_rules(raw_rules: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
-    return sorted(
-        ((int(limit), int(window)) for limit, window in raw_rules),
-        key=lambda pair: pair[1],
-    )
-
-
-@contextmanager
-def _rate_limit_lock(backend: BaseCache) -> Iterator[None]:
-    with _PROCESS_LOCK:
-        if isinstance(backend, FileBasedCache):
-            os.makedirs(backend._dir, exist_ok=True)
-            lock_path = os.path.join(backend._dir, ".comments_ratelimit.lock")
-            with open(lock_path, "a+b") as lock_file:
-                locks.lock(lock_file, locks.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    locks.unlock(lock_file)
-        else:
-            yield
-
-
-def _unpack_bucket_entry(entry: object, *, now: float, window: int) -> tuple[int, float]:
-    if (
-        isinstance(entry, tuple)
-        and len(entry) == 2
-        and isinstance(entry[0], int)
-        and not isinstance(entry[0], bool)
-        and isinstance(entry[1], (int, float))
-        and not isinstance(entry[1], bool)
-        and float(entry[1]) > now
-    ):
-        return entry[0], float(entry[1])
-    return 0, float(now + window)
-
-
 def consume_comment_rate_limit(
     request: HttpRequest, *, user_id: int | None
 ) -> tuple[bool, int]:
@@ -125,43 +79,18 @@ def consume_comment_rate_limit(
     client_ip = get_client_ip(request)
     buckets: list[tuple[str, str, int, int]] = []
     if user_id is None:
-        for limit, window in _sorted_rules(limits_cfg.get("guest_ip", ())):
+        for limit, window in sorted_rate_limit_rules(limits_cfg.get("guest_ip", ())):
             buckets.append(("guest_ip", client_ip, limit, window))
     else:
-        for limit, window in _sorted_rules(limits_cfg.get("member_user", ())):
+        for limit, window in sorted_rate_limit_rules(limits_cfg.get("member_user", ())):
             buckets.append(("member_user", str(user_id), limit, window))
-        for limit, window in _sorted_rules(limits_cfg.get("member_ip", ())):
+        for limit, window in sorted_rate_limit_rules(limits_cfg.get("member_ip", ())):
             buckets.append(("member_ip", client_ip, limit, window))
 
-    if not buckets:
-        return True, 0
-
-    backend = caches["default"]
-    with _rate_limit_lock(backend):
-        now = time.time()
-        staged: dict[str, tuple[int, float]] = {}
-        for scope, subject, limit, window in buckets:
-            if window <= 0:
-                continue
-            if limit <= 0:
-                return False, max(1, window)
-
-            cache_key = _build_cache_key(scope, subject, window)
-            if cache_key in staged:
-                current_count, exp_ts = staged[cache_key]
-            else:
-                current_count, exp_ts = _unpack_bucket_entry(
-                    backend.get(cache_key), now=now, window=window
-                )
-
-            if current_count + 1 > limit:
-                retry_after = max(1, min(window, math.ceil(exp_ts - now)))
-                return False, retry_after
-
-            staged[cache_key] = (current_count + 1, exp_ts)
-
-        for cache_key, (next_count, exp_ts) in staged.items():
-            ttl = max(1, math.ceil(exp_ts - now))
-            backend.set(cache_key, (next_count, exp_ts), timeout=ttl)
-
-    return True, 0
+    return consume_rate_limit_buckets(
+        buckets,
+        key_prefix="comments_rl",
+        lock_filename=".comments_ratelimit.lock",
+        process_lock=_PROCESS_LOCK,
+        now_fn=time.time,
+    )
