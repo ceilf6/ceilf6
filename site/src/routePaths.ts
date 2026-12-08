@@ -48,6 +48,8 @@ export function hasPageTransition(pathname: string): boolean {
     p === "/blog" ||
     p === "/vlog" ||
     p === "/viewer" ||
+    p === "/workshop" ||
+    p === "/tokensig" ||
     /^\/blog\/[^/]+$/.test(p)
   );
 }
