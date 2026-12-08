@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { PageTransition } from "../components/PageTransition";
 import {
@@ -15,10 +15,10 @@ import {
   TOKENSIG_SERVER_ORIGIN,
   TokenSigApiError,
   deleteTokenSigDevice,
-  extractRedirectHost,
   fetchTokenSigMe,
   formatTokens,
   initTokenSigProfile,
+  inspectRedirectUrl,
   isServiceUnavailableError,
   isValidIconKeyInput,
   renderSignaturePreview,
@@ -78,31 +78,39 @@ async function copyText(text: string): Promise<boolean> {
 export default function TokenSig() {
   const { status: sessionStatus, session, refresh: refreshSession } = useSession();
   const user = session?.user ?? null;
+  const userId = user?.id ?? null;
 
   // 交互式签名操作框状态（未登录与已登录共用）
   const [template, setTemplate] = useState(DEFAULT_TEMPLATE);
   const [unit, setUnit] = useState<TokenSigUnit>("en");
   const [iconKey, setIconKey] = useState("");
   const [redirectUrl, setRedirectUrl] = useState(DEFAULT_REDIRECT_URL);
+  const dirtyRef = useRef(false);
 
   // 远端账户与设备状态
   const [loadingMe, setLoadingMe] = useState(false);
+  const [meLoaded, setMeLoaded] = useState(false);
+  const [reloadSeq, setReloadSeq] = useState(0);
   const [serviceUnavailable, setServiceUnavailable] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [profile, setProfile] = useState<TokenSigProfile | null>(null);
   const [devices, setDevices] = useState<TokenSigDevice[]>([]);
 
-  // 一次性明文写入密钥（仅在 init 或 rotate-token 后临时展示）
+  // 一次性明文写入密钥（仅在 init 或 rotate-token 后临时展示，切账号立即清空）
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [confirmRotate, setConfirmRotate] = useState(false);
+  const activeUserIdRef = useRef<number | null>(userId);
 
-  // 操作中与反馈状态
+  // 操作中与反馈状态（同一账号写操作互斥，防止保存与删除竞态覆盖）
   const [initializing, setInitializing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [rotating, setRotating] = useState(false);
   const [deletingDeviceId, setDeletingDeviceId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const [copiedTarget, setCopiedTarget] = useState<string | null>(null);
+
+  const isMutating =
+    initializing || saving || rotating || deletingDeviceId !== null;
 
   useEffect(() => {
     document.title = "王景宏 · tokenSig 飞书签名工坊";
@@ -113,18 +121,28 @@ export default function TokenSig() {
     setUnit(nextProfile.unit === "zh" ? "zh" : "en");
     setIconKey(nextProfile.iconKey || "");
     setRedirectUrl(nextProfile.redirectUrl || DEFAULT_REDIRECT_URL);
+    dirtyRef.current = false;
   }, []);
 
+  // 按稳定 userId 隔离账号状态：同一账号后台刷新不重置未保存编辑，切换账号立即清空旧密钥与资料
   useEffect(() => {
-    if (sessionStatus === "loading") return;
-    if (!user) {
-      setLoadingMe(false);
-      setServiceUnavailable(false);
-      setLoadError(null);
-      setProfile(null);
-      setDevices([]);
+    const switchedAccount = activeUserIdRef.current !== userId;
+    activeUserIdRef.current = userId;
+
+    if (switchedAccount) {
       setRevealedToken(null);
       setConfirmRotate(false);
+      setFeedback(null);
+      setProfile(null);
+      setDevices([]);
+      setMeLoaded(false);
+      setLoadError(null);
+      setServiceUnavailable(false);
+    }
+
+    if (sessionStatus === "loading") return;
+    if (userId === null) {
+      setLoadingMe(false);
       return;
     }
 
@@ -135,15 +153,18 @@ export default function TokenSig() {
 
     fetchTokenSigMe(ctrl.signal)
       .then((res) => {
-        if (ctrl.signal.aborted) return;
+        if (ctrl.signal.aborted || activeUserIdRef.current !== userId) return;
         setProfile(res.profile);
         setDevices(res.devices);
-        if (res.profile) {
+        setMeLoaded(true);
+        if (res.profile && !dirtyRef.current) {
           syncFormFromProfile(res.profile);
         }
       })
       .catch((error: unknown) => {
-        if (isAbortLike(error, ctrl.signal)) return;
+        if (isAbortLike(error, ctrl.signal) || activeUserIdRef.current !== userId) {
+          return;
+        }
         if (isServiceUnavailableError(error)) {
           setServiceUnavailable(true);
           setProfile(null);
@@ -153,11 +174,11 @@ export default function TokenSig() {
         const message =
           error instanceof TokenSigApiError
             ? error.message
-            : "加载 tokenSig 配置失败，请稍后刷新重试。";
+            : "加载 tokenSig 配置失败，请稍后重试。";
         setLoadError(message);
       })
       .finally(() => {
-        if (!ctrl.signal.aborted) {
+        if (!ctrl.signal.aborted && activeUserIdRef.current === userId) {
           setLoadingMe(false);
         }
       });
@@ -165,7 +186,7 @@ export default function TokenSig() {
     return () => {
       ctrl.abort();
     };
-  }, [sessionStatus, user, syncFormFromProfile]);
+  }, [sessionStatus, userId, reloadSeq, syncFormFromProfile]);
 
   const ensureCsrfToken = useCallback(async (): Promise<string> => {
     if (session?.csrfToken) return session.csrfToken;
@@ -180,15 +201,16 @@ export default function TokenSig() {
     return SAMPLE_TOTALS;
   }, [profile]);
 
-  const usingSampleTotals = !profile || (profile.deviceCount === 0 && profile.totals.all === 0);
+  const usingSampleTotals =
+    !profile || (profile.deviceCount === 0 && profile.totals.all === 0);
 
   const previewTitle = useMemo(
     () => renderSignaturePreview(template, unit, activeTotals),
     [template, unit, activeTotals],
   );
 
-  const redirectHost = useMemo(
-    () => extractRedirectHost(redirectUrl),
+  const redirectCheck = useMemo(
+    () => inspectRedirectUrl(redirectUrl),
     [redirectUrl],
   );
 
@@ -216,47 +238,74 @@ export default function TokenSig() {
   };
 
   const handleAppendVariable = (variableToken: string) => {
+    dirtyRef.current = true;
     setTemplate((prev) => {
       const next = prev ? `${prev} ${variableToken}` : variableToken;
       return next.slice(0, MAX_TEMPLATE_LENGTH);
     });
   };
 
+  const handleWriteError = (error: unknown, fallbackMessage: string) => {
+    if (isServiceUnavailableError(error)) {
+      setServiceUnavailable(true);
+      return;
+    }
+    if (
+      error instanceof TokenSigApiError &&
+      (error.code === "device_not_found" || error.code === "profile_not_found")
+    ) {
+      setFeedback({ tone: "error", text: error.message });
+      setReloadSeq((n) => n + 1);
+      return;
+    }
+    setFeedback({
+      tone: "error",
+      text: error instanceof TokenSigApiError ? error.message : fallbackMessage,
+    });
+  };
+
   const handleInitProfile = async () => {
-    if (initializing || serviceUnavailable) return;
+    if (isMutating || serviceUnavailable || userId === null) return;
+    const reqUserId = userId;
     setInitializing(true);
     setFeedback(null);
     try {
       const csrfToken = await ensureCsrfToken();
+      if (!csrfToken) {
+        setFeedback({ tone: "error", text: "会话凭据缺失，请刷新页面后重试。" });
+        return;
+      }
       const res = await initTokenSigProfile(csrfToken);
+      if (activeUserIdRef.current !== reqUserId) return;
       setProfile(res.profile);
       setDevices(res.devices);
-      syncFormFromProfile(res.profile);
+      setMeLoaded(true);
+      // 保留用户在开通前已调试好的草稿，未编辑过时同步服务端默认值
+      if (!dirtyRef.current) {
+        syncFormFromProfile(res.profile);
+      }
       setRevealedToken(res.writeToken);
       setFeedback({
         tone: "ok",
-        text: "已成功开通 tokenSig 服务，请立即保存下方一次性写入密钥。",
+        text: dirtyRef.current
+          ? "已开通 tokenSig 服务，请保存下方一次性写入密钥；点击「保存配置到云端」即可应用你刚才调试的配置。"
+          : "已成功开通 tokenSig 服务，请立即保存下方一次性写入密钥。",
       });
     } catch (error: unknown) {
-      if (isServiceUnavailableError(error)) {
-        setServiceUnavailable(true);
-      } else {
-        setFeedback({
-          tone: "error",
-          text:
-            error instanceof TokenSigApiError
-              ? error.message
-              : "开通失败，请稍后重试。",
-        });
-      }
+      if (activeUserIdRef.current !== reqUserId) return;
+      handleWriteError(error, "开通失败，请稍后重试。");
     } finally {
-      setInitializing(false);
+      if (activeUserIdRef.current === reqUserId) {
+        setInitializing(false);
+      }
     }
   };
 
   const handleSaveConfig = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!profile || saving || serviceUnavailable || profile.isSuspended) return;
+    if (!profile || isMutating || serviceUnavailable || profile.isSuspended || userId === null) {
+      return;
+    }
     if (!iconKeyValid) {
       setFeedback({
         tone: "error",
@@ -264,16 +313,22 @@ export default function TokenSig() {
       });
       return;
     }
+    const reqUserId = userId;
     setSaving(true);
     setFeedback(null);
     try {
       const csrfToken = await ensureCsrfToken();
+      if (!csrfToken) {
+        setFeedback({ tone: "error", text: "会话凭据缺失，请刷新页面后重试。" });
+        return;
+      }
       const res = await updateTokenSigProfile(csrfToken, {
         template: template.trim(),
         unit,
         iconKey: iconKey.trim(),
         redirectUrl: redirectUrl.trim(),
       });
+      if (activeUserIdRef.current !== reqUserId) return;
       if (res.profile) {
         setProfile(res.profile);
         syncFormFromProfile(res.profile);
@@ -281,29 +336,30 @@ export default function TokenSig() {
       setDevices(res.devices);
       setFeedback({ tone: "ok", text: "签名配置已保存并实时生效。" });
     } catch (error: unknown) {
-      if (isServiceUnavailableError(error)) {
-        setServiceUnavailable(true);
-      } else {
-        setFeedback({
-          tone: "error",
-          text:
-            error instanceof TokenSigApiError
-              ? error.message
-              : "保存配置失败，请检查输入后重试。",
-        });
-      }
+      if (activeUserIdRef.current !== reqUserId) return;
+      handleWriteError(error, "保存配置失败，请检查输入后重试。");
     } finally {
-      setSaving(false);
+      if (activeUserIdRef.current === reqUserId) {
+        setSaving(false);
+      }
     }
   };
 
   const handleRotateToken = async () => {
-    if (!profile || rotating || serviceUnavailable || profile.isSuspended) return;
+    if (!profile || isMutating || serviceUnavailable || profile.isSuspended || userId === null) {
+      return;
+    }
+    const reqUserId = userId;
     setRotating(true);
     setFeedback(null);
     try {
       const csrfToken = await ensureCsrfToken();
+      if (!csrfToken) {
+        setFeedback({ tone: "error", text: "会话凭据缺失，请刷新页面后重试。" });
+        return;
+      }
       const res = await rotateTokenSigWriteToken(csrfToken);
+      if (activeUserIdRef.current !== reqUserId) return;
       setProfile(res.profile);
       setRevealedToken(res.writeToken);
       setConfirmRotate(false);
@@ -312,31 +368,30 @@ export default function TokenSig() {
         text: "已生成新写入密钥，旧密钥已立即失效。",
       });
     } catch (error: unknown) {
-      if (isServiceUnavailableError(error)) {
-        setServiceUnavailable(true);
-      } else {
-        setFeedback({
-          tone: "error",
-          text:
-            error instanceof TokenSigApiError
-              ? error.message
-              : "轮换密钥失败，请稍后重试。",
-        });
-      }
+      if (activeUserIdRef.current !== reqUserId) return;
+      handleWriteError(error, "轮换密钥失败，请稍后重试。");
     } finally {
-      setRotating(false);
+      if (activeUserIdRef.current === reqUserId) {
+        setRotating(false);
+      }
     }
   };
 
   const handleDeleteDevice = async (deviceId: string) => {
-    if (!profile || deletingDeviceId || serviceUnavailable || profile.isSuspended) {
+    if (!profile || isMutating || serviceUnavailable || profile.isSuspended || userId === null) {
       return;
     }
+    const reqUserId = userId;
     setDeletingDeviceId(deviceId);
     setFeedback(null);
     try {
       const csrfToken = await ensureCsrfToken();
+      if (!csrfToken) {
+        setFeedback({ tone: "error", text: "会话凭据缺失，请刷新页面后重试。" });
+        return;
+      }
       const res = await deleteTokenSigDevice(csrfToken, deviceId);
+      if (activeUserIdRef.current !== reqUserId) return;
       if (res.profile) {
         setProfile(res.profile);
       }
@@ -346,19 +401,12 @@ export default function TokenSig() {
         text: `已清除设备「${deviceId}」的服务端记录。`,
       });
     } catch (error: unknown) {
-      if (isServiceUnavailableError(error)) {
-        setServiceUnavailable(true);
-      } else {
-        setFeedback({
-          tone: "error",
-          text:
-            error instanceof TokenSigApiError
-              ? error.message
-              : "删除设备失败，请稍后重试。",
-        });
-      }
+      if (activeUserIdRef.current !== reqUserId) return;
+      handleWriteError(error, "删除设备失败，请稍后重试。");
     } finally {
-      setDeletingDeviceId(null);
+      if (activeUserIdRef.current === reqUserId) {
+        setDeletingDeviceId(null);
+      }
     }
   };
 
@@ -461,9 +509,9 @@ export default function TokenSig() {
                     className="tokensig-redirect-chip"
                     data-testid="tokensig-redirect-host"
                   >
-                    {redirectHost
-                      ? `点击签名跳转 → ${redirectHost}`
-                      : "跳转链接格式无效"}
+                    {redirectCheck.allowed && redirectCheck.host
+                      ? `点击签名跳转 → ${redirectCheck.host}`
+                      : redirectCheck.reason || "跳转链接格式无效"}
                   </span>
                   <span className="tokensig-icon-mode">
                     {iconKey.trim() ? "自定义图标 Key" : "飞书默认链接图标"}
@@ -520,7 +568,10 @@ export default function TokenSig() {
                   className="tokensig-input"
                   value={template}
                   maxLength={MAX_TEMPLATE_LENGTH}
-                  onChange={(e) => setTemplate(e.target.value)}
+                  onChange={(e) => {
+                    dirtyRef.current = true;
+                    setTemplate(e.target.value);
+                  }}
                   placeholder={DEFAULT_TEMPLATE}
                 />
                 <div className="tokensig-chip-row" aria-label="可用模板变量">
@@ -543,7 +594,10 @@ export default function TokenSig() {
                       key={preset.label}
                       type="button"
                       className="tokensig-preset-btn"
-                      onClick={() => setTemplate(preset.template)}
+                      onClick={() => {
+                        dirtyRef.current = true;
+                        setTemplate(preset.template);
+                      }}
                     >
                       {preset.label}
                     </button>
@@ -559,7 +613,10 @@ export default function TokenSig() {
                     role="radio"
                     aria-checked={unit === "en"}
                     className={`tokensig-seg-btn ${unit === "en" ? "is-active" : ""}`}
-                    onClick={() => setUnit("en")}
+                    onClick={() => {
+                      dirtyRef.current = true;
+                      setUnit("en");
+                    }}
                   >
                     英文缩写（K / M / B）
                   </button>
@@ -568,7 +625,10 @@ export default function TokenSig() {
                     role="radio"
                     aria-checked={unit === "zh"}
                     className={`tokensig-seg-btn ${unit === "zh" ? "is-active" : ""}`}
-                    onClick={() => setUnit("zh")}
+                    onClick={() => {
+                      dirtyRef.current = true;
+                      setUnit("zh");
+                    }}
                   >
                     中文单位（万 / 亿）
                   </button>
@@ -583,7 +643,10 @@ export default function TokenSig() {
                   <button
                     type="button"
                     className={`tokensig-icon-option ${iconKey.trim() === "" ? "is-active" : ""}`}
-                    onClick={() => setIconKey("")}
+                    onClick={() => {
+                      dirtyRef.current = true;
+                      setIconKey("");
+                    }}
                   >
                     飞书默认链接图标（留空，推荐）
                   </button>
@@ -592,7 +655,10 @@ export default function TokenSig() {
                       key={preset.key}
                       type="button"
                       className={`tokensig-icon-option ${iconKey.trim() === preset.key ? "is-active" : ""}`}
-                      onClick={() => setIconKey(preset.key)}
+                      onClick={() => {
+                        dirtyRef.current = true;
+                        setIconKey(preset.key);
+                      }}
                     >
                       <span className="tokensig-exp-tag">实验性</span>
                       <span>{preset.label}</span>
@@ -604,7 +670,10 @@ export default function TokenSig() {
                   type="text"
                   className={`tokensig-input tokensig-mono ${!iconKeyValid ? "is-invalid" : ""}`}
                   value={iconKey}
-                  onChange={(e) => setIconKey(e.target.value)}
+                  onChange={(e) => {
+                    dirtyRef.current = true;
+                    setIconKey(e.target.value);
+                  }}
                   placeholder="留空则使用飞书默认链接图标，或填入本企业应用上传的 img_v3_..."
                 />
                 <p className="tokensig-hint">
@@ -622,7 +691,10 @@ export default function TokenSig() {
                   type="url"
                   className="tokensig-input tokensig-mono"
                   value={redirectUrl}
-                  onChange={(e) => setRedirectUrl(e.target.value)}
+                  onChange={(e) => {
+                    dirtyRef.current = true;
+                    setRedirectUrl(e.target.value);
+                  }}
                   placeholder="https://www.wangjinghong.com/tokensig 或企业飞书云文档链接"
                 />
                 <p className="tokensig-hint">
@@ -640,7 +712,7 @@ export default function TokenSig() {
                   <button
                     type="submit"
                     className="tokensig-btn tokensig-btn-primary"
-                    disabled={saving || serviceUnavailable || profile.isSuspended}
+                    disabled={isMutating || serviceUnavailable || profile.isSuspended}
                   >
                     {saving ? "保存中…" : "保存配置到云端"}
                   </button>
@@ -688,6 +760,19 @@ export default function TokenSig() {
                   登录以开通服务
                 </a>
               </div>
+            ) : !meLoaded && !serviceUnavailable ? (
+              <div className="tokensig-empty-cta">
+                <p className="tokensig-muted">
+                  暂未能获取你的 tokenSig 开通状态，请重试加载后再操作。
+                </p>
+                <button
+                  type="button"
+                  className="tokensig-btn tokensig-btn-secondary"
+                  onClick={() => setReloadSeq((n) => n + 1)}
+                >
+                  重新加载
+                </button>
+              </div>
             ) : !profile ? (
               <div className="tokensig-empty-cta">
                 <p className="tokensig-muted">
@@ -697,7 +782,7 @@ export default function TokenSig() {
                   type="button"
                   className="tokensig-btn tokensig-btn-primary"
                   onClick={handleInitProfile}
-                  disabled={initializing || serviceUnavailable}
+                  disabled={isMutating || serviceUnavailable}
                 >
                   {initializing ? "正在开通…" : "开通 tokenSig 服务"}
                 </button>
@@ -769,7 +854,7 @@ export default function TokenSig() {
                         <button
                           type="button"
                           className="tokensig-btn tokensig-btn-secondary"
-                          disabled={serviceUnavailable || profile.isSuspended}
+                          disabled={isMutating || serviceUnavailable || profile.isSuspended}
                           onClick={() => setConfirmRotate(true)}
                         >
                           轮换写入密钥
@@ -779,7 +864,7 @@ export default function TokenSig() {
                           <button
                             type="button"
                             className="tokensig-btn tokensig-btn-danger"
-                            disabled={rotating}
+                            disabled={isMutating}
                             onClick={handleRotateToken}
                           >
                             {rotating ? "轮换中…" : "确认轮换"}
@@ -787,7 +872,7 @@ export default function TokenSig() {
                           <button
                             type="button"
                             className="tokensig-btn tokensig-btn-ghost"
-                            disabled={rotating}
+                            disabled={isMutating}
                             onClick={() => setConfirmRotate(false)}
                           >
                             取消
@@ -849,7 +934,7 @@ export default function TokenSig() {
                             type="button"
                             className="tokensig-btn tokensig-btn-danger"
                             disabled={
-                              deletingDeviceId !== null ||
+                              isMutating ||
                               serviceUnavailable ||
                               profile.isSuspended
                             }

@@ -1,13 +1,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { SessionProvider } from "../session/SessionProvider";
 import {
   extractRedirectHost,
   formatTokens,
+  inspectRedirectUrl,
   renderSignaturePreview,
 } from "../data/tokensig";
 import TokenSig from "./TokenSig";
@@ -36,11 +37,13 @@ function makeProfile(overrides: Record<string, unknown> = {}) {
     isSuspended: false,
     previewText: "总计 tokens: 1.5M · 今日 200K",
     totals: {
+      todayDate: "2026-12-08",
       all: 1_500_000,
       today: 200_000,
       week: 800_000,
       month: 1_200_000,
-      tools: 2,
+      byTool: { "Claude Code": 1_000_000, "Codex CLI": 500_000 },
+      deviceCount: 1,
     },
     deviceCount: 1,
     maxDevices: 20,
@@ -68,21 +71,60 @@ describe("TokenSig 飞书签名工坊页", () => {
     vi.restoreAllMocks();
   });
 
-  it("格式化与预览辅助函数与后端/CLI 口径一致", () => {
+  it("格式化与预览辅助函数与后端 tokensig/services.py 口径逐项一致", () => {
+    // 与后端 test_tokensig.py 边界值逐一对齐
     expect(formatTokens(2_521_000_000, "en")).toBe("2.52B");
+    expect(formatTokens(25_210_000_000, "en")).toBe("25.21B");
     expect(formatTokens(48_600_000, "en")).toBe("48.6M");
-    expect(formatTokens(2_521_000_000, "zh")).toBe("25.2亿");
+    expect(formatTokens(1_234, "en")).toBe("1.2K");
+    expect(formatTokens(150_000, "en")).toBe("150K");
+    expect(formatTokens(2_521_000_000, "zh")).toBe("25.21亿");
+    expect(formatTokens(12_340_000_000, "zh")).toBe("123.4亿");
     expect(formatTokens(48_600_000, "zh")).toBe("4860万");
+    expect(formatTokens(12_345, "zh")).toBe("1.2万");
+
+    // 后端同组数据与模板对齐（含 byTool 去 CLI 后缀、{total} 别名、空白折叠与固定时间）
     expect(
       renderSignaturePreview(
-        "AI { all } / 今日 {today} ({tools})",
+        "All  { total } · Tools {tools} · {updated}",
         "en",
-        { all: 1_500_000, today: 25_000, week: 0, month: 0, tools: 3 },
+        {
+          todayDate: "2026-12-08",
+          all: 1_000,
+          today: 1_000,
+          week: 1_000,
+          month: 1_000,
+          byTool: { "Claude Code": 1_000, "Codex CLI": 500 },
+          deviceCount: 1,
+        },
+        "09:05",
       ),
-    ).toBe("AI 1.5M / 今日 25K (3)");
+    ).toBe("All 1K · Tools Claude Code 1K / Codex 500 · 09:05");
+
+    // 超长截断补省略号
+    const longRendered = renderSignaturePreview(
+      "x".repeat(220),
+      "en",
+      {
+        todayDate: "2026-12-08",
+        all: 0,
+        today: 0,
+        week: 0,
+        month: 0,
+        byTool: {},
+        deviceCount: 0,
+      },
+      "09:05",
+    );
+    expect(longRendered.length).toBe(200);
+    expect(longRendered.endsWith("…")).toBe(true);
+
     expect(extractRedirectHost("https://acme.feishu.cn/wiki/Abc123")).toBe(
       "acme.feishu.cn",
     );
+    expect(inspectRedirectUrl("https://evil.example.com/phish").allowed).toBe(false);
+    expect(inspectRedirectUrl("http://www.wangjinghong.com/tokensig").allowed).toBe(false);
+    expect(inspectRedirectUrl("https://applink.feishu.cn/wiki/Abc").allowed).toBe(false);
     expect(extractRedirectHost("javascript:alert(1)")).toBeNull();
   });
 
@@ -110,7 +152,7 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(preview).toHaveTextContent("总计 tokens: 2.52B · 今日 48.6M");
 
     await user.click(screen.getByRole("radio", { name: /中文单位/ }));
-    expect(preview).toHaveTextContent("总计 tokens: 25.2亿 · 今日 4860万");
+    expect(preview).toHaveTextContent("总计 tokens: 25.21亿 · 今日 4860万");
 
     const redirectInput = screen.getByLabelText("点击签名后跳转链接");
     fireEvent.change(redirectInput, {
@@ -120,12 +162,19 @@ describe("TokenSig 飞书签名工坊页", () => {
       "点击签名跳转 → acme.feishu.cn",
     );
 
+    fireEvent.change(redirectInput, {
+      target: { value: "https://untrusted.example.com/foo" },
+    });
+    expect(screen.getByTestId("tokensig-redirect-host")).toHaveTextContent(
+      "该域名不在允许白名单内",
+    );
+
     expect(
       screen.getByText("任意企业飞书租户 3 分钟自助接入指引"),
     ).toBeInTheDocument();
   });
 
-  it("已登录未开通时点击开通走 POST 并携带 SessionProvider 的 X-CSRFToken，单次展示密钥且命令不含明文", async () => {
+  it("已登录未开通时开通走 POST 并携带 X-CSRFToken，保留开通前草稿且命令不含明文密钥", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
@@ -163,6 +212,10 @@ describe("TokenSig 飞书签名工坊页", () => {
     );
 
     const initBtn = await screen.findByRole("button", { name: "开通 tokenSig 服务" });
+    // 开通前先调整模板，开通后应保留草稿
+    const tplInput = screen.getByLabelText("签名文案模板");
+    fireEvent.change(tplInput, { target: { value: "我的草稿 {all}" } });
+
     await user.click(initBtn);
 
     const secretCard = await screen.findByTestId("tokensig-revealed-token");
@@ -170,13 +223,14 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(secretCard).toHaveTextContent("node ./bin/tokensig.mjs init --server");
     const cmdPre = secretCard.querySelector("pre");
     expect(cmdPre?.textContent).not.toContain("ts_live_secret_once_9999");
+    expect(tplInput).toHaveValue("我的草稿 {all}");
 
     const initCall = fetchSpy.mock.calls.find(
       ([url, init]) => url === "/api/tokensig/me/init/" && init?.method === "POST",
     );
     expect(initCall).toBeDefined();
-    const headers = initCall![1]?.headers as Record<string, string>;
-    expect(headers["X-CSRFToken"]).toBe("csrf-from-session-provider");
+    const headers = initCall?.[1]?.headers as Record<string, string> | undefined;
+    expect(headers?.["X-CSRFToken"]).toBe("csrf-from-session-provider");
   });
 
   it("已开通时保存配置、删除设备与轮换密钥均走 POST 且携带 X-CSRFToken", async () => {
@@ -242,7 +296,6 @@ describe("TokenSig 飞书签名工坊页", () => {
     );
     expect(screen.getByTestId("tokensig-device-list")).toHaveTextContent("MacBook Pro");
 
-    // 1) 修改并保存配置（POST /api/tokensig/me/）
     await user.click(screen.getByRole("radio", { name: /中文单位/ }));
     await user.click(screen.getByRole("button", { name: "保存配置到云端" }));
     expect(await screen.findByText("签名配置已保存并实时生效。")).toBeInTheDocument();
@@ -251,11 +304,10 @@ describe("TokenSig 飞书签名工坊页", () => {
       ([url, init]) => url === "/api/tokensig/me/" && init?.method === "POST",
     );
     expect(saveCall).toBeDefined();
-    expect((saveCall?.[1]?.headers as Record<string, string> | undefined)?.["X-CSRFToken"]).toBe(
-      "csrf-member-token",
-    );
+    expect(
+      (saveCall?.[1]?.headers as Record<string, string> | undefined)?.["X-CSRFToken"],
+    ).toBe("csrf-member-token");
 
-    // 2) 删除设备（POST /api/tokensig/me/devices/macbook-pro-01/delete/）
     await user.click(screen.getByRole("button", { name: "删除设备" }));
     expect(
       await screen.findByText("已清除设备「macbook-pro-01」的服务端记录。"),
@@ -266,11 +318,10 @@ describe("TokenSig 飞书签名工坊页", () => {
         init?.method === "POST",
     );
     expect(deleteCall).toBeDefined();
-    expect((deleteCall?.[1]?.headers as Record<string, string> | undefined)?.["X-CSRFToken"]).toBe(
-      "csrf-member-token",
-    );
+    expect(
+      (deleteCall?.[1]?.headers as Record<string, string> | undefined)?.["X-CSRFToken"],
+    ).toBe("csrf-member-token");
 
-    // 3) 轮换写入密钥（POST /api/tokensig/me/rotate-token/）
     await user.click(screen.getByRole("button", { name: "轮换写入密钥" }));
     await user.click(screen.getByRole("button", { name: "确认轮换" }));
     expect(await screen.findByTestId("tokensig-revealed-token")).toHaveTextContent(
@@ -281,13 +332,179 @@ describe("TokenSig 飞书签名工坊页", () => {
         url === "/api/tokensig/me/rotate-token/" && init?.method === "POST",
     );
     expect(rotateCall).toBeDefined();
-    expect((rotateCall?.[1]?.headers as Record<string, string> | undefined)?.["X-CSRFToken"]).toBe(
-      "csrf-member-token",
-    );
+    expect(
+      (rotateCall?.[1]?.headers as Record<string, string> | undefined)?.["X-CSRFToken"],
+    ).toBe("csrf-member-token");
   });
 
-  it("后端返回 404 或 503 时优雅降级显示维护提示，交互式预览仍可用", async () => {
-    for (const status of [404, 503]) {
+  it("删除设备返回业务 404 device_not_found 时仅提示并刷新列表，不锁死为维护态", async () => {
+    let getMeCount = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/me/") {
+        return jsonResponse({
+          user: { id: 7, displayName: "测试成员", isCommentAdmin: false },
+          csrfToken: "csrf-del-404",
+          guestCommentsAllowed: true,
+        });
+      }
+      if (url === "/api/tokensig/me/" && method === "GET") {
+        getMeCount += 1;
+        return jsonResponse({
+          profile: makeProfile({ deviceCount: getMeCount === 1 ? 1 : 0 }),
+          devices: getMeCount === 1 ? [makeDevice()] : [],
+        });
+      }
+      if (
+        url === "/api/tokensig/me/devices/macbook-pro-01/delete/" &&
+        method === "POST"
+      ) {
+        return jsonResponse(
+          { error: "device_not_found", message: "未找到该设备记录。" },
+          404,
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/tokensig"]}>
+        <SessionProvider>
+          <TokenSig />
+        </SessionProvider>
+      </MemoryRouter>,
+    );
+
+    const delBtn = await screen.findByRole("button", { name: "删除设备" });
+    await user.click(delBtn);
+
+    expect(await screen.findByText("未找到该设备记录。")).toBeInTheDocument();
+    expect(screen.queryByTestId("tokensig-maintenance-banner")).toBeNull();
+    expect(screen.getByRole("button", { name: "保存配置到云端" })).toBeEnabled();
+  });
+
+  it("首次加载 /api/tokensig/me/ 报 500 时展示重新加载按钮而不误显尚未开通", async () => {
+    let attempt = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return jsonResponse({
+          user: { id: 7, displayName: "测试成员", isCommentAdmin: false },
+          csrfToken: "csrf-500",
+          guestCommentsAllowed: true,
+        });
+      }
+      attempt += 1;
+      if (attempt === 1) {
+        return jsonResponse({ error: "server_error", message: "内部错误" }, 500);
+      }
+      return jsonResponse({ profile: makeProfile(), devices: [] });
+    });
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/tokensig"]}>
+        <SessionProvider>
+          <TokenSig />
+        </SessionProvider>
+      </MemoryRouter>,
+    );
+
+    const retryBtn = await screen.findByRole("button", { name: "重新加载" });
+    expect(screen.queryByRole("button", { name: "开通 tokenSig 服务" })).toBeNull();
+
+    await user.click(retryBtn);
+    expect(await screen.findByTestId("tokensig-signature-url")).toBeInTheDocument();
+  });
+
+  it("同账号切标签页刷新会话时保留未保存编辑，切换账号后立即清除旧账号明文密钥", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let activeUser = { id: 7, displayName: "用户A", isCommentAdmin: false };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/me/") {
+        return jsonResponse({
+          user: { ...activeUser },
+          csrfToken: `csrf-${activeUser.id}`,
+          guestCommentsAllowed: true,
+        });
+      }
+      if (url === "/api/tokensig/me/" && method === "GET") {
+        return jsonResponse({
+          profile: makeProfile({
+            publicId: activeUser.id === 7 ? "u_user_a" : "u_user_b",
+            signatureUrl: `https://www.wangjinghong.com/api/tokensig/u/${
+              activeUser.id === 7 ? "u_user_a" : "u_user_b"
+            }/`,
+          }),
+          devices: [],
+        });
+      }
+      if (url === "/api/tokensig/me/rotate-token/" && method === "POST") {
+        return jsonResponse({
+          profile: makeProfile({ publicId: "u_user_a" }),
+          writeToken: "ts_live_user_a_secret",
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    try {
+      render(
+        <MemoryRouter initialEntries={["/tokensig"]}>
+          <SessionProvider>
+            <TokenSig />
+          </SessionProvider>
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByTestId("tokensig-signature-url")).toHaveTextContent(
+        "u_user_a",
+      );
+
+      // 1) 编辑模板，触发同一账号 visibilitychange 刷新（超过 10s 节流），草稿不被冲掉
+      const tplInput = screen.getByLabelText("签名文案模板");
+      fireEvent.change(tplInput, { target: { value: "未保存编辑 {all}" } });
+      fireEvent.click(screen.getByRole("button", { name: "轮换写入密钥" }));
+      fireEvent.click(screen.getByRole("button", { name: "确认轮换" }));
+      expect(await screen.findByTestId("tokensig-revealed-token")).toHaveTextContent(
+        "ts_live_user_a_secret",
+      );
+
+      await act(async () => {
+        vi.advanceTimersByTime(11_000);
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          value: "visible",
+        });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(tplInput).toHaveValue("未保存编辑 {all}");
+
+      // 2) 另一标签页切换到账号 B，再次切回时立即清空 A 的明文密钥并加载 B
+      activeUser = { id: 8, displayName: "用户B", isCommentAdmin: false };
+      await act(async () => {
+        vi.advanceTimersByTime(11_000);
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+
+      expect(await screen.findByTestId("tokensig-signature-url")).toHaveTextContent(
+        "u_user_b",
+      );
+      expect(screen.queryByTestId("tokensig-revealed-token")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("后端未部署（非 JSON 404）或熔断（503）时优雅降级显示维护提示，交互式预览仍可用", async () => {
+    for (const makeErr of [
+      () => new Response("Not Found", { status: 404 }),
+      () => jsonResponse({ error: "service_unavailable" }, 503),
+    ]) {
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
         const url = String(input);
         if (url === "/api/me/") {
@@ -297,7 +514,7 @@ describe("TokenSig 飞书签名工坊页", () => {
             guestCommentsAllowed: true,
           });
         }
-        return jsonResponse({ error: "service_unavailable" }, status);
+        return makeErr();
       });
 
       const { unmount } = render(

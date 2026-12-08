@@ -12,7 +12,7 @@
   - 首页个人名片与粒子动效长卷（`/`）、获奖证书瀑布流画廊及大图查看器（`/viewer`）、视频外链舞台页（`/vlog`）、构建期编译静态 Markdown 的技术札记阅读页（`/blog`、`/blog/:slug`），以及仓库根目录服务于 GitHub 个人主页的统计卡片流水线（`README.md`、`stats/`、`assets/`）。
 - **本次作业 1 新增全栈动态与全站导航能力（全部收敛在 `site/` 内，仓库根目录 `README.md` 零改动）**：
   1. **账号、身份认证与个人设置系统（`site/server/accounts/`、`site/server/templates/account/`）**：邮箱 + 密码 + 公开昵称（`display_name`）注册（`/accounts/signup/`）、邮件验证链接确认（本地默认零外部密钥 `filebased.EmailBackend` 落盘，线上生产通过阿里云邮件推送 `smtpdm.aliyun.com:465` SSL 真实发信；匿名确认邮箱后跳到登录页并提示「邮箱已确认，请登录。」）、密码重置（重设密码后跳回登录页并显示「密码已更新。」toast）、CSRF `POST /accounts/logout/` 退出登录、统一登录入口 `/accounts/login/`（收拢自定义后台入口并严格校验站内 `next` 回跳）、受登录保护的账号设置页 `GET/POST /accounts/settings/`（支持修改公开昵称与「自动 + 8 种深色调色板」头像底色，含无 JS 服务端首字母预览与 PRG 回跳）及当前会话查询接口 `GET /api/me/`（已登录时输出 `avatarColor`）。
-  2. **全站统一顶栏、证书画廊独立页与会话联动（`site/src/session/SessionProvider.tsx`、`site/src/components/SiteHeader.tsx`、`site/src/components/AccountPanel.tsx`、`site/src/pages/Awards.tsx`）**：在不破坏首页长卷 `sticky` 窗帘与入场动效结构的前提下，为除沉浸式看图页 `/viewer`（及旧直链 `/viewer.html`）外的全站页面接入统一单行固定顶栏（左侧「首页 · 博客论坛 · 项目视频 · 证书画廊」四栏目统一导航与当前项高亮、已在首页点击「首页」平滑回顶，右侧 GitHub 外链与三种登录态账号区），新增证书画廊独立页 `/awards`、主页两节居中标题跳转（`/awards`、`/blog`）、跨页滚动复位、看图页 `/viewer` 来源锁存回跳及全站统一的 `王景宏 · …` 浏览器标签标题规范。
+  2. **全站统一顶栏、证书画廊独立页、数字工坊与会话联动（`site/src/session/SessionProvider.tsx`、`site/src/components/SiteHeader.tsx`、`site/src/components/AccountPanel.tsx`、`site/src/pages/Awards.tsx`、`site/src/pages/Workshop.tsx`、`site/src/pages/TokenSig.tsx`）**：在不破坏首页长卷 `sticky` 窗帘与入场动效结构的前提下，为除沉浸式看图页 `/viewer`（及旧直链 `/viewer.html`）外的全站页面接入统一单行固定顶栏（左侧「首页 · 博客论坛 · 项目视频 · 证书画廊 · 数字工坊」五栏目统一导航与当前项高亮、已在首页点击「首页」平滑回顶，右侧主题切换器、GitHub 外链与三种登录态账号区），新增证书画廊独立页 `/awards`、数字工坊总览页 `/workshop` 与 `tokenSig` 飞书签名工坊 `/tokensig`、主页两节居中标题跳转（`/awards`、`/blog`）、跨页滚动复位、看图页 `/viewer` 来源锁存回跳及全站统一的 `王景宏 · …` 浏览器标签标题规范。
   3. **札记动态评论与权限系统（`site/server/comments/`）**：支持未登录访客直发（`author = NULL`，固定展示为「未登录用户」，`author.avatarColor` 为 `null`）与已验证账号署名发言（`author.avatarColor` 与 `/api/me/` 同源输出 `#RRGGBB` 头像底色）、服务端 `ALLOW_GUEST_COMMENTS` 环境变量开关、`before` 游标分页、文件缓存原子限频与蜜罐校验、作者本人删评及站主跨札记全站审核。
   4. **前端札记评论交互组件（`site/src/data/avatar.ts`、`site/src/data/comments.ts`、`site/src/components/CommentAvatar.tsx`、`site/src/components/NoteComment*.tsx`）**：在 `/blog/:slug` 正文底部接入评论列表游标分页、每条评论左侧 `28px` 评论者头像（已注册成员显示与顶栏一致的首字母和底色，访客显示统一的灰色人形图标）、纯文本防 XSS 渲染、访客/成员发表、按札记隔离的 `sessionStorage` 草稿保护、跨标签页登录/CSRF 轮换自动同步、与全站顶栏 `SessionProvider` 的双向会话身份同步，以及行内二次确认删评。
   5. **独立持久化部署与回退工具链（`site/deploy/`、`site/scripts/vite-local-proxy.mjs`）**：本地 Vite 同源反代（保护 `/`、`/blog`、`/vlog`、`/awards`、`/viewer` 等前端路由前缀不被后台配置误劫持），以及与静态站点原子切换目录完全隔离的后端版本发布、SQLite WAL 在线热备、兼容纯代码回退的迁移结构安全校验与一键回退脚本。
@@ -22,7 +22,7 @@
 ## 二、需求分析与核心业务规则
 
 1. **全站统一顶栏、多栏目导航与浏览器标题规范**：
-   - **顶栏挂载、三套主题切换与视觉自适应**：除沉浸式证书看图页 `/viewer`（及旧直链 `/viewer.html`）外，`SiteHeader` 在全站固定置顶（所有视口宽度统一为单行高 `56px`，`≤ 560px` 压缩导航字号与按钮内边距、`≤ 400px` 隐藏顶栏 GitHub 图标、`≤ 359px` 进一步紧凑排布以留足 `320px` 窄屏余量，全视口零横向溢出且导航点击高度均不低于 `32px`；主页首屏透明保留粒子背景，滚动 `scrollY > 8` 或处于二级页时切换磨砂玻璃底）。左侧「首页（`/`，已在 `/` 时平滑滚回页顶，`prefers-reduced-motion` 下瞬时回顶） · 博客论坛（`/blog` 及 `/blog/:slug`） · 项目视频（`/vlog`） · 证书画廊（`/awards`）」四项主导航采用同一样式左对齐连续排列，并对当前所在栏目设置 `aria-current="page"` 高亮，二级栏目页统一通过「首页」返回主站；右侧通过 `margin-left: auto` 放置主题切换按钮（展开 `role="radiogroup"` 浮层，按「海滩 `shore`（日间浅色） / 森林 `forest` / 星夜 `midnight`（默认）」顺序列出三套主题即时切换并与右侧账号浮层互斥；主题名统一为两字展示字体，每项前有新月 / 叶片 / 遮阳伞线性图标、当前项另带勾号，触发按钮图标跟随当前主题，展示名变更不影响 `midnight/forest/shore` 主题 id、Cookie 与 `localStorage` 取值）、GitHub 外链（共用 `site/src/data/site.ts` 的 `GITHUB_URL`）与账号状态区。主题装饰层 `ThemeDecor` 在视口四角与底边绘制三套手写确定性内联 SVG 主题场景（每场景节点数 `<= 60`，`<= 400px` 窄屏均保留专属主体不退化为空场景）：星夜主题为右上常驻蚀月剪影与暗晕（矮视口下移至右下角）、右侧留白充足（`gutter >= 90px` 且非矮视口）时叠加严格同心亮月牙芯，以及外侧留白竖带内错相闪烁星点；森林主题为左下蕨叶、右下松树剪影、底边草叶带、右上垂藤，以及内容列外侧留白不少于 `48px` 时出现的萤火；海滩主题为底边双周期无缝视差海浪、左下四瓣条纹遮阳伞与浪沫沙丘弧、右下羽状棕榈树、右上常驻中心对称旋转太阳（`surface`，宽度 `> 400px` 且非矮视口显示，`<= 900px` 收窄至 `72px`）、右侧留白充足（`gutter >= 100px` 且非矮视口）时叠加的严格同心太阳光芯（`accent`）、左上海鸥，以及外侧留白浪尖星芒高光。装饰层为 `aria-hidden`、`pointer-events: none` 的固定定位层，二级页挂一份全局层，首页在首幕与窗帘各挂一份并锁定同一视口坐标；页面过渡位移期间、配图灯箱打开时隐藏，低帧率降档或减少动态效果时停止动画。装饰颜色全部来自 `tokens.css` 的 `--decor-*-rgb`，由 `site/scripts/decor-contrast.mjs` 与 `decor-contrast.test.ts` 在各取样点枚举图元覆盖组合并校验可辨识度欧氏色差（`dRGB >= 24`），保证装饰清晰可辨且正文、次级文字、链接、引用与页脚的对比度达标或不低于无装饰基线；真实浏览器门禁 `site/scripts/verify-theme-decor.mjs` 默认对三套主题跨 11 档视口核验装饰几何边界、首幕/窗帘交界像素对齐、亮点留白零叠字、宽矮视口降级与同心光芯、左上海鸥滚动穿透、首次开屏滚动条宽度跨越、低帧率自动降档及森林/海滩配图灯箱遮挡隐藏。主题状态同步写入 `localStorage`（`wjh-theme`）与 1 年期 `SameSite=Lax` Cookie（`wjh_theme`）：SPA `index.html` 首屏防闪 `<style>` + 同步 `<script>` 与 `src/theme/theme.ts` 按白名单优先读取合法 Cookie（缺失或非法时回退 `localStorage` 并自动补写 Cookie），Django 服务端模板上下文处理器 `accounts.context_processors.site_theme` 读取 `wjh_theme` Cookie 白名单渲染 `<html data-theme="...">`（账号页以 Cookie 为服务端同步通道，未命中时安全回落 `midnight`）。根节点 `overflow-y: scroll` 一直显示站点自定义滚动条，长短页切换时布局不横向跳动；`overflow-x: hidden` 放在 `html` 上，以保证首页 `sticky` 窗帘正常。前端 CSS 样式、运行时 XML 清洗内联的 4 张统计卡片（`ReadmeCards.tsx`）与四处 Canvas/WebGL 画布特效（经 `site/src/fx/palette.ts` 读取极光加/减色 `uSign`、按主题速度缩放的粒子及波纹令牌）的颜色均集中定义在 `site/src/styles/tokens.css`（`--*-rgb` 通道变量、数值参数与派生/复合颜色变量；`/viewer` 与 `.note-zoom` 灯箱局部锁定午夜蓝以保护证书与配图原件判读），Django 账号页模板在 `site/server/templates/account/base.html` 维护同名同构的自洽子集副本（`ACCOUNT_OVERRIDES` 白名单内允许透明度加深差异）并由 `site/scripts/account-tokens.test.mjs` 与 `site/src/theme/theme.test.ts` 跨源守卫，组件与模板样式除 D 类头像固定纯白豁免外只引用设计变量，带透明度统一写作 `rgba(var(--x-rgb), α)`。
+   - **顶栏挂载、三套主题切换与视觉自适应**：除沉浸式证书看图页 `/viewer`（及旧直链 `/viewer.html`）外，`SiteHeader` 在全站固定置顶（所有视口宽度统一为单行高 `56px`，`≤ 560px` 压缩导航字号与按钮内边距、`≤ 400px` 隐藏顶栏 GitHub 图标、`≤ 359px` 进一步紧凑排布以留足 `320px` 窄屏余量，全视口零横向溢出且导航点击高度均不低于 `32px`；主页首屏透明保留粒子背景，滚动 `scrollY > 8` 或处于二级页时切换磨砂玻璃底）。左侧「首页（`/`，已在 `/` 时平滑滚回页顶，`prefers-reduced-motion` 下瞬时回顶） · 博客论坛（`/blog` 及 `/blog/:slug`） · 项目视频（`/vlog`） · 证书画廊（`/awards`） · 数字工坊（`/workshop` 及 `/tokensig`）」五项主导航采用同一样式左对齐连续排列，并对当前所在栏目设置 `aria-current="page"` 高亮，二级栏目页统一通过「首页」返回主站；右侧通过 `margin-left: auto` 放置主题切换按钮（展开 `role="radiogroup"` 浮层，按「海滩 `shore`（日间浅色） / 森林 `forest` / 星夜 `midnight`（默认）」顺序列出三套主题即时切换并与右侧账号浮层互斥；主题名统一为两字展示字体，每项前有新月 / 叶片 / 遮阳伞线性图标、当前项另带勾号，触发按钮图标跟随当前主题，展示名变更不影响 `midnight/forest/shore` 主题 id、Cookie 与 `localStorage` 取值）、GitHub 外链（共用 `site/src/data/site.ts` 的 `GITHUB_URL`）与账号状态区。主题装饰层 `ThemeDecor` 在视口四角与底边绘制三套手写确定性内联 SVG 主题场景（每场景节点数 `<= 60`，`<= 400px` 窄屏均保留专属主体不退化为空场景）：星夜主题为右上常驻蚀月剪影与暗晕（矮视口下移至右下角）、右侧留白充足（`gutter >= 90px` 且非矮视口）时叠加严格同心亮月牙芯，以及外侧留白竖带内错相闪烁星点；森林主题为左下蕨叶、右下松树剪影、底边草叶带、右上垂藤，以及内容列外侧留白不少于 `48px` 时出现的萤火；海滩主题为底边双周期无缝视差海浪、左下四瓣条纹遮阳伞与浪沫沙丘弧、右下羽状棕榈树、右上常驻中心对称旋转太阳（`surface`，宽度 `> 400px` 且非矮视口显示，`<= 900px` 收窄至 `72px`）、右侧留白充足（`gutter >= 100px` 且非矮视口）时叠加的严格同心太阳光芯（`accent`）、左上海鸥，以及外侧留白浪尖星芒高光。装饰层为 `aria-hidden`、`pointer-events: none` 的固定定位层，二级页挂一份全局层，首页在首幕与窗帘各挂一份并锁定同一视口坐标；页面过渡位移期间、配图灯箱打开时隐藏，低帧率降档或减少动态效果时停止动画。装饰颜色全部来自 `tokens.css` 的 `--decor-*-rgb`，由 `site/scripts/decor-contrast.mjs` 与 `decor-contrast.test.ts` 在各取样点枚举图元覆盖组合并校验可辨识度欧氏色差（`dRGB >= 24`），保证装饰清晰可辨且正文、次级文字、链接、引用与页脚的对比度达标或不低于无装饰基线；真实浏览器门禁 `site/scripts/verify-theme-decor.mjs` 默认对三套主题跨 11 档视口核验装饰几何边界、首幕/窗帘交界像素对齐、亮点留白零叠字、宽矮视口降级与同心光芯、左上海鸥滚动穿透、首次开屏滚动条宽度跨越、低帧率自动降档及森林/海滩配图灯箱遮挡隐藏。主题状态同步写入 `localStorage`（`wjh-theme`）与 1 年期 `SameSite=Lax` Cookie（`wjh_theme`）：SPA `index.html` 首屏防闪 `<style>` + 同步 `<script>` 与 `src/theme/theme.ts` 按白名单优先读取合法 Cookie（缺失或非法时回退 `localStorage` 并自动补写 Cookie），Django 服务端模板上下文处理器 `accounts.context_processors.site_theme` 读取 `wjh_theme` Cookie 白名单渲染 `<html data-theme="...">`（账号页以 Cookie 为服务端同步通道，未命中时安全回落 `midnight`）。根节点 `overflow-y: scroll` 一直显示站点自定义滚动条，长短页切换时布局不横向跳动；`overflow-x: hidden` 放在 `html` 上，以保证首页 `sticky` 窗帘正常。前端 CSS 样式、运行时 XML 清洗内联的 4 张统计卡片（`ReadmeCards.tsx`）与四处 Canvas/WebGL 画布特效（经 `site/src/fx/palette.ts` 读取极光加/减色 `uSign`、按主题速度缩放的粒子及波纹令牌）的颜色均集中定义在 `site/src/styles/tokens.css`（`--*-rgb` 通道变量、数值参数与派生/复合颜色变量；`/viewer` 与 `.note-zoom` 灯箱局部锁定午夜蓝以保护证书与配图原件判读），Django 账号页模板在 `site/server/templates/account/base.html` 维护同名同构的自洽子集副本（`ACCOUNT_OVERRIDES` 白名单内允许透明度加深差异）并由 `site/scripts/account-tokens.test.mjs` 与 `site/src/theme/theme.test.ts` 跨源守卫，组件与模板样式除 D 类头像固定纯白豁免外只引用设计变量，带透明度统一写作 `rgba(var(--x-rgb), α)`。
    - **三种登录态与 WAI-ARIA Disclosure 账号面板**：会话请求期间渲染等尺寸骨架占位防布局跳动；未登录或 `/api/me/` 请求失败时降级显示带 `next=<pathname+search>` 的原生 `/accounts/login/` 链接；已登录时渲染 32px 首字母圆形头像按钮（优先通过 `Intl.Segmenter` 按字素簇取首字并转大写，无支持环境回退码位扫描并兼容 `Mn`/`Me`/`Mc` 组合符、国旗区域指示符、肤色修饰符及多段 ZWJ Emoji）与常驻 DOM 的 `<div id="account-panel">` Disclosure 面板（显式声明 `#account-panel[hidden] { display: none !important; }`，精确指针设备支持 hover 临时展开与 150 ms 移出收起、点击切换固定展开、`Esc` 收起并归还焦点至头像、点击外部或键盘 Tab 焦点移出容器自动收起）。面板内展示「公开昵称 · 站主/用户」身份标签、带 `next` 的 `/accounts/settings/`「设置」入口，以及携带 `csrfmiddlewaretoken` 与 `next` 的 `POST /accounts/logout/` 退出表单。
    - **全站会话双向同步**：根部 `SessionProvider` 维护 `{ status, session, refresh, syncSession }` 并在后台标签页切回前台（`visibilitychange` 10 秒节流）时自动刷新（后台刷新失败时保留原登录状态）；札记详情页 `NoteComments` 在挂载、重试连接或 `409`/`403` 冲突刷新时调用 `syncSession` 回写顶栏，同时监听 `SessionProvider` 的后台刷新结果反向同步评论区，确保顶栏与评论区始终展示同一身份。
    - **证书画廊独立页、滚动复位与看图来源锁存**：新增 `/awards` 独立页复用 `WaterfallGallery`；主页长卷「证书画廊」与改名后的「博客论坛」两节居中 `<h2>` 标题支持直接点击进入 `/awards` 与 `/blog`；`App.tsx` 在 `AnimatePresence` 退场完成回调（`onExitComplete`）中对非 `POP` 且无 `hash` 的路由跳转复位至页顶（浏览器前进/后退保留原滚动位置）；`Viewer.tsx` 挂载时按站内白名单（`/` 或 `/awards`）锁存 `location.state.from` 并在上下翻页 `replace` 时持续透传，确保多次翻页或页面刷新后关闭仍回到原入口页。全站前后端页面标签标题统一遵循 `王景宏 · <栏目> · <条目>` 格式。
@@ -58,7 +58,7 @@
         │  注：标准版 CDN 仅透传 GET/POST，故设置页与删评接口均采用 GET/POST 契约
         ▼
 [源站 Nginx 1.24 (同源反向代理)]
-        ├── /、/blog、/blog/*、/vlog、/awards、/viewer、/static/*  ──► /var/www/wangjinghong (静态构建产物，原子目录切换)
+        ├── /、/blog、/blog/*、/vlog、/awards、/workshop、/tokensig、/viewer、/static/*  ──► /var/www/wangjinghong (静态构建产物，原子目录切换)
         └── /api/*、/accounts/*、/<admin>/*、/django-static/*
                 │  强制响应头 Cache-Control: private, no-store, no-cache, must-revalidate
                 ▼
@@ -74,7 +74,7 @@
 
 ### 2. 关键工程决策
 
-- **同源架构消除跨域复杂度**：本地开发通过 `site/scripts/vite-local-proxy.mjs`（`changeOrigin: false`）将 `/api`、`/accounts`、`/django-static` 与后台前缀转发至本地 Django（并对 `blog`、`vlog`、`awards`、`viewer` 等前端一级路由保留前缀防误劫持）；线上由同一域名下的 Nginx 反代分流。前后端完全同源，无需放宽 CORS 或降低 `SameSite` Cookie 安全策略。
+- **同源架构消除跨域复杂度**：本地开发通过 `site/scripts/vite-local-proxy.mjs`（`changeOrigin: false`）将 `/api`、`/accounts`、`/django-static` 与后台前缀转发至本地 Django（并对 `blog`、`vlog`、`awards`、`workshop`、`tokensig`、`viewer` 等前端一级路由保留前缀防误劫持）；线上由同一域名下的 Nginx 反代分流。前后端完全同源，无需放宽 CORS 或降低 `SameSite` Cookie 安全策略。
 - **CDN 防串号与方法兼容**：动态视图中间件与 Nginx 双重写入 `Cache-Control: private, no-store, no-cache, must-revalidate` 与 `Vary: Cookie`；针对阿里云标准版 CDN 仅允许 `GET/POST` 的约束，账号设置保存采用受 CSRF 保护的 `POST /accounts/settings/`（PRG `302`），删评动作采用 `POST /api/comments/<id>/delete/`（返回 `204 No Content`），`tokenSig` 的配置保存与删除设备同样全部采用 `POST`（`POST /api/tokensig/me/`、`POST /api/tokensig/me/devices/<id>/delete/`）。
 - **存储型 XSS 与样式注入零信任防护**：前端评论与顶栏昵称仅通过 React 纯文本节点渲染，全程不使用 `dangerouslySetInnerHTML`；头像底色仅允许通过 `/^#[0-9a-f]{6}$/i` 校验的十六进制色值写入 `backgroundColor`，拒绝任意伪造 CSS 字符串注入。
 - **静动分离持久化与邮件通道解耦**：前端 `deploy-ecs.yml` 每次仅替换 `/var/www/wangjinghong`；后端代码位于 `/opt/wangjinghong/releases/<id>`，SQLite 数据库、在线热备、文件缓存及备用邮件目录独立存放在 `/var/lib/wangjinghong/`，线上发信凭据独立托管于 `/etc/wangjinghong/server.env`（阿里云邮件推送 `smtpdm.aliyun.com:465` SSL，发信子域 `mail.wangjinghong.com`），静态重发版与后端升级均不会覆盖用户、评论数据或发信配置。
@@ -86,16 +86,17 @@
 ```text
 site/
 ├── src/
-│   ├── App.tsx                           # 根路由（/、/blog、/blog/:slug、/vlog、/awards、/viewer）、顶栏挂载与跨页滚动复位
+│   ├── App.tsx                           # 根路由（/、/blog、/blog/:slug、/vlog、/awards、/workshop、/tokensig、/viewer）、顶栏挂载与跨页滚动复位
 │   ├── session/
 │   │   └── SessionProvider.tsx           # 全站会话上下文（/api/me/ 拉取、visibilitychange 节流刷新与 syncSession 双向同步）
 │   ├── data/
 │   │   ├── site.ts                       # 站级共享常量（GITHUB_URL 等）
 │   │   ├── avatar.ts                     # 顶栏与评论区共享的首字母字素提取与 avatarColor 十六进制色值校验
 │   │   ├── platforms.tsx                 # 博客论坛与项目视频栏目舞台数据及统一标签标题
+│   │   ├── tokensig.ts                   # tokenSig 同源 API 客户端（全写操作走 POST + X-CSRFToken）与实时签名格式化/预览
 │   │   └── comments.ts                   # 同源 API 客户端（/api/me/ 与评论 author.avatarColor 校验、分页、发评、删评与草稿存储）
 │   ├── components/
-│   │   ├── SiteHeader.tsx                # 全站单行固定顶栏（左对齐四栏目导航高亮、首页平滑回顶、GitHub 外链与三种登录态账号区）
+│   │   ├── SiteHeader.tsx                # 全站单行固定顶栏（左对齐五栏目导航高亮、首页平滑回顶、主题切换、GitHub 外链与三种登录态账号区）
 │   │   ├── AccountPanel.tsx              # 32px 首字母圆形头像与常驻 DOM 的 WAI-ARIA Disclosure 账号面板
 │   │   ├── CommentAvatar.tsx             # 28px 评论者装饰头像组件（成员首字母配色 + 访客人形图标，配 CommentAvatar.css）
 │   │   ├── NoteComments.tsx              # 札记评论容器（会话双向同步、游标分页状态机、并发冲突合并重拉）
@@ -110,11 +111,14 @@ site/
 │       ├── Blog.tsx                      # 博客论坛列表页（/blog）
 │       ├── Note.tsx                      # 札记详情页（/blog/:slug，正文底部挂载评论区）
 │       ├── Vlog.tsx                      # 项目视频页（/vlog）
+│       ├── Workshop.tsx                  # 数字工坊总览页（/workshop）
+│       ├── TokenSig.tsx                  # tokenSig 飞书 AI Token 实时签名配置工坊（/tokensig）
 │       └── Viewer.tsx                    # 沉浸式证书查看页（/viewer，隐藏顶栏并按白名单锁存来源页回跳）
 ├── server/
-│   ├── config/                           # Django 配置、urls.py 路由挂载、fail-closed 环境变量解析、no-store 中间件与统一后台
+│   ├── config/                           # Django 配置、urls.py 路由挂载、fail-closed 环境变量解析、共享原子限流、no-store 中间件与统一后台
 │   ├── accounts/                         # 自定义 User 模型（含 avatar_color）、avatar.py 8 色调色板与首字母提取、settings_view 与 /api/me/
 │   ├── comments/                         # Comment 模型、note_slugs.json 白名单、限频器、序列化、读写删视图与 Admin
+│   ├── tokensig/                         # tokenSig 多设备聚合、SHA-256 写入鉴权、纯只读飞书预览回调、跳转白名单与热熔断视图/单测
 │   ├── templates/                        # 深色玻璃态认证与设置模板（account/base.html、account/settings.html、login/signup/403 等）
 │   └── requirements.txt                  # Python 依赖锁（Django 5.2、django-allauth、gunicorn）
 ├── deploy/                               # 后端独立发布/回退脚本、SQLite 热备与纯代码回退 schema 校验、Nginx/systemd 模板及沙箱测试
