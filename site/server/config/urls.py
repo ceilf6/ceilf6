@@ -44,4 +44,5 @@ urlpatterns = [
         delete_comment_view,
         name="api-comment-delete",
     ),
+    path("api/tokensig/", include("tokensig.urls")),
 ]

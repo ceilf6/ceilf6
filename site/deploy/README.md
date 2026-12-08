@@ -13,6 +13,7 @@
 | `/opt/wangjinghong/shared/venvs/<req_sha>` | `root:root` (`0755`) | 按 `requirements.txt` 哈希隔离的 Python >= 3.12 虚拟环境 |
 | `/opt/wangjinghong/shared/venv` | 原子软链 | 指向当前生效版本对应的 `venvs/<req_sha>`（发布与回退同步原子切换） |
 | `/opt/wangjinghong/shared/.maintenance` | 瞬态维护屏障 | 含迁移发布或数据库恢复期间由脚本自动创建，Nginx 动态路由返回 `503 no-store`，验活通过后自动解除 |
+| `/opt/wangjinghong/shared/.tokensig-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/tokensig/*` 免重启秒级降级（API 返回 `503`，短链 `/u/` `302` 跳转 `/tokensig`），主站 `/api/me/` 与评论零中断 |
 | `/opt/wangjinghong/current` | 原子软链 | 指向当前生效的 `releases/<release_id>`（维护 `.release-history` 激活栈） |
 | `/etc/wangjinghong/server.env` | `root:root` (`0600` 或 `root:www-data 0640`) | `systemd` `EnvironmentFile` 格式生产配置（严禁 `export ` 前缀或宽于 `0640` 的权限） |
 | `/var/lib/wangjinghong/db.sqlite3` | `www-data:www-data` (`0640`) | SQLite WAL 主数据库（含 `-wal`、`-shm`） |
@@ -53,6 +54,12 @@
    DJANGO_DEFAULT_FROM_EMAIL="wangjinghong.com <noreply@mail.wangjinghong.com>"
    EMAIL_FILE_PATH=/var/lib/wangjinghong/mail
    ALLOW_GUEST_COMMENTS=true
+   # tokenSig 站内托管可选配置（均有安全默认值）
+   TOKENSIG_ENABLED=true
+   # TOKENSIG_DISABLE_FILE=/opt/wangjinghong/shared/.tokensig-disabled
+   # TOKENSIG_EXTRA_REDIRECT_HOSTS=
+   # 留空为多企业租户免介入开放预览模式；如需锁定到特定飞书应用可填逗号分隔的 Verification Token
+   # TOKENSIG_FEISHU_VERIFICATION_TOKENS=
    EOF
      chown root:root /etc/wangjinghong/server.env
      chmod 0600 /etc/wangjinghong/server.env
@@ -129,6 +136,18 @@
   curl -i https://www.wangjinghong.com/api/health/
   ```
 
+- **tokenSig 免重启秒级热熔断与恢复**（上线前须确保包含 `/workshop` 与 `/tokensig` 路由的静态前端已先行发布，以免默认跳转与熔断兜底落回首页）：
+
+  在生产目录布局（`/opt/wangjinghong/releases/<release_id>/server`）下，未显式配置 `TOKENSIG_DISABLE_FILE` 时默认监测 `/opt/wangjinghong/shared/.tokensig-disabled`（无需重启 `wangjinghong-api`，主站登录与评论接口不受影响）：
+
+  ```bash
+  # 立即熔断（me* / report / feishu/callback 返回 503，短链 /u/ 302 跳转 /tokensig）
+  touch /opt/wangjinghong/shared/.tokensig-disabled
+
+  # 立即恢复
+  rm -f /opt/wangjinghong/shared/.tokensig-disabled
+  ```
+
 ---
 
 ## 4. 自动回退机制与手动故障回退
@@ -146,6 +165,8 @@
   > **表结构兼容性提示**：不带 `--restore-db` 的 `rollback` 仅回退后端代码与 `shared/venv` 依赖，保留当前数据库中的全部新评论与用户数据（适用于常规代码回退或向后兼容的新增列/索引迁移）。若待回退的新版本曾执行过**不向后兼容的表结构破坏性变更**（如重命名/删除旧代码仍依赖的列），请按下述命令配合 `--restore-db` 同步恢复对应版本的迁移前数据库快照。
 
   > **评论楼中楼迁移（`comments.0002_comment_replies`）的回退影响**：该迁移为 `comments_comment` 新增 `parent` / `reply_to` 两个自引用外键、`comments_parent_id_id_idx` 复合索引与合并 CHECK `comments_reply_thread_shape`，因此**纯代码回退到引入回复功能之前的版本会被 schema 门禁拒绝**（`fks constraints differ` / `checks constraints differ`），只能向前修复，或用 `rollback --to <上一版本> --restore-db <迁移前快照>`（会丢弃迁移后产生的数据）。同一迁移下的**纯代码回退（schema 相同）是安全的**：S1 已落地根列表 `parent__isnull=True` 过滤与删除端点的 `expectedReplyCount` 核对，有回复的根评论在未携带确认数时返回 `409 reply_count_changed`，整楼不会被无声删除。该迁移还会在 SQLite 表重建前后保存并恢复 `sqlite_sequence` 高水位，避免复用已删除评论的主键 id。
+
+  > **tokenSig 表迁移（`tokensig.0001_initial`）的回退兼容**：`TokenSigProfile.user` 对 `accounts_user` 采用 `db_constraint=False`，不会在 SQLite 中引入指向既有表的 `NO ACTION` 入站外键，因此不带 `--restore-db` 的纯代码回退可通过 `sqlite_ops.py verify-schema --allow-newer-migrations` 门禁（回归测试见 `site/deploy/tests/test_tokensig_rollback.py`）。
 
 - **回退到指定历史版本并恢复指定数据库快照**（注意：`db-<timestamp>-<migrating_release_id>.sqlite3` 保存的是 `<migrating_release_id>` **执行迁移之前**的数据库状态，因此 `--to` 应指定与之表结构匹配的**前一稳定版本 `<previous_release_id>`**；工具会在开放流量前对目标版本强制执行 `sqlite_ops.py verify-schema` 校验双向迁移图与 ORM 业务表读取兼容性，不匹配或中途异常将自动自愈恢复原版本与原服务）：
 

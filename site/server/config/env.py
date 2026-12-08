@@ -60,6 +60,10 @@ class RuntimeSettings:
     default_from_email: str
     admin_path: str
     allow_guest_comments: bool
+    tokensig_enabled: bool
+    tokensig_disable_file: Path | None
+    tokensig_extra_redirect_hosts: tuple[str, ...]
+    tokensig_feishu_verification_tokens: tuple[str, ...]
 
 
 def load_dotenv_file(
@@ -339,6 +343,34 @@ def resolve_runtime_settings(
     allow_guest_comments = parse_env_bool(
         environ, "ALLOW_GUEST_COMMENTS", default=True
     )
+    tokensig_enabled = parse_env_bool(
+        environ, "TOKENSIG_ENABLED", default=True
+    )
+    raw_disable_file = environ.get("TOKENSIG_DISABLE_FILE", "").strip()
+    if raw_disable_file:
+        tokensig_disable_file: Path | None = _resolve_path(
+            base_dir, raw_disable_file, Path(".tokensig-disabled")
+        )
+    elif base_dir.parent.parent.name == "releases":
+        # Match config/wsgi.py release layout: <app_root>/releases/<release_id>/server
+        tokensig_disable_file = (
+            base_dir.parent.parent.parent / "shared" / ".tokensig-disabled"
+        )
+    else:
+        tokensig_disable_file = None
+
+    raw_extra_hosts = environ.get("TOKENSIG_EXTRA_REDIRECT_HOSTS", "").strip()
+    tokensig_extra_redirect_hosts = tuple(
+        host.strip().lower()
+        for host in raw_extra_hosts.split(",")
+        if host.strip()
+    )
+    raw_feishu_tokens = environ.get("TOKENSIG_FEISHU_VERIFICATION_TOKENS", "").strip()
+    tokensig_feishu_verification_tokens = tuple(
+        tok.strip()
+        for tok in raw_feishu_tokens.split(",")
+        if tok.strip()
+    )
 
     return RuntimeSettings(
         debug=debug,
@@ -360,4 +392,8 @@ def resolve_runtime_settings(
         default_from_email=default_from_email,
         admin_path=admin_path,
         allow_guest_comments=allow_guest_comments,
+        tokensig_enabled=tokensig_enabled,
+        tokensig_disable_file=tokensig_disable_file,
+        tokensig_extra_redirect_hosts=tokensig_extra_redirect_hosts,
+        tokensig_feishu_verification_tokens=tokensig_feishu_verification_tokens,
     )
