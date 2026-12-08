@@ -20,11 +20,14 @@ cannot diverge.
   Staged files are normalized to directory `0755` / file `0644`, and
   `runuser -u www-data -- test -r` proves the web server can read them before
   anything live changes.
-- A full-site release is staged at `/var/www/wangjinghong.new`, keeps existing
-  `static/` chunks and `harness/`, swaps atomically, and probes the origin from
-  `127.0.0.1` (homepage plus all required assets) while holding the lock. A
-  failed probe restores the previous tree and the previous release stays as
-  `/var/www/wangjinghong.old`.
+- A full-site release computes a full SHA-256 manifest of `site/dist`, uploads only
+  blobs whose SHA-256 digest is not already present on the host, copies matching
+  blobs into independent inodes in `/var/www/wangjinghong.new`, and verifies every
+  staged file's SHA-256 against the manifest (falling back to a full archive upload
+  if a donor blob changed concurrently). It then keeps existing `static/` chunks and
+  `harness/`, swaps atomically, and probes the origin from `127.0.0.1` (homepage
+  plus all required assets) while holding the lock. A failed probe restores the
+  previous tree and the previous release stays as `/var/www/wangjinghong.old`.
 - An asset upload replaces files atomically, validates the merged directory
   (required files must all be present and readable), keeps unrelated files, and
   restores replaced files if the probe fails. A missing `assets/` directory is

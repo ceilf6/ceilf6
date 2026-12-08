@@ -207,3 +207,99 @@ class OriginCheckTest(unittest.TestCase):
     def test_rejects_unreachable_origin(self) -> None:
         with self.assertRaises(assets.AssetError):
             remote._origin_check("http://127.0.0.1:9", None)()
+
+
+class ContentAddressedDeltaTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="delta-stage-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.live = self.tmp / "live"
+        self.source = self.tmp / "dist"
+        self.staging = self.tmp / "staging"
+        self.live.mkdir()
+        self.source.mkdir()
+
+    def test_same_name_same_size_update_is_never_skipped_and_reused_files_do_not_share_inode(self) -> None:
+        # 1) Unchanged UTF-8 file -> reused from donor by SHA-256 into an independent inode
+        unchanged_rel = pathlib.Path("resume-awards/imgs/0001-天梯赛.PNG")
+        (self.live / unchanged_rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.source / unchanged_rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.live / unchanged_rel).write_bytes(b"UNCHANGED-UTF8-IMAGE-BYTES")
+        (self.source / unchanged_rel).write_bytes(b"UNCHANGED-UTF8-IMAGE-BYTES")
+
+        # 2) Same-name AND exact same byte size AND identical mtime, 1 byte changed -> MUST upload new bytes
+        same_name_rel = pathlib.Path("assets/Profile.jpg")
+        (self.live / same_name_rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.source / same_name_rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.live / same_name_rel).write_bytes(b"SAME_LEN_OLD_V1!")
+        (self.source / same_name_rel).write_bytes(b"SAME_LEN_NEW_V2!")
+        fixed_ts = 1_700_000_000
+        os.utime(self.live / same_name_rel, (fixed_ts, fixed_ts))
+        os.utime(self.source / same_name_rel, (fixed_ts, fixed_ts))
+
+        # 3) File present on live but deleted from dist -> MUST NOT appear in staging
+        (self.live / "obsolete.txt").write_bytes(b"DELETE_ME")
+
+        remote_hashes = set(remote.collect_donor_hashes([self.live]).keys())
+        manifest_path = self.tmp / "manifest.json"
+        archive_path = self.tmp / "delta.tar.gz"
+
+        total, uploaded, _ = remote.pack_delta(
+            self.source, remote_hashes, manifest_path, archive_path
+        )
+        self.assertEqual(2, total)
+        self.assertEqual(1, uploaded)
+
+        staged_total, reused = remote.materialize_site(
+            self.staging, manifest_path, archive_path, [self.live]
+        )
+        self.assertEqual(2, staged_total)
+        self.assertEqual(1, reused)
+
+        self.assertEqual(
+            b"SAME_LEN_NEW_V2!", (self.staging / same_name_rel).read_bytes()
+        )
+        self.assertEqual(
+            b"UNCHANGED-UTF8-IMAGE-BYTES", (self.staging / unchanged_rel).read_bytes()
+        )
+        self.assertNotEqual(
+            (self.live / unchanged_rel).stat().st_ino,
+            (self.staging / unchanged_rel).stat().st_ino,
+        )
+        self.assertFalse((self.staging / "obsolete.txt").exists())
+
+    def test_missing_donor_blob_exits_with_fallback_code(self) -> None:
+        (self.live / "a.bin").write_bytes(b"donor-only-blob")
+        (self.source / "a.bin").write_bytes(b"donor-only-blob")
+
+        remote_hashes = set(remote.collect_donor_hashes([self.live]).keys())
+        manifest_path = self.tmp / "manifest.json"
+        archive_path = self.tmp / "delta.tar.gz"
+        remote.pack_delta(self.source, remote_hashes, manifest_path, archive_path)
+
+        # Simulate concurrent replacement/removal on live before materialize runs
+        (self.live / "a.bin").write_bytes(b"mutated-concurrently")
+
+        rc = remote.main(
+            [
+                "materialize",
+                "--staging",
+                str(self.staging),
+                "--manifest",
+                str(manifest_path),
+                "--archive",
+                str(archive_path),
+                "--donor",
+                str(self.live),
+            ]
+        )
+        self.assertEqual(remote.MISSING_BLOB_EXIT_CODE, rc)
+
+    def test_rejects_path_traversal_in_manifest(self) -> None:
+        manifest_path = self.tmp / "bad-manifest.json"
+        archive_path = self.tmp / "empty.tar.gz"
+        remote.pack_delta(self.source, set(), manifest_path, archive_path)
+        manifest_path.write_text('{"../escape.txt": "' + ("a" * 64) + '"}', encoding="utf-8")
+
+        with self.assertRaises(assets.AssetError):
+            remote.materialize_site(self.staging, manifest_path, archive_path, [])

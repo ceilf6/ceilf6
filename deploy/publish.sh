@@ -41,6 +41,8 @@ SSH_OPTIONS=(
   -o StrictHostKeyChecking=yes
   -o UserKnownHostsFile="$WORK/known_hosts"
   -o ConnectTimeout=15
+  -o ServerAliveInterval=15
+  -o ServerAliveCountMax=4
 )
 ssh-keyscan -H "$DEPLOY_HOST" >"$WORK/known_hosts" 2>/dev/null
 remote() { ssh "${SSH_OPTIONS[@]}" "$DEPLOY_USER@$DEPLOY_HOST" "$@"; }
@@ -57,7 +59,7 @@ cleanup() {
 trap cleanup EXIT
 
 python3 "$ROOT/deploy/assets.py" validate "$ROOT/assets"
-tar -czf "$WORK/tools.tar.gz" -C "$ROOT" \
+COPYFILE_DISABLE=1 tar -czf "$WORK/tools.tar.gz" -C "$ROOT" \
   deploy/__init__.py deploy/assets.py deploy/remote.py
 REMOTE_WORK=$(remote "mktemp -d /var/tmp/wangjinghong-publish.XXXXXX")
 case "$REMOTE_WORK" in
@@ -69,22 +71,66 @@ if [ "$MODE" = site ]; then
   test -f "$ROOT/site/dist/index.html" ||
     { echo "site/dist/index.html missing; run npm run build first" >&2; exit 1; }
   python3 "$ROOT/deploy/assets.py" validate "$ROOT/site/dist/assets"
-  tar -czf "$WORK/site.tar.gz" -C "$ROOT/site/dist" .
-  copy "$WORK/site.tar.gz" "$WORK/tools.tar.gz" "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_WORK/"
+
+  copy "$WORK/tools.tar.gz" "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_WORK/"
+  remote bash -s -- "$REMOTE_WORK" "$LIVE_DIR" <<'REMOTE_HASHES' >"$WORK/remote-hashes.json"
+set -euo pipefail
+work=$1 live=$2
+tar -xzf "$work/tools.tar.gz" -C "$work"
+cd "$work"
+python3 -m deploy.remote donor-hashes "$live" "${live}.old"
+REMOTE_HASHES
+
+  python3 -m deploy.remote pack-delta \
+    --source "$ROOT/site/dist" \
+    --remote-hashes "$WORK/remote-hashes.json" \
+    --manifest "$WORK/manifest.json" \
+    --archive "$WORK/site-delta.tar.gz"
+
+  copy "$WORK/manifest.json" "$WORK/site-delta.tar.gz" "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_WORK/"
+
+  set +e
   remote bash -s -- "$REMOTE_WORK" "$SITE_STAGING" "$LIVE_DIR" "$ORIGIN_RESOLVE" "$SITE_ORIGIN" "$READER_USER" <<'REMOTE'
 set -euo pipefail
 work=$1 staging=$2 live=$3 resolve=$4 origin=$5 reader=$6
-trap 'rm -rf "$work"' EXIT
-tar -xzf "$work/tools.tar.gz" -C "$work"
-rm -rf "$staging"
-mkdir -p "$staging"
-chmod 755 "$staging"
-tar -xzf "$work/site.tar.gz" -C "$staging"
 cd "$work"
+python3 -m deploy.remote materialize \
+  --staging "$staging" \
+  --manifest "$work/manifest.json" \
+  --archive "$work/site-delta.tar.gz" \
+  --donor "$live" \
+  --donor "${live}.old"
 python3 -m deploy.remote site \
   --staging "$staging" --live "$live" \
   --reader "$reader" --origin "$origin" --resolve "$resolve"
 REMOTE
+  rc=$?
+  set -e
+
+  if [ "$rc" -eq 10 ]; then
+    echo "concurrent donor change detected; falling back to full archive upload" >&2
+    printf '[]\n' >"$WORK/empty-hashes.json"
+    python3 -m deploy.remote pack-delta \
+      --source "$ROOT/site/dist" \
+      --remote-hashes "$WORK/empty-hashes.json" \
+      --manifest "$WORK/manifest.json" \
+      --archive "$WORK/site-full.tar.gz"
+    copy "$WORK/manifest.json" "$WORK/site-full.tar.gz" "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_WORK/"
+    remote bash -s -- "$REMOTE_WORK" "$SITE_STAGING" "$LIVE_DIR" "$ORIGIN_RESOLVE" "$SITE_ORIGIN" "$READER_USER" <<'REMOTE_FULL'
+set -euo pipefail
+work=$1 staging=$2 live=$3 resolve=$4 origin=$5 reader=$6
+cd "$work"
+python3 -m deploy.remote materialize \
+  --staging "$staging" \
+  --manifest "$work/manifest.json" \
+  --archive "$work/site-full.tar.gz"
+python3 -m deploy.remote site \
+  --staging "$staging" --live "$live" \
+  --reader "$reader" --origin "$origin" --resolve "$resolve"
+REMOTE_FULL
+  elif [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
 else
   if [ -n "${PUBLISH_FILES:-}" ]; then
     read -r -a files <<<"$PUBLISH_FILES"
@@ -97,7 +143,7 @@ else
     test -f "$ROOT/$relative" || { echo "missing publish file: $relative" >&2; exit 1; }
     tar_files+=("$relative")
   done
-  tar -czf "$WORK/assets.tar.gz" -C "$ROOT" "${tar_files[@]}"
+  COPYFILE_DISABLE=1 tar -czf "$WORK/assets.tar.gz" -C "$ROOT" "${tar_files[@]}"
   copy "$WORK/assets.tar.gz" "$WORK/tools.tar.gz" "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_WORK/"
   remote bash -s -- "$REMOTE_WORK" "$LIVE_DIR" "$ORIGIN_RESOLVE" "$SITE_ORIGIN" "$READER_USER" <<'REMOTE'
 set -euo pipefail
