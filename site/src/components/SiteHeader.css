@@ -423,6 +423,27 @@
   outline-offset: 1px;
 }
 
+@media (max-width: 640px) {
+  .site-header-inner {
+    padding: 0 14px;
+    gap: 10px;
+  }
+
+  .site-header-nav {
+    gap: 4px;
+  }
+
+  .site-header-nav-link {
+    padding: 6px 8px;
+    font-size: 0.84rem;
+    letter-spacing: 0.02em;
+  }
+
+  .site-header-actions {
+    gap: 8px;
+  }
+}
+
 @media (max-width: 560px) {
   .site-header-inner {
     padding: 0 10px;

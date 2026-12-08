@@ -206,18 +206,26 @@ export function formatTokens(count: number, unit: TokenSigUnit = "en"): string {
   return String(n);
 }
 
-function currentHHMM(): string {
-  const now = new Date();
-  const hh = String(now.getHours()).padStart(2, "0");
-  const mm = String(now.getMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
+function currentHHMM(now: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Shanghai",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(now);
+  } catch {
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
 }
 
 export function renderSignaturePreview(
   template: string,
   unit: TokenSigUnit,
   totals: TokenSigTotals,
-  updatedLabel?: string,
+  updatedLabel?: string | Date,
 ): string {
   const raw = template.trim() || DEFAULT_TEMPLATE;
   const effectiveUnit: TokenSigUnit = unit === "zh" ? "zh" : "en";
@@ -247,7 +255,10 @@ export function renderSignaturePreview(
     month: monthVal,
     month_tokens: monthVal,
     tools: toolParts.length > 0 ? toolParts.join(" / ") : "0",
-    updated: updatedLabel ?? currentHHMM(),
+    updated:
+      typeof updatedLabel === "string"
+        ? updatedLabel
+        : currentHHMM(updatedLabel instanceof Date ? updatedLabel : undefined),
   };
 
   const replaced = raw.replace(

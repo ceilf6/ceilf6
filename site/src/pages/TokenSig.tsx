@@ -138,6 +138,15 @@ export default function TokenSig() {
       setMeLoaded(false);
       setLoadError(null);
       setServiceUnavailable(false);
+      setTemplate(DEFAULT_TEMPLATE);
+      setUnit("en");
+      setIconKey("");
+      setRedirectUrl(DEFAULT_REDIRECT_URL);
+      dirtyRef.current = false;
+      setInitializing(false);
+      setSaving(false);
+      setRotating(false);
+      setDeletingDeviceId(null);
     }
 
     if (sessionStatus === "loading") return;
@@ -252,7 +261,9 @@ export default function TokenSig() {
     }
     if (
       error instanceof TokenSigApiError &&
-      (error.code === "device_not_found" || error.code === "profile_not_found")
+      (error.code === "device_not_found" ||
+        error.code === "profile_not_found" ||
+        error.code === "already_initialized")
     ) {
       setFeedback({ tone: "error", text: error.message });
       setReloadSeq((n) => n + 1);
@@ -760,7 +771,20 @@ export default function TokenSig() {
                   登录以开通服务
                 </a>
               </div>
-            ) : !meLoaded && !serviceUnavailable ? (
+            ) : serviceUnavailable ? (
+              <div className="tokensig-empty-cta">
+                <p className="tokensig-muted">
+                  后端服务正在维护或升级，暂时无法查询开通状态，请稍后重试。
+                </p>
+                <button
+                  type="button"
+                  className="tokensig-btn tokensig-btn-secondary"
+                  onClick={() => setReloadSeq((n) => n + 1)}
+                >
+                  重新加载
+                </button>
+              </div>
+            ) : !meLoaded ? (
               <div className="tokensig-empty-cta">
                 <p className="tokensig-muted">
                   暂未能获取你的 tokenSig 开通状态，请重试加载后再操作。
@@ -904,7 +928,17 @@ export default function TokenSig() {
 
                 <div className="tokensig-devices-block">
                   <div className="tokensig-devices-head">
-                    <h3 className="tokensig-sub-title">已同步设备列表</h3>
+                    <div className="tokensig-panel-head" style={{ marginBottom: 0 }}>
+                      <h3 className="tokensig-sub-title">已同步设备列表</h3>
+                      <button
+                        type="button"
+                        className="tokensig-btn tokensig-btn-secondary"
+                        disabled={loadingMe}
+                        onClick={() => setReloadSeq((n) => n + 1)}
+                      >
+                        刷新设备列表
+                      </button>
+                    </div>
                     <p className="tokensig-hint">
                       删除仅清除服务端当前记录；若该设备仍开启了本地定时同步，请在该设备上停止后台任务或轮换写入密钥，防止下次同步重新写入。
                     </p>

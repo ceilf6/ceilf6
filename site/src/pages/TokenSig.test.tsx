@@ -97,7 +97,7 @@ describe("TokenSig 飞书签名工坊页", () => {
           byTool: { "Claude Code": 1_000, "Codex CLI": 500 },
           deviceCount: 1,
         },
-        "09:05",
+        new Date("2026-12-08T01:05:00Z"),
       ),
     ).toBe("All 1K · Tools Claude Code 1K / Codex 500 · 09:05");
 
@@ -436,6 +436,7 @@ describe("TokenSig 飞书签名工坊页", () => {
         return jsonResponse({
           profile: makeProfile({
             publicId: activeUser.id === 7 ? "u_user_a" : "u_user_b",
+            template: activeUser.id === 7 ? "用户A模板 {all}" : "用户B模板 {all}",
             signatureUrl: `https://www.wangjinghong.com/api/tokensig/u/${
               activeUser.id === 7 ? "u_user_a" : "u_user_b"
             }/`,
@@ -495,6 +496,7 @@ describe("TokenSig 飞书签名工坊页", () => {
         "u_user_b",
       );
       expect(screen.queryByTestId("tokensig-revealed-token")).toBeNull();
+      expect(tplInput).toHaveValue("用户B模板 {all}");
     } finally {
       vi.useRealTimers();
     }
@@ -528,6 +530,8 @@ describe("TokenSig 飞书签名工坊页", () => {
       expect(
         await screen.findByTestId("tokensig-maintenance-banner"),
       ).toHaveTextContent("后端服务维护/升级中");
+      expect(screen.queryByRole("button", { name: "开通 tokenSig 服务" })).toBeNull();
+      expect(screen.getByRole("button", { name: "重新加载" })).toBeInTheDocument();
       expect(screen.getByTestId("tokensig-preview-text")).toHaveTextContent(
         "总计 tokens: 2.52B · 今日 48.6M",
       );
