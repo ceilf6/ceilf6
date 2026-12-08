@@ -30,6 +30,6 @@ summary: 昨晚睡前挂起的任务第二天下班回来还在稳定 loop —�
 
 ![双重循环判对角线清零的名场面](/notes/ai-usage-notes/05-seed-loop.webp)
 
-最后顺便推广一下今天随手挂在后台 vibe 出来的小工具 —— **[tokenSig](https://github.com/ceilf6/tokenSig)**（站内也搭了交互工作台：[数字工坊 · tokenSig](https://ceilf6.top/tokensig)），一个支持任意设备、任意飞书组织都能统计 AI 使用用量的飞书实时签名标签工具：
+最后顺便推广一下今天随手挂在后台 vibe 出来的小工具 —— **[tokenSig](https://github.com/ceilf6/tokenSig)**（站内也搭了交互工作台：[数字工坊 · tokenSig](/tokensig)），一个支持任意设备、任意飞书组织都能统计 AI 使用用量的飞书实时签名标签工具：
 
 ![tokenSig 飞书 AI Token 实时签名工作台](/notes/ai-usage-notes/06-tokensig-studio.webp)
