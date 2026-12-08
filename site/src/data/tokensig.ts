@@ -70,14 +70,10 @@ export interface TemplatePreset {
   template: string;
 }
 
-export interface ExperimentalIconPreset {
-  key: string;
-  label: string;
-  badge: string;
-}
-
 export const DEFAULT_TEMPLATE = "总计 tokens: {all} · 今日 {today}";
 export const DEFAULT_REDIRECT_URL = "https://www.wangjinghong.com/tokensig";
+export const DEFAULT_PREVIEW_ICON_KEY =
+  "img_v3_02e1_cf42a888-b257-4f5a-9ad7-22317623e75g";
 export const MAX_TEMPLATE_LENGTH = 200;
 export const ICON_KEY_RE = /^img_[A-Za-z0-9_-]{8,100}$/;
 
@@ -104,37 +100,36 @@ export const SAMPLE_TOTALS: Readonly<TokenSigTotals> = {
 export const TEMPLATE_VARIABLES: readonly TemplateVariableOption[] = [
   { token: "{all}", label: "累计" },
   { token: "{today}", label: "今日" },
-  { token: "{week}", label: "近 7 天" },
   { token: "{month}", label: "本月" },
-  { token: "{tools}", label: "工具明细" },
-  { token: "{updated}", label: "更新时间" },
+  { token: "{week}", label: "7天" },
+  { token: "{tools}", label: "工具" },
+  { token: "{updated}", label: "时间" },
 ];
 
 export const TEMPLATE_PRESETS: readonly TemplatePreset[] = [
   {
-    label: "经典总览",
+    label: "总计 + 今日",
     template: "总计 tokens: {all} · 今日 {today}",
   },
   {
-    label: "周月节奏",
-    template: "AI Tokens {all} · 本周 {week} · 今日 {today}",
+    label: "极简总计",
+    template: "总计 tokens: {all}",
   },
   {
-    label: "工具拆分",
-    template: "AI {all} · {tools}",
-  },
-];
-
-export const EXPERIMENTAL_ICON_PRESETS: readonly ExperimentalIconPreset[] = [
-  {
-    key: "img_v3_0211d_02a7a0e2-56b0-46fd-bb06-31f92a3501dg",
-    label: "终端火花",
-    badge: "CLI",
+    label: "今日 + 累计",
+    template: "⚡ 今日 {today} · 累计 {all}",
   },
   {
-    key: "img_v3_0211d_4f7736a9-c4e4-49d0-b3d9-89352ec8712g",
-    label: "极光脉冲",
-    badge: "AI",
+    label: "烧 Token 风",
+    template: "🔥 今日已烧 {today} · 本月 {month}",
+  },
+  {
+    label: "多工具晒单",
+    template: "🤖 {tools} · 今日 {today}",
+  },
+  {
+    label: "带更新时间",
+    template: "⚡ 今日 {today} · 累计 {all} ({updated})",
   },
 ];
 

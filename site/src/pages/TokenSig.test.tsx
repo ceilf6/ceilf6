@@ -159,7 +159,7 @@ describe("TokenSig 飞书签名工坊页", () => {
     await user.click(screen.getByRole("radio", { name: /中文单位/ }));
     expect(preview).toHaveTextContent("总计 tokens: 25.21亿 · 今日 4860万");
 
-    const redirectInput = screen.getByLabelText("点击签名后跳转链接");
+    const redirectInput = screen.getByLabelText("跳转目标");
     fireEvent.change(redirectInput, {
       target: { value: "https://acme.feishu.cn/wiki/DocToken123" },
     });
@@ -174,9 +174,38 @@ describe("TokenSig 飞书签名工坊页", () => {
       "该域名不在允许白名单内",
     );
 
-    expect(
-      screen.getByText("任意企业飞书租户 3 分钟自助接入指引"),
-    ).toBeInTheDocument();
+    // 动图图标面板默认展示 96+ 飞书官方动图，支持关键词搜索过滤与文案预设切换
+    const gallery = screen.getByTestId("tokensig-icon-gallery");
+    expect(gallery).toHaveTextContent("本月热门");
+    expect(gallery).toHaveTextContent("奥特曼专区");
+    expect(gallery).toHaveTextContent("飞书表情");
+    expect(gallery.querySelectorAll("img.tokensig-feishu-tint").length).toBeGreaterThanOrEqual(
+      96,
+    );
+
+    const filterInput = screen.getByLabelText("图标过滤");
+    fireEvent.change(filterInput, { target: { value: "奥特曼" } });
+    const ultramanBtn = screen.getByRole("button", { name: /动图图标 赛罗奥特曼/ });
+    await user.click(ultramanBtn);
+    expect(screen.getByLabelText("当前图标 Key")).toHaveValue(
+      "img_v3_02e1_61b5684d-97f4-40ae-a5c6-73e040913bdg",
+    );
+    const previewImg = screen
+      .getByTestId("tokensig-preview-card")
+      .querySelector("img.tokensig-feishu-tint");
+    expect(previewImg?.getAttribute("src")).toContain(
+      "https://open.feishu.cn/open-apis/block-kit/image/img_v3_02e1_61b5684d-97f4-40ae-a5c6-73e040913bdg",
+    );
+
+    await user.click(screen.getByRole("tab", { name: "文案预设" }));
+    await user.click(screen.getByRole("button", { name: /烧 Token 风/ }));
+    expect(preview).toHaveTextContent("🔥 今日已烧 4860万 · 本月 9.85亿");
+
+    // 任意企业接入指引直接平铺展示，无折叠开关或 details 容器
+    const guideHeading = screen.getByText("任意企业飞书租户 3 分钟自助接入指引");
+    expect(guideHeading).toBeInTheDocument();
+    expect(guideHeading.closest("details")).toBeNull();
+    expect(screen.queryByText(/展开\s*\/\s*收起/)).toBeNull();
   });
 
   it("已登录未开通时开通走 POST 并携带 X-CSRFToken，保留开通前草稿且命令不含明文密钥", async () => {
@@ -218,7 +247,7 @@ describe("TokenSig 飞书签名工坊页", () => {
 
     const initBtn = await screen.findByRole("button", { name: "开通 tokenSig 服务" });
     // 开通前先调整模板，开通后应保留草稿
-    const tplInput = screen.getByLabelText("签名文案模板");
+    const tplInput = screen.getByLabelText("签名文案");
     fireEvent.change(tplInput, { target: { value: "我的草稿 {all}" } });
 
     await user.click(initBtn);
@@ -472,7 +501,7 @@ describe("TokenSig 飞书签名工坊页", () => {
       );
 
       // 1) 编辑模板，触发同一账号 visibilitychange 刷新（超过 10s 节流），草稿不被冲掉
-      const tplInput = screen.getByLabelText("签名文案模板");
+      const tplInput = screen.getByLabelText("签名文案");
       fireEvent.change(tplInput, { target: { value: "未保存编辑 {all}" } });
       fireEvent.click(screen.getByRole("button", { name: "轮换写入密钥" }));
       fireEvent.click(screen.getByRole("button", { name: "确认轮换" }));
@@ -503,7 +532,7 @@ describe("TokenSig 飞书签名工坊页", () => {
       expect(screen.queryByTestId("tokensig-revealed-token")).toBeNull();
       // 旧账号工作区已通过 key 同步卸载，新账号展示独立表单与服务端模板
       expect(tplInput.isConnected).toBe(false);
-      expect(screen.getByLabelText("签名文案模板")).toHaveValue("用户B模板 {all}");
+      expect(screen.getByLabelText("签名文案")).toHaveValue("用户B模板 {all}");
     } finally {
       vi.useRealTimers();
     }

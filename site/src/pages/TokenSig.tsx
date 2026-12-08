@@ -4,6 +4,7 @@ import { PageTransition } from "../components/PageTransition";
 import { TokenSigAccountSection } from "../components/tokensig/TokenSigAccountSection";
 import { TokenSigPreviewStudio } from "../components/tokensig/TokenSigPreviewStudio";
 import {
+  DEFAULT_PREVIEW_ICON_KEY,
   DEFAULT_REDIRECT_URL,
   DEFAULT_TEMPLATE,
   MAX_TEMPLATE_LENGTH,
@@ -78,7 +79,7 @@ function TokenSigWorkspace({
 
   const [template, setTemplate] = useState(DEFAULT_TEMPLATE);
   const [unit, setUnit] = useState<TokenSigUnit>("en");
-  const [iconKey, setIconKey] = useState("");
+  const [iconKey, setIconKey] = useState(DEFAULT_PREVIEW_ICON_KEY);
   const [redirectUrl, setRedirectUrl] = useState(DEFAULT_REDIRECT_URL);
   const dirtyRef = useRef(false);
 

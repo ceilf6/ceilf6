@@ -7,7 +7,7 @@
 
 .tokensig-container {
   width: 100%;
-  max-width: 1040px;
+  max-width: 1060px;
   display: flex;
   flex-direction: column;
   gap: 22px;
@@ -108,13 +108,6 @@
   color: rgb(var(--danger-text-rgb));
 }
 
-.tokensig-studio-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-  gap: 20px;
-  align-items: start;
-}
-
 .tokensig-panel {
   padding: 24px;
   border-radius: 20px;
@@ -130,7 +123,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
   flex-wrap: wrap;
 }
 
@@ -160,156 +153,61 @@
 
 .tokensig-char-count {
   font-family: "Azeret Mono", monospace;
-  font-size: 0.78rem;
-  color: var(--text-muted);
-}
-
-.tokensig-feishu-card {
-  padding: 18px;
-  border-radius: 16px;
-  background: rgba(var(--bg-deep-rgb), 0.65);
-  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.22);
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.tokensig-feishu-header {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.tokensig-feishu-avatar {
-  width: 40px;
-  height: 40px;
-  border-radius: 50%;
-  background: var(--accent-gold);
-  color: var(--on-accent);
-  font-weight: 700;
-  font-size: 1rem;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.tokensig-feishu-name {
-  font-size: 0.98rem;
-  font-weight: 600;
-  color: var(--text-main);
-}
-
-.tokensig-feishu-sub {
-  font-size: 0.78rem;
-  color: var(--text-muted);
-}
-
-.tokensig-feishu-sig {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 14px;
-  border-radius: 10px;
-  background: rgba(var(--accent-cyan-rgb), 0.1);
-  border: 1px solid rgba(var(--accent-cyan-rgb), 0.28);
-  color: var(--text-main);
-  font-size: 0.92rem;
-  line-height: 1.45;
-  word-break: break-word;
-}
-
-.tokensig-feishu-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  background: rgba(var(--sheen-rgb), 0.08);
-  color: var(--accent-cyan);
-  font-size: 0.8rem;
-  flex-shrink: 0;
-}
-
-.tokensig-feishu-icon.is-custom {
-  background: rgba(var(--accent-gold-rgb), 0.18);
-  color: var(--accent-gold);
-}
-
-.tokensig-feishu-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 0.78rem;
-  color: var(--text-muted);
-}
-
-.tokensig-redirect-chip {
-  font-family: "Azeret Mono", "Noto Sans SC", monospace;
-  color: var(--accent-gold-light);
-}
-
-.tokensig-metrics {
-  margin-top: 16px;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.tokensig-metric {
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: rgba(var(--bg-ink-rgb), 0.45);
-  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.14);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.tokensig-metric-label {
   font-size: 0.76rem;
   color: var(--text-muted);
 }
 
-.tokensig-metric-val {
-  font-family: "Azeret Mono", monospace;
-  font-size: 1.15rem;
-  color: var(--accent-gold);
+/* 双栏原版工作台布局 */
+.tokensig-studio-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(300px, 0.92fr);
+  gap: 24px;
+  align-items: start;
 }
 
-.tokensig-form-panel {
+.tokensig-controls-col {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 12px;
+  min-width: 0;
 }
 
-.tokensig-field {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+.tokensig-row {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
 }
 
-.tokensig-label {
-  font-size: 0.86rem;
+.tokensig-row-label {
+  font-size: 0.84rem;
   font-weight: 600;
-  color: var(--text-main);
+  color: var(--text-muted);
+}
+
+.tokensig-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
 }
 
 .tokensig-input {
   width: 100%;
   box-sizing: border-box;
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-radius: 10px;
   border: 1px solid var(--panel-border);
   background: rgba(var(--bg-ink-rgb), 0.52);
   color: var(--text-main);
   font-family: "Noto Sans SC", sans-serif;
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   line-height: 1.45;
   transition: border-color 0.2s ease;
+}
+
+.tokensig-input-with-clear {
+  padding-right: 34px;
 }
 
 .tokensig-input::placeholder {
@@ -327,65 +225,62 @@
 
 .tokensig-mono {
   font-family: "Azeret Mono", monospace;
-  font-size: 0.84rem;
+  font-size: 0.82rem;
 }
 
-.tokensig-chip-row,
-.tokensig-preset-row,
-.tokensig-icon-options {
+.tokensig-clear-btn {
+  position: absolute;
+  right: 8px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(var(--text-muted-rgb), 0.22);
+  color: var(--text-main);
+  font-size: 0.84rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background-color 0.16s ease,
+    color 0.16s ease;
+}
+
+.tokensig-clear-btn:hover,
+.tokensig-clear-btn:focus-visible {
+  background: rgba(var(--accent-gold-rgb), 0.32);
+  color: var(--accent-gold-light);
+}
+
+.tokensig-var-bar {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  align-items: center;
+  padding-left: 78px;
 }
 
-.tokensig-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 9px;
-  border-radius: 8px;
-  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.2);
-  background: rgba(var(--sheen-rgb), 0.05);
-  color: var(--text-muted);
-  font-size: 0.78rem;
+.tokensig-var-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--accent-cyan-rgb), 0.28);
+  background: rgba(var(--accent-cyan-rgb), 0.1);
+  color: var(--accent-cyan);
+  font-family: "Noto Sans SC", "Azeret Mono", sans-serif;
+  font-size: 0.76rem;
+  font-weight: 500;
   cursor: pointer;
   transition:
-    color 0.18s ease,
-    border-color 0.18s ease,
-    background-color 0.18s ease;
+    background-color 0.16s ease,
+    border-color 0.16s ease;
 }
 
-.tokensig-chip code {
-  font-family: "Azeret Mono", monospace;
-  color: var(--accent-cyan);
-}
-
-.tokensig-chip:hover,
-.tokensig-chip:focus-visible {
-  color: var(--text-main);
-  border-color: rgba(var(--accent-cyan-rgb), 0.5);
-  background: rgba(var(--accent-cyan-rgb), 0.1);
-}
-
-.tokensig-preset-label {
-  font-size: 0.78rem;
-  color: var(--text-muted);
-}
-
-.tokensig-preset-btn {
-  padding: 3px 9px;
-  border-radius: 999px;
-  border: 1px solid rgba(var(--accent-gold-rgb), 0.28);
-  background: rgba(var(--accent-gold-rgb), 0.08);
-  color: var(--accent-gold-light);
-  font-size: 0.76rem;
-  cursor: pointer;
-}
-
-.tokensig-preset-btn:hover,
-.tokensig-preset-btn:focus-visible {
-  background: rgba(var(--accent-gold-rgb), 0.18);
+.tokensig-var-pill:hover,
+.tokensig-var-pill:focus-visible {
+  background: rgba(var(--accent-cyan-rgb), 0.2);
+  border-color: rgba(var(--accent-cyan-rgb), 0.52);
 }
 
 .tokensig-segmented {
@@ -394,14 +289,13 @@
   gap: 8px;
 }
 
-.tokensig-seg-btn,
-.tokensig-icon-option {
-  padding: 8px 12px;
+.tokensig-seg-btn {
+  padding: 7px 10px;
   border-radius: 10px;
   border: 1px solid var(--panel-border);
   background: rgba(var(--bg-ink-rgb), 0.42);
   color: var(--text-muted);
-  font-size: 0.84rem;
+  font-size: 0.82rem;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -413,19 +307,334 @@
     background-color 0.18s ease;
 }
 
-.tokensig-seg-btn.is-active,
-.tokensig-icon-option.is-active {
+.tokensig-seg-btn.is-active {
   color: var(--accent-gold);
   border-color: rgba(var(--accent-gold-rgb), 0.55);
   background: rgba(var(--accent-gold-rgb), 0.14);
 }
 
-.tokensig-exp-tag {
-  font-size: 0.68rem;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(var(--accent-violet-rgb), 0.2);
-  color: var(--accent-violet);
+.tokensig-tabs {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  border-bottom: 1px solid rgba(var(--accent-gold-pale-rgb), 0.16);
+  margin-top: 2px;
+}
+
+.tokensig-tab-btn {
+  position: relative;
+  padding: 7px 2px 9px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: "Noto Sans SC", sans-serif;
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 0.18s ease;
+}
+
+.tokensig-tab-btn:hover,
+.tokensig-tab-btn:focus-visible {
+  color: var(--text-main);
+}
+
+.tokensig-tab-btn.is-active {
+  color: var(--accent-cyan);
+}
+
+.tokensig-tab-btn.is-active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent-cyan);
+}
+
+.tokensig-scroll-box {
+  height: 272px;
+  overflow-y: auto;
+  padding: 10px 10px 12px;
+  border-radius: 12px;
+  background: rgba(var(--bg-ink-rgb), 0.36);
+  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.14);
+}
+
+.tokensig-group-tag {
+  display: inline-block;
+  margin: 4px 0 8px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(var(--accent-cyan-rgb), 0.12);
+  color: var(--accent-cyan);
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.tokensig-icon-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.tokensig-icon-cell {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 9px;
+  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.16);
+  background: rgba(var(--panel-rgb), 0.65);
+  color: var(--accent-cyan);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    transform 0.14s ease,
+    border-color 0.16s ease,
+    background-color 0.16s ease;
+}
+
+.tokensig-icon-cell:hover,
+.tokensig-icon-cell:focus-visible {
+  transform: translateY(-1px);
+  border-color: rgba(var(--accent-cyan-rgb), 0.55);
+  background: rgba(var(--accent-cyan-rgb), 0.1);
+}
+
+.tokensig-icon-cell.is-selected {
+  border-width: 2px;
+  border-color: var(--accent-cyan);
+  background: rgba(var(--accent-cyan-rgb), 0.16);
+}
+
+.tokensig-default-link-svg {
+  display: block;
+}
+
+/* 飞书链接预览图标在客户端内统一染为飞书链接蓝 */
+.tokensig-feishu-tint {
+  width: 21px;
+  height: 21px;
+  object-fit: contain;
+  display: block;
+  filter: brightness(0) saturate(100%) invert(44%) sepia(92%) saturate(2150%)
+    hue-rotate(202deg) brightness(101%) contrast(96%);
+}
+
+.tokensig-preset-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tokensig-preset-item {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.16);
+  background: rgba(var(--panel-rgb), 0.55);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease;
+}
+
+.tokensig-preset-item:hover,
+.tokensig-preset-item:focus-visible {
+  border-color: rgba(var(--accent-gold-rgb), 0.48);
+  background: rgba(var(--accent-gold-rgb), 0.1);
+}
+
+.tokensig-preset-name {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.tokensig-preset-val {
+  font-family: "Azeret Mono", "Noto Sans SC", monospace;
+  font-size: 0.78rem;
+  color: var(--accent-cyan);
+}
+
+.tokensig-custom-icon-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+}
+
+.tokensig-custom-icon-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+/* 右栏：山水头图飞书个人名片预览 */
+.tokensig-preview-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.tokensig-profile-card {
+  border-radius: 16px;
+  overflow: hidden;
+  background: rgba(var(--bg-deep-rgb), 0.68);
+  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.22);
+  box-shadow: var(--card-shadow);
+}
+
+.tokensig-card-banner {
+  height: 92px;
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(
+    180deg,
+    rgba(var(--accent-cyan-rgb), 0.28) 0%,
+    rgba(var(--accent-violet-rgb), 0.18) 100%
+  );
+}
+
+.tokensig-card-banner svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.tokensig-banner-sky {
+  fill: rgba(var(--accent-cyan-rgb), 0.18);
+}
+
+.tokensig-banner-mtn-far {
+  fill: rgba(var(--accent-violet-rgb), 0.34);
+}
+
+.tokensig-banner-mtn-near {
+  fill: rgba(var(--bg-midnight-rgb), 0.72);
+}
+
+.tokensig-banner-mist {
+  fill: rgba(var(--bg-deep-rgb), 0.42);
+}
+
+.tokensig-card-body {
+  padding: 0 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tokensig-avatar-ring {
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  margin-top: -27px;
+  position: relative;
+  z-index: 1;
+  padding: 3px;
+  background: rgb(var(--bg-deep-rgb));
+  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.25);
+  box-sizing: border-box;
+}
+
+.tokensig-avatar-core {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--accent-cyan), var(--accent-gold));
+  color: var(--on-accent);
+  font-weight: 700;
+  font-size: 1.05rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tokensig-card-username {
+  font-size: 1.08rem;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.tokensig-sig-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(var(--accent-cyan-rgb), 0.1);
+  border: 1px solid rgba(var(--accent-cyan-rgb), 0.28);
+  color: var(--text-main);
+  font-size: 0.9rem;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.tokensig-sig-icon-slot {
+  width: 21px;
+  height: 21px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--accent-cyan);
+}
+
+.tokensig-sig-text {
+  min-width: 0;
+}
+
+.tokensig-feishu-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.tokensig-redirect-chip {
+  font-family: "Azeret Mono", "Noto Sans SC", monospace;
+  color: var(--accent-gold-light);
+}
+
+.tokensig-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tokensig-metric {
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: rgba(var(--bg-ink-rgb), 0.45);
+  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tokensig-metric-label {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.tokensig-metric-val {
+  font-family: "Azeret Mono", monospace;
+  font-size: 1.12rem;
+  color: var(--accent-gold);
 }
 
 .tokensig-hint {
@@ -457,6 +666,7 @@
 
 .tokensig-form-note {
   font-size: 0.82rem;
+  line-height: 1.6;
   color: var(--text-muted);
 }
 
@@ -477,6 +687,11 @@
     opacity 0.18s ease,
     background-color 0.18s ease,
     border-color 0.18s ease;
+}
+
+.tokensig-btn-full {
+  width: 100%;
+  min-height: 40px;
 }
 
 .tokensig-btn:disabled {
@@ -707,30 +922,8 @@
   color: var(--accent-gold);
 }
 
-.tokensig-guide-summary {
-  list-style: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  cursor: pointer;
-  font-family: "ZCOOL XiaoWei", "Noto Sans SC", serif;
-  font-size: 1.2rem;
-  color: var(--text-main);
-}
-
-.tokensig-guide-summary::-webkit-details-marker {
-  display: none;
-}
-
-.tokensig-guide-toggle {
-  font-family: "Noto Sans SC", sans-serif;
-  font-size: 0.78rem;
-  color: var(--accent-gold);
-}
-
 .tokensig-guide-steps {
-  margin: 16px 0 0;
+  margin: 4px 0 0;
   padding-left: 20px;
   display: flex;
   flex-direction: column;
@@ -764,6 +957,16 @@
 
   .tokensig-panel {
     padding: 18px 16px;
+  }
+
+  .tokensig-row,
+  .tokensig-custom-icon-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .tokensig-var-bar {
+    padding-left: 0;
   }
 
   .tokensig-segmented {

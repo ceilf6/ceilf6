@@ -315,11 +315,13 @@ export function TokenSigAccountSection({
         )}
       </section>
 
-      <details className="tokensig-panel tokensig-guide">
-        <summary className="tokensig-guide-summary">
-          <span>任意企业飞书租户 3 分钟自助接入指引</span>
-          <span className="tokensig-guide-toggle">展开 / 收起</span>
-        </summary>
+      <section
+        className="tokensig-panel tokensig-guide"
+        aria-label="任意企业飞书租户 3 分钟自助接入指引"
+      >
+        <div className="tokensig-panel-head">
+          <h2 className="tokensig-section-title">任意企业飞书租户 3 分钟自助接入指引</h2>
+        </div>
         <ol className="tokensig-guide-steps">
           <li>
             <strong>创建企业自建应用</strong>：在所在企业的飞书开放平台创建一个企业自建应用（纯空壳即可，无需站主人工介入）。
@@ -338,7 +340,7 @@ export function TokenSigAccountSection({
             </div>
           </li>
           <li>
-            <strong>配置纯只读回调地址</strong>：在「事件与回调 → 回调配置」中将请求地址设置为下方 URL，并订阅{" "}
+            <strong>配置纯只读回调地址</strong>：在「事件与回调 → 回调配置」选择「将回调发送至开发者服务器」，将请求地址设置为下方 URL，并订阅{" "}
             <code>url.preview.get</code> 回调（<strong>请勿开启 Encrypt Key</strong>，保持默认明文回调）：
             <div className="tokensig-copy-row">
               <code className="tokensig-inline-code">{TOKENSIG_CALLBACK_URL}</code>
@@ -359,7 +361,7 @@ export function TokenSigAccountSection({
             短链粘贴进飞书个人签名，即刻展示实时 Token 消耗；点击签名将跳转至你在上方配置的合规目标链接。
           </li>
         </ol>
-      </details>
+      </section>
     </>
   );
 }
