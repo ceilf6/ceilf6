@@ -77,11 +77,16 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(formatTokens(25_210_000_000, "en")).toBe("25.21B");
     expect(formatTokens(48_600_000, "en")).toBe("48.6M");
     expect(formatTokens(1_234, "en")).toBe("1.2K");
+    expect(formatTokens(1_250, "en")).toBe("1.2K");
+    expect(formatTokens(1_350, "en")).toBe("1.4K");
+    expect(formatTokens(100_500, "en")).toBe("100K");
     expect(formatTokens(150_000, "en")).toBe("150K");
+    expect(formatTokens(1_125_000, "en")).toBe("1.12M");
     expect(formatTokens(2_521_000_000, "zh")).toBe("25.21亿");
     expect(formatTokens(12_340_000_000, "zh")).toBe("123.4亿");
     expect(formatTokens(48_600_000, "zh")).toBe("4860万");
     expect(formatTokens(12_345, "zh")).toBe("1.2万");
+    expect(formatTokens(12_500, "zh")).toBe("1.2万");
 
     // 后端同组数据与模板对齐（含 byTool 去 CLI 后缀、{total} 别名、空白折叠与固定时间）
     expect(
@@ -496,7 +501,9 @@ describe("TokenSig 飞书签名工坊页", () => {
         "u_user_b",
       );
       expect(screen.queryByTestId("tokensig-revealed-token")).toBeNull();
-      expect(tplInput).toHaveValue("用户B模板 {all}");
+      // 旧账号工作区已通过 key 同步卸载，新账号展示独立表单与服务端模板
+      expect(tplInput.isConnected).toBe(false);
+      expect(screen.getByLabelText("签名文案模板")).toHaveValue("用户B模板 {all}");
     } finally {
       vi.useRealTimers();
     }
@@ -538,6 +545,79 @@ describe("TokenSig 飞书签名工坊页", () => {
       unmount();
       vi.restoreAllMocks();
     }
+  });
+
+  it("较早的 GET 刷新响应晚于写操作返回时不会覆盖最新设备列表，且写操作期间禁用刷新按钮", async () => {
+    let resolveDelayedGet: ((res: Response) => void) | null = null;
+    let getCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          jsonResponse({
+            user: { id: 7, displayName: "测试成员", isCommentAdmin: false },
+            csrfToken: "csrf-race",
+            guestCommentsAllowed: true,
+          }),
+        );
+      }
+      if (url === "/api/tokensig/me/" && method === "GET") {
+        getCount += 1;
+        if (getCount === 1) {
+          return Promise.resolve(
+            jsonResponse({ profile: makeProfile(), devices: [makeDevice()] }),
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          resolveDelayedGet = resolve;
+        });
+      }
+      if (
+        url === "/api/tokensig/me/devices/macbook-pro-01/delete/" &&
+        method === "POST"
+      ) {
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            profile: makeProfile({ deviceCount: 0 }),
+            devices: [],
+          }),
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/tokensig"]}>
+        <SessionProvider>
+          <TokenSig />
+        </SessionProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId("tokensig-device-list")).toHaveTextContent(
+      "MacBook Pro",
+    );
+
+    // 触发一次较慢的手动刷新，随后立即点击保存触发写操作（中止并淘汰旧 GET）
+    fireEvent.click(screen.getByRole("button", { name: "刷新设备列表" }));
+    expect(resolveDelayedGet).not.toBeNull();
+
+    // 在旧 GET 未返回前发起删除
+    fireEvent.click(screen.getByRole("button", { name: "删除设备" }));
+    expect(
+      await screen.findByText("已清除设备「macbook-pro-01」的服务端记录。"),
+    ).toBeInTheDocument();
+
+    // 较早的旧 GET 携带删除前的数据晚到，不应回滚已删除结果
+    await act(async () => {
+      resolveDelayedGet?.(
+        jsonResponse({ profile: makeProfile(), devices: [makeDevice()] }),
+      );
+    });
+    expect(screen.queryByTestId("tokensig-device-list")).toBeNull();
   });
 
   it("TokenSig.css 全部颜色复用 tokens.css 变量，不含裸十六进制或裸 rgb/hsl 色值", () => {

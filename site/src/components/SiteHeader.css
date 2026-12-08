@@ -479,6 +479,18 @@
   }
 }
 
+@media (max-width: 460px) {
+  .site-header-github {
+    display: none;
+  }
+
+  .site-header-nav-link {
+    padding: 6px 4px;
+    font-size: 12px;
+    letter-spacing: 0;
+  }
+}
+
 @media (max-width: 400px) {
   .site-header-inner {
     padding: 0 8px;

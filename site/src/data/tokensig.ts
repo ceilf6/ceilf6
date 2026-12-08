@@ -173,35 +173,51 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function trimTrailingZero(numStr: string): string {
-  if (!numStr.includes(".")) return numStr;
-  return numStr.replace(/0+$/, "").replace(/\.$/, "");
+function formatHalfEvenScaled(
+  n: number,
+  divisor: number,
+  decimals: number,
+): string {
+  const factor = 10 ** decimals;
+  const scaledNum = BigInt(n) * BigInt(factor);
+  const den = BigInt(divisor);
+  let q = scaledNum / den;
+  const rem = scaledNum % den;
+  const twiceRem = rem * 2n;
+  if (twiceRem > den || (twiceRem === den && q % 2n === 1n)) {
+    q += 1n;
+  }
+  if (decimals === 0) return q.toString();
+  const raw = q.toString().padStart(decimals + 1, "0");
+  const intPart = raw.slice(0, -decimals);
+  const fracPart = raw.slice(-decimals).replace(/0+$/, "");
+  return fracPart ? `${intPart}.${fracPart}` : intPart;
 }
 
-/** 与服务端 tokensig/services.py 及 CLI src/format.mjs 保持逐档一致的缩放规则。 */
+/** 与服务端 tokensig/services.py 及 Python 定点舍入（round half to even）保持逐项一致。 */
 export function formatTokens(count: number, unit: TokenSigUnit = "en"): string {
   const n = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0));
   if (unit === "zh") {
     if (n >= 100_000_000) {
       const decimals = n >= 10_000_000_000 ? 1 : 2;
-      return `${trimTrailingZero((n / 100_000_000).toFixed(decimals))}亿`;
+      return `${formatHalfEvenScaled(n, 100_000_000, decimals)}亿`;
     }
     if (n >= 10_000) {
       const decimals = n >= 1_000_000 ? 0 : 1;
-      return `${trimTrailingZero((n / 10_000).toFixed(decimals))}万`;
+      return `${formatHalfEvenScaled(n, 10_000, decimals)}万`;
     }
     return String(n);
   }
   if (n >= 1_000_000_000) {
-    return `${trimTrailingZero((n / 1_000_000_000).toFixed(2))}B`;
+    return `${formatHalfEvenScaled(n, 1_000_000_000, 2)}B`;
   }
   if (n >= 1_000_000) {
     const decimals = n >= 100_000_000 ? 0 : n >= 10_000_000 ? 1 : 2;
-    return `${trimTrailingZero((n / 1_000_000).toFixed(decimals))}M`;
+    return `${formatHalfEvenScaled(n, 1_000_000, decimals)}M`;
   }
   if (n >= 1_000) {
     const decimals = n >= 100_000 ? 0 : 1;
-    return `${trimTrailingZero((n / 1_000).toFixed(decimals))}K`;
+    return `${formatHalfEvenScaled(n, 1_000, decimals)}K`;
   }
   return String(n);
 }
