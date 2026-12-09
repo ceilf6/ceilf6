@@ -24,10 +24,10 @@ export function normalizePath(pathname: string): string {
   return decodePathPreservingEncodedSlashes(pathname).replace(/\/+$/, "").toLowerCase();
 }
 
-/** 沉浸式证书查看器：/viewer 与旧直链 /viewer.html */
+/** 沉浸式证书查看器：规范路径 /awards/viewer 与旧链 /viewer、/viewer.html */
 export function isViewerPath(pathname: string): boolean {
   const p = normalizePath(pathname);
-  return p === "/viewer" || p === "/viewer.html";
+  return p === "/awards/viewer" || p === "/viewer" || p === "/viewer.html";
 }
 
 /** 首页：/ 与旧直链 /index.html */
@@ -37,19 +37,20 @@ export function isHomePath(pathname: string): boolean {
 }
 
 /**
- * 由 PageTransition 包裹、切换时有退场动画的页面路由。其余路径（/viewer.html、/index.html、
- * /blog.html、/vlog.html 及未知路径）是不挂 PageTransition 的重定向路由，离开时没有退场动画。
+ * 由 PageTransition 包裹、切换时有退场动画的页面路由。其余路径（/viewer、/viewer.html、
+ * /tokensig、/index.html、/blog.html、/vlog.html 及未知路径）是不挂 PageTransition 的重定向路由，
+ * 离开时没有退场动画。
  */
 export function hasPageTransition(pathname: string): boolean {
   const p = normalizePath(pathname);
   return (
     p === "" ||
     p === "/awards" ||
+    p === "/awards/viewer" ||
     p === "/blog" ||
     p === "/vlog" ||
-    p === "/viewer" ||
     p === "/workshop" ||
-    p === "/tokensig" ||
+    p === "/workshop/tokensig" ||
     /^\/blog\/[^/]+$/.test(p)
   );
 }

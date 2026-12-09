@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, useNavigate } from "react-router";
+import { MemoryRouter, useLocation, useNavigate } from "react-router";
 import { SPLASH_KEY } from "./components/SplashScreen";
 import { awards } from "./data/awards";
 import App, { AppRoutes } from "./App";
@@ -65,9 +65,13 @@ describe("routes", () => {
     at(p);
     expect(screen.getByTestId(`page-${p.slice(1)}`)).toBeInTheDocument();
   });
-  it("/viewer 渲染查看器", () => {
-    at("/viewer?img=1");
+  it("/awards/viewer 与 /workshop/tokensig 渲染对应二级页面", () => {
+    const { unmount } = at("/awards/viewer?img=1");
     expect(screen.getByTestId("page-viewer")).toBeInTheDocument();
+    unmount();
+
+    at("/workshop/tokensig");
+    expect(screen.getByTestId("page-tokensig")).toBeInTheDocument();
   });
   it.each([
     ["/blog.html", "page-blog"],
@@ -76,11 +80,81 @@ describe("routes", () => {
     at(p);
     expect(screen.getByTestId(tid)).toBeInTheDocument();
   });
-  it("legacy /viewer.html?img=2 保留 query 重定向", () => {
-    at("/viewer.html?img=2");
-    const viewer = screen.getByTestId("page-viewer");
-    expect(viewer).toBeInTheDocument();
-    expect(screen.getByAltText(awards[2].alt)).toBeInTheDocument();
+  it("legacy /viewer?img=2 与 /viewer.html?img=2 保留 query、hash 与 state.from 重定向至 /awards/viewer", () => {
+    function LocationProbe() {
+      const loc = useLocation();
+      const from =
+        typeof loc.state === "object" && loc.state !== null && "from" in loc.state
+          ? String((loc.state as { from?: unknown }).from)
+          : "";
+      return (
+        <output data-testid="loc-probe">
+          {loc.pathname}
+          {loc.search}
+          {loc.hash}|{from}
+        </output>
+      );
+    }
+
+    for (const legacyPath of ["/viewer", "/viewer.html"]) {
+      const { unmount } = render(
+        <MemoryRouter
+          initialEntries={[
+            {
+              pathname: legacyPath,
+              search: "?img=2",
+              hash: "#top",
+              state: { from: "/awards" },
+            },
+          ]}
+        >
+          <LocationProbe />
+          <AppRoutes />
+        </MemoryRouter>,
+      );
+      expect(screen.getByTestId("page-viewer")).toBeInTheDocument();
+      expect(screen.getByAltText(awards[2].alt)).toBeInTheDocument();
+      expect(screen.getByTestId("loc-probe")).toHaveTextContent(
+        "/awards/viewer?img=2#top|/awards",
+      );
+      unmount();
+    }
+  });
+  it("legacy /tokensig?foo=1#sec 保留 query、hash 与 state 重定向至 /workshop/tokensig", () => {
+    function LocationProbe() {
+      const loc = useLocation();
+      const source =
+        typeof loc.state === "object" && loc.state !== null && "source" in loc.state
+          ? String((loc.state as { source?: unknown }).source)
+          : "";
+      return (
+        <output data-testid="loc-probe">
+          {loc.pathname}
+          {loc.search}
+          {loc.hash}|{source}
+        </output>
+      );
+    }
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          {
+            pathname: "/tokensig",
+            search: "?foo=1",
+            hash: "#sec",
+            state: { source: "bookmark" },
+          },
+        ]}
+      >
+        <LocationProbe />
+        <AppRoutes />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("page-tokensig")).toBeInTheDocument();
+    expect(screen.getByTestId("loc-probe")).toHaveTextContent(
+      "/workshop/tokensig?foo=1#sec|bookmark",
+    );
   });
   it("未知路径回主页", () => {
     at("/nonsense");
@@ -184,10 +258,18 @@ describe("跨页滚动复位", () => {
 });
 
 describe("全站顶栏挂载边界与会话同步", () => {
-  it("/viewer、/viewer/ 与 /viewer.html 不渲染顶栏，其余路由固定渲染顶栏", () => {
+  it("/awards/viewer 及旧链 /viewer、/viewer.html 不渲染顶栏，其余路由固定渲染顶栏", () => {
     sessionStorage.setItem(SPLASH_KEY, "1");
 
-    for (const viewerPath of ["/viewer?img=1", "/viewer/?img=1", "/viewer.html?img=1", "/v%69ewer?img=1"]) {
+    for (const viewerPath of [
+      "/awards/viewer?img=1",
+      "/awards/viewer/?img=1",
+      "/awards/v%69ewer?img=1",
+      "/viewer?img=1",
+      "/viewer/?img=1",
+      "/viewer.html?img=1",
+      "/v%69ewer?img=1",
+    ]) {
       const { unmount } = render(
         <MemoryRouter initialEntries={[viewerPath]}>
           <App />
@@ -198,7 +280,16 @@ describe("全站顶栏挂载边界与会话同步", () => {
       unmount();
     }
 
-    for (const normalPath of ["/", "/blog", "/vlog", "/awards", "/viewer%2F?img=1"]) {
+    for (const normalPath of [
+      "/",
+      "/blog",
+      "/vlog",
+      "/awards",
+      "/workshop",
+      "/workshop/tokensig",
+      "/tokensig",
+      "/viewer%2F?img=1",
+    ]) {
       const { unmount } = render(
         <MemoryRouter initialEntries={[normalPath]}>
           <App />
@@ -578,7 +669,7 @@ describe("主题装饰挂载", () => {
     const navigate = useNavigate();
     return (
       <div>
-        <button onClick={() => navigate("/viewer?img=1")}>to-viewer</button>
+        <button onClick={() => navigate("/awards/viewer?img=1")}>to-viewer</button>
         <button onClick={() => navigate("/awards")}>to-awards</button>
         <button onClick={() => navigate("/")}>to-home</button>
       </div>
@@ -587,7 +678,7 @@ describe("主题装饰挂载", () => {
 
   it("二级页渲染全局层；首页不渲染全局层，但首幕与窗帘各一份", async () => {
     sessionStorage.setItem(SPLASH_KEY, "1");
-    for (const path of ["/blog", "/awards", "/vlog", "/blog/student"]) {
+    for (const path of ["/blog", "/awards", "/vlog", "/workshop", "/workshop/tokensig", "/blog/student"]) {
       const { unmount } = render(
         <MemoryRouter initialEntries={[path]}>
           <App />
@@ -610,9 +701,15 @@ describe("主题装饰挂载", () => {
     }
   });
 
-  it("查看器（含 /viewer/ 与旧直链）从首次挂载起就不渲染任何装饰", () => {
+  it("查看器（含 /awards/viewer 与旧直链 /viewer、/viewer.html）从首次挂载起就不渲染任何装饰", () => {
     sessionStorage.setItem(SPLASH_KEY, "1");
-    for (const path of ["/viewer?img=1", "/viewer/?img=1", "/viewer.html?img=1"]) {
+    for (const path of [
+      "/awards/viewer?img=1",
+      "/awards/viewer/?img=1",
+      "/viewer?img=1",
+      "/viewer/?img=1",
+      "/viewer.html?img=1",
+    ]) {
       const { unmount } = render(
         <MemoryRouter initialEntries={[path]}>
           <App />

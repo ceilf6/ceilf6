@@ -8,9 +8,9 @@ import { __resetFxQuality, getFxQuality, startFxProbe } from "../fx/quality";
 
 const at = (search: string, state?: unknown) =>
   render(
-    <MemoryRouter initialEntries={[{ pathname: "/viewer", search, state }]}>
+    <MemoryRouter initialEntries={[{ pathname: "/awards/viewer", search, state }]}>
       <Routes>
-        <Route path="/viewer" element={<Viewer />} />
+        <Route path="/awards/viewer" element={<Viewer />} />
         <Route path="/awards" element={<div data-testid="awards-probe" />} />
         <Route path="/" element={<div data-testid="home-probe" />} />
       </Routes>
@@ -106,7 +106,7 @@ describe("Viewer", () => {
         <StateProbe />
         <Routes>
           <Route path="/awards" element={<WaterfallGallery />} />
-          <Route path="/viewer" element={<Viewer />} />
+          <Route path="/awards/viewer" element={<Viewer />} />
           <Route path="/" element={<div data-testid="home-probe" />} />
         </Routes>
       </BrowserRouter>,

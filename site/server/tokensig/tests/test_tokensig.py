@@ -148,6 +148,14 @@ class TokenSigApiTests(TestCase):
         token = data["writeToken"]
         self.assertTrue(token.startswith("ts_live_"))
         self.assertEqual(data["profile"]["iconKey"], "")
+        self.assertEqual(
+            DEFAULT_REDIRECT_URL, "https://www.wangjinghong.com/workshop/tokensig"
+        )
+        self.assertEqual(
+            TokenSigProfile._meta.get_field("redirect_url").default,
+            "https://www.wangjinghong.com/tokensig",
+        )
+        self.assertEqual(data["profile"]["redirectUrl"], DEFAULT_REDIRECT_URL)
         expected_sig_suffix = f"/api/tokensig/u/{data['profile']['publicId']}"
         self.assertTrue(data["profile"]["signatureUrl"].endswith(expected_sig_suffix))
         self.assertFalse(data["profile"]["signatureUrl"].endswith("/"))
@@ -233,6 +241,7 @@ class TokenSigApiTests(TestCase):
 
         # Valid updates
         valid_urls = [
+            "https://www.wangjinghong.com/workshop/tokensig",
             "https://www.wangjinghong.com/tokensig",
             "https://acme.feishu.cn/wiki/ExampleDocToken123456",
             "https://team.larkoffice.com/docx/abc123",
@@ -436,7 +445,7 @@ class TokenSigApiTests(TestCase):
         ):
             redir_susp = self.client.get(suspended_path)
             self.assertEqual(redir_susp.status_code, 302)
-            self.assertEqual(redir_susp["Location"], "/tokensig")
+            self.assertEqual(redir_susp["Location"], "/workshop/tokensig")
 
         # 3. Inactive user -> 403
         TokenSigProfile.objects.filter(public_id=public_id).update(is_suspended=False)
@@ -468,7 +477,7 @@ class TokenSigApiTests(TestCase):
         ):
             redir_orphan = self.client.get(orphan_path)
             self.assertEqual(redir_orphan.status_code, 302)
-            self.assertEqual(redir_orphan["Location"], "/tokensig")
+            self.assertEqual(redir_orphan["Location"], "/workshop/tokensig")
 
     def test_report_rechecks_suspension_and_rotation_inside_transaction(self) -> None:
         profile_data, token, _ = self._init_profile()
@@ -957,7 +966,7 @@ class TokenSigApiTests(TestCase):
                 ):
                     redir = self.client.get(ks_path)
                     self.assertEqual(redir.status_code, 302)
-                    self.assertEqual(redir["Location"], "/tokensig")
+                    self.assertEqual(redir["Location"], "/workshop/tokensig")
                 self.assertEqual(self.client.get("/api/me/").status_code, 200)
 
     def test_shanghai_window_aggregation_and_offline_zeroing(self) -> None:
@@ -1013,7 +1022,7 @@ from django.db import connections
 from django.test import Client
 from django.utils import timezone
 from accounts.tests.helpers import gen_test_credential
-from tokensig.models import TokenSigDevice, TokenSigProfile
+from tokensig.models import DEFAULT_REDIRECT_URL, TokenSigDevice, TokenSigProfile
 
 User = get_user_model()
 user = User.objects.create_user("u_race", "race@example.com", gen_test_credential(), display_name="race")
@@ -1731,7 +1740,7 @@ class TokenSigChatCardAndCrawlerTests(TestCase):
                     HTTP_USER_AGENT="Mozilla/5.0 Chrome/131.0.0.0",
                 )
                 self.assertEqual(res_ks_human.status_code, 302)
-                self.assertEqual(res_ks_human["Location"], "/tokensig")
+                self.assertEqual(res_ks_human["Location"], "/workshop/tokensig")
 
         # 3) Suspended profile -> 200 fallback HTML
         TokenSigProfile.objects.filter(pk=self.profile.pk).update(is_suspended=True)

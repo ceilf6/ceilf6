@@ -68,7 +68,7 @@ const ui = () => (
   <MemoryRouter initialEntries={["/"]}>
     <Routes>
       <Route path="/" element={<WaterfallGallery />} />
-      <Route path="/viewer" element={<ViewerProbe />} />
+      <Route path="/awards/viewer" element={<ViewerProbe />} />
     </Routes>
   </MemoryRouter>
 );
@@ -93,7 +93,7 @@ describe("WaterfallGallery", () => {
     expect(screen.getByTestId("viewer-probe")).toBeInTheDocument();
   });
 
-  it("点击第 N 张卡进入 /viewer?img=N", () => {
+  it("点击第 N 张卡进入 /awards/viewer?img=N", () => {
     setup();
     fireEvent.click(screen.getByAltText(awards[3].alt));
     const probe = screen.getByTestId("viewer-probe");
@@ -107,7 +107,7 @@ describe("WaterfallGallery", () => {
       <MemoryRouter initialEntries={["/awards"]}>
         <Routes>
           <Route path="/awards" element={<WaterfallGallery />} />
-          <Route path="/viewer" element={<ViewerProbe />} />
+          <Route path="/awards/viewer" element={<ViewerProbe />} />
         </Routes>
       </MemoryRouter>,
     );
@@ -119,7 +119,7 @@ describe("WaterfallGallery", () => {
       <MemoryRouter initialEntries={["/awards"]}>
         <Routes>
           <Route path="/awards" element={<WaterfallGallery />} />
-          <Route path="/viewer" element={<ViewerProbe />} />
+          <Route path="/awards/viewer" element={<ViewerProbe />} />
         </Routes>
       </MemoryRouter>,
     );

@@ -483,7 +483,7 @@ function TokenSigWorkspace({
         confirmRotate={confirmRotate}
         copiedTarget={copiedTarget}
         cliInitCommands={cliInitCommands}
-        loginHref={`/accounts/login/?next=${encodeURIComponent("/tokensig")}`}
+        loginHref={`/accounts/login/?next=${encodeURIComponent("/workshop/tokensig")}`}
         onReload={handleReload}
         onInit={() => void handleInitProfile()}
         onRequestRotate={() => setConfirmRotate(true)}

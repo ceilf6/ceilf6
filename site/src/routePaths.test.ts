@@ -17,11 +17,22 @@ describe("routePaths", () => {
     expect(normalizePath("/viewer//")).toBe("/viewer");
   });
 
-  it("isViewerPath 覆盖新路由与旧直链", () => {
-    for (const p of ["/viewer", "/viewer/", "/Viewer", "/viewer.html", "/v%69ewer", "/viewer%2Ehtml"]) {
+  it("isViewerPath 覆盖规范路径 /awards/viewer 与旧链 /viewer、/viewer.html", () => {
+    for (const p of [
+      "/awards/viewer",
+      "/awards/viewer/",
+      "/Awards/Viewer",
+      "/awards/v%69ewer",
+      "/viewer",
+      "/viewer/",
+      "/Viewer",
+      "/viewer.html",
+      "/v%69ewer",
+      "/viewer%2Ehtml",
+    ]) {
       expect(isViewerPath(p)).toBe(true);
     }
-    for (const p of ["/", "/awards", "/viewers", "/blog/viewer", "/viewer%2F"]) {
+    for (const p of ["/", "/awards", "/viewers", "/blog/viewer", "/viewer%2F", "/awards/viewer%2F"]) {
       expect(isViewerPath(p)).toBe(false);
     }
   });
@@ -39,17 +50,51 @@ describe("routePaths", () => {
 describe("装饰相关路由判断", () => {
   it("hasPageTransition：内容页有退场动画，重定向与未知路径没有", async () => {
     const { hasPageTransition } = await import("./routePaths");
-    for (const p of ["/", "/awards", "/blog", "/vlog", "/viewer", "/viewer/", "/workshop", "/tokensig", "/blog/student"]) {
+    for (const p of [
+      "/",
+      "/awards",
+      "/awards/viewer",
+      "/awards/viewer/",
+      "/blog",
+      "/vlog",
+      "/workshop",
+      "/workshop/tokensig",
+      "/workshop/tokensig/",
+      "/blog/student",
+    ]) {
       expect(hasPageTransition(p)).toBe(true);
     }
-    for (const p of ["/viewer.html", "/index.html", "/blog.html", "/vlog.html", "/notes/x", "/blog/a/b"]) {
+    for (const p of [
+      "/viewer",
+      "/viewer/",
+      "/viewer.html",
+      "/tokensig",
+      "/tokensig/",
+      "/index.html",
+      "/blog.html",
+      "/vlog.html",
+      "/notes/x",
+      "/blog/a/b",
+    ]) {
       expect(hasPageTransition(p)).toBe(false);
     }
   });
 
   it("showsGlobalDecor：首页与查看器不显示二级页全局装饰层", async () => {
     const { showsGlobalDecor } = await import("./routePaths");
-    for (const p of ["/blog", "/awards", "/vlog", "/workshop", "/tokensig", "/blog/student"]) expect(showsGlobalDecor(p)).toBe(true);
-    for (const p of ["/", "/index.html", "/viewer", "/viewer.html"]) expect(showsGlobalDecor(p)).toBe(false);
+    for (const p of [
+      "/blog",
+      "/awards",
+      "/vlog",
+      "/workshop",
+      "/workshop/tokensig",
+      "/tokensig",
+      "/blog/student",
+    ]) {
+      expect(showsGlobalDecor(p)).toBe(true);
+    }
+    for (const p of ["/", "/index.html", "/awards/viewer", "/viewer", "/viewer.html"]) {
+      expect(showsGlobalDecor(p)).toBe(false);
+    }
   });
 });

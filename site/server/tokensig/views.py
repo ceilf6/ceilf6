@@ -25,7 +25,7 @@ from django.views.decorators.csrf import csrf_exempt, csrf_protect
 
 from config.http import json_no_store
 from config.middleware import NO_STORE_CACHE_CONTROL
-from tokensig.models import TokenSigDevice, TokenSigProfile
+from tokensig.models import DEFAULT_REDIRECT_URL, TokenSigDevice, TokenSigProfile
 from tokensig.ratelimit import (
     consume_delete_device_rate_limit,
     consume_report_rate_limit,
@@ -482,6 +482,7 @@ def _me_init_post(request: HttpRequest) -> JsonResponse:
                 public_id=public_id,
                 write_token_hash=token_hash,
                 write_token_prefix=token_prefix,
+                redirect_url=DEFAULT_REDIRECT_URL,
             )
     except IntegrityError:
         return json_no_store(
@@ -917,7 +918,7 @@ def redirect_view(request: HttpRequest, public_id: str) -> HttpResponse:
             html_body, content_type="text/html; charset=utf-8", status=200
         )
     else:
-        target = "/tokensig"
+        target = "/workshop/tokensig"
         if active_profile is not None:
             valid_url, err = validate_redirect_url(active_profile.redirect_url)
             if err is None and valid_url:

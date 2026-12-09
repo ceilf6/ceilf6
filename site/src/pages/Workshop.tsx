@@ -23,7 +23,7 @@ const WORKSHOP_ITEMS: readonly WorkshopItem[] = [
     description:
       "支持 Claude Code、Codex CLI、Antigravity、Gemini CLI、OpenCode 与 Cline/Roo 等主流工具的本地统计，多台电脑按上海时区统一聚合；邮箱验证登录即可生成专属短链，任意企业飞书租户 3 分钟自助接入。",
     highlights: ["多设备聚合", "纯只读回调", "自定义跳转域名"],
-    to: "/tokensig",
+    to: "/workshop/tokensig",
     actionLabel: "进入配置工坊",
   },
 ];

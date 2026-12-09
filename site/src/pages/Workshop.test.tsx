@@ -11,7 +11,7 @@ const workshopCss = readFileSync(
 );
 
 describe("Workshop 数字工坊页", () => {
-  it("渲染标题、设置 document.title，并展示指向 /tokensig 的 tokenSig 主推卡片", () => {
+  it("渲染标题、设置 document.title，并展示指向 /workshop/tokensig 的 tokenSig 主推卡片", () => {
     render(
       <MemoryRouter initialEntries={["/workshop"]}>
         <Workshop />
@@ -22,7 +22,7 @@ describe("Workshop 数字工坊页", () => {
     expect(screen.getByRole("heading", { level: 1, name: "数字工坊" })).toBeInTheDocument();
 
     const card = screen.getByTestId("workshop-card-tokensig");
-    expect(card).toHaveAttribute("href", "/tokensig");
+    expect(card).toHaveAttribute("href", "/workshop/tokensig");
     expect(card).toHaveTextContent("tokenSig · 飞书 AI Token 实时签名");
   });
 

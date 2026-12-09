@@ -123,7 +123,7 @@ export function TokenSigPreviewStudio({
                 className="tokensig-input tokensig-input-with-clear tokensig-mono"
                 value={redirectUrl}
                 onChange={(e) => onChangeRedirectUrl(e.target.value)}
-                placeholder="https://www.wangjinghong.com/tokensig 或企业飞书云文档链接"
+                placeholder="https://www.wangjinghong.com/workshop/tokensig 或企业飞书云文档链接"
               />
               {redirectUrl && (
                 <button
