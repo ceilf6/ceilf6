@@ -6,7 +6,11 @@ from django.conf import settings
 from django.db import models
 
 DEFAULT_TEMPLATE = "总计 tokens: {all} · 今日 {today}"
-DEFAULT_REDIRECT_URL = "https://www.wangjinghong.com/tokensig"
+# Keep the historical field default literal stable so Django never emits an AlterField
+# migration that triggers SQLite `_remake_table` (which drops `sqlite_sequence`).
+# Application code always uses `DEFAULT_REDIRECT_URL`.
+_MODEL_FIELD_DEFAULT_REDIRECT_URL = "https://www.wangjinghong.com/tokensig"
+DEFAULT_REDIRECT_URL = "https://www.wangjinghong.com/workshop/tokensig"
 UNIT_EN = "en"
 UNIT_ZH = "zh"
 UNIT_CHOICES = (
@@ -68,7 +72,7 @@ class TokenSigProfile(models.Model):
     redirect_url = models.URLField(
         max_length=512,
         blank=True,
-        default=DEFAULT_REDIRECT_URL,
+        default=_MODEL_FIELD_DEFAULT_REDIRECT_URL,
         verbose_name="点击跳转链接",
     )
     is_suspended = models.BooleanField(

@@ -71,7 +71,7 @@ export interface TemplatePreset {
 }
 
 export const DEFAULT_TEMPLATE = "总计 tokens: {all} · 今日 {today}";
-export const DEFAULT_REDIRECT_URL = "https://www.wangjinghong.com/tokensig";
+export const DEFAULT_REDIRECT_URL = "https://www.wangjinghong.com/workshop/tokensig";
 export const DEFAULT_PREVIEW_ICON_KEY =
   "img_v3_02e1_cf42a888-b257-4f5a-9ad7-22317623e75g";
 export const MAX_TEMPLATE_LENGTH = 200;

@@ -24,10 +24,16 @@ import TokenSig from "./pages/TokenSig";
 
 const Note = lazy(() => import("./pages/Note"));
 
-/** 旧站 .html 直链的站内兜底：Nginx 301（cutover Stage B）之前/失效时依然可达 */
+/** 兼容旧看图路径（/viewer、/viewer.html），透传 query、hash 与来源 state */
 function LegacyViewerRedirect() {
-  const { search } = useLocation();
-  return <Navigate to={`/viewer${search}`} replace />;
+  const { search, hash, state } = useLocation();
+  return <Navigate to={`/awards/viewer${search}${hash}`} state={state} replace />;
+}
+
+/** 兼容旧 tokenSig 路径（/tokensig），透传 query、hash 与 state */
+function LegacyTokenSigRedirect() {
+  const { search, hash, state } = useLocation();
+  return <Navigate to={`/workshop/tokensig${search}${hash}`} state={state} replace />;
 }
 
 /**
@@ -39,11 +45,11 @@ export function AppRoutes({ location }: { location?: Location }) {
     <Routes location={location}>
       <Route path="/" element={<Home />} />
       <Route path="/awards" element={<Awards />} />
+      <Route path="/awards/viewer" element={<Viewer />} />
       <Route path="/blog" element={<Blog />} />
       <Route path="/vlog" element={<Vlog />} />
-      <Route path="/viewer" element={<Viewer />} />
       <Route path="/workshop" element={<Workshop />} />
-      <Route path="/tokensig" element={<TokenSig />} />
+      <Route path="/workshop/tokensig" element={<TokenSig />} />
       <Route
         path="/blog/:slug"
         element={
@@ -54,7 +60,9 @@ export function AppRoutes({ location }: { location?: Location }) {
       />
       <Route path="/blog.html" element={<Navigate to="/blog" replace />} />
       <Route path="/vlog.html" element={<Navigate to="/vlog" replace />} />
+      <Route path="/viewer" element={<LegacyViewerRedirect />} />
       <Route path="/viewer.html" element={<LegacyViewerRedirect />} />
+      <Route path="/tokensig" element={<LegacyTokenSigRedirect />} />
       <Route path="/index.html" element={<Navigate to="/" replace />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

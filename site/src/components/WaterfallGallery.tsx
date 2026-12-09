@@ -24,7 +24,7 @@ function GalleryCard({
   const ref = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<LoadState>("loading");
   const navigate = useNavigate();
-  const openViewer = () => navigate(`/viewer?img=${index}`, { state: { from } });
+  const openViewer = () => navigate(`/awards/viewer?img=${index}`, { state: { from } });
 
   useLayoutEffect(() => {
     const el = ref.current;

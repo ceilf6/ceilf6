@@ -29,3 +29,8 @@
 作业实现、后端、验证脚本、运行说明和 AI 使用声明都放在 `site/`。根 `README.md` 用于 GitHub Profile，课程入口直接指向 `site/README.md`。提交前以 PR 相对 `main` 的文件清单核对范围。
 
 主线优先交付开发 agent 能自行实现、验证、评审并合并的小步。需要站主开通付费服务、提供密钥或完成第三方审核的能力单独排入后续 Issue。先用可复现的本地配置走通完整流程，分别记录本地验证与真实公网验收结果。
+
+## 全站 URL 层级规范
+
+- 凡从一级导航 Tab 进入的二级页面，规范路径必须挂在该一级栏目路径之下（`/<一级栏目>/<子页面>`），例如 `/blog/:slug`、`/awards/viewer`、`/workshop/tokensig`；禁止将附属二级页面新增到根路径。
+- 存量旧路径（如 `/viewer`、`/viewer.html`、`/tokensig`）须保留站内兼容重定向（`replace`），并完整透传 `search`、`hash` 与 `location.state`，避免破坏外部书签或历史链接。

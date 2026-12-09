@@ -35,7 +35,7 @@ function makeProfile(overrides: Record<string, unknown> = {}) {
     template: "总计 tokens: {all} · 今日 {today}",
     unit: "en",
     iconKey: "",
-    redirectUrl: "https://www.wangjinghong.com/tokensig",
+    redirectUrl: "https://www.wangjinghong.com/workshop/tokensig",
     isSuspended: false,
     previewText: "总计 tokens: 1.5M · 今日 200K",
     totals: {
@@ -130,7 +130,8 @@ describe("TokenSig 飞书签名工坊页", () => {
       "acme.feishu.cn",
     );
     expect(inspectRedirectUrl("https://evil.example.com/phish").allowed).toBe(false);
-    expect(inspectRedirectUrl("http://www.wangjinghong.com/tokensig").allowed).toBe(false);
+    expect(inspectRedirectUrl("http://www.wangjinghong.com/workshop/tokensig").allowed).toBe(false);
+    expect(inspectRedirectUrl("https://www.wangjinghong.com/tokensig").allowed).toBe(true);
     expect(inspectRedirectUrl("https://applink.feishu.cn/wiki/Abc").allowed).toBe(false);
     expect(extractRedirectHost("javascript:alert(1)")).toBeNull();
   });
@@ -142,7 +143,7 @@ describe("TokenSig 飞书签名工坊页", () => {
 
     const user = userEvent.setup();
     render(
-      <MemoryRouter initialEntries={["/tokensig"]}>
+      <MemoryRouter initialEntries={["/workshop/tokensig"]}>
         <SessionProvider>
           <TokenSig />
         </SessionProvider>
@@ -152,7 +153,7 @@ describe("TokenSig 飞书签名工坊页", () => {
     const loginLink = await screen.findByRole("link", { name: "登录以开通服务" });
     expect(loginLink).toHaveAttribute(
       "href",
-      `/accounts/login/?next=${encodeURIComponent("/tokensig")}`,
+      `/accounts/login/?next=${encodeURIComponent("/workshop/tokensig")}`,
     );
 
     const preview = screen.getByTestId("tokensig-preview-text");
@@ -243,7 +244,7 @@ describe("TokenSig 飞书签名工坊页", () => {
 
     const user = userEvent.setup();
     render(
-      <MemoryRouter initialEntries={["/tokensig"]}>
+      <MemoryRouter initialEntries={["/workshop/tokensig"]}>
         <SessionProvider>
           <TokenSig />
         </SessionProvider>
@@ -323,7 +324,7 @@ describe("TokenSig 飞书签名工坊页", () => {
 
     const user = userEvent.setup();
     render(
-      <MemoryRouter initialEntries={["/tokensig"]}>
+      <MemoryRouter initialEntries={["/workshop/tokensig"]}>
         <SessionProvider>
           <SessionToastBridge>
             <TokenSig />
@@ -429,7 +430,7 @@ describe("TokenSig 飞书签名工坊页", () => {
 
     const user = userEvent.setup();
     render(
-      <MemoryRouter initialEntries={["/tokensig"]}>
+      <MemoryRouter initialEntries={["/workshop/tokensig"]}>
         <SessionProvider>
           <SessionToastBridge>
             <TokenSig />
@@ -468,7 +469,7 @@ describe("TokenSig 飞书签名工坊页", () => {
 
     const user = userEvent.setup();
     render(
-      <MemoryRouter initialEntries={["/tokensig"]}>
+      <MemoryRouter initialEntries={["/workshop/tokensig"]}>
         <SessionProvider>
           <TokenSig />
         </SessionProvider>
@@ -518,7 +519,7 @@ describe("TokenSig 飞书签名工坊页", () => {
     });
 
     render(
-      <MemoryRouter initialEntries={["/tokensig"]}>
+      <MemoryRouter initialEntries={["/workshop/tokensig"]}>
         <SessionProvider>
           <SessionToastBridge>
             <TokenSig />
@@ -589,7 +590,7 @@ describe("TokenSig 飞书签名工坊页", () => {
       });
 
       const { unmount } = render(
-        <MemoryRouter initialEntries={["/tokensig"]}>
+        <MemoryRouter initialEntries={["/workshop/tokensig"]}>
           <SessionProvider>
             <TokenSig />
           </SessionProvider>
@@ -652,7 +653,7 @@ describe("TokenSig 飞书签名工坊页", () => {
     });
 
     render(
-      <MemoryRouter initialEntries={["/tokensig"]}>
+      <MemoryRouter initialEntries={["/workshop/tokensig"]}>
         <SessionProvider>
           <SessionToastBridge>
             <TokenSig />
@@ -734,7 +735,7 @@ describe("TokenSig 飞书签名工坊页", () => {
 
     try {
       const { rerender } = render(
-        <MemoryRouter initialEntries={["/tokensig"]}>
+        <MemoryRouter initialEntries={["/workshop/tokensig"]}>
           <SessionProvider>
             <SessionToastBridge>
               <ExternalNotifier />
@@ -814,7 +815,7 @@ describe("TokenSig 飞书签名工坊页", () => {
     });
 
     render(
-      <MemoryRouter initialEntries={["/tokensig"]}>
+      <MemoryRouter initialEntries={["/workshop/tokensig"]}>
         <SessionProvider>
           <SessionToastBridge>
             <TokenSig />

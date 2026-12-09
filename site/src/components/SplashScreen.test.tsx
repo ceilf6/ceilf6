@@ -53,7 +53,7 @@ describe("SplashScreen", () => {
   });
 
   it("深链路由同样尝试粒子路径（全路由粒子开屏，2026-07-28 用户拍板）", async () => {
-    window.history.pushState({}, "", "/viewer?img=1");
+    window.history.pushState({}, "", "/awards/viewer?img=1");
     // 观察粒子路径是否被尝试：NameParticles 挂载即会请求 getContext("2d")
     //（AuroraCanvas 只请求 webgl，不干扰观察）。jsdom 下拿到 null，
     // onUnsupported 自然落回 chars，逐字仍应出现。

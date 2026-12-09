@@ -215,7 +215,9 @@ describe("SiteHeader 全站单行顶栏", () => {
       { path: "/blog/harness-cold-start", activeName: "博客论坛" },
       { path: "/vlog", activeName: "项目视频" },
       { path: "/awards", activeName: "证书画廊" },
+      { path: "/awards/viewer", activeName: "证书画廊" },
       { path: "/workshop", activeName: "数字工坊" },
+      { path: "/workshop/tokensig", activeName: "数字工坊" },
       { path: "/tokensig", activeName: "数字工坊" },
     ];
 

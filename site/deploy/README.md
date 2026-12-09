@@ -13,7 +13,7 @@
 | `/opt/wangjinghong/shared/venvs/<req_sha>` | `root:root` (`0755`) | 按 `requirements.txt` 哈希隔离的 Python >= 3.12 虚拟环境 |
 | `/opt/wangjinghong/shared/venv` | 原子软链 | 指向当前生效版本对应的 `venvs/<req_sha>`（发布与回退同步原子切换） |
 | `/opt/wangjinghong/shared/.maintenance` | 瞬态维护屏障 | 含迁移发布或数据库恢复期间由脚本自动创建，Nginx 动态路由返回 `503 no-store`，验活通过后自动解除 |
-| `/opt/wangjinghong/shared/.tokensig-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/tokensig/*` 免重启秒级降级（API 返回 `503`，短链 `/u/` `302` 跳转 `/tokensig`），主站 `/api/me/` 与评论零中断 |
+| `/opt/wangjinghong/shared/.tokensig-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/tokensig/*` 免重启秒级降级（API 返回 `503`，短链 `/u/` 对普通 UA `302` 跳转 `/workshop/tokensig`、对 `LarkUrl` 爬虫返回不含用户数据的 `200` 通用 HTML），主站 `/api/me/` 与评论零中断 |
 | `/opt/wangjinghong/current` | 原子软链 | 指向当前生效的 `releases/<release_id>`（维护 `.release-history` 激活栈） |
 | `/etc/wangjinghong/server.env` | `root:root` (`0600` 或 `root:www-data 0640`) | `systemd` `EnvironmentFile` 格式生产配置（严禁 `export ` 前缀或宽于 `0640` 的权限） |
 | `/var/lib/wangjinghong/db.sqlite3` | `www-data:www-data` (`0640`) | SQLite WAL 主数据库（含 `-wal`、`-shm`） |
@@ -136,12 +136,12 @@
   curl -i https://www.wangjinghong.com/api/health/
   ```
 
-- **tokenSig 免重启秒级热熔断与恢复**（上线前须确保包含 `/workshop` 与 `/tokensig` 路由的静态前端已先行发布，以免默认跳转与熔断兜底落回首页）：
+- **tokenSig 免重启秒级热熔断与恢复**（上线前须确保包含 `/workshop` 与 `/workshop/tokensig` 路由的静态前端已先行发布，以免默认跳转与熔断兜底落回首页）：
 
   在生产目录布局（`/opt/wangjinghong/releases/<release_id>/server`）下，未显式配置 `TOKENSIG_DISABLE_FILE` 时默认监测 `/opt/wangjinghong/shared/.tokensig-disabled`（无需重启 `wangjinghong-api`，主站登录与评论接口不受影响）：
 
   ```bash
-  # 立即熔断（me* / report / feishu/callback 返回 503，短链 /u/ 302 跳转 /tokensig）
+  # 立即熔断（me* / report / feishu/callback 返回 503，短链 /u/ 对普通 UA 302 跳转 /workshop/tokensig、对 LarkUrl 爬虫返回 200 通用 HTML）
   touch /opt/wangjinghong/shared/.tokensig-disabled
 
   # 立即恢复
