@@ -66,7 +66,7 @@
         ├── AuthenticationMiddleware + CsrfViewMiddleware (HttpOnly, SameSite=Lax, Secure)
         ├── django-allauth + settings_view (/accounts/settings/) + UnifiedLoginAdminSite
         ├── /api/health/、/api/me/、/api/notes/<slug>/comments/、/api/comments/<id>/delete/
-        ├── /api/tokensig/{me/,me/init/,me/rotate-token/,me/devices/<id>/delete/,report/,feishu/callback/,u/<id>/}
+        ├── /api/tokensig/{me/,me/init/,me/rotate-token/,me/devices/<id>/delete/,report/,feishu/callback/,u/<id>}（兼容 u/<id>/）
         ├── FileBasedCache 原子限频 + Unicode 控制字符清洗 + note_slugs.json 白名单校验
         └── Django ORM ──► SQLite 3 (WAL 模式 + busy_timeout=5000 + 严格外键、db_default 与 CHECK 约束)
                                └── /var/lib/wangjinghong/db.sqlite3 (独立于静态发布目录持久化)

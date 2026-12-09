@@ -28,7 +28,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 function makeProfile(overrides: Record<string, unknown> = {}) {
   return {
     publicId: "u_abc1234567",
-    signatureUrl: "https://www.wangjinghong.com/api/tokensig/u/u_abc1234567/",
+    signatureUrl: "https://www.wangjinghong.com/api/tokensig/u/u_abc1234567",
     writeTokenPrefix: "ts_live_a1b2…",
     template: "总计 tokens: {all} · 今日 {today}",
     unit: "en",
@@ -201,11 +201,14 @@ describe("TokenSig 飞书签名工坊页", () => {
     await user.click(screen.getByRole("button", { name: /烧 Token 风/ }));
     expect(preview).toHaveTextContent("🔥 今日已烧 4860万 · 本月 9.85亿");
 
-    // 任意企业接入指引直接平铺展示，无折叠开关或 details 容器
+    // 任意企业接入指引直接平铺展示，无折叠开关或 details 容器，且步骤 5 展示无末尾斜杠规范短链
     const guideHeading = screen.getByText("任意企业飞书租户 3 分钟自助接入指引");
     expect(guideHeading).toBeInTheDocument();
     expect(guideHeading.closest("details")).toBeNull();
     expect(screen.queryByText(/展开\s*\/\s*收起/)).toBeNull();
+    expect(screen.getByText("/api/tokensig/u/u_...")).toBeInTheDocument();
+    expect(screen.queryByText("/api/tokensig/u/u_.../")).toBeNull();
+    expect(screen.getByText(/请去掉末尾斜杠或重新复制粘贴/)).toBeInTheDocument();
   });
 
   it("已登录未开通时开通走 POST 并携带 X-CSRFToken，保留开通前草稿且命令不含明文密钥", async () => {
@@ -326,8 +329,9 @@ describe("TokenSig 飞书签名工坊页", () => {
     );
 
     expect(await screen.findByTestId("tokensig-signature-url")).toHaveTextContent(
-      "https://www.wangjinghong.com/api/tokensig/u/u_abc1234567/",
+      "https://www.wangjinghong.com/api/tokensig/u/u_abc1234567",
     );
+    expect(screen.getByText(/请勿保留末尾/)).toBeInTheDocument();
     expect(screen.getByTestId("tokensig-device-list")).toHaveTextContent("MacBook Pro");
 
     await user.click(screen.getByRole("radio", { name: /中文单位/ }));
@@ -473,7 +477,7 @@ describe("TokenSig 飞书签名工坊页", () => {
             template: activeUser.id === 7 ? "用户A模板 {all}" : "用户B模板 {all}",
             signatureUrl: `https://www.wangjinghong.com/api/tokensig/u/${
               activeUser.id === 7 ? "u_user_a" : "u_user_b"
-            }/`,
+            }`,
           }),
           devices: [],
         });
