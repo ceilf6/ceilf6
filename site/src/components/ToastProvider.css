@@ -1,0 +1,113 @@
+.site-toasts {
+  position: fixed;
+  top: calc(var(--site-header-h) + 12px);
+  inset-inline: 0;
+  width: fit-content;
+  max-width: calc(100vw - 32px);
+  margin-inline: auto;
+  z-index: 220;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+}
+
+.site-toasts--no-header {
+  top: 16px;
+}
+
+.site-toast-region {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.site-toast-region:not(:empty) + .site-toast-region:not(:empty) {
+  margin-top: 8px;
+}
+
+.site-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  padding: 0.62rem 0.9rem 0.62rem 1.1rem;
+  border-radius: 12px;
+  background: rgba(var(--panel-rgb), 0.92);
+  border: 1px solid var(--panel-border);
+  box-shadow: var(--card-shadow);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: var(--text-main);
+  font-size: 0.88rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  pointer-events: auto;
+  animation: site-toast-in 0.2s ease both;
+}
+
+.site-toast--info {
+  border-color: rgba(var(--accent-gold-pale-rgb), 0.36);
+}
+
+.site-toast--ok {
+  border-color: rgba(var(--accent-cyan-rgb), 0.52);
+}
+
+.site-toast--error {
+  border-color: rgba(var(--danger-border-rgb), 0.65);
+  color: rgb(var(--danger-text-rgb));
+}
+
+.site-toast-text {
+  min-width: 0;
+}
+
+.site-toast-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 1.05rem;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    color 0.16s ease,
+    background-color 0.16s ease;
+}
+
+.site-toast-close:hover,
+.site-toast-close:focus-visible {
+  color: var(--text-main);
+  background: rgba(var(--sheen-rgb), 0.08);
+}
+
+.site-toast-close:focus-visible {
+  outline: 2px solid var(--accent-gold);
+  outline-offset: 2px;
+}
+
+@keyframes site-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .site-toast {
+    animation: none;
+  }
+}

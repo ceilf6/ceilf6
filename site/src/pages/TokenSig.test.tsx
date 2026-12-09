@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
+import { SessionToastBridge } from "../App";
 import { SessionProvider } from "../session/SessionProvider";
 import {
   extractRedirectHost,
@@ -323,7 +324,9 @@ describe("TokenSig 飞书签名工坊页", () => {
     render(
       <MemoryRouter initialEntries={["/tokensig"]}>
         <SessionProvider>
-          <TokenSig />
+          <SessionToastBridge>
+            <TokenSig />
+          </SessionToastBridge>
         </SessionProvider>
       </MemoryRouter>,
     );
@@ -334,9 +337,23 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(screen.getByText(/请勿保留末尾/)).toBeInTheDocument();
     expect(screen.getByTestId("tokensig-device-list")).toHaveTextContent("MacBook Pro");
 
+    // 输入非法图标 Key 时在字段下方显示常驻内联错误提示，不弹出 Toast
+    const iconInput = screen.getByLabelText("当前图标 Key");
+    fireEvent.change(iconInput, { target: { value: "invalid-key" } });
+    expect(iconInput).toHaveAttribute("aria-invalid", "true");
+    expect(
+      screen.getByText("图标 Key 格式无效，请留空或填入合法的 img_* 标识。"),
+    ).toHaveAttribute("id", "tokensig-icon-key-error");
+    await user.click(screen.getByRole("button", { name: "保存配置到云端" }));
+    expect(screen.queryByTestId("site-toast")).toBeNull();
+
+    // 恢复合法图标 Key 后提交保存：经顶部悬浮 Toast 展示成功通知
+    fireEvent.change(iconInput, { target: { value: "" } });
     await user.click(screen.getByRole("radio", { name: /中文单位/ }));
     await user.click(screen.getByRole("button", { name: "保存配置到云端" }));
-    expect(await screen.findByText("签名配置已保存并实时生效。")).toBeInTheDocument();
+    const saveToast = await screen.findByTestId("site-toast");
+    expect(saveToast).toHaveAttribute("data-toast-tone", "ok");
+    expect(saveToast).toHaveTextContent("签名配置已保存并实时生效。");
 
     const saveCall = fetchSpy.mock.calls.find(
       ([url, init]) => url === "/api/tokensig/me/" && init?.method === "POST",
@@ -347,9 +364,10 @@ describe("TokenSig 飞书签名工坊页", () => {
     ).toBe("csrf-member-token");
 
     await user.click(screen.getByRole("button", { name: "删除设备" }));
-    expect(
-      await screen.findByText("已清除设备「macbook-pro-01」的服务端记录。"),
-    ).toBeInTheDocument();
+    const deleteToast = await screen.findByTestId("site-toast");
+    expect(deleteToast).toHaveAttribute("data-toast-tone", "ok");
+    expect(deleteToast).toHaveTextContent("已清除设备「macbook-pro-01」的服务端记录。");
+    expect(screen.queryByText("签名配置已保存并实时生效。")).toBeNull();
     const deleteCall = fetchSpy.mock.calls.find(
       ([url, init]) =>
         url === "/api/tokensig/me/devices/macbook-pro-01/delete/" &&
@@ -410,7 +428,9 @@ describe("TokenSig 飞书签名工坊页", () => {
     render(
       <MemoryRouter initialEntries={["/tokensig"]}>
         <SessionProvider>
-          <TokenSig />
+          <SessionToastBridge>
+            <TokenSig />
+          </SessionToastBridge>
         </SessionProvider>
       </MemoryRouter>,
     );
@@ -418,7 +438,9 @@ describe("TokenSig 飞书签名工坊页", () => {
     const delBtn = await screen.findByRole("button", { name: "删除设备" });
     await user.click(delBtn);
 
-    expect(await screen.findByText("未找到该设备记录。")).toBeInTheDocument();
+    const notFoundToast = await screen.findByTestId("site-toast");
+    expect(notFoundToast).toHaveAttribute("data-toast-tone", "error");
+    expect(notFoundToast).toHaveTextContent("未找到该设备记录。");
     expect(screen.queryByTestId("tokensig-maintenance-banner")).toBeNull();
     expect(screen.getByRole("button", { name: "保存配置到云端" })).toBeEnabled();
   });
@@ -457,8 +479,9 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(await screen.findByTestId("tokensig-signature-url")).toBeInTheDocument();
   });
 
-  it("同账号切标签页刷新会话时保留未保存编辑，切换账号后立即清除旧账号明文密钥", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+  it("同账号切标签页刷新会话时保留未保存编辑，切换账号后立即清除旧账号明文密钥与 Toast", async () => {
+    let nowMs = 1_796_700_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
     let activeUser = { id: 7, displayName: "用户A", isCommentAdmin: false };
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
@@ -491,55 +514,58 @@ describe("TokenSig 飞书签名工坊页", () => {
       throw new Error(`Unexpected fetch: ${method} ${url}`);
     });
 
-    try {
-      render(
-        <MemoryRouter initialEntries={["/tokensig"]}>
-          <SessionProvider>
+    render(
+      <MemoryRouter initialEntries={["/tokensig"]}>
+        <SessionProvider>
+          <SessionToastBridge>
             <TokenSig />
-          </SessionProvider>
-        </MemoryRouter>,
-      );
+          </SessionToastBridge>
+        </SessionProvider>
+      </MemoryRouter>,
+    );
 
-      expect(await screen.findByTestId("tokensig-signature-url")).toHaveTextContent(
-        "u_user_a",
-      );
+    expect(await screen.findByTestId("tokensig-signature-url")).toHaveTextContent(
+      "u_user_a",
+    );
 
-      // 1) 编辑模板，触发同一账号 visibilitychange 刷新（超过 10s 节流），草稿不被冲掉
-      const tplInput = screen.getByLabelText("签名文案");
-      fireEvent.change(tplInput, { target: { value: "未保存编辑 {all}" } });
-      fireEvent.click(screen.getByRole("button", { name: "轮换写入密钥" }));
-      fireEvent.click(screen.getByRole("button", { name: "确认轮换" }));
-      expect(await screen.findByTestId("tokensig-revealed-token")).toHaveTextContent(
-        "ts_live_user_a_secret",
-      );
-
-      await act(async () => {
-        vi.advanceTimersByTime(11_000);
-        Object.defineProperty(document, "visibilityState", {
-          configurable: true,
-          value: "visible",
-        });
-        document.dispatchEvent(new Event("visibilitychange"));
+    // 1) 编辑模板，触发同一账号 visibilitychange 刷新（越过 10s 节流），草稿不被冲掉
+    const tplInput = screen.getByLabelText("签名文案");
+    fireEvent.change(tplInput, { target: { value: "未保存编辑 {all}" } });
+    await act(async () => {
+      nowMs += 11_000;
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "visible",
       });
-      expect(tplInput).toHaveValue("未保存编辑 {all}");
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(tplInput).toHaveValue("未保存编辑 {all}");
 
-      // 2) 另一标签页切换到账号 B，再次切回时立即清空 A 的明文密钥并加载 B
-      activeUser = { id: 8, displayName: "用户B", isCommentAdmin: false };
-      await act(async () => {
-        vi.advanceTimersByTime(11_000);
-        document.dispatchEvent(new Event("visibilitychange"));
-      });
+    // 2) 账号 A 轮换密钥弹出 Toast（真实定时器未超时，仅推进 Date.now 越过 10s 节流）
+    fireEvent.click(screen.getByRole("button", { name: "轮换写入密钥" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认轮换" }));
+    expect(await screen.findByTestId("tokensig-revealed-token")).toHaveTextContent(
+      "ts_live_user_a_secret",
+    );
+    expect(screen.getByTestId("site-toast")).toHaveTextContent(
+      "已生成新写入密钥，旧密钥已立即失效。",
+    );
 
-      expect(await screen.findByTestId("tokensig-signature-url")).toHaveTextContent(
-        "u_user_b",
-      );
-      expect(screen.queryByTestId("tokensig-revealed-token")).toBeNull();
-      // 旧账号工作区已通过 key 同步卸载，新账号展示独立表单与服务端模板
-      expect(tplInput.isConnected).toBe(false);
-      expect(screen.getByLabelText("签名文案")).toHaveValue("用户B模板 {all}");
-    } finally {
-      vi.useRealTimers();
-    }
+    // 3) 另一标签页切换到账号 B，再次切回时立即清空 A 的明文密钥与 Toast 并加载 B
+    activeUser = { id: 8, displayName: "用户B", isCommentAdmin: false };
+    await act(async () => {
+      nowMs += 11_000;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    expect(await screen.findByTestId("tokensig-signature-url")).toHaveTextContent(
+      "u_user_b",
+    );
+    expect(screen.queryByTestId("tokensig-revealed-token")).toBeNull();
+    expect(screen.queryByTestId("site-toast")).toBeNull();
+    // 旧账号工作区已通过 key 同步卸载，新账号展示独立表单与服务端模板
+    expect(tplInput.isConnected).toBe(false);
+    expect(screen.getByLabelText("签名文案")).toHaveValue("用户B模板 {all}");
   });
 
   it("后端未部署（非 JSON 404）或熔断（503）时优雅降级显示维护提示，交互式预览仍可用", async () => {
@@ -625,7 +651,9 @@ describe("TokenSig 飞书签名工坊页", () => {
     render(
       <MemoryRouter initialEntries={["/tokensig"]}>
         <SessionProvider>
-          <TokenSig />
+          <SessionToastBridge>
+            <TokenSig />
+          </SessionToastBridge>
         </SessionProvider>
       </MemoryRouter>,
     );
@@ -653,9 +681,13 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(screen.queryByTestId("tokensig-device-list")).toBeNull();
   });
 
-  it("TokenSig.css 全部颜色复用 tokens.css 变量，不含裸十六进制或裸 rgb/hsl 色值", () => {
+  it("TokenSig.css 全部颜色复用 tokens.css 变量，不含裸十六进制或裸 rgb/hsl 色值，且保留预览卡片山景类", () => {
     expect(tokenSigCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(tokenSigCss).not.toMatch(/\brgba?\(\s*\d+/i);
     expect(tokenSigCss).not.toMatch(/\bhsla?\(\s*\d+/i);
+    expect(tokenSigCss).toContain(".tokensig-banner-sky");
+    expect(tokenSigCss).toContain(".tokensig-banner-mtn-far");
+    expect(tokenSigCss).toContain(".tokensig-banner-mtn-near");
+    expect(tokenSigCss).toContain(".tokensig-banner-mist");
   });
 });
