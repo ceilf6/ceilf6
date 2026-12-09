@@ -66,7 +66,7 @@
         ├── AuthenticationMiddleware + CsrfViewMiddleware (HttpOnly, SameSite=Lax, Secure)
         ├── django-allauth + settings_view (/accounts/settings/) + UnifiedLoginAdminSite
         ├── /api/health/、/api/me/、/api/notes/<slug>/comments/、/api/comments/<id>/delete/
-        ├── /api/tokensig/{me/,me/init/,me/rotate-token/,me/devices/<id>/delete/,report/,feishu/callback/,u/<id>}（兼容 u/<id>/）
+        ├── /api/tokensig/{me/,me/init/,me/rotate-token/,me/devices/<id>/delete/,report/,feishu/callback/,u/<id>}（兼容 u/<id>/；聊天 im_message 回调附带 raw 卡片，u/<id> 对 LarkUrl 抓卡返回 200 OG HTML、普通访问保持 302）
         ├── FileBasedCache 原子限频 + Unicode 控制字符清洗 + note_slugs.json 白名单校验
         └── Django ORM ──► SQLite 3 (WAL 模式 + busy_timeout=5000 + 严格外键、db_default 与 CHECK 约束)
                                └── /var/lib/wangjinghong/db.sqlite3 (独立于静态发布目录持久化)
@@ -75,7 +75,7 @@
 ### 2. 关键工程决策
 
 - **同源架构消除跨域复杂度**：本地开发通过 `site/scripts/vite-local-proxy.mjs`（`changeOrigin: false`）将 `/api`、`/accounts`、`/django-static` 与后台前缀转发至本地 Django（并对 `blog`、`vlog`、`awards`、`workshop`、`tokensig`、`viewer` 等前端一级路由保留前缀防误劫持）；线上由同一域名下的 Nginx 反代分流。前后端完全同源，无需放宽 CORS 或降低 `SameSite` Cookie 安全策略。
-- **CDN 防串号与方法兼容**：动态视图中间件与 Nginx 双重写入 `Cache-Control: private, no-store, no-cache, must-revalidate` 与 `Vary: Cookie`；针对阿里云标准版 CDN 仅允许 `GET/POST` 的约束，账号设置保存采用受 CSRF 保护的 `POST /accounts/settings/`（PRG `302`），删评动作采用 `POST /api/comments/<id>/delete/`（返回 `204 No Content`），`tokenSig` 的配置保存与删除设备同样全部采用 `POST`（`POST /api/tokensig/me/`、`POST /api/tokensig/me/devices/<id>/delete/`）。
+- **CDN 防串号与方法兼容**：动态视图中间件与 Nginx 双重写入 `Cache-Control: private, no-store, no-cache, must-revalidate` 与 `Vary: Cookie`（其中 `/api/tokensig/u/*` 额外合并 `Vary: User-Agent` 以隔离 `LarkUrl` 抓卡 HTML 与普通浏览器 `302` 跳转）；针对阿里云标准版 CDN 仅允许 `GET/POST` 的约束，账号设置保存采用受 CSRF 保护的 `POST /accounts/settings/`（PRG `302`），删评动作采用 `POST /api/comments/<id>/delete/`（返回 `204 No Content`），`tokenSig` 的配置保存与删除设备同样全部采用 `POST`（`POST /api/tokensig/me/`、`POST /api/tokensig/me/devices/<id>/delete/`）。
 - **存储型 XSS 与样式注入零信任防护**：前端评论与顶栏昵称仅通过 React 纯文本节点渲染，全程不使用 `dangerouslySetInnerHTML`；头像底色仅允许通过 `/^#[0-9a-f]{6}$/i` 校验的十六进制色值写入 `backgroundColor`，拒绝任意伪造 CSS 字符串注入。
 - **静动分离持久化与邮件通道解耦**：前端 `deploy-ecs.yml` 每次仅替换 `/var/www/wangjinghong`；后端代码位于 `/opt/wangjinghong/releases/<id>`，SQLite 数据库、在线热备、文件缓存及备用邮件目录独立存放在 `/var/lib/wangjinghong/`，线上发信凭据独立托管于 `/etc/wangjinghong/server.env`（阿里云邮件推送 `smtpdm.aliyun.com:465` SSL，发信子域 `mail.wangjinghong.com`），静态重发版与后端升级均不会覆盖用户、评论数据或发信配置。
 
