@@ -5,6 +5,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { SessionToastBridge } from "../App";
+import { useToast } from "../components/ToastProvider";
 import { SessionProvider } from "../session/SessionProvider";
 import {
   extractRedirectHost,
@@ -679,6 +680,105 @@ describe("TokenSig 飞书签名工坊页", () => {
       );
     });
     expect(screen.queryByTestId("tokensig-device-list")).toBeNull();
+  });
+
+  it("复制 Promise 在页面卸载后才失败时不会向全局 ToastProvider 弹旧通知，且写操作仅清理本页上次通知", async () => {
+    let rejectClipboard: ((err: Error) => void) | null = null;
+    const origClipboard = navigator.clipboard;
+    const origExecCommand = document.execCommand;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              rejectClipboard = reject;
+            }),
+        ),
+      },
+    });
+    document.execCommand = vi.fn(() => false);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/me/") {
+        return jsonResponse({
+          user: { id: 7, displayName: "测试成员", isCommentAdmin: false },
+          csrfToken: "csrf-copy",
+          guestCommentsAllowed: true,
+        });
+      }
+      if (url === "/api/tokensig/me/" && method === "GET") {
+        return jsonResponse({ profile: makeProfile(), devices: [makeDevice()] });
+      }
+      if (url === "/api/tokensig/me/" && method === "POST") {
+        return jsonResponse({ profile: makeProfile(), devices: [makeDevice()] });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    function ExternalNotifier() {
+      const { showToast } = useToast();
+      return (
+        <button
+          type="button"
+          onClick={() => showToast({ tone: "info", text: "其他模块通知" })}
+        >
+          trigger-external
+        </button>
+      );
+    }
+
+    try {
+      const { rerender } = render(
+        <MemoryRouter initialEntries={["/tokensig"]}>
+          <SessionProvider>
+            <SessionToastBridge>
+              <ExternalNotifier />
+              <TokenSig />
+            </SessionToastBridge>
+          </SessionProvider>
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByTestId("tokensig-signature-url")).toBeInTheDocument();
+
+      // 1) 外部模块发出的 Toast 不应被 TokenSig 写操作误清
+      fireEvent.click(screen.getByRole("button", { name: "trigger-external" }));
+      expect(screen.getByText("其他模块通知")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "保存配置到云端" }));
+      expect(await screen.findByText("签名配置已保存并实时生效。")).toBeInTheDocument();
+      expect(screen.getByText("其他模块通知")).toBeInTheDocument();
+
+      // 2) 点击复制短链，Promise 挂起期间卸载 TokenSig，随后 reject 不应弹出「复制失败」Toast
+      fireEvent.click(screen.getByRole("button", { name: "复制短链" }));
+      expect(rejectClipboard).not.toBeNull();
+
+      rerender(
+        <MemoryRouter initialEntries={["/workshop"]}>
+          <SessionProvider>
+            <SessionToastBridge>
+              <ExternalNotifier />
+              <div data-testid="other-page" />
+            </SessionToastBridge>
+          </SessionProvider>
+        </MemoryRouter>,
+      );
+      expect(screen.getByTestId("other-page")).toBeInTheDocument();
+
+      await act(async () => {
+        rejectClipboard?.(new Error("clipboard denied"));
+        await Promise.resolve();
+      });
+      expect(screen.queryByText("复制失败，请手动选中复制。")).toBeNull();
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: origClipboard,
+      });
+      document.execCommand = origExecCommand;
+    }
   });
 
   it("TokenSig.css 全部颜色复用 tokens.css 变量，不含裸十六进制或裸 rgb/hsl 色值，且保留预览卡片山景类", () => {

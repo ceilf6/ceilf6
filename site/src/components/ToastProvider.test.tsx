@@ -248,4 +248,26 @@ describe("ToastProvider 全站顶部悬浮通知", () => {
     expect(toastCss).toMatch(/\.site-toast\s*\{[^}]*pointer-events:\s*auto/s);
     expect(toastCss).not.toMatch(/@keyframes[\s\S]*pointer-events:\s*none/i);
   });
+
+  it("ToastProvider 卸载时自动取消全部活动定时器，卸载后推进时钟无残留回调", () => {
+    vi.useFakeTimers();
+    const { unmount } = render(
+      <ToastProvider>
+        <ToastHarness />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "show-ok" }));
+    fireEvent.click(screen.getByRole("button", { name: "show-error" }));
+    expect(screen.getAllByTestId("site-toast")).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(2);
+
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(() => {
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+    }).not.toThrow();
+  });
 });

@@ -72,7 +72,17 @@ function TokenSigWorkspace({
   refreshSession,
 }: TokenSigWorkspaceProps) {
   const userId = user?.id ?? null;
-  const { showToast, clearToasts } = useToast();
+  const { showToast, dismissToast } = useToast();
+  const lastToastIdRef = useRef<string | null>(null);
+
+  const notify = useCallback(
+    (input: Parameters<typeof showToast>[0]) => {
+      const id = showToast(input);
+      lastToastIdRef.current = id || null;
+      return id;
+    },
+    [showToast],
+  );
 
   const [template, setTemplate] = useState(DEFAULT_TEMPLATE);
   const [unit, setUnit] = useState<TokenSigUnit>("en");
@@ -198,13 +208,16 @@ function TokenSigWorkspace({
       requestGenRef.current += 1;
       setLoadingMe(false);
       setActiveMutation(kind);
-      clearToasts();
+      if (lastToastIdRef.current) {
+        dismissToast(lastToastIdRef.current);
+        lastToastIdRef.current = null;
+      }
 
       try {
         const token = await ensureCsrfToken();
         if (!mountedRef.current) return;
         if (!token) {
-          showToast({ tone: "error", text: "会话凭据缺失，请刷新页面后重试。" });
+          notify({ tone: "error", text: "会话凭据缺失，请刷新页面后重试。" });
           return;
         }
         await action(token);
@@ -220,11 +233,11 @@ function TokenSigWorkspace({
             error.code === "profile_not_found" ||
             error.code === "already_initialized")
         ) {
-          showToast({ tone: "error", text: error.message });
+          notify({ tone: "error", text: error.message });
           setReloadSeq((n) => n + 1);
           return;
         }
-        showToast({
+        notify({
           tone: "error",
           text: error instanceof TokenSigApiError ? error.message : fallbackMessage,
         });
@@ -234,7 +247,7 @@ function TokenSigWorkspace({
         }
       }
     },
-    [clearToasts, ensureCsrfToken, isMutating, serviceUnavailable, showToast, userId],
+    [dismissToast, ensureCsrfToken, isMutating, notify, serviceUnavailable, userId],
   );
 
   const activeTotals = useMemo(() => {
@@ -266,13 +279,15 @@ function TokenSigWorkspace({
 
   const handleCopy = async (id: string, text: string) => {
     const ok = await copyText(text);
+    if (!mountedRef.current) return;
     if (ok) {
       setCopiedTarget(id);
       window.setTimeout(() => {
+        if (!mountedRef.current) return;
         setCopiedTarget((prev) => (prev === id ? null : prev));
       }, 2000);
     } else {
-      showToast({ tone: "error", text: "复制失败，请手动选中复制。" });
+      notify({ tone: "error", text: "复制失败，请手动选中复制。" });
     }
   };
 
@@ -295,7 +310,7 @@ function TokenSigWorkspace({
         syncFormFromProfile(res.profile);
       }
       setRevealedToken(res.writeToken);
-      showToast({
+      notify({
         tone: "ok",
         text: dirtyRef.current
           ? "已开通 tokenSig 服务，请保存下方一次性写入密钥；点击「保存配置到云端」即可应用你刚才调试的配置。"
@@ -319,7 +334,7 @@ function TokenSigWorkspace({
         syncFormFromProfile(res.profile);
       }
       setDevices(res.devices);
-      showToast({ tone: "ok", text: "签名配置已保存并实时生效。" });
+      notify({ tone: "ok", text: "签名配置已保存并实时生效。" });
     });
   };
 
@@ -331,7 +346,7 @@ function TokenSigWorkspace({
       setProfile(res.profile);
       setRevealedToken(res.writeToken);
       setConfirmRotate(false);
-      showToast({
+      notify({
         tone: "ok",
         text: "已生成新写入密钥，旧密钥已立即失效。",
       });
@@ -347,7 +362,7 @@ function TokenSigWorkspace({
         setProfile(res.profile);
       }
       setDevices(res.devices);
-      showToast({
+      notify({
         tone: "ok",
         text: `已清除设备「${deviceId}」的服务端记录。`,
       });
