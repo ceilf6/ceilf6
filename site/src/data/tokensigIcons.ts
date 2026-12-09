@@ -8,7 +8,32 @@ export interface FeishuIconGroup {
   readonly images: readonly FeishuIconItem[];
 }
 
+const SELF_HOSTED_GIF_KEYS = new Set<string>([
+  "img_v3_02e1_46ba1ab9-fb2e-4b75-b532-35cc563cc00g",
+  "img_v3_02e1_a47792a1-c103-4af3-96d1-8439b749512g",
+  "img_v3_02e1_af7c8990-8bc8-43f5-ab3e-da5e8d109d5g",
+  "img_v3_02e1_b9a7a849-9b42-4180-80de-52ec7e0ef83g",
+]);
+
+let cachedHostedKeys: Set<string> | null = null;
+
+function getSelfHostedIconKeys(): Set<string> {
+  if (!cachedHostedKeys) {
+    cachedHostedKeys = new Set<string>();
+    for (const group of FEISHU_ICON_GROUPS) {
+      for (const item of group.images) {
+        cachedHostedKeys.add(item.k);
+      }
+    }
+  }
+  return cachedHostedKeys;
+}
+
 export function buildFeishuIconUrl(iconKey: string): string {
+  if (getSelfHostedIconKeys().has(iconKey)) {
+    const ext = SELF_HOSTED_GIF_KEYS.has(iconKey) ? "gif" : "png";
+    return `/tokensig-icons/${encodeURIComponent(iconKey)}.${ext}`;
+  }
   return `https://open.feishu.cn/open-apis/block-kit/image/${encodeURIComponent(iconKey)}`;
 }
 

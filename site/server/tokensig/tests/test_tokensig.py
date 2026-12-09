@@ -654,13 +654,13 @@ class TokenSigApiTests(TestCase):
         for q in ctx.captured_queries:
             self.assertTrue(q["sql"].lstrip().upper().startswith("SELECT"), q["sql"])
 
-        # Setting a valid icon_key + zh unit includes image_key and zh formatting
+        # Setting a custom user-uploaded icon_key + zh unit includes image_key and zh formatting
         self.client.post(
             "/api/tokensig/me/",
             data=json.dumps(
                 {
                     "unit": "zh",
-                    "iconKey": "img_v3_02e1_cf42a888-b257-4f5a-9ad7-22317623e75g",
+                    "iconKey": "img_v3_custom_self_uploaded_0001",
                 }
             ),
             content_type="application/json",
@@ -676,7 +676,7 @@ class TokenSigApiTests(TestCase):
         self.assertIn("25.21亿", inline_zh["title"])
         self.assertEqual(
             inline_zh["image_key"],
-            "img_v3_02e1_cf42a888-b257-4f5a-9ad7-22317623e75g",
+            "img_v3_custom_self_uploaded_0001",
         )
 
         # Strict origin/path parsing: foreign domain, query-embedded URL, extra path, or userinfo must fall back
@@ -1036,3 +1036,105 @@ class TokenSigConcurrencyTests(TestCase):
             self.assertEqual(result["errors"], [])
             self.assertEqual(result["statuses"], [200, 409])
             self.assertEqual(result["count"], 20)
+
+
+class TokenSigAppScopedIconMapTests(TestCase):
+    def test_callback_maps_preset_icons_per_app_id_and_omits_for_unmapped_apps(self) -> None:
+        user = _create_user("iconmap@example.com")
+        profile = TokenSigProfile.objects.create(
+            user=user,
+            public_id="u_0123456789",
+            write_token_hash=hash_write_token("ts_live_iconmap_secret"),
+            write_token_prefix="ts_live_icon…",
+            template="总计 {all}",
+            icon_key="img_v3_02e1_cf42a888-b257-4f5a-9ad7-22317623e75g",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            map_file = Path(tmp) / "tokensig-icon-map.json"
+            map_file.write_text(
+                json.dumps(
+                    {
+                        "cli_mapped_app_01": {
+                            "img_v3_02e1_cf42a888-b257-4f5a-9ad7-22317623e75g": (
+                                "img_v3_9999_owned-by-mapped-app-01"
+                            )
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with override_settings(TOKENSIG_ICON_MAP_FILE=map_file):
+                # 1) Mapped app receives its own uploaded image_key
+                res_mapped = self.client.post(
+                    "/api/tokensig/feishu/callback/",
+                    data=json.dumps(
+                        {
+                            "schema": "2.0",
+                            "header": {
+                                "event_type": "url.preview.get",
+                                "app_id": "cli_mapped_app_01",
+                            },
+                            "event": {
+                                "context": {
+                                    "url": f"https://www.wangjinghong.com/api/tokensig/u/{profile.public_id}/"
+                                }
+                            },
+                        }
+                    ),
+                    content_type="application/json",
+                )
+                self.assertEqual(res_mapped.status_code, 200)
+                self.assertEqual(
+                    res_mapped.json()["inline"].get("image_key"),
+                    "img_v3_9999_owned-by-mapped-app-01",
+                )
+
+                # 2) Unmapped external tenant app omits foreign preset key instead of failing preview
+                res_other = self.client.post(
+                    "/api/tokensig/feishu/callback/",
+                    data=json.dumps(
+                        {
+                            "schema": "2.0",
+                            "header": {
+                                "event_type": "url.preview.get",
+                                "app_id": "cli_external_tenant_99",
+                            },
+                            "event": {
+                                "context": {
+                                    "url": f"https://www.wangjinghong.com/api/tokensig/u/{profile.public_id}/"
+                                }
+                            },
+                        }
+                    ),
+                    content_type="application/json",
+                )
+                self.assertEqual(res_other.status_code, 200)
+                self.assertNotIn("image_key", res_other.json()["inline"])
+                self.assertIn("总计", res_other.json()["inline"]["title"])
+
+                # 3) Custom user-supplied image_key (non-preset) passes through directly
+                profile.icon_key = "img_v3_custom_tenant_key_123456"
+                profile.save(update_fields=["icon_key"])
+                res_custom = self.client.post(
+                    "/api/tokensig/feishu/callback/",
+                    data=json.dumps(
+                        {
+                            "schema": "2.0",
+                            "header": {
+                                "event_type": "url.preview.get",
+                                "app_id": "cli_external_tenant_99",
+                            },
+                            "event": {
+                                "context": {
+                                    "url": f"https://www.wangjinghong.com/api/tokensig/u/{profile.public_id}/"
+                                }
+                            },
+                        }
+                    ),
+                    content_type="application/json",
+                )
+                self.assertEqual(res_custom.status_code, 200)
+                self.assertEqual(
+                    res_custom.json()["inline"].get("image_key"),
+                    "img_v3_custom_tenant_key_123456",
+                )

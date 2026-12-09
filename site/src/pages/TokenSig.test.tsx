@@ -193,8 +193,8 @@ describe("TokenSig 飞书签名工坊页", () => {
     const previewImg = screen
       .getByTestId("tokensig-preview-card")
       .querySelector("img.tokensig-feishu-tint");
-    expect(previewImg?.getAttribute("src")).toContain(
-      "https://open.feishu.cn/open-apis/block-kit/image/img_v3_02e1_61b5684d-97f4-40ae-a5c6-73e040913bdg",
+    expect(previewImg?.getAttribute("src")).toBe(
+      "/tokensig-icons/img_v3_02e1_61b5684d-97f4-40ae-a5c6-73e040913bdg.png",
     );
 
     await user.click(screen.getByRole("tab", { name: "文案预设" }));

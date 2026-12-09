@@ -62,6 +62,7 @@ class RuntimeSettings:
     allow_guest_comments: bool
     tokensig_enabled: bool
     tokensig_disable_file: Path | None
+    tokensig_icon_map_file: Path | None
     tokensig_extra_redirect_hosts: tuple[str, ...]
     tokensig_feishu_verification_tokens: tuple[str, ...]
 
@@ -359,6 +360,18 @@ def resolve_runtime_settings(
     else:
         tokensig_disable_file = None
 
+    raw_icon_map_file = environ.get("TOKENSIG_ICON_MAP_FILE", "").strip()
+    if raw_icon_map_file:
+        tokensig_icon_map_file: Path | None = _resolve_path(
+            base_dir, raw_icon_map_file, Path("tokensig-icon-map.json")
+        )
+    elif base_dir.parent.parent.name == "releases":
+        tokensig_icon_map_file = (
+            base_dir.parent.parent.parent / "shared" / "tokensig-icon-map.json"
+        )
+    else:
+        tokensig_icon_map_file = None
+
     raw_extra_hosts = environ.get("TOKENSIG_EXTRA_REDIRECT_HOSTS", "").strip()
     tokensig_extra_redirect_hosts = tuple(
         host.strip().lower()
@@ -394,6 +407,7 @@ def resolve_runtime_settings(
         allow_guest_comments=allow_guest_comments,
         tokensig_enabled=tokensig_enabled,
         tokensig_disable_file=tokensig_disable_file,
+        tokensig_icon_map_file=tokensig_icon_map_file,
         tokensig_extra_redirect_hosts=tokensig_extra_redirect_hosts,
         tokensig_feishu_verification_tokens=tokensig_feishu_verification_tokens,
     )

@@ -27,6 +27,7 @@ ALLAUTH_TRUSTED_PROXY_COUNT = _RUNTIME.trusted_proxy_count
 ALLOW_GUEST_COMMENTS = _RUNTIME.allow_guest_comments
 TOKENSIG_ENABLED = _RUNTIME.tokensig_enabled
 TOKENSIG_DISABLE_FILE = _RUNTIME.tokensig_disable_file
+TOKENSIG_ICON_MAP_FILE = _RUNTIME.tokensig_icon_map_file
 TOKENSIG_EXTRA_REDIRECT_HOSTS = _RUNTIME.tokensig_extra_redirect_hosts
 TOKENSIG_FEISHU_VERIFICATION_TOKENS = _RUNTIME.tokensig_feishu_verification_tokens
 TOKENSIG_REPORT_RATE_LIMITS = {

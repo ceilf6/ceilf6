@@ -361,19 +361,89 @@ def render_preview_text(
     return f"{rendered[: MAX_TEMPLATE_LENGTH - 1]}…"
 
 
+_ICON_MAP_CACHE: tuple[str, int, int, dict[str, dict[str, str]]] | None = None
+PRESET_LEGACY_ICON_PREFIX = "img_v3_02e1_"
+
+
+def _load_icon_map() -> dict[str, dict[str, str]]:
+    """Load `{app_id: {icon_key: app_owned_image_key}}` from `TOKENSIG_ICON_MAP_FILE` with stat cache."""
+    global _ICON_MAP_CACHE
+    raw_path = getattr(settings, "TOKENSIG_ICON_MAP_FILE", None)
+    if not raw_path:
+        return {}
+    path = Path(raw_path)
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    path_str = str(path)
+    if (
+        _ICON_MAP_CACHE is not None
+        and _ICON_MAP_CACHE[0] == path_str
+        and _ICON_MAP_CACHE[1] == st.st_mtime_ns
+        and _ICON_MAP_CACHE[2] == st.st_size
+    ):
+        return _ICON_MAP_CACHE[3]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[str, dict[str, str]] = {}
+    for app_id, mapping in raw.items():
+        if not isinstance(app_id, str) or not app_id.strip() or not isinstance(mapping, dict):
+            continue
+        clean_map: dict[str, str] = {}
+        for k, v in mapping.items():
+            if (
+                isinstance(k, str)
+                and isinstance(v, str)
+                and ICON_KEY_RE.fullmatch(v.strip())
+            ):
+                clean_map[k.strip()] = v.strip()
+        if clean_map:
+            parsed[app_id.strip()] = clean_map
+    _ICON_MAP_CACHE = (path_str, st.st_mtime_ns, st.st_size, parsed)
+    return parsed
+
+
+def resolve_feishu_image_key(icon_key: str, *, app_id: str = "") -> str:
+    """Resolve `icon_key` for a specific Feishu `app_id`, preventing cross-app key rejection."""
+    cleaned = (icon_key or "").strip()
+    if not cleaned:
+        return ""
+    icon_map = _load_icon_map()
+    app_key = (app_id or "").strip()
+    if app_key and app_key in icon_map:
+        app_mapping = icon_map[app_key]
+        if cleaned in app_mapping:
+            return app_mapping[cleaned]
+        if cleaned in app_mapping.values():
+            return cleaned
+    # Preset keys belong only to apps explicitly listed in `icon_map`; never leak them to other apps.
+    if cleaned.startswith(PRESET_LEGACY_ICON_PREFIX) or any(
+        cleaned in mapping for mapping in icon_map.values()
+    ):
+        return ""
+    return cleaned
+
+
 def build_feishu_inline_payload(
     profile: TokenSigProfile,
     devices: Iterable[TokenSigDevice],
     *,
+    app_id: str = "",
     today: date | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Build Feishu `url.preview.get` response; omit `image_key` when `icon_key` is empty."""
+    """Build Feishu `url.preview.get` response; omit `image_key` when empty or unowned by `app_id`."""
     totals = aggregate_profile_devices(devices, today=today)
     title = render_preview_text(profile.template, profile.unit, totals, now=now)
     inline: dict[str, str] = {"title": title}
-    if profile.icon_key:
-        inline["image_key"] = profile.icon_key
+    resolved_image_key = resolve_feishu_image_key(profile.icon_key, app_id=app_id)
+    if resolved_image_key:
+        inline["image_key"] = resolved_image_key
     return {"inline": inline}
 
 

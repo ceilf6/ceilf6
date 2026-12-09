@@ -794,7 +794,13 @@ def feishu_callback_view(request: HttpRequest) -> JsonResponse:
                 and getattr(profile, "has_active_user", False)
             ):
                 devices = list(profile.devices.all())
-                return json_no_store(build_feishu_inline_payload(profile, devices))
+                raw_app_id = header.get("app_id", "")
+                callback_app_id = raw_app_id if isinstance(raw_app_id, str) else ""
+                return json_no_store(
+                    build_feishu_inline_payload(
+                        profile, devices, app_id=callback_app_id
+                    )
+                )
 
     return json_no_store({"inline": {"title": FALLBACK_PREVIEW_TITLE}})
 
