@@ -460,7 +460,7 @@ def build_feishu_chat_card(
     totals: dict[str, Any],
     title: str,
 ) -> dict[str, Any]:
-    """Build Feishu `url.preview.get` raw preview card for chat (`im_message`) hosts."""
+    """Build Feishu `url.preview.get` Card JSON 2.0 raw preview card for `im_message` hosts."""
     effective_unit = UNIT_ZH if profile.unit == UNIT_ZH else UNIT_EN
     all_val = format_tokens(totals.get("all", 0), effective_unit)
     month_val = format_tokens(totals.get("month", 0), effective_unit)
@@ -476,64 +476,66 @@ def build_feishu_chat_card(
     valid_url, err = validate_redirect_url(profile.redirect_url)
     button_url = valid_url if err is None and valid_url else DEFAULT_REDIRECT_URL
 
+    def _metric_column(label: str, value: str) -> dict[str, Any]:
+        return {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": f"**{label}**\n{value}",
+                }
+            ],
+        }
+
     return {
         "type": "raw",
         "data": {
-            "config": {"wide_screen_mode": True},
+            "schema": "2.0",
+            "config": {"enable_forward": True},
             "header": {
                 "template": "blue",
                 "title": {"tag": "plain_text", "content": title},
             },
-            "elements": [
-                {
-                    "tag": "div",
-                    "fields": [
-                        {
-                            "is_short": True,
-                            "text": {
-                                "tag": "lark_md",
-                                "content": f"**累计 Tokens**\n{all_val}",
-                            },
-                        },
-                        {
-                            "is_short": True,
-                            "text": {
-                                "tag": "lark_md",
-                                "content": f"**本月**\n{month_val}",
-                            },
-                        },
-                        {
-                            "is_short": True,
-                            "text": {
-                                "tag": "lark_md",
-                                "content": f"**近 7 日**\n{week_val}",
-                            },
-                        },
-                        {
-                            "is_short": True,
-                            "text": {
-                                "tag": "lark_md",
-                                "content": f"**今日**\n{today_val}",
-                            },
-                        },
-                    ],
-                },
-                {
-                    "tag": "note",
-                    "elements": [{"tag": "plain_text", "content": note_text}],
-                },
-                {
-                    "tag": "action",
-                    "actions": [
-                        {
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": "打开详情页"},
-                            "type": "primary",
-                            "url": button_url,
-                        }
-                    ],
-                },
-            ],
+            "body": {
+                "elements": [
+                    {
+                        "tag": "column_set",
+                        "flex_mode": "none",
+                        "columns": [
+                            _metric_column("累计 Tokens", all_val),
+                            _metric_column("本月", month_val),
+                        ],
+                    },
+                    {
+                        "tag": "column_set",
+                        "flex_mode": "none",
+                        "columns": [
+                            _metric_column("近 7 日", week_val),
+                            _metric_column("今日", today_val),
+                        ],
+                    },
+                    {
+                        "tag": "div",
+                        "text": {"tag": "plain_text", "content": note_text},
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "打开详情页"},
+                        "type": "primary",
+                        "behaviors": [
+                            {
+                                "type": "open_url",
+                                "default_url": button_url,
+                                "pc_url": "",
+                                "ios_url": "",
+                                "android_url": "",
+                            }
+                        ],
+                    },
+                ]
+            },
         },
     }
 

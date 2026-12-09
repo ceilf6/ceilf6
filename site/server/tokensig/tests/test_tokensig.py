@@ -1340,22 +1340,32 @@ class TokenSigChatCardAndCrawlerTests(TestCase):
         card = data["card"]
         self.assertEqual(card["type"], "raw")
         card_data = card["data"]
+        # Strict Card JSON 2.0 contract: schema=2.0, body.elements, no 1.0 top-level elements/wide_screen_mode
+        self.assertEqual(card_data["schema"], "2.0")
+        self.assertNotIn("elements", card_data)
+        self.assertNotIn("wide_screen_mode", card_data.get("config", {}))
         self.assertEqual(card_data["header"]["title"]["tag"], "plain_text")
         self.assertEqual(card_data["header"]["title"]["content"], data["inline"]["title"])
-        fields = card_data["elements"][0]["fields"]
-        self.assertEqual(len(fields), 4)
-        self.assertIn("2.52B", fields[0]["text"]["content"])
-        self.assertIn("1.65M", fields[1]["text"]["content"])
-        self.assertIn("450K", fields[2]["text"]["content"])
-        self.assertIn("450K", fields[3]["text"]["content"])
-        note_el = card_data["elements"][1]
-        self.assertEqual(note_el["tag"], "note")
-        self.assertEqual(note_el["elements"][0]["tag"], "plain_text")
-        self.assertIn("设备数：1 台", note_el["elements"][0]["content"])
-        self.assertIn("Claude Code 1.8B / Codex 500M / Gemini 150M", note_el["elements"][0]["content"])
-        self.assertNotIn("OpenCode", note_el["elements"][0]["content"])
-        action_btn = card_data["elements"][2]["actions"][0]
-        self.assertEqual(action_btn["url"], "https://github.com/ceilf6/tokenSig")
+        body_elements = card_data["body"]["elements"]
+        self.assertEqual(len(body_elements), 4)
+        row_1, row_2, summary_div, action_btn = body_elements
+        self.assertEqual(row_1["tag"], "column_set")
+        self.assertEqual(row_2["tag"], "column_set")
+        self.assertIn("2.52B", row_1["columns"][0]["elements"][0]["content"])
+        self.assertIn("1.65M", row_1["columns"][1]["elements"][0]["content"])
+        self.assertIn("450K", row_2["columns"][0]["elements"][0]["content"])
+        self.assertIn("450K", row_2["columns"][1]["elements"][0]["content"])
+        self.assertEqual(summary_div["tag"], "div")
+        self.assertEqual(summary_div["text"]["tag"], "plain_text")
+        self.assertIn("设备数：1 台", summary_div["text"]["content"])
+        self.assertIn("Claude Code 1.8B / Codex 500M / Gemini 150M", summary_div["text"]["content"])
+        self.assertNotIn("OpenCode", summary_div["text"]["content"])
+        self.assertEqual(action_btn["tag"], "button")
+        self.assertEqual(action_btn["behaviors"][0]["type"], "open_url")
+        self.assertEqual(
+            action_btn["behaviors"][0]["default_url"],
+            "https://github.com/ceilf6/tokenSig",
+        )
 
         # 2) Missing host, personal_signature, or non-string host -> pure inline without card
         for host_event in (
@@ -1399,10 +1409,16 @@ class TokenSigChatCardAndCrawlerTests(TestCase):
         )
         self.assertEqual(res_safe.status_code, 200)
         safe_card = res_safe.json()["card"]["data"]
-        self.assertIn("25.21亿", safe_card["elements"][0]["fields"][0]["text"]["content"])
-        self.assertEqual(safe_card["elements"][1]["elements"][0]["tag"], "plain_text")
-        self.assertIn("[evil](https://evil.example)", safe_card["elements"][1]["elements"][0]["content"])
-        self.assertEqual(safe_card["elements"][2]["actions"][0]["url"], DEFAULT_REDIRECT_URL)
+        self.assertEqual(safe_card["schema"], "2.0")
+        safe_elements = safe_card["body"]["elements"]
+        self.assertIn("25.21亿", safe_elements[0]["columns"][0]["elements"][0]["content"])
+        self.assertEqual(safe_elements[2]["tag"], "div")
+        self.assertEqual(safe_elements[2]["text"]["tag"], "plain_text")
+        self.assertIn("[evil](https://evil.example)", safe_elements[2]["text"]["content"])
+        self.assertEqual(
+            safe_elements[3]["behaviors"][0]["default_url"],
+            DEFAULT_REDIRECT_URL,
+        )
 
         # 4) Fallback branches (suspended / unknown URL) stay pure inline even when host == im_message
         TokenSigProfile.objects.filter(pk=self.profile.pk).update(is_suspended=True)
