@@ -38,6 +38,7 @@ from tokensig.services import (
     EXPECTED_DAY_TZ,
     FALLBACK_CRAWLER_DESCRIPTION,
     FALLBACK_PREVIEW_TITLE,
+    MAX_ARCHIVED_DEVICES,
     MAX_BY_TOOL_ENTRIES,
     MAX_BY_TOOL_JSON_BYTES,
     MAX_BY_TOOL_KEY_LENGTH,
@@ -50,6 +51,7 @@ from tokensig.services import (
     MAX_SQLITE_INT64,
     MONTH_KEY_RE,
     PUBLIC_ID_RE,
+    ArchiveLimitExceededError,
     aggregate_profile_devices,
     archive_device_into_profile,
     build_feishu_inline_payload,
@@ -289,6 +291,8 @@ def _validate_report_payload(
         return None, "monthKey must be a valid YYYY-MM string."
     if month_key != today_date[:7]:
         return None, "monthKey must match todayDate's YYYY-MM prefix."
+    if month_key > server_today.strftime("%Y-%m"):
+        return None, "monthKey cannot exceed the current server month."
 
     month_tokens = payload["monthTokens"]
     all_tokens = payload["allTokens"]
@@ -611,7 +615,16 @@ def _me_delete_device_post(request: HttpRequest, device_id: str) -> JsonResponse
                 status=404,
             )
 
-        archive_device_into_profile(profile, device)
+        try:
+            archive_device_into_profile(profile, device)
+        except ArchiveLimitExceededError:
+            return json_no_store(
+                {
+                    "error": "archive_limit_reached",
+                    "message": f"已归档历史设备数量已达上限（{MAX_ARCHIVED_DEVICES} 台），无法继续解绑新设备。",
+                },
+                status=409,
+            )
         device.delete()
         devices = list(profile.devices.all())
 

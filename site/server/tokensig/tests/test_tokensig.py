@@ -25,7 +25,6 @@ from accounts.tests.helpers import gen_test_credential
 from config.env import SERVER_DIR, resolve_runtime_settings
 from tokensig.models import DEFAULT_REDIRECT_URL, TokenSigDevice, TokenSigProfile
 from tokensig.services import (
-    ARCHIVED_OVERFLOW_KEY,
     FALLBACK_CRAWLER_DESCRIPTION,
     FALLBACK_PREVIEW_TITLE,
     MAX_ARCHIVED_DEVICES,
@@ -2068,6 +2067,57 @@ class TokenSigMonotonicTotalsTests(TestCase):
         self.assertEqual(after_stale["month_tokens"], 250)
         self.assertEqual(after_stale["all_tokens"], 50_250)
 
+        # Cross-month +1d fast-clock protection: on 2026-12-31, a client reporting 2027-01-01 / 2027-01
+        # must NOT advance month_key and drop December totals, and subsequent 2026-12 reports still merge.
+        cache.clear()
+        dec_ts = int(time.time() * 1000) - 20_000
+        with mock.patch("django.utils.timezone.localdate", return_value=date(2026, 12, 31)):
+            r_dec_1 = self._post_report(
+                _sample_report_payload(
+                    device_id="dev-nye",
+                    today_date="2026-12-31",
+                    month_key="2026-12",
+                    recent_days={"2026-12-31": 100_000},
+                    month_tokens=2_000_000,
+                    all_tokens=10_000_000,
+                    collected_at_ms=dec_ts,
+                )
+            )
+            self.assertEqual(r_dec_1.status_code, 200)
+
+            cache.clear()
+            r_fast_jan = self._post_report(
+                _sample_report_payload(
+                    device_id="dev-nye",
+                    today_date="2027-01-01",
+                    month_key="2027-01",
+                    recent_days={"2027-01-01": 5_000},
+                    month_tokens=5_000,
+                    all_tokens=10_005_000,
+                    collected_at_ms=dec_ts + 1_000,
+                )
+            )
+            self.assertEqual(r_fast_jan.status_code, 400)
+            self.assertEqual(r_fast_jan.json()["error"], "invalid_payload")
+
+            # Subsequent valid 2026-12-31 report still merges cleanly into 2026-12 without loss
+            cache.clear()
+            r_dec_2 = self._post_report(
+                _sample_report_payload(
+                    device_id="dev-nye",
+                    today_date="2026-12-31",
+                    month_key="2026-12",
+                    recent_days={"2026-12-31": 150_000},
+                    month_tokens=2_050_000,
+                    all_tokens=10_050_000,
+                    collected_at_ms=dec_ts + 2_000,
+                )
+            )
+            self.assertEqual(r_dec_2.status_code, 200)
+            nye_dev = TokenSigDevice.objects.get(profile=self.profile, device_id="dev-nye")
+            self.assertEqual(nye_dev.month_key, "2026-12")
+            self.assertEqual(nye_dev.month_tokens, 2_050_000)
+
         # Offline device weeks later: all & byTool remain intact while today/week/month roll naturally
         later_totals = aggregate_profile_devices(
             [dev_dec], profile=self.profile, today=date(2027, 1, 15)
@@ -2283,14 +2333,13 @@ class TokenSigMonotonicTotalsTests(TestCase):
         self.assertEqual(r_ignored.status_code, 200)
         self.assertTrue(r_ignored.json()["ignored"])
 
-    def test_archived_devices_over_cap_folds_oldest_into_overflow_without_losing_any_totals(
+    def test_archived_devices_cap_rejects_excess_without_eviction_or_double_counting(
         self,
     ) -> None:
         today = date(2026, 12, 9)
         today_iso = today.isoformat()
         yesterday_iso = (today - timedelta(days=1)).isoformat()
-        total_archived = MAX_ARCHIVED_DEVICES + 5
-        for i in range(total_archived):
+        for i in range(MAX_ARCHIVED_DEVICES):
             dev = TokenSigDevice.objects.create(
                 profile=self.profile,
                 device_id=f"old-dev-{i:03d}",
@@ -2309,25 +2358,61 @@ class TokenSigMonotonicTotalsTests(TestCase):
 
         self.profile.refresh_from_db()
         archived = parse_archived_devices(self.profile.archived_devices_json)
-        # Hard cap enforced: at most MAX_ARCHIVED_DEVICES named entries + 1 `$overflow` bucket
-        self.assertEqual(len(archived), MAX_ARCHIVED_DEVICES + 1)
-        self.assertIn(ARCHIVED_OVERFLOW_KEY, archived)
-        for i in range(5):
-            self.assertNotIn(f"old-dev-{i:03d}", archived)
-        for i in range(5, total_archived):
-            self.assertIn(f"old-dev-{i:03d}", archived)
-            self.assertEqual(
-                archived[f"old-dev-{i:03d}"]["recentDays"],
-                {today_iso: 100, yesterday_iso: 50},
-            )
+        self.assertEqual(len(archived), MAX_ARCHIVED_DEVICES)
 
-        # ALL totals (including today & week!) remain 100% strictly monotonic with zero drop
+        # ALL totals (including today & week) remain 100% strictly monotonic across all 200 archived devices
         totals = aggregate_profile_devices([], profile=self.profile, today=today)
-        self.assertEqual(totals["all"], total_archived * 10_000)
-        self.assertEqual(totals["month"], total_archived * 1_000)
-        self.assertEqual(totals["today"], total_archived * 100)
-        self.assertEqual(totals["week"], total_archived * 150)
-        self.assertEqual(totals["byTool"]["Claude Code"], total_archived * 10_000)
+        self.assertEqual(totals["all"], MAX_ARCHIVED_DEVICES * 10_000)
+        self.assertEqual(totals["month"], MAX_ARCHIVED_DEVICES * 1_000)
+        self.assertEqual(totals["today"], MAX_ARCHIVED_DEVICES * 100)
+        self.assertEqual(totals["week"], MAX_ARCHIVED_DEVICES * 150)
+        self.assertEqual(totals["byTool"]["Claude Code"], MAX_ARCHIVED_DEVICES * 10_000)
+
+        # Attempting to delete a 201st distinct device returns 409 archive_limit_reached & preserves active row
+        extra_dev = TokenSigDevice.objects.create(
+            profile=self.profile,
+            device_id="extra-dev-201",
+            today_date=today_iso,
+            recent_days_json=json.dumps({today_iso: 100}),
+            month_key="2026-12",
+            month_tokens=1_000,
+            all_tokens=10_000,
+            by_tool_json=json.dumps({"Claude Code": 10_000}),
+            collected_at_ms=50_000,
+        )
+        res_409 = self._delete_device("extra-dev-201")
+        self.assertEqual(res_409.status_code, 409)
+        self.assertEqual(res_409.json()["error"], "archive_limit_reached")
+        self.assertTrue(TokenSigDevice.objects.filter(pk=extra_dev.pk).exists())
+        extra_dev.delete()
+
+        # Re-reporting the oldest archived device (old-dev-000) pops its named archive -> zero double-counting
+        cache.clear()
+        with mock.patch("django.utils.timezone.localdate", return_value=today):
+            res_resync = self._post_report(
+                _sample_report_payload(
+                    device_id="old-dev-000",
+                    today_date=today_iso,
+                    month_key="2026-12",
+                    recent_days={today_iso: 100, yesterday_iso: 50},
+                    month_tokens=1_000,
+                    all_tokens=10_000,
+                    by_tool={"Claude Code": 10_000},
+                    collected_at_ms=int(time.time() * 1000) - 5_000,
+                )
+            )
+            self.assertEqual(res_resync.status_code, 200)
+            self.profile.refresh_from_db()
+            totals_after = aggregate_profile_devices(
+                list(self.profile.devices.all()), profile=self.profile, today=today
+            )
+            self.assertEqual(totals_after["all"], MAX_ARCHIVED_DEVICES * 10_000)
+            self.assertEqual(totals_after["month"], MAX_ARCHIVED_DEVICES * 1_000)
+            self.assertEqual(totals_after["today"], MAX_ARCHIVED_DEVICES * 100)
+            self.assertEqual(totals_after["week"], MAX_ARCHIVED_DEVICES * 150)
+            self.assertEqual(
+                totals_after["byTool"]["Claude Code"], MAX_ARCHIVED_DEVICES * 10_000
+            )
 
         # Delete endpoint rate limiting enforces 429 + Retry-After
         cache.clear()
