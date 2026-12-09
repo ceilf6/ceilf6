@@ -336,6 +336,8 @@ describe("TokenSig 飞书签名工坊页", () => {
       "https://www.wangjinghong.com/api/tokensig/u/u_abc1234567",
     );
     expect(screen.getByText(/请勿保留末尾/)).toBeInTheDocument();
+    expect(screen.getByText(/历史 Token 统计将永久保留/)).toBeInTheDocument();
+    expect(screen.getByText(/不会重复叠加/)).toBeInTheDocument();
     expect(screen.getByTestId("tokensig-device-list")).toHaveTextContent("MacBook Pro");
 
     // 输入非法图标 Key 时在字段下方显示常驻内联错误提示，不弹出 Toast
@@ -779,6 +781,52 @@ describe("TokenSig 飞书签名工坊页", () => {
       });
       document.execCommand = origExecCommand;
     }
+  });
+
+  it("设备数为 0 但存在归档历史累计（totals.all > 0）时预览区展示真实历史累计而非示例数据", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return jsonResponse({
+          user: { id: 7, displayName: "测试成员", isCommentAdmin: false },
+          csrfToken: "csrf-archived",
+          guestCommentsAllowed: true,
+        });
+      }
+      if (url === "/api/tokensig/me/") {
+        return jsonResponse({
+          profile: makeProfile({
+            deviceCount: 0,
+            totals: {
+              todayDate: "2026-12-09",
+              all: 5_000_000,
+              today: 300_000,
+              week: 900_000,
+              month: 1_200_000,
+              byTool: { "Claude Code": 5_000_000 },
+              deviceCount: 0,
+            },
+          }),
+          devices: [],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/tokensig"]}>
+        <SessionProvider>
+          <SessionToastBridge>
+            <TokenSig />
+          </SessionToastBridge>
+        </SessionProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId("tokensig-signature-url")).toBeInTheDocument();
+    const preview = screen.getByTestId("tokensig-preview-text");
+    expect(preview).toHaveTextContent("总计 tokens: 5M · 今日 300K");
+    expect(preview).not.toHaveTextContent("2.52B");
   });
 
   it("TokenSig.css 全部颜色复用 tokens.css 变量，不含裸十六进制或裸 rgb/hsl 色值，且保留预览卡片山景类", () => {

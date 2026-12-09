@@ -5,7 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import time
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from allauth.account.models import EmailAddress
@@ -19,6 +19,7 @@ from django.http import (
     JsonResponse,
     RawPostDataException,
 )
+from django.utils import timezone
 from django.utils.cache import patch_vary_headers
 from django.views.decorators.csrf import csrf_exempt, csrf_protect
 
@@ -40,13 +41,17 @@ from tokensig.services import (
     MAX_DEVICES_PER_PROFILE,
     MAX_RECENT_DAYS_ENTRIES,
     MAX_RECENT_DAYS_JSON_BYTES,
+    MAX_REPORT_FUTURE_DAYS,
+    MAX_REPORT_PAST_DAYS,
     MAX_SQLITE_INT64,
     MONTH_KEY_RE,
     PUBLIC_ID_RE,
     aggregate_profile_devices,
+    archive_device_into_profile,
     build_feishu_inline_payload,
     build_lark_crawler_description,
     build_signature_url,
+    device_to_snapshot,
     extract_public_id_from_url,
     generate_public_id,
     generate_write_token,
@@ -55,6 +60,8 @@ from tokensig.services import (
     hash_write_token,
     is_lark_url_crawler,
     is_tokensig_disabled,
+    merge_device_fields_monotonic,
+    pop_archived_device_snapshot,
     render_lark_crawler_html,
     render_preview_text,
     serialize_device,
@@ -257,13 +264,22 @@ def _validate_report_payload(
     if payload["dayTz"] != EXPECTED_DAY_TZ:
         return None, f"dayTz must be {EXPECTED_DAY_TZ}."
 
+    server_today = timezone.localdate()
+    min_report_day = server_today - timedelta(days=MAX_REPORT_PAST_DAYS)
+    max_report_day = server_today + timedelta(days=MAX_REPORT_FUTURE_DAYS)
+
     today_date = payload["todayDate"]
     if not _is_valid_iso_date(today_date):
         return None, "todayDate must be a valid YYYY-MM-DD date."
+    today_date_obj = date.fromisoformat(today_date)
+    if not (min_report_day <= today_date_obj <= max_report_day):
+        return None, "todayDate is out of the accepted server date range."
 
     month_key = payload["monthKey"]
     if not isinstance(month_key, str) or not MONTH_KEY_RE.fullmatch(month_key):
         return None, "monthKey must be a valid YYYY-MM string."
+    if month_key != today_date[:7]:
+        return None, "monthKey must match todayDate's YYYY-MM prefix."
 
     month_tokens = payload["monthTokens"]
     all_tokens = payload["allTokens"]
@@ -281,6 +297,8 @@ def _validate_report_payload(
     for k, v in raw_recent.items():
         if not _is_valid_iso_date(k) or not _is_valid_nonneg_int64(v):
             return None, "recentDays entries must map YYYY-MM-DD to non-negative int64."
+        if date.fromisoformat(k) > max_report_day:
+            return None, "recentDays cannot contain dates beyond the accepted server date range."
         recent_days[k] = v
     recent_days_json = json.dumps(recent_days, separators=(",", ":"), sort_keys=True)
     if len(recent_days_json.encode("utf-8")) > MAX_RECENT_DAYS_JSON_BYTES:
@@ -546,28 +564,32 @@ def _me_delete_device_post(request: HttpRequest, device_id: str) -> JsonResponse
             status=400,
         )
 
-    profile = TokenSigProfile.objects.filter(user_id=request.user.pk).first()
-    if profile is None:
-        return json_no_store(
-            {"error": "profile_not_found", "message": "请先开通 tokenSig 服务。"},
-            status=404,
-        )
-    if profile.is_suspended:
-        return json_no_store(
-            {"error": "account_suspended", "message": "当前 tokenSig 服务已停用。"},
-            status=403,
-        )
+    with transaction.atomic():
+        profile = TokenSigProfile.objects.filter(user_id=request.user.pk).first()
+        if profile is None:
+            return json_no_store(
+                {"error": "profile_not_found", "message": "请先开通 tokenSig 服务。"},
+                status=404,
+            )
+        if profile.is_suspended:
+            return json_no_store(
+                {"error": "account_suspended", "message": "当前 tokenSig 服务已停用。"},
+                status=403,
+            )
 
-    deleted_count, _ = TokenSigDevice.objects.filter(
-        profile=profile, device_id=device_id
-    ).delete()
-    if deleted_count == 0:
-        return json_no_store(
-            {"error": "device_not_found", "message": "未找到该设备记录。"},
-            status=404,
-        )
+        device = TokenSigDevice.objects.filter(
+            profile=profile, device_id=device_id
+        ).first()
+        if device is None:
+            return json_no_store(
+                {"error": "device_not_found", "message": "未找到该设备记录。"},
+                status=404,
+            )
 
-    devices = list(profile.devices.all())
+        archive_device_into_profile(profile, device)
+        device.delete()
+        devices = list(profile.devices.all())
+
     return json_no_store(
         {
             "ok": True,
@@ -697,22 +719,30 @@ def report_view(request: HttpRequest) -> JsonResponse:
                     },
                     status=409,
                 )
-            TokenSigDevice.objects.create(profile=locked_profile, **cleaned)
+            archived_prev = pop_archived_device_snapshot(
+                locked_profile, cleaned["device_id"]
+            )
+            if archived_prev is not None:
+                merged = merge_device_fields_monotonic(archived_prev, cleaned)
+                TokenSigDevice.objects.create(profile=locked_profile, **merged)
+            else:
+                TokenSigDevice.objects.create(profile=locked_profile, **cleaned)
         elif cleaned["collected_at_ms"] <= existing.collected_at_ms:
             ignored = True
         else:
-            existing.device_name = cleaned["device_name"]
-            existing.today_date = cleaned["today_date"]
-            existing.recent_days_json = cleaned["recent_days_json"]
-            existing.month_key = cleaned["month_key"]
-            existing.month_tokens = cleaned["month_tokens"]
-            existing.all_tokens = cleaned["all_tokens"]
-            existing.by_tool_json = cleaned["by_tool_json"]
-            existing.collected_at_ms = cleaned["collected_at_ms"]
+            merged = merge_device_fields_monotonic(device_to_snapshot(existing), cleaned)
+            existing.device_name = merged["device_name"]
+            existing.today_date = merged["today_date"]
+            existing.recent_days_json = merged["recent_days_json"]
+            existing.month_key = merged["month_key"]
+            existing.month_tokens = merged["month_tokens"]
+            existing.all_tokens = merged["all_tokens"]
+            existing.by_tool_json = merged["by_tool_json"]
+            existing.collected_at_ms = merged["collected_at_ms"]
             existing.save()
 
         devices = list(locked_profile.devices.all())
-        totals = aggregate_profile_devices(devices)
+        totals = aggregate_profile_devices(devices, profile=locked_profile)
         preview_text = render_preview_text(
             locked_profile.template, locked_profile.unit, totals
         )
@@ -835,7 +865,7 @@ def redirect_view(request: HttpRequest, public_id: str) -> HttpResponse:
     if is_lark_url_crawler(user_agent):
         if active_profile is not None:
             devices = list(active_profile.devices.all()[:MAX_DEVICES_PER_PROFILE])
-            totals = aggregate_profile_devices(devices)
+            totals = aggregate_profile_devices(devices, profile=active_profile)
             title = render_preview_text(
                 active_profile.template, active_profile.unit, totals
             )

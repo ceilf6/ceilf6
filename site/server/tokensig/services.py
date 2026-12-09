@@ -7,6 +7,7 @@ import html
 import json
 import re
 import secrets
+import time
 import unicodedata
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta
@@ -34,8 +35,14 @@ MAX_TEMPLATE_LENGTH = 200
 MAX_DEVICE_NAME_LENGTH = 80
 MAX_REDIRECT_URL_LENGTH = 512
 MAX_RECENT_DAYS_ENTRIES = 7
+MAX_RETAINED_RECENT_DAYS = 14
 MAX_RECENT_DAYS_JSON_BYTES = 512
 MAX_BY_TOOL_ENTRIES = 20
+MAX_MERGED_BY_TOOL_ENTRIES = 50
+OVERFLOW_TOOL_LABEL = "Other"
+MAX_DETAILED_ARCHIVED_DEVICES = 50
+MAX_REPORT_PAST_DAYS = 14
+MAX_REPORT_FUTURE_DAYS = 1
 MAX_BY_TOOL_KEY_LENGTH = 40
 MAX_BY_TOOL_JSON_BYTES = 2048
 MAX_SQLITE_INT64 = (1 << 63) - 1
@@ -259,6 +266,30 @@ def format_tokens(count: int | float, unit: str = UNIT_EN) -> str:
     return str(n)
 
 
+def _clamp_int64(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        n = int(value or 0)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return 0
+    if n < 0:
+        return 0
+    if n > MAX_SQLITE_INT64:
+        return MAX_SQLITE_INT64
+    return n
+
+
+def _is_valid_iso_date_str(value: object) -> bool:
+    if not isinstance(value, str) or not DATE_KEY_RE.fullmatch(value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _parse_int_map(raw_json: str) -> dict[str, int]:
     try:
         data = json.loads(raw_json or "{}")
@@ -269,14 +300,371 @@ def _parse_int_map(raw_json: str) -> dict[str, int]:
     result: dict[str, int] = {}
     for k, v in data.items():
         if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
-            result[k] = v
+            result[k] = _clamp_int64(v)
     return result
 
 
-def aggregate_profile_devices(
-    devices: Iterable[TokenSigDevice], *, today: date | None = None
+def _prune_recent_days(
+    days_map: dict[str, int], *, today: date | None = None
+) -> dict[str, int]:
+    """Keep valid YYYY-MM-DD entries within `[server_today - 14d, server_today + 1d]`."""
+    anchor = today or timezone.localdate()
+    min_day = anchor - timedelta(days=MAX_RETAINED_RECENT_DAYS)
+    max_day = anchor + timedelta(days=MAX_REPORT_FUTURE_DAYS)
+    pruned: dict[str, int] = {}
+    for k, v in days_map.items():
+        if (
+            not isinstance(k, str)
+            or not DATE_KEY_RE.fullmatch(k)
+            or isinstance(v, bool)
+            or not isinstance(v, int)
+            or v < 0
+        ):
+            continue
+        try:
+            day_obj = date.fromisoformat(k)
+        except ValueError:
+            continue
+        if min_day <= day_obj <= max_day:
+            pruned[k] = _clamp_int64(v)
+    return pruned
+
+
+def _normalize_by_tool(tool_map: dict[str, int]) -> dict[str, int]:
+    """Keep all positive tools; fold overflow past 50 entries into `Other` without losing totals."""
+    positive: dict[str, int] = {}
+    for name, val in tool_map.items():
+        if (
+            isinstance(name, str)
+            and name
+            and isinstance(val, int)
+            and not isinstance(val, bool)
+            and val > 0
+        ):
+            positive[name] = _clamp_int64(val)
+    if len(positive) <= MAX_MERGED_BY_TOOL_ENTRIES:
+        return positive
+    ordered = sorted(positive.items(), key=lambda item: (-item[1], item[0]))
+    kept = dict(ordered[: MAX_MERGED_BY_TOOL_ENTRIES - 1])
+    overflow = sum(val for _, val in ordered[MAX_MERGED_BY_TOOL_ENTRIES - 1 :])
+    kept[OVERFLOW_TOOL_LABEL] = _clamp_int64(kept.get(OVERFLOW_TOOL_LABEL, 0) + overflow)
+    return kept
+
+
+def device_to_snapshot(dev: TokenSigDevice) -> dict[str, Any]:
+    return {
+        "today_date": dev.today_date if _is_valid_iso_date_str(dev.today_date) else "",
+        "recent_days": _parse_int_map(dev.recent_days_json),
+        "month_key": (
+            dev.month_key
+            if isinstance(dev.month_key, str) and MONTH_KEY_RE.fullmatch(dev.month_key)
+            else ""
+        ),
+        "month_tokens": _clamp_int64(dev.month_tokens),
+        "all_tokens": _clamp_int64(dev.all_tokens),
+        "by_tool": _parse_int_map(dev.by_tool_json),
+        "collected_at_ms": _clamp_int64(dev.collected_at_ms),
+    }
+
+
+def cleaned_to_snapshot(cleaned: dict[str, Any]) -> dict[str, Any]:
+    today_date = cleaned.get("today_date", "")
+    month_key = cleaned.get("month_key", "")
+    return {
+        "today_date": today_date if _is_valid_iso_date_str(today_date) else "",
+        "recent_days": _parse_int_map(str(cleaned.get("recent_days_json", "{}") or "{}")),
+        "month_key": (
+            month_key
+            if isinstance(month_key, str) and MONTH_KEY_RE.fullmatch(month_key)
+            else ""
+        ),
+        "month_tokens": _clamp_int64(cleaned.get("month_tokens", 0)),
+        "all_tokens": _clamp_int64(cleaned.get("all_tokens", 0)),
+        "by_tool": _parse_int_map(str(cleaned.get("by_tool_json", "{}") or "{}")),
+        "collected_at_ms": _clamp_int64(cleaned.get("collected_at_ms", 0)),
+    }
+
+
+def archived_entry_to_snapshot(entry: dict[str, Any]) -> dict[str, Any]:
+    raw_today = entry.get("todayDate", "")
+    raw_month = entry.get("monthKey", "")
+    raw_recent = entry.get("recentDays", {})
+    raw_tools = entry.get("byTool", {})
+    recent_days = (
+        {
+            k: _clamp_int64(v)
+            for k, v in raw_recent.items()
+            if _is_valid_iso_date_str(k)
+            and isinstance(v, int)
+            and not isinstance(v, bool)
+            and v >= 0
+        }
+        if isinstance(raw_recent, dict)
+        else {}
+    )
+    by_tool = (
+        {
+            k: _clamp_int64(v)
+            for k, v in raw_tools.items()
+            if isinstance(k, str)
+            and k
+            and isinstance(v, int)
+            and not isinstance(v, bool)
+            and v > 0
+        }
+        if isinstance(raw_tools, dict)
+        else {}
+    )
+    return {
+        "today_date": raw_today if _is_valid_iso_date_str(raw_today) else "",
+        "recent_days": recent_days,
+        "month_key": (
+            raw_month
+            if isinstance(raw_month, str) and MONTH_KEY_RE.fullmatch(raw_month)
+            else ""
+        ),
+        "month_tokens": _clamp_int64(entry.get("monthTokens", 0)),
+        "all_tokens": _clamp_int64(entry.get("allTokens", 0)),
+        "by_tool": by_tool,
+        "collected_at_ms": _clamp_int64(entry.get("collectedAtMs", 0)),
+    }
+
+
+def _merge_snapshots_monotonic(
+    prev: dict[str, Any],
+    incoming: dict[str, Any],
+    *,
+    today: date | None = None,
 ) -> dict[str, Any]:
-    """Aggregate multi-device snapshots using Asia/Shanghai calendar boundaries."""
+    prev_today = prev.get("today_date", "")
+    inc_today = incoming.get("today_date", "")
+    merged_today_date = max(
+        prev_today if _is_valid_iso_date_str(prev_today) else "",
+        inc_today if _is_valid_iso_date_str(inc_today) else "",
+    )
+
+    prev_month = prev.get("month_key", "")
+    prev_month_valid = (
+        prev_month
+        if isinstance(prev_month, str) and MONTH_KEY_RE.fullmatch(prev_month)
+        else ""
+    )
+    inc_month = incoming.get("month_key", "")
+    inc_month_valid = (
+        inc_month
+        if isinstance(inc_month, str) and MONTH_KEY_RE.fullmatch(inc_month)
+        else ""
+    )
+    prev_month_tokens = _clamp_int64(prev.get("month_tokens", 0))
+    inc_month_tokens = _clamp_int64(incoming.get("month_tokens", 0))
+
+    if inc_month_valid == prev_month_valid:
+        merged_month_key = inc_month_valid
+        merged_month_tokens = _clamp_int64(max(prev_month_tokens, inc_month_tokens))
+    elif inc_month_valid > prev_month_valid:
+        merged_month_key = inc_month_valid
+        merged_month_tokens = inc_month_tokens
+    else:
+        merged_month_key = prev_month_valid
+        merged_month_tokens = prev_month_tokens
+
+    merged_recent: dict[str, int] = {}
+    for source in (prev.get("recent_days", {}), incoming.get("recent_days", {})):
+        if not isinstance(source, dict):
+            continue
+        for k, v in source.items():
+            if (
+                isinstance(k, str)
+                and isinstance(v, int)
+                and not isinstance(v, bool)
+                and v >= 0
+            ):
+                clamped = _clamp_int64(v)
+                if clamped > merged_recent.get(k, -1):
+                    merged_recent[k] = clamped
+    pruned_recent = _prune_recent_days(merged_recent, today=today)
+
+    merged_tools: dict[str, int] = {}
+    for source in (prev.get("by_tool", {}), incoming.get("by_tool", {})):
+        if not isinstance(source, dict):
+            continue
+        for k, v in source.items():
+            if (
+                isinstance(k, str)
+                and k
+                and isinstance(v, int)
+                and not isinstance(v, bool)
+                and v > 0
+            ):
+                clamped = _clamp_int64(v)
+                if clamped > merged_tools.get(k, 0):
+                    merged_tools[k] = clamped
+    normalized_tools = _normalize_by_tool(merged_tools)
+
+    return {
+        "today_date": merged_today_date,
+        "recent_days": pruned_recent,
+        "month_key": merged_month_key,
+        "month_tokens": merged_month_tokens,
+        "all_tokens": _clamp_int64(
+            max(
+                _clamp_int64(prev.get("all_tokens", 0)),
+                _clamp_int64(incoming.get("all_tokens", 0)),
+            )
+        ),
+        "by_tool": normalized_tools,
+        "collected_at_ms": _clamp_int64(
+            max(
+                _clamp_int64(prev.get("collected_at_ms", 0)),
+                _clamp_int64(incoming.get("collected_at_ms", 0)),
+            )
+        ),
+    }
+
+
+def merge_device_fields_monotonic(
+    prev: dict[str, Any],
+    incoming_cleaned: dict[str, Any],
+    *,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Merge a previous device snapshot with incoming cleaned fields monotonically.
+
+    Returns a 9-key dict matching `TokenSigDevice`'s writable fields exactly.
+    """
+    merged = _merge_snapshots_monotonic(
+        prev, cleaned_to_snapshot(incoming_cleaned), today=today
+    )
+    return {
+        "device_id": incoming_cleaned["device_id"],
+        "device_name": incoming_cleaned["device_name"],
+        "today_date": merged["today_date"],
+        "recent_days_json": json.dumps(
+            merged["recent_days"], separators=(",", ":"), sort_keys=True
+        ),
+        "month_key": merged["month_key"],
+        "month_tokens": merged["month_tokens"],
+        "all_tokens": merged["all_tokens"],
+        "by_tool_json": json.dumps(
+            merged["by_tool"], ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        ),
+        "collected_at_ms": merged["collected_at_ms"],
+    }
+
+
+def parse_archived_devices(raw_json: str) -> dict[str, dict[str, Any]]:
+    try:
+        data = json.loads(raw_json or "{}")
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    parsed: dict[str, dict[str, Any]] = {}
+    for dev_id, raw_entry in data.items():
+        if not isinstance(dev_id, str) or not dev_id.strip() or not isinstance(raw_entry, dict):
+            continue
+        snap = archived_entry_to_snapshot(raw_entry)
+        parsed[dev_id] = {
+            "todayDate": snap["today_date"],
+            "allTokens": snap["all_tokens"],
+            "monthKey": snap["month_key"],
+            "monthTokens": snap["month_tokens"],
+            "recentDays": snap["recent_days"],
+            "byTool": snap["by_tool"],
+            "collectedAtMs": snap["collected_at_ms"],
+            "archivedAtMs": _clamp_int64(raw_entry.get("archivedAtMs", 0)),
+        }
+    return parsed
+
+
+def archive_device_into_profile(
+    profile: TokenSigProfile,
+    device: TokenSigDevice,
+    *,
+    today: date | None = None,
+    now_ms: int | None = None,
+) -> None:
+    """Persist a deleted device's high-water-mark snapshot keyed by `device_id`."""
+    archived = parse_archived_devices(profile.archived_devices_json)
+    dev_snap = device_to_snapshot(device)
+    if device.device_id in archived:
+        merged_snap = _merge_snapshots_monotonic(
+            archived_entry_to_snapshot(archived[device.device_id]),
+            dev_snap,
+            today=today,
+        )
+    else:
+        merged_snap = _merge_snapshots_monotonic(
+            {
+                "today_date": "",
+                "recent_days": {},
+                "month_key": "",
+                "month_tokens": 0,
+                "all_tokens": 0,
+                "by_tool": {},
+                "collected_at_ms": 0,
+            },
+            dev_snap,
+            today=today,
+        )
+
+    archived_at_ms = _clamp_int64(
+        now_ms if now_ms is not None else int(time.time() * 1000)
+    )
+    archived[device.device_id] = {
+        "todayDate": merged_snap["today_date"],
+        "allTokens": merged_snap["all_tokens"],
+        "monthKey": merged_snap["month_key"],
+        "monthTokens": merged_snap["month_tokens"],
+        "recentDays": merged_snap["recent_days"],
+        "byTool": merged_snap["by_tool"],
+        "collectedAtMs": merged_snap["collected_at_ms"],
+        "archivedAtMs": archived_at_ms,
+    }
+
+    for entry in archived.values():
+        entry["recentDays"] = _prune_recent_days(entry["recentDays"], today=today)
+
+    if len(archived) > MAX_DETAILED_ARCHIVED_DEVICES:
+        overflow_count = len(archived) - MAX_DETAILED_ARCHIVED_DEVICES
+        oldest_ids = [
+            dev_id
+            for dev_id, _ in sorted(
+                archived.items(),
+                key=lambda item: (item[1].get("archivedAtMs", 0), item[0]),
+            )[:overflow_count]
+        ]
+        for dev_id in oldest_ids:
+            archived[dev_id]["recentDays"] = {}
+
+    profile.archived_devices_json = json.dumps(
+        archived, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
+    profile.save(update_fields=["archived_devices_json", "updated_at"])
+
+
+def pop_archived_device_snapshot(
+    profile: TokenSigProfile, device_id: str
+) -> dict[str, Any] | None:
+    """Pop an archived device snapshot by `device_id` so re-syncing avoids double counting."""
+    archived = parse_archived_devices(profile.archived_devices_json)
+    entry = archived.pop(device_id, None)
+    if entry is None:
+        return None
+    profile.archived_devices_json = json.dumps(
+        archived, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
+    profile.save(update_fields=["archived_devices_json", "updated_at"])
+    return archived_entry_to_snapshot(entry)
+
+
+def aggregate_profile_devices(
+    devices: Iterable[TokenSigDevice],
+    *,
+    profile: TokenSigProfile | None = None,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Aggregate active and archived device snapshots using Asia/Shanghai calendar boundaries."""
     base_today = today or timezone.localdate()
     today_iso = base_today.isoformat()
     week_keys = {(base_today - timedelta(days=offset)).isoformat() for offset in range(7)}
@@ -288,22 +676,42 @@ def aggregate_profile_devices(
     all_total = 0
     by_tool: dict[str, int] = {}
     device_count = 0
+    active_ids: set[str] = set()
 
     for dev in devices:
         device_count += 1
-        all_total += max(0, int(dev.all_tokens or 0))
+        active_ids.add(dev.device_id)
+        all_total = _clamp_int64(all_total + _clamp_int64(dev.all_tokens))
         if dev.month_key == month_prefix:
-            month_total += max(0, int(dev.month_tokens or 0))
+            month_total = _clamp_int64(month_total + _clamp_int64(dev.month_tokens))
 
         recent_days = _parse_int_map(dev.recent_days_json)
         if today_iso in recent_days:
-            today_total += recent_days[today_iso]
+            today_total = _clamp_int64(today_total + recent_days[today_iso])
         for day_key, day_val in recent_days.items():
             if day_key in week_keys:
-                week_total += day_val
+                week_total = _clamp_int64(week_total + day_val)
 
         for tool_name, tool_val in _parse_int_map(dev.by_tool_json).items():
-            by_tool[tool_name] = by_tool.get(tool_name, 0) + tool_val
+            by_tool[tool_name] = _clamp_int64(by_tool.get(tool_name, 0) + tool_val)
+
+    if profile is not None:
+        for dev_id, entry in parse_archived_devices(profile.archived_devices_json).items():
+            if dev_id in active_ids:
+                continue
+            all_total = _clamp_int64(all_total + entry["allTokens"])
+            if entry["monthKey"] == month_prefix:
+                month_total = _clamp_int64(month_total + entry["monthTokens"])
+
+            recent_days = entry["recentDays"]
+            if today_iso in recent_days:
+                today_total = _clamp_int64(today_total + recent_days[today_iso])
+            for day_key, day_val in recent_days.items():
+                if day_key in week_keys:
+                    week_total = _clamp_int64(week_total + day_val)
+
+            for tool_name, tool_val in entry["byTool"].items():
+                by_tool[tool_name] = _clamp_int64(by_tool.get(tool_name, 0) + tool_val)
 
     return {
         "todayDate": today_iso,
@@ -585,7 +993,7 @@ def build_feishu_inline_payload(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Build Feishu `url.preview.get` response; attach raw `card` only for `im_message` hosts."""
-    totals = aggregate_profile_devices(devices, today=today)
+    totals = aggregate_profile_devices(devices, profile=profile, today=today)
     title = render_preview_text(profile.template, profile.unit, totals, now=now)
     inline: dict[str, str] = {"title": title}
     resolved_image_key = resolve_feishu_image_key(profile.icon_key, app_id=app_id)
@@ -662,7 +1070,7 @@ def serialize_profile(
     request: HttpRequest | None = None,
     today: date | None = None,
 ) -> dict[str, Any]:
-    totals = aggregate_profile_devices(devices, today=today)
+    totals = aggregate_profile_devices(devices, profile=profile, today=today)
     preview_text = render_preview_text(profile.template, profile.unit, totals)
     return {
         "publicId": profile.public_id,

@@ -120,7 +120,7 @@ site/
 │   ├── config/                           # Django 配置、urls.py 路由挂载、fail-closed 环境变量解析、共享原子限流、no-store 中间件与统一后台
 │   ├── accounts/                         # 自定义 User 模型（含 avatar_color）、avatar.py 8 色调色板与首字母提取、settings_view 与 /api/me/
 │   ├── comments/                         # Comment 模型、note_slugs.json 白名单、限频器、序列化、读写删视图与 Admin
-│   ├── tokensig/                         # tokenSig 多设备聚合、SHA-256 写入鉴权、纯只读飞书预览回调、跳转白名单与热熔断视图/单测
+│   ├── tokensig/                         # tokenSig 多设备单调高水位聚合（只增不减与按 device_id 归档防重）、SHA-256 写入鉴权、纯只读飞书预览回调、跳转白名单与热熔断视图/单测
 │   ├── templates/                        # 深色玻璃态认证与设置模板（account/base.html、account/settings.html、login/signup/403 等）
 │   └── requirements.txt                  # Python 依赖锁（Django 5.2、django-allauth、gunicorn）
 ├── deploy/                               # 后端独立发布/回退脚本、SQLite 热备与纯代码回退 schema 校验、Nginx/systemd 模板及沙箱测试

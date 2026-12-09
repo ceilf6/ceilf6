@@ -75,6 +75,11 @@ class TokenSigProfile(models.Model):
         default=False,
         verbose_name="已停用",
     )
+    archived_devices_json = models.TextField(
+        default="{}",
+        db_default="{}",
+        verbose_name="已解绑设备历史高水位 JSON",
+    )
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="创建时间")
     updated_at = models.DateTimeField(auto_now=True, verbose_name="更新时间")
 

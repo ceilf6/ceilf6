@@ -10,7 +10,7 @@ from tokensig.models import TokenSigDevice, TokenSigProfile
 class TokenSigDeviceInline(admin.TabularInline):
     model = TokenSigDevice
     extra = 0
-    can_delete = True
+    can_delete = False
     readonly_fields = (
         "device_id",
         "device_name",
@@ -44,6 +44,7 @@ class TokenSigProfileAdmin(admin.ModelAdmin):
         "user",
         "public_id",
         "write_token_prefix",
+        "archived_devices_json",
         "created_at",
         "updated_at",
     )
@@ -82,4 +83,8 @@ class TokenSigDeviceAdmin(admin.ModelAdmin):
 
     def has_add_permission(self, request):
         del request
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        del request, obj
         return False
