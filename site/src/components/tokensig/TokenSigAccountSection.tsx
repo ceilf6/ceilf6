@@ -196,7 +196,9 @@ export function TokenSigAccountSection({
                   </button>
                 </div>
                 <p className="tokensig-hint">
-                  将该短链粘贴进飞书个人签名即可触发自定义链接预览。
+                  将该短链粘贴进飞书个人签名即可触发自定义链接预览（请勿保留末尾{" "}
+                  <code>/</code>；若签名中已有带末尾 <code>/</code>{" "}
+                  的旧短链，请去掉末尾斜杠或点击「复制短链」重新粘贴）。
                 </p>
               </div>
 
@@ -357,8 +359,9 @@ export function TokenSigAccountSection({
             <strong>发布正式版本</strong>：将应用可用范围设为企业全员或目标部门，创建版本并提交审核发布。
           </li>
           <li>
-            <strong>粘贴专属短链验收</strong>：将上方生成的 <code>/api/tokensig/u/u_.../</code>{" "}
-            短链粘贴进飞书个人签名，即刻展示实时 Token 消耗；点击签名将跳转至你在上方配置的合规目标链接。
+            <strong>粘贴专属短链验收</strong>：将上方生成的 <code>/api/tokensig/u/u_...</code>（无末尾{" "}
+            <code>/</code>）短链粘贴进飞书个人签名，即刻展示实时 Token 消耗；点击签名将跳转至你在上方配置的合规目标链接（若旧签名含末尾{" "}
+            <code>/</code>，请去掉末尾斜杠或重新复制粘贴）。
           </li>
         </ol>
       </section>

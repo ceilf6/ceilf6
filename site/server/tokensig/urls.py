@@ -25,5 +25,6 @@ urlpatterns = [
     ),
     path("report/", report_view, name="tokensig-report"),
     path("feishu/callback/", feishu_callback_view, name="tokensig-feishu-callback"),
-    path("u/<str:public_id>/", redirect_view, name="tokensig-redirect"),
+    path("u/<str:public_id>", redirect_view, name="tokensig-redirect"),
+    path("u/<str:public_id>/", redirect_view, name="tokensig-redirect-slash"),
 ]

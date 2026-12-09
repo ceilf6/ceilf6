@@ -101,7 +101,7 @@ def generate_write_token() -> tuple[str, str, str]:
 
 
 def build_signature_url(request: HttpRequest | None, public_id: str) -> str:
-    path = f"/api/tokensig/u/{public_id}/"
+    path = f"/api/tokensig/u/{public_id}"
     if request is not None:
         return request.build_absolute_uri(path)
     return f"https://www.wangjinghong.com{path}"
@@ -450,7 +450,7 @@ def build_feishu_inline_payload(
 def extract_public_id_from_url(
     raw_url: str, *, request: HttpRequest | None = None
 ) -> str | None:
-    """Strictly parse `context.url` and match only our own `/api/tokensig/u/<id>/` path."""
+    """Strictly parse `context.url` and match only our own `/api/tokensig/u/<id>` (or `/u/<id>/`) path."""
     if not isinstance(raw_url, str) or not raw_url.strip():
         return None
     try:

@@ -25,6 +25,7 @@ from config.env import SERVER_DIR, resolve_runtime_settings
 from tokensig.models import TokenSigDevice, TokenSigProfile
 from tokensig.services import (
     aggregate_profile_devices,
+    build_signature_url,
     format_tokens,
     hash_write_token,
     render_preview_text,
@@ -135,17 +136,31 @@ class TokenSigApiTests(TestCase):
         token = data["writeToken"]
         self.assertTrue(token.startswith("ts_live_"))
         self.assertEqual(data["profile"]["iconKey"], "")
+        expected_sig_suffix = f"/api/tokensig/u/{data['profile']['publicId']}"
+        self.assertTrue(data["profile"]["signatureUrl"].endswith(expected_sig_suffix))
+        self.assertFalse(data["profile"]["signatureUrl"].endswith("/"))
 
         # Database stores only sha256 hash, never plaintext
         profile = TokenSigProfile.objects.get(user=self.user)
         self.assertEqual(profile.write_token_hash, hash_write_token(token))
         self.assertNotIn(token, profile.write_token_prefix)
+        self.assertEqual(
+            build_signature_url(None, profile.public_id),
+            f"https://www.wangjinghong.com/api/tokensig/u/{profile.public_id}",
+        )
+        rf_req = RequestFactory().get("/api/tokensig/me/")
+        self.assertEqual(
+            build_signature_url(rf_req, profile.public_id),
+            f"http://testserver/api/tokensig/u/{profile.public_id}",
+        )
 
         # Subsequent GET /me/ never exposes plaintext writeToken
         me_after = self.client.get("/api/tokensig/me/").json()
         self.assertNotIn("writeToken", me_after)
         self.assertNotIn("writeToken", me_after["profile"])
         self.assertEqual(me_after["profile"]["writeTokenPrefix"], profile.write_token_prefix)
+        self.assertTrue(me_after["profile"]["signatureUrl"].endswith(expected_sig_suffix))
+        self.assertFalse(me_after["profile"]["signatureUrl"].endswith("/"))
 
         # Second init fails with 409 and returns no token
         dup_res = self.client.post(
@@ -167,6 +182,8 @@ class TokenSigApiTests(TestCase):
         self.assertEqual(rot_res.status_code, 200)
         new_token = rot_res.json()["writeToken"]
         self.assertNotEqual(new_token, token)
+        self.assertTrue(rot_res.json()["profile"]["signatureUrl"].endswith(expected_sig_suffix))
+        self.assertFalse(rot_res.json()["profile"]["signatureUrl"].endswith("/"))
 
         old_rep = self.client.post(
             "/api/tokensig/report/",
@@ -183,6 +200,8 @@ class TokenSigApiTests(TestCase):
             HTTP_AUTHORIZATION=f"Bearer {new_token}",
         )
         self.assertEqual(new_rep.status_code, 200)
+        self.assertTrue(new_rep.json()["signatureUrl"].endswith(expected_sig_suffix))
+        self.assertFalse(new_rep.json()["signatureUrl"].endswith("/"))
 
     def test_unverified_email_blocked_on_me_writes(self) -> None:
         unverified = _create_user("unverified@example.com", verified=False)
@@ -223,11 +242,20 @@ class TokenSigApiTests(TestCase):
             )
             self.assertEqual(res.status_code, 200, f"Expected 200 for {url}: {res.content}")
             self.assertEqual(res.json()["profile"]["redirectUrl"], url)
+            self.assertTrue(
+                res.json()["profile"]["signatureUrl"].endswith(f"/api/tokensig/u/{public_id}")
+            )
+            self.assertFalse(res.json()["profile"]["signatureUrl"].endswith("/"))
 
-        # Verify /u/<public_id>/ redirects to saved allowed URL
-        redir = self.client.get(f"/api/tokensig/u/{public_id}/")
-        self.assertEqual(redir.status_code, 302)
-        self.assertEqual(redir["Location"], "https://github.com/ceilf6/tokenSig")
+        # Verify both canonical /u/<public_id> and legacy /u/<public_id>/ return direct 302 with no-store
+        for redirect_path in (
+            f"/api/tokensig/u/{public_id}",
+            f"/api/tokensig/u/{public_id}/",
+        ):
+            redir = self.client.get(redirect_path)
+            self.assertEqual(redir.status_code, 302, f"Expected direct 302 for {redirect_path}")
+            self.assertEqual(redir["Location"], "https://github.com/ceilf6/tokenSig")
+            self.assertIn("no-store", redir.get("Cache-Control", ""))
 
         # Invalid redirect URLs (including malformed IPv6 / netloc) must return 400 cleanly
         invalid_urls = [
@@ -291,6 +319,10 @@ class TokenSigApiTests(TestCase):
         self.assertEqual(del_res.status_code, 200)
         self.assertEqual(del_res.json()["deletedDeviceId"], "laptop-01")
         self.assertEqual(len(del_res.json()["devices"]), 0)
+        self.assertTrue(
+            del_res.json()["profile"]["signatureUrl"].endswith(f"/api/tokensig/u/{public_id}")
+        )
+        self.assertFalse(del_res.json()["profile"]["signatureUrl"].endswith("/"))
         self.assertEqual(self.client.get("/api/tokensig/me/").json()["devices"], [])
 
     def test_admin_disallows_adding_profile_or_device_directly(self) -> None:
@@ -386,9 +418,13 @@ class TokenSigApiTests(TestCase):
         )
         self.assertEqual(cb_susp.status_code, 200)
         self.assertEqual(cb_susp.json(), {"inline": {"title": "tokenSig · 飞书 AI Token 实时签名"}})
-        redir_susp = self.client.get(f"/api/tokensig/u/{public_id}/")
-        self.assertEqual(redir_susp.status_code, 302)
-        self.assertEqual(redir_susp["Location"], "/tokensig")
+        for suspended_path in (
+            f"/api/tokensig/u/{public_id}",
+            f"/api/tokensig/u/{public_id}/",
+        ):
+            redir_susp = self.client.get(suspended_path)
+            self.assertEqual(redir_susp.status_code, 302)
+            self.assertEqual(redir_susp["Location"], "/tokensig")
 
         # 3. Inactive user -> 403
         TokenSigProfile.objects.filter(public_id=public_id).update(is_suspended=False)
@@ -414,9 +450,13 @@ class TokenSigApiTests(TestCase):
         )
         self.assertEqual(res_orphan.status_code, 403)
         self.assertEqual(TokenSigDevice.objects.count(), 0)
-        redir_orphan = self.client.get(f"/api/tokensig/u/{public_id}/")
-        self.assertEqual(redir_orphan.status_code, 302)
-        self.assertEqual(redir_orphan["Location"], "/tokensig")
+        for orphan_path in (
+            f"/api/tokensig/u/{public_id}",
+            f"/api/tokensig/u/{public_id}/",
+        ):
+            redir_orphan = self.client.get(orphan_path)
+            self.assertEqual(redir_orphan.status_code, 302)
+            self.assertEqual(redir_orphan["Location"], "/tokensig")
 
     def test_report_rechecks_suspension_and_rotation_inside_transaction(self) -> None:
         profile_data, token, _ = self._init_profile()
@@ -633,12 +673,12 @@ class TokenSigApiTests(TestCase):
         )
         self.assertEqual(rep.status_code, 200)
 
-        # Default profile callback MUST omit image_key and execute zero DB writes
+        # Default profile callback MUST omit image_key and execute zero DB writes (canonical no-slash URL)
         cb_body = json.dumps(
             {
                 "schema": "2.0",
                 "header": {"event_type": "url.preview.get"},
-                "event": {"context": {"url": f"https://www.wangjinghong.com/api/tokensig/u/{public_id}/"}},
+                "event": {"context": {"url": f"https://www.wangjinghong.com/api/tokensig/u/{public_id}"}},
             }
         )
         with self.assertNumQueries(2) as ctx:
@@ -653,6 +693,21 @@ class TokenSigApiTests(TestCase):
         self.assertNotIn("image_key", inline)
         for q in ctx.captured_queries:
             self.assertTrue(q["sql"].lstrip().upper().startswith("SELECT"), q["sql"])
+
+        # Legacy trailing-slash URL remains compatible in callback parsing
+        cb_slash = self.client.post(
+            "/api/tokensig/feishu/callback/",
+            data=json.dumps(
+                {
+                    "schema": "2.0",
+                    "header": {"event_type": "url.preview.get"},
+                    "event": {"context": {"url": f"https://www.wangjinghong.com/api/tokensig/u/{public_id}/"}},
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(cb_slash.status_code, 200)
+        self.assertEqual(cb_slash.json(), cb.json())
 
         # Setting a custom user-uploaded icon_key + zh unit includes image_key and zh formatting
         self.client.post(
@@ -831,6 +886,7 @@ class TokenSigApiTests(TestCase):
             ("/api/tokensig/me/init/", "put"),
             ("/api/tokensig/me/rotate-token/", "delete"),
             ("/api/tokensig/me/devices/dev-1/delete/", "patch"),
+            ("/api/tokensig/u/u_1234567890", "post"),
             ("/api/tokensig/u/u_1234567890/", "post"),
         ):
             res = getattr(self.client, method)(path)
@@ -883,9 +939,13 @@ class TokenSigApiTests(TestCase):
                     ).status_code,
                     503,
                 )
-                redir = self.client.get(f"/api/tokensig/u/{public_id}/")
-                self.assertEqual(redir.status_code, 302)
-                self.assertEqual(redir["Location"], "/tokensig")
+                for ks_path in (
+                    f"/api/tokensig/u/{public_id}",
+                    f"/api/tokensig/u/{public_id}/",
+                ):
+                    redir = self.client.get(ks_path)
+                    self.assertEqual(redir.status_code, 302)
+                    self.assertEqual(redir["Location"], "/tokensig")
                 self.assertEqual(self.client.get("/api/me/").status_code, 200)
 
     def test_shanghai_window_aggregation_and_offline_zeroing(self) -> None:
