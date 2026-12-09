@@ -41,7 +41,9 @@ MAX_RETAINED_RECENT_DAYS = 14
 MAX_RECENT_DAYS_JSON_BYTES = 512
 MAX_BY_TOOL_ENTRIES = 20
 MAX_MERGED_BY_TOOL_ENTRIES = 50
-MAX_DETAILED_ARCHIVED_DEVICES = 50
+MAX_ARCHIVED_DEVICES = 200
+# Leading `$` is forbidden by DEVICE_ID_RE so the folded overflow bucket can never collide with a device_id.
+ARCHIVED_OVERFLOW_KEY = "$overflow"
 MAX_REPORT_PAST_DAYS = 14
 MAX_REPORT_FUTURE_DAYS = 1
 MAX_BY_TOOL_KEY_LENGTH = 40
@@ -580,6 +582,75 @@ def parse_archived_devices(raw_json: str) -> dict[str, dict[str, Any]]:
     return parsed
 
 
+def _fold_entry_into_overflow(
+    overflow: dict[str, Any],
+    evicted: dict[str, Any],
+    *,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Sum an evicted archived device into the bounded `$overflow` bucket without losing totals."""
+    anchor = today or timezone.localdate()
+    current_month = anchor.strftime("%Y-%m")
+
+    base_month = (
+        _clamp_int64(overflow.get("monthTokens", 0))
+        if overflow.get("monthKey") == current_month
+        else 0
+    )
+    add_month = (
+        _clamp_int64(evicted.get("monthTokens", 0))
+        if evicted.get("monthKey") == current_month
+        else 0
+    )
+    merged_month_tokens = _clamp_int64(base_month + add_month)
+    merged_month_key = current_month if merged_month_tokens > 0 else ""
+
+    merged_recent: dict[str, int] = {}
+    for source in (overflow.get("recentDays", {}), evicted.get("recentDays", {})):
+        if not isinstance(source, dict):
+            continue
+        for k, v in source.items():
+            if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                merged_recent[k] = _clamp_int64(merged_recent.get(k, 0) + _clamp_int64(v))
+    pruned_recent = _prune_recent_days(merged_recent, today=anchor)
+
+    merged_tools: dict[str, int] = {}
+    for source in (overflow.get("byTool", {}), evicted.get("byTool", {})):
+        if not isinstance(source, dict):
+            continue
+        for k, v in source.items():
+            if isinstance(k, str) and k and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                merged_tools[k] = _clamp_int64(merged_tools.get(k, 0) + _clamp_int64(v))
+    normalized_tools = _normalize_by_tool(merged_tools)
+
+    return {
+        "todayDate": max(
+            str(overflow.get("todayDate", "") or ""),
+            str(evicted.get("todayDate", "") or ""),
+        ),
+        "allTokens": _clamp_int64(
+            _clamp_int64(overflow.get("allTokens", 0))
+            + _clamp_int64(evicted.get("allTokens", 0))
+        ),
+        "monthKey": merged_month_key,
+        "monthTokens": merged_month_tokens,
+        "recentDays": pruned_recent,
+        "byTool": normalized_tools,
+        "collectedAtMs": _clamp_int64(
+            max(
+                _clamp_int64(overflow.get("collectedAtMs", 0)),
+                _clamp_int64(evicted.get("collectedAtMs", 0)),
+            )
+        ),
+        "archivedAtMs": _clamp_int64(
+            max(
+                _clamp_int64(overflow.get("archivedAtMs", 0)),
+                _clamp_int64(evicted.get("archivedAtMs", 0)),
+            )
+        ),
+    }
+
+
 def archive_device_into_profile(
     profile: TokenSigProfile,
     device: TokenSigDevice,
@@ -588,13 +659,14 @@ def archive_device_into_profile(
     now_ms: int | None = None,
 ) -> None:
     """Persist a deleted device's high-water-mark snapshot keyed by `device_id`."""
+    anchor = today or timezone.localdate()
     archived = parse_archived_devices(profile.archived_devices_json)
     dev_snap = device_to_snapshot(device)
-    if device.device_id in archived:
+    if device.device_id in archived and device.device_id != ARCHIVED_OVERFLOW_KEY:
         merged_snap = _merge_snapshots_monotonic(
             archived_entry_to_snapshot(archived[device.device_id]),
             dev_snap,
-            today=today,
+            today=anchor,
         )
     else:
         merged_snap = _merge_snapshots_monotonic(
@@ -608,7 +680,7 @@ def archive_device_into_profile(
                 "collected_at_ms": 0,
             },
             dev_snap,
-            today=today,
+            today=anchor,
         )
 
     archived_at_ms = _clamp_int64(
@@ -626,19 +698,31 @@ def archive_device_into_profile(
     }
 
     for entry in archived.values():
-        entry["recentDays"] = _prune_recent_days(entry["recentDays"], today=today)
+        entry["recentDays"] = _prune_recent_days(entry["recentDays"], today=anchor)
 
-    if len(archived) > MAX_DETAILED_ARCHIVED_DEVICES:
-        overflow_count = len(archived) - MAX_DETAILED_ARCHIVED_DEVICES
-        oldest_ids = [
-            dev_id
-            for dev_id, _ in sorted(
-                archived.items(),
-                key=lambda item: (item[1].get("archivedAtMs", 0), item[0]),
-            )[:overflow_count]
-        ]
+    named_ids = [dev_id for dev_id in archived if dev_id != ARCHIVED_OVERFLOW_KEY]
+    if len(named_ids) > MAX_ARCHIVED_DEVICES:
+        overflow_count = len(named_ids) - MAX_ARCHIVED_DEVICES
+        oldest_ids = sorted(
+            named_ids,
+            key=lambda dev_id: (archived[dev_id].get("archivedAtMs", 0), dev_id),
+        )[:overflow_count]
+        overflow_bucket = archived.get(ARCHIVED_OVERFLOW_KEY) or {
+            "todayDate": "",
+            "allTokens": 0,
+            "monthKey": "",
+            "monthTokens": 0,
+            "recentDays": {},
+            "byTool": {},
+            "collectedAtMs": 0,
+            "archivedAtMs": 0,
+        }
         for dev_id in oldest_ids:
-            archived[dev_id]["recentDays"] = {}
+            evicted = archived.pop(dev_id)
+            overflow_bucket = _fold_entry_into_overflow(
+                overflow_bucket, evicted, today=anchor
+            )
+        archived[ARCHIVED_OVERFLOW_KEY] = overflow_bucket
 
     profile.archived_devices_json = json.dumps(
         archived, ensure_ascii=False, separators=(",", ":"), sort_keys=True
@@ -650,6 +734,8 @@ def pop_archived_device_snapshot(
     profile: TokenSigProfile, device_id: str
 ) -> dict[str, Any] | None:
     """Pop an archived device snapshot by `device_id` so re-syncing avoids double counting."""
+    if not device_id or device_id == ARCHIVED_OVERFLOW_KEY:
+        return None
     archived = parse_archived_devices(profile.archived_devices_json)
     entry = archived.pop(device_id, None)
     if entry is None:

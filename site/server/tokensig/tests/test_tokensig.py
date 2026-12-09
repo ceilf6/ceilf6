@@ -25,9 +25,10 @@ from accounts.tests.helpers import gen_test_credential
 from config.env import SERVER_DIR, resolve_runtime_settings
 from tokensig.models import DEFAULT_REDIRECT_URL, TokenSigDevice, TokenSigProfile
 from tokensig.services import (
+    ARCHIVED_OVERFLOW_KEY,
     FALLBACK_CRAWLER_DESCRIPTION,
     FALLBACK_PREVIEW_TITLE,
-    MAX_DETAILED_ARCHIVED_DEVICES,
+    MAX_ARCHIVED_DEVICES,
     MAX_MERGED_BY_TOOL_ENTRIES,
     MAX_SQLITE_INT64,
     aggregate_profile_devices,
@@ -2282,18 +2283,19 @@ class TokenSigMonotonicTotalsTests(TestCase):
         self.assertEqual(r_ignored.status_code, 200)
         self.assertTrue(r_ignored.json()["ignored"])
 
-    def test_archived_devices_over_50_compacts_oldest_recent_days_without_losing_keys_or_totals(
+    def test_archived_devices_over_cap_folds_oldest_into_overflow_without_losing_any_totals(
         self,
     ) -> None:
         today = date(2026, 12, 9)
         today_iso = today.isoformat()
-        total_archived = MAX_DETAILED_ARCHIVED_DEVICES + 5
+        yesterday_iso = (today - timedelta(days=1)).isoformat()
+        total_archived = MAX_ARCHIVED_DEVICES + 5
         for i in range(total_archived):
             dev = TokenSigDevice.objects.create(
                 profile=self.profile,
                 device_id=f"old-dev-{i:03d}",
                 today_date=today_iso,
-                recent_days_json=json.dumps({today_iso: 100}),
+                recent_days_json=json.dumps({today_iso: 100, yesterday_iso: 50}),
                 month_key="2026-12",
                 month_tokens=1_000,
                 all_tokens=10_000,
@@ -2307,19 +2309,35 @@ class TokenSigMonotonicTotalsTests(TestCase):
 
         self.profile.refresh_from_db()
         archived = parse_archived_devices(self.profile.archived_devices_json)
-        self.assertEqual(len(archived), total_archived)
-        # Oldest 5 had recentDays cleared, newest 50 retain recentDays
+        # Hard cap enforced: at most MAX_ARCHIVED_DEVICES named entries + 1 `$overflow` bucket
+        self.assertEqual(len(archived), MAX_ARCHIVED_DEVICES + 1)
+        self.assertIn(ARCHIVED_OVERFLOW_KEY, archived)
         for i in range(5):
-            self.assertEqual(archived[f"old-dev-{i:03d}"]["recentDays"], {})
-            self.assertEqual(archived[f"old-dev-{i:03d}"]["allTokens"], 10_000)
-            self.assertEqual(archived[f"old-dev-{i:03d}"]["byTool"], {"Claude Code": 10_000})
+            self.assertNotIn(f"old-dev-{i:03d}", archived)
         for i in range(5, total_archived):
-            self.assertEqual(archived[f"old-dev-{i:03d}"]["recentDays"], {today_iso: 100})
+            self.assertIn(f"old-dev-{i:03d}", archived)
+            self.assertEqual(
+                archived[f"old-dev-{i:03d}"]["recentDays"],
+                {today_iso: 100, yesterday_iso: 50},
+            )
 
+        # ALL totals (including today & week!) remain 100% strictly monotonic with zero drop
         totals = aggregate_profile_devices([], profile=self.profile, today=today)
         self.assertEqual(totals["all"], total_archived * 10_000)
+        self.assertEqual(totals["month"], total_archived * 1_000)
+        self.assertEqual(totals["today"], total_archived * 100)
+        self.assertEqual(totals["week"], total_archived * 150)
         self.assertEqual(totals["byTool"]["Claude Code"], total_archived * 10_000)
-        self.assertEqual(totals["today"], MAX_DETAILED_ARCHIVED_DEVICES * 100)
+
+        # Delete endpoint rate limiting enforces 429 + Retry-After
+        cache.clear()
+        with override_settings(TOKENSIG_DELETE_DEVICE_RATE_LIMITS=((2, 60),)):
+            self.assertEqual(self._delete_device("missing-1").status_code, 404)
+            self.assertEqual(self._delete_device("missing-2").status_code, 404)
+            limited = self._delete_device("missing-3")
+            self.assertEqual(limited.status_code, 429)
+            self.assertEqual(limited.json()["error"], "rate_limited")
+            self.assertTrue(limited.get("Retry-After"))
 
     def test_delete_device_transaction_rollback_on_delete_failure_and_int64_clamp(self) -> None:
         today = timezone.localdate()

@@ -26,7 +26,11 @@ from django.views.decorators.csrf import csrf_exempt, csrf_protect
 from config.http import json_no_store
 from config.middleware import NO_STORE_CACHE_CONTROL
 from tokensig.models import TokenSigDevice, TokenSigProfile
-from tokensig.ratelimit import consume_report_rate_limit, consume_rotate_rate_limit
+from tokensig.ratelimit import (
+    consume_delete_device_rate_limit,
+    consume_report_rate_limit,
+    consume_rotate_rate_limit,
+)
 from tokensig.services import (
     CLOCK_SKEW_TOLERANCE_MS,
     DATE_KEY_RE,
@@ -568,6 +572,19 @@ def _me_delete_device_post(request: HttpRequest, device_id: str) -> JsonResponse
             {"error": "invalid_device_id", "message": "设备标识格式无效。"},
             status=400,
         )
+
+    allowed, retry_after = consume_delete_device_rate_limit(request.user.pk)
+    if not allowed:
+        resp = json_no_store(
+            {
+                "error": "rate_limited",
+                "retryAfter": retry_after,
+                "message": "删除设备过于频繁，请稍后再试。",
+            },
+            status=429,
+        )
+        resp["Retry-After"] = str(retry_after)
+        return resp
 
     # `settings.DATABASES["default"]["OPTIONS"]["transaction_mode"] == "IMMEDIATE"` acquires
     # the SQLite write lock upon entering `transaction.atomic()`, serializing read-modify-write
