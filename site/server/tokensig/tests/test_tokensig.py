@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -22,11 +23,16 @@ from django.utils import timezone
 
 from accounts.tests.helpers import gen_test_credential
 from config.env import SERVER_DIR, resolve_runtime_settings
-from tokensig.models import TokenSigDevice, TokenSigProfile
+from tokensig.models import DEFAULT_REDIRECT_URL, TokenSigDevice, TokenSigProfile
 from tokensig.services import (
+    FALLBACK_CRAWLER_DESCRIPTION,
+    FALLBACK_PREVIEW_TITLE,
     aggregate_profile_devices,
+    build_feishu_inline_payload,
+    build_lark_crawler_description,
     build_signature_url,
     format_tokens,
+    format_tools_summary,
     hash_write_token,
     render_preview_text,
     validate_redirect_url,
@@ -1198,3 +1204,384 @@ class TokenSigAppScopedIconMapTests(TestCase):
                     res_custom.json()["inline"].get("image_key"),
                     "img_v3_custom_tenant_key_123456",
                 )
+
+
+class TokenSigChatCardAndCrawlerTests(TestCase):
+    REAL_LARK_CRAWLER_UA = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/91.0.4450.0 Safari/537.36 LarkUrl"
+    )
+    REAL_FEISHU_HUMAN_UA = (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 27_2_1 like Mac OS X) AppleWebKit/605.1.15 "
+        "(KHTML, like Gecko) Version/27.2.1 Mobile/15E148 Safari/604.1 Lark/8.9.14 "
+        "LarkLocale/zh_CN ChannelName/Feishu appid/1378; appname/Feishu;"
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        cache.clear()
+        self.user = _create_user("chatcard@example.com", verified=True)
+        self.client = Client(enforce_csrf_checks=True)
+        self.profile = TokenSigProfile.objects.create(
+            user=self.user,
+            public_id="u_cc11223344",
+            write_token_hash=hash_write_token("ts_live_chat_card_secret"),
+            write_token_prefix="ts_live_chat…",
+            template="总计 {all} · 今日 {today}",
+            unit="en",
+            redirect_url="https://github.com/ceilf6/tokenSig",
+        )
+        today = timezone.localdate().isoformat()
+        month_key = today[:7]
+        TokenSigDevice.objects.create(
+            profile=self.profile,
+            device_id="mac-main",
+            device_name="MacBook Pro",
+            today_date=today,
+            recent_days_json=json.dumps({today: 450_000}),
+            month_key=month_key,
+            month_tokens=1_650_000,
+            all_tokens=2_521_000_000,
+            by_tool_json=json.dumps(
+                {
+                    "Claude Code": 1_800_000_000,
+                    "Codex CLI": 500_000_000,
+                    "Gemini CLI": 150_000_000,
+                    "OpenCode": 71_000_000,
+                }
+            ),
+            collected_at_ms=int(time.time() * 1000) - 5_000,
+        )
+
+    def test_format_tools_summary_and_render_preview_text_parity(self) -> None:
+        by_tool = {
+            "Claude Code": 1_800_000_000,
+            "Codex CLI": 500_000_000,
+            "Gemini CLI": 150_000_000,
+            "OpenCode": 71_000_000,
+            "ZeroTool": 0,
+        }
+        # limit=None keeps all 4 positive tools (ignoring 0) and strips " CLI"
+        self.assertEqual(
+            format_tools_summary(by_tool, "en", limit=None),
+            "Claude Code 1.8B / Codex 500M / Gemini 150M / OpenCode 71M",
+        )
+        # limit=3 caps at top 3 positive tools
+        self.assertEqual(
+            format_tools_summary(by_tool, "zh", limit=3),
+            "Claude Code 18亿 / Codex 5亿 / Gemini 1.5亿",
+        )
+        self.assertEqual(format_tools_summary({}, "en", limit=3), "")
+        self.assertEqual(format_tools_summary(None, "en", limit=3), "")
+
+        # render_preview_text preserves all 4 positive tools without truncation
+        rendered_full = render_preview_text(
+            "Tools: {tools}",
+            "en",
+            {"all": 0, "today": 0, "week": 0, "month": 0, "byTool": by_tool},
+        )
+        self.assertEqual(
+            rendered_full,
+            "Tools: Claude Code 1.8B / Codex 500M / Gemini 150M / OpenCode 71M",
+        )
+        # Empty / missing / None byTool still falls back to "0"
+        for empty_totals in (
+            {"all": 0, "byTool": {}},
+            {"all": 0},
+            {"all": 0, "byTool": None},
+        ):
+            self.assertEqual(
+                render_preview_text("Tools: {tools}", "en", empty_totals),
+                "Tools: 0",
+            )
+
+    def test_build_feishu_inline_payload_preserves_now_and_syncs_card_title(self) -> None:
+        self.profile.template = "总计 {all} · 更新 {updated}"
+        self.profile.save(update_fields=["template"])
+        fixed_now = timezone.make_aware(datetime(2026, 12, 9, 9, 5))
+        payload = build_feishu_inline_payload(
+            self.profile,
+            list(self.profile.devices.all()),
+            host="im_message",
+            now=fixed_now,
+        )
+        self.assertEqual(payload["inline"]["title"], "总计 2.52B · 更新 09:05")
+        self.assertEqual(payload["card"]["type"], "raw")
+        self.assertEqual(
+            payload["card"]["data"]["header"]["title"]["content"],
+            payload["inline"]["title"],
+        )
+
+    def test_im_message_callback_attaches_raw_card_while_other_hosts_stay_inline_only(self) -> None:
+        # 1) im_message host -> inline + raw card with exactly 2 read-only SELECT queries
+        cb_body = json.dumps(
+            {
+                "schema": "2.0",
+                "header": {"event_type": "url.preview.get"},
+                "event": {
+                    "host": "im_message",
+                    "context": {
+                        "url": f"https://www.wangjinghong.com/api/tokensig/u/{self.profile.public_id}"
+                    },
+                },
+            }
+        )
+        with self.assertNumQueries(2) as ctx:
+            res = self.client.post(
+                "/api/tokensig/feishu/callback/",
+                data=cb_body,
+                content_type="application/json",
+            )
+        self.assertEqual(res.status_code, 200)
+        for q in ctx.captured_queries:
+            self.assertTrue(q["sql"].lstrip().upper().startswith("SELECT"), q["sql"])
+        data = res.json()
+        self.assertIn("2.52B", data["inline"]["title"])
+        card = data["card"]
+        self.assertEqual(card["type"], "raw")
+        card_data = card["data"]
+        # Strict Card JSON 2.0 contract: schema=2.0, body.elements, no 1.0 top-level elements/wide_screen_mode
+        self.assertEqual(card_data["schema"], "2.0")
+        self.assertNotIn("elements", card_data)
+        self.assertNotIn("wide_screen_mode", card_data.get("config", {}))
+        self.assertEqual(card_data["header"]["title"]["tag"], "plain_text")
+        self.assertEqual(card_data["header"]["title"]["content"], data["inline"]["title"])
+        body_elements = card_data["body"]["elements"]
+        self.assertEqual(len(body_elements), 4)
+        row_1, row_2, summary_div, action_btn = body_elements
+        self.assertEqual(row_1["tag"], "column_set")
+        self.assertEqual(row_2["tag"], "column_set")
+        self.assertIn("2.52B", row_1["columns"][0]["elements"][0]["content"])
+        self.assertIn("1.65M", row_1["columns"][1]["elements"][0]["content"])
+        self.assertIn("450K", row_2["columns"][0]["elements"][0]["content"])
+        self.assertIn("450K", row_2["columns"][1]["elements"][0]["content"])
+        self.assertEqual(summary_div["tag"], "div")
+        self.assertEqual(summary_div["text"]["tag"], "plain_text")
+        self.assertIn("设备数：1 台", summary_div["text"]["content"])
+        self.assertIn("Claude Code 1.8B / Codex 500M / Gemini 150M", summary_div["text"]["content"])
+        self.assertNotIn("OpenCode", summary_div["text"]["content"])
+        self.assertEqual(action_btn["tag"], "button")
+        self.assertEqual(action_btn["behaviors"][0]["type"], "open_url")
+        self.assertEqual(
+            action_btn["behaviors"][0]["default_url"],
+            "https://github.com/ceilf6/tokenSig",
+        )
+
+        # 2) Missing host, personal_signature, or non-string host -> pure inline without card
+        for host_event in (
+            {"context": {"url": f"https://www.wangjinghong.com/api/tokensig/u/{self.profile.public_id}"}},
+            {
+                "host": "personal_signature",
+                "context": {"url": f"https://www.wangjinghong.com/api/tokensig/u/{self.profile.public_id}"},
+            },
+            {
+                "host": 12345,
+                "context": {"url": f"https://www.wangjinghong.com/api/tokensig/u/{self.profile.public_id}"},
+            },
+        ):
+            r_inline = self.client.post(
+                "/api/tokensig/feishu/callback/",
+                data=json.dumps(
+                    {
+                        "schema": "2.0",
+                        "header": {"event_type": "url.preview.get"},
+                        "event": host_event,
+                    }
+                ),
+                content_type="application/json",
+            )
+            self.assertEqual(r_inline.status_code, 200)
+            self.assertNotIn("card", r_inline.json())
+            self.assertIn("2.52B", r_inline.json()["inline"]["title"])
+
+        # 3) Markdown characters in byTool stay in plain_text note; invalid redirect_url falls back to default
+        TokenSigDevice.objects.filter(profile=self.profile).update(
+            by_tool_json=json.dumps({"[evil](https://evil.example)": 1000})
+        )
+        TokenSigProfile.objects.filter(pk=self.profile.pk).update(
+            unit="zh",
+            redirect_url="https://evil.example.com/phish",
+        )
+        res_safe = self.client.post(
+            "/api/tokensig/feishu/callback/",
+            data=cb_body,
+            content_type="application/json",
+        )
+        self.assertEqual(res_safe.status_code, 200)
+        safe_card = res_safe.json()["card"]["data"]
+        self.assertEqual(safe_card["schema"], "2.0")
+        safe_elements = safe_card["body"]["elements"]
+        self.assertIn("25.21亿", safe_elements[0]["columns"][0]["elements"][0]["content"])
+        self.assertEqual(safe_elements[2]["tag"], "div")
+        self.assertEqual(safe_elements[2]["text"]["tag"], "plain_text")
+        self.assertIn("[evil](https://evil.example)", safe_elements[2]["text"]["content"])
+        self.assertEqual(
+            safe_elements[3]["behaviors"][0]["default_url"],
+            DEFAULT_REDIRECT_URL,
+        )
+
+        # 4) Fallback branches (suspended / unknown URL) stay pure inline even when host == im_message
+        TokenSigProfile.objects.filter(pk=self.profile.pk).update(is_suspended=True)
+        for bad_url in (
+            f"https://www.wangjinghong.com/api/tokensig/u/{self.profile.public_id}",
+            "https://www.wangjinghong.com/api/tokensig/u/u_0000000000",
+        ):
+            r_fb = self.client.post(
+                "/api/tokensig/feishu/callback/",
+                data=json.dumps(
+                    {
+                        "schema": "2.0",
+                        "header": {"event_type": "url.preview.get"},
+                        "event": {"host": "im_message", "context": {"url": bad_url}},
+                    }
+                ),
+                content_type="application/json",
+            )
+            self.assertEqual(r_fb.status_code, 200)
+            self.assertEqual(r_fb.json(), {"inline": {"title": FALLBACK_PREVIEW_TITLE}})
+
+    def test_lark_url_crawler_gets_escaped_og_html_while_human_clicks_redirect_302(self) -> None:
+        # Inject HTML metacharacters into both template and byTool to verify strict escaping
+        self.profile.template = 'AI <script>"\'& {all}'
+        self.profile.save(update_fields=["template"])
+        TokenSigDevice.objects.filter(profile=self.profile).update(
+            by_tool_json=json.dumps({'<img src="x">&\'': 1_800_000_000})
+        )
+        totals = aggregate_profile_devices(list(self.profile.devices.all()))
+        expected_title = render_preview_text(self.profile.template, self.profile.unit, totals)
+        expected_desc = build_lark_crawler_description(totals, self.profile.unit)
+        escaped_title = html.escape(expected_title, quote=True)
+        escaped_desc = html.escape(expected_desc, quote=True)
+
+        for path in (
+            f"/api/tokensig/u/{self.profile.public_id}",
+            f"/api/tokensig/u/{self.profile.public_id}/",
+        ):
+            # GET with real LarkUrl crawler UA -> 200 text/html with escaped title & OG meta
+            res_get = self.client.get(path, HTTP_USER_AGENT=self.REAL_LARK_CRAWLER_UA)
+            self.assertEqual(res_get.status_code, 200)
+            self.assertEqual(res_get["Content-Type"], "text/html; charset=utf-8")
+            self.assertIn("no-store", res_get.get("Cache-Control", ""))
+            vary_tokens = {v.strip().lower() for v in res_get.get("Vary", "").split(",") if v.strip()}
+            self.assertIn("user-agent", vary_tokens)
+            self.assertIn("cookie", vary_tokens)
+            body = res_get.content.decode("utf-8")
+            self.assertIn('<meta name="robots" content="noindex, nofollow">', body)
+            self.assertIn(f"<title>{escaped_title}</title>", body)
+            self.assertIn(f'<meta property="og:title" content="{escaped_title}">', body)
+            self.assertIn(f'<meta property="og:description" content="{escaped_desc}">', body)
+            self.assertNotIn("<script>", body)
+            self.assertNotIn('<img src="x">', body)
+
+            # HEAD with real LarkUrl crawler UA -> 200 text/html, headers intact, empty body
+            res_head = self.client.head(path, HTTP_USER_AGENT=self.REAL_LARK_CRAWLER_UA)
+            self.assertEqual(res_head.status_code, 200)
+            self.assertEqual(res_head["Content-Type"], "text/html; charset=utf-8")
+            self.assertIn("no-store", res_head.get("Cache-Control", ""))
+            head_vary = {v.strip().lower() for v in res_head.get("Vary", "").split(",") if v.strip()}
+            self.assertIn("user-agent", head_vary)
+            self.assertIn("cookie", head_vary)
+            self.assertEqual(res_head.content, b"")
+
+            # Real Feishu in-app human click UA & standard browser UA -> direct 302 redirect
+            for human_ua in (self.REAL_FEISHU_HUMAN_UA, "Mozilla/5.0 Chrome/131.0.0.0"):
+                res_302 = self.client.get(path, HTTP_USER_AGENT=human_ua)
+                self.assertEqual(res_302.status_code, 302)
+                self.assertEqual(res_302["Location"], "https://github.com/ceilf6/tokenSig")
+                self.assertIn("no-store", res_302.get("Cache-Control", ""))
+                vary_302 = {v.strip().lower() for v in res_302.get("Vary", "").split(",") if v.strip()}
+                self.assertIn("user-agent", vary_302)
+
+    def test_lark_crawler_enforces_sql_limit_20_when_more_than_20_devices_exist(self) -> None:
+        TokenSigDevice.objects.filter(profile=self.profile).delete()
+        base_dt = timezone.now()
+        # 2 older devices totaling 9_000_000 (excluded by LIMIT 20)
+        for i in range(2):
+            dev = TokenSigDevice.objects.create(
+                profile=self.profile,
+                device_id=f"old-{i:02d}",
+                all_tokens=4_500_000,
+                collected_at_ms=100,
+            )
+            TokenSigDevice.objects.filter(pk=dev.pk).update(
+                updated_at=base_dt - timedelta(days=10 + i)
+            )
+        # 20 newer devices totaling 2_000_000 (included by LIMIT 20)
+        for i in range(20):
+            dev = TokenSigDevice.objects.create(
+                profile=self.profile,
+                device_id=f"new-{i:02d}",
+                all_tokens=100_000,
+                collected_at_ms=200,
+            )
+            TokenSigDevice.objects.filter(pk=dev.pk).update(
+                updated_at=base_dt - timedelta(minutes=i)
+            )
+
+        with self.assertNumQueries(2) as ctx:
+            res = self.client.get(
+                f"/api/tokensig/u/{self.profile.public_id}",
+                HTTP_USER_AGENT=self.REAL_LARK_CRAWLER_UA,
+            )
+        self.assertEqual(res.status_code, 200)
+        device_sql = ctx.captured_queries[1]["sql"].upper()
+        self.assertIn("LIMIT 20", device_sql)
+        body = res.content.decode("utf-8")
+        self.assertIn("累计 2M", body)
+        self.assertNotIn("累计 11M", body)
+
+    def test_lark_crawler_degrades_safely_on_kill_switch_suspended_orphan_and_unknown(self) -> None:
+        # 1) Unknown public_id -> 200 fallback HTML without leaking user data
+        res_unknown = self.client.get(
+            "/api/tokensig/u/u_0000000000",
+            HTTP_USER_AGENT=self.REAL_LARK_CRAWLER_UA,
+        )
+        self.assertEqual(res_unknown.status_code, 200)
+        unknown_body = res_unknown.content.decode("utf-8")
+        self.assertIn(FALLBACK_PREVIEW_TITLE, unknown_body)
+        self.assertIn(FALLBACK_CRAWLER_DESCRIPTION, unknown_body)
+
+        # 2) Kill-switch active -> LarkUrl gets 200 fallback HTML; normal UA keeps 302 -> /tokensig
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / ".tokensig-disabled"
+            marker.write_text("disabled\n", encoding="utf-8")
+            with override_settings(TOKENSIG_DISABLE_FILE=marker):
+                res_ks_bot = self.client.get(
+                    f"/api/tokensig/u/{self.profile.public_id}",
+                    HTTP_USER_AGENT=self.REAL_LARK_CRAWLER_UA,
+                )
+                self.assertEqual(res_ks_bot.status_code, 200)
+                ks_body = res_ks_bot.content.decode("utf-8")
+                self.assertIn(FALLBACK_PREVIEW_TITLE, ks_body)
+                self.assertNotIn("2.52B", ks_body)
+                self.assertNotIn("github.com", ks_body)
+
+                res_ks_human = self.client.get(
+                    f"/api/tokensig/u/{self.profile.public_id}",
+                    HTTP_USER_AGENT="Mozilla/5.0 Chrome/131.0.0.0",
+                )
+                self.assertEqual(res_ks_human.status_code, 302)
+                self.assertEqual(res_ks_human["Location"], "/tokensig")
+
+        # 3) Suspended profile -> 200 fallback HTML
+        TokenSigProfile.objects.filter(pk=self.profile.pk).update(is_suspended=True)
+        res_susp = self.client.get(
+            f"/api/tokensig/u/{self.profile.public_id}",
+            HTTP_USER_AGENT=self.REAL_LARK_CRAWLER_UA,
+        )
+        self.assertEqual(res_susp.status_code, 200)
+        self.assertIn(FALLBACK_PREVIEW_TITLE, res_susp.content.decode("utf-8"))
+        self.assertNotIn("2.52B", res_susp.content.decode("utf-8"))
+
+        # 4) Orphan profile -> 200 fallback HTML
+        TokenSigProfile.objects.filter(pk=self.profile.pk).update(is_suspended=False)
+        with connection.cursor() as cursor:
+            cursor.execute("DELETE FROM account_emailaddress WHERE user_id = %s", [self.user.pk])
+            cursor.execute("DELETE FROM accounts_user WHERE id = %s", [self.user.pk])
+        res_orphan = self.client.get(
+            f"/api/tokensig/u/{self.profile.public_id}",
+            HTTP_USER_AGENT=self.REAL_LARK_CRAWLER_UA,
+        )
+        self.assertEqual(res_orphan.status_code, 200)
+        self.assertIn(FALLBACK_PREVIEW_TITLE, res_orphan.content.decode("utf-8"))
+        self.assertNotIn("2.52B", res_orphan.content.decode("utf-8"))

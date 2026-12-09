@@ -19,6 +19,7 @@ from django.http import (
     JsonResponse,
     RawPostDataException,
 )
+from django.utils.cache import patch_vary_headers
 from django.views.decorators.csrf import csrf_exempt, csrf_protect
 
 from config.http import json_no_store
@@ -30,6 +31,7 @@ from tokensig.services import (
     DATE_KEY_RE,
     DEVICE_ID_RE,
     EXPECTED_DAY_TZ,
+    FALLBACK_CRAWLER_DESCRIPTION,
     FALLBACK_PREVIEW_TITLE,
     MAX_BY_TOOL_ENTRIES,
     MAX_BY_TOOL_JSON_BYTES,
@@ -43,6 +45,7 @@ from tokensig.services import (
     PUBLIC_ID_RE,
     aggregate_profile_devices,
     build_feishu_inline_payload,
+    build_lark_crawler_description,
     build_signature_url,
     extract_public_id_from_url,
     generate_public_id,
@@ -50,7 +53,9 @@ from tokensig.services import (
     get_profile_with_active_user_flag,
     has_forbidden_control_chars,
     hash_write_token,
+    is_lark_url_crawler,
     is_tokensig_disabled,
+    render_lark_crawler_html,
     render_preview_text,
     serialize_device,
     serialize_profile,
@@ -796,9 +801,14 @@ def feishu_callback_view(request: HttpRequest) -> JsonResponse:
                 devices = list(profile.devices.all())
                 raw_app_id = header.get("app_id", "")
                 callback_app_id = raw_app_id if isinstance(raw_app_id, str) else ""
+                raw_host = event.get("host", "")
+                callback_host = raw_host.strip() if isinstance(raw_host, str) else ""
                 return json_no_store(
                     build_feishu_inline_payload(
-                        profile, devices, app_id=callback_app_id
+                        profile,
+                        devices,
+                        app_id=callback_app_id,
+                        host=callback_host,
                     )
                 )
 
@@ -807,22 +817,45 @@ def feishu_callback_view(request: HttpRequest) -> JsonResponse:
 
 @csrf_exempt
 def redirect_view(request: HttpRequest, public_id: str) -> HttpResponse:
-    """Redirect signature click to the profile's validated redirect_url, or safely fall back to /tokensig."""
+    """Serve escaped OG metadata to Feishu `LarkUrl` crawlers; redirect normal clients to `redirect_url`."""
     if request.method not in ("GET", "HEAD"):
         return _method_not_allowed(("GET", "HEAD"))
 
-    target = "/tokensig"
+    active_profile: TokenSigProfile | None = None
     if not is_tokensig_disabled() and PUBLIC_ID_RE.fullmatch(public_id):
-        profile = get_profile_with_active_user_flag(public_id=public_id)
+        candidate = get_profile_with_active_user_flag(public_id=public_id)
         if (
-            profile is not None
-            and not profile.is_suspended
-            and getattr(profile, "has_active_user", False)
+            candidate is not None
+            and not candidate.is_suspended
+            and getattr(candidate, "has_active_user", False)
         ):
-            valid_url, err = validate_redirect_url(profile.redirect_url)
+            active_profile = candidate
+
+    user_agent = str(request.META.get("HTTP_USER_AGENT", "") or "")
+    if is_lark_url_crawler(user_agent):
+        if active_profile is not None:
+            devices = list(active_profile.devices.all()[:MAX_DEVICES_PER_PROFILE])
+            totals = aggregate_profile_devices(devices)
+            title = render_preview_text(
+                active_profile.template, active_profile.unit, totals
+            )
+            description = build_lark_crawler_description(totals, active_profile.unit)
+            html_body = render_lark_crawler_html(title, description)
+        else:
+            html_body = render_lark_crawler_html(
+                FALLBACK_PREVIEW_TITLE, FALLBACK_CRAWLER_DESCRIPTION
+            )
+        response: HttpResponse = HttpResponse(
+            html_body, content_type="text/html; charset=utf-8", status=200
+        )
+    else:
+        target = "/tokensig"
+        if active_profile is not None:
+            valid_url, err = validate_redirect_url(active_profile.redirect_url)
             if err is None and valid_url:
                 target = valid_url
+        response = HttpResponseRedirect(target)
 
-    response = HttpResponseRedirect(target)
     response["Cache-Control"] = NO_STORE_CACHE_CONTROL
+    patch_vary_headers(response, ("User-Agent",))
     return response

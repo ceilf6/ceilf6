@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 import secrets
@@ -41,6 +42,9 @@ MAX_SQLITE_INT64 = (1 << 63) - 1
 CLOCK_SKEW_TOLERANCE_MS = 300_000
 EXPECTED_DAY_TZ = "Asia/Shanghai"
 FALLBACK_PREVIEW_TITLE = "tokenSig · 飞书 AI Token 实时签名"
+FALLBACK_CRAWLER_DESCRIPTION = "实时展示多设备 AI Coding Token 消耗统计。"
+FEISHU_CHAT_HOST = "im_message"
+LARK_URL_UA_MARKER = "larkurl"
 
 DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 ICON_KEY_RE = re.compile(r"^img_[a-zA-Z0-9_-]{8,100}$")
@@ -312,6 +316,28 @@ def aggregate_profile_devices(
     }
 
 
+def format_tools_summary(
+    by_tool: dict[str, int] | None,
+    unit: str = UNIT_EN,
+    *,
+    limit: int | None = None,
+) -> str:
+    """Format positive tool token totals sorted descending; `limit=None` keeps all positive tools."""
+    effective_unit = UNIT_ZH if unit == UNIT_ZH else UNIT_EN
+    items = by_tool or {}
+    sorted_tools = [
+        (name, val)
+        for name, val in sorted(items.items(), key=lambda item: item[1], reverse=True)
+        if val > 0
+    ]
+    if limit is not None:
+        sorted_tools = sorted_tools[:limit]
+    return " / ".join(
+        f"{name.removesuffix(' CLI')} {format_tokens(val, effective_unit)}"
+        for name, val in sorted_tools
+    )
+
+
 def render_preview_text(
     template: str,
     unit: str,
@@ -324,12 +350,7 @@ def render_preview_text(
     effective_unit = UNIT_ZH if unit == UNIT_ZH else UNIT_EN
     local_now = timezone.localtime(now) if now is not None else timezone.localtime()
 
-    by_tool: dict[str, int] = totals.get("byTool") or {}
-    tool_parts = [
-        f"{name.removesuffix(' CLI')} {format_tokens(val, effective_unit)}"
-        for name, val in sorted(by_tool.items(), key=lambda item: item[1], reverse=True)
-        if val > 0
-    ]
+    tools_summary = format_tools_summary(totals.get("byTool"), effective_unit, limit=None)
 
     today_val = format_tokens(totals.get("today", 0), effective_unit)
     week_val = format_tokens(totals.get("week", 0), effective_unit)
@@ -347,7 +368,7 @@ def render_preview_text(
         "all_tokens": all_val,
         "total": all_val,
         "total_tokens": all_val,
-        "tools": " / ".join(tool_parts) if tool_parts else "0",
+        "tools": tools_summary or "0",
         "updated": local_now.strftime("%H:%M"),
     }
 
@@ -429,22 +450,151 @@ def resolve_feishu_image_key(icon_key: str, *, app_id: str = "") -> str:
     return cleaned
 
 
+def is_lark_url_crawler(user_agent: str) -> bool:
+    """Return True for Feishu link-preview prefetch crawlers (`LarkUrl`), False for human browsers."""
+    return isinstance(user_agent, str) and LARK_URL_UA_MARKER in user_agent.lower()
+
+
+def build_feishu_chat_card(
+    profile: TokenSigProfile,
+    totals: dict[str, Any],
+    title: str,
+) -> dict[str, Any]:
+    """Build Feishu `url.preview.get` Card JSON 2.0 raw preview card for `im_message` hosts."""
+    effective_unit = UNIT_ZH if profile.unit == UNIT_ZH else UNIT_EN
+    all_val = format_tokens(totals.get("all", 0), effective_unit)
+    month_val = format_tokens(totals.get("month", 0), effective_unit)
+    week_val = format_tokens(totals.get("week", 0), effective_unit)
+    today_val = format_tokens(totals.get("today", 0), effective_unit)
+
+    device_count = max(0, int(totals.get("deviceCount", 0) or 0))
+    tools_summary = format_tools_summary(totals.get("byTool"), effective_unit, limit=3)
+    note_text = f"设备数：{device_count} 台"
+    if tools_summary:
+        note_text = f"{note_text} · 主要工具：{tools_summary}"
+
+    valid_url, err = validate_redirect_url(profile.redirect_url)
+    button_url = valid_url if err is None and valid_url else DEFAULT_REDIRECT_URL
+
+    def _metric_column(label: str, value: str) -> dict[str, Any]:
+        return {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": f"**{label}**\n{value}",
+                }
+            ],
+        }
+
+    return {
+        "type": "raw",
+        "data": {
+            "schema": "2.0",
+            "config": {"enable_forward": True},
+            "header": {
+                "template": "blue",
+                "title": {"tag": "plain_text", "content": title},
+            },
+            "body": {
+                "elements": [
+                    {
+                        "tag": "column_set",
+                        "flex_mode": "none",
+                        "columns": [
+                            _metric_column("累计 Tokens", all_val),
+                            _metric_column("本月", month_val),
+                        ],
+                    },
+                    {
+                        "tag": "column_set",
+                        "flex_mode": "none",
+                        "columns": [
+                            _metric_column("近 7 日", week_val),
+                            _metric_column("今日", today_val),
+                        ],
+                    },
+                    {
+                        "tag": "div",
+                        "text": {"tag": "plain_text", "content": note_text},
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "打开详情页"},
+                        "type": "primary",
+                        "behaviors": [
+                            {
+                                "type": "open_url",
+                                "default_url": button_url,
+                                "pc_url": "",
+                                "ios_url": "",
+                                "android_url": "",
+                            }
+                        ],
+                    },
+                ]
+            },
+        },
+    }
+
+
+def build_lark_crawler_description(totals: dict[str, Any], unit: str = UNIT_EN) -> str:
+    """Build concise plain-text OG description for Feishu `LarkUrl` link crawlers."""
+    effective_unit = UNIT_ZH if unit == UNIT_ZH else UNIT_EN
+    all_val = format_tokens(totals.get("all", 0), effective_unit)
+    month_val = format_tokens(totals.get("month", 0), effective_unit)
+    week_val = format_tokens(totals.get("week", 0), effective_unit)
+    today_val = format_tokens(totals.get("today", 0), effective_unit)
+    desc = f"累计 {all_val} · 本月 {month_val} · 近 7 日 {week_val} · 今日 {today_val}"
+    tools_summary = format_tools_summary(totals.get("byTool"), effective_unit, limit=3)
+    if tools_summary:
+        desc = f"{desc} · {tools_summary}"
+    return desc
+
+
+def render_lark_crawler_html(title: str, description: str) -> str:
+    """Render minimal, strictly escaped HTML5 metadata page for `LarkUrl` crawlers."""
+    safe_title = html.escape(title or FALLBACK_PREVIEW_TITLE, quote=True)
+    safe_desc = html.escape(description or FALLBACK_CRAWLER_DESCRIPTION, quote=True)
+    return (
+        "<!doctype html>\n"
+        '<html lang="zh-CN">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="robots" content="noindex, nofollow">\n'
+        f"<title>{safe_title}</title>\n"
+        '<meta property="og:type" content="website">\n'
+        f'<meta property="og:title" content="{safe_title}">\n'
+        f'<meta property="og:description" content="{safe_desc}">\n'
+        f'<meta name="description" content="{safe_desc}">\n'
+        "</head>\n"
+        f"<body><p>{safe_title}</p></body>\n"
+        "</html>\n"
+    )
+
+
 def build_feishu_inline_payload(
     profile: TokenSigProfile,
     devices: Iterable[TokenSigDevice],
     *,
     app_id: str = "",
+    host: str = "",
     today: date | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Build Feishu `url.preview.get` response; omit `image_key` when empty or unowned by `app_id`."""
+    """Build Feishu `url.preview.get` response; attach raw `card` only for `im_message` hosts."""
     totals = aggregate_profile_devices(devices, today=today)
     title = render_preview_text(profile.template, profile.unit, totals, now=now)
     inline: dict[str, str] = {"title": title}
     resolved_image_key = resolve_feishu_image_key(profile.icon_key, app_id=app_id)
     if resolved_image_key:
         inline["image_key"] = resolved_image_key
-    return {"inline": inline}
+    payload: dict[str, Any] = {"inline": inline}
+    if host == FEISHU_CHAT_HOST:
+        payload["card"] = build_feishu_chat_card(profile, totals, title)
+    return payload
 
 
 def extract_public_id_from_url(
