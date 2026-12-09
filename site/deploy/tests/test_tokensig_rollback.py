@@ -108,3 +108,67 @@ class TokenSigRollbackTests(unittest.TestCase):
             (sbx_neg.app_root / "current").resolve(),
             (sbx_neg.app_root / "releases" / "neg-v2-bad-fk").resolve(),
         )
+
+    def test_tokensig_0002_archived_devices_json_allows_code_only_rollback_to_0001(
+        self,
+    ) -> None:
+        sbx = DeploySandbox()
+        self.addCleanup(sbx.close)
+
+        cfg = DeployConfig(
+            app_root=sbx.app_root,
+            etc_env=sbx.etc_env,
+            var_dir=sbx.var_dir,
+            lock_file=sbx.lock_file,
+            systemctl_bin=str(sbx.systemctl_bin),
+            health_url=sbx.health_url,
+            keep_releases=10,
+            health_retries=10,
+            health_interval=0.1,
+            health_timeout=2.0,
+        )
+
+        # 1. Construct a v2-0001-only release (strip 0002 migration + archived_devices_json field)
+        staged_v2 = sbx.clone_staged_server("v2-0001-only")
+        mig_0002 = (
+            staged_v2
+            / "tokensig"
+            / "migrations"
+            / "0002_tokensigprofile_archived_devices_json.py"
+        )
+        self.assertTrue(mig_0002.exists())
+        mig_0002.unlink()
+        self.assertFalse(mig_0002.exists())
+
+        models_py = staged_v2 / "tokensig" / "models.py"
+        models_before = models_py.read_text(encoding="utf-8")
+        models_after = models_before.replace(
+            '    archived_devices_json = models.TextField(\n'
+            '        default="{}",\n'
+            '        db_default="{}",\n'
+            '        verbose_name="已解绑设备历史高水位 JSON",\n'
+            '    )\n',
+            "",
+        )
+        self.assertNotEqual(models_after, models_before)
+        self.assertNotIn("archived_devices_json", models_after)
+        models_py.write_text(models_after, encoding="utf-8")
+
+        admin_py = staged_v2 / "tokensig" / "admin.py"
+        admin_before = admin_py.read_text(encoding="utf-8")
+        admin_after = admin_before.replace('        "archived_devices_json",\n', "")
+        self.assertNotEqual(admin_after, admin_before)
+        self.assertNotIn("archived_devices_json", admin_after)
+        admin_py.write_text(admin_after, encoding="utf-8")
+        remote_server.deploy_release(cfg, staged_server=staged_v2, release_id="v2-0001-only")
+
+        # 2. Deploy current release with 0002_tokensigprofile_archived_devices_json
+        staged_v3 = sbx.clone_staged_server("v3-with-0002")
+        remote_server.deploy_release(cfg, staged_server=staged_v3, release_id="v3-with-0002")
+
+        # 3. Pure code-only rollback back to v2-0001-only MUST succeed without --restore-db
+        remote_server.rollback_release(cfg, to_release="v2-0001-only")
+        self.assertEqual(
+            (sbx.app_root / "current").resolve(),
+            (sbx.app_root / "releases" / "v2-0001-only").resolve(),
+        )

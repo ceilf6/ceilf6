@@ -27,13 +27,19 @@ from tokensig.models import DEFAULT_REDIRECT_URL, TokenSigDevice, TokenSigProfil
 from tokensig.services import (
     FALLBACK_CRAWLER_DESCRIPTION,
     FALLBACK_PREVIEW_TITLE,
+    MAX_ARCHIVED_DEVICES,
+    MAX_MERGED_BY_TOOL_ENTRIES,
+    MAX_SQLITE_INT64,
     aggregate_profile_devices,
+    archive_device_into_profile,
     build_feishu_inline_payload,
     build_lark_crawler_description,
     build_signature_url,
     format_tokens,
     format_tools_summary,
     hash_write_token,
+    merge_device_fields_monotonic,
+    parse_archived_devices,
     render_preview_text,
     validate_redirect_url,
 )
@@ -1103,6 +1109,170 @@ class TokenSigConcurrencyTests(TestCase):
             self.assertEqual(result["statuses"], [200, 409])
             self.assertEqual(result["count"], 20)
 
+    def test_concurrent_delete_and_report_preserves_archived_totals(self) -> None:
+        script = '''
+import json, threading, time, django
+django.setup()
+from allauth.account.models import EmailAddress
+from django.contrib.auth import get_user_model
+from django.db import connections
+from django.test import Client
+from django.utils import timezone
+from accounts.tests.helpers import gen_test_credential
+from tokensig.models import TokenSigDevice, TokenSigProfile
+from tokensig.services import aggregate_profile_devices, parse_archived_devices
+
+User = get_user_model()
+user = User.objects.create_user("u_arc", "arc@example.com", gen_test_credential(), display_name="arc")
+EmailAddress.objects.create(user=user, email=user.email, verified=True, primary=True)
+
+client = Client(HTTP_HOST="127.0.0.1")
+client.force_login(user)
+csrf = client.get("/api/me/").json()["csrfToken"]
+init = client.post("/api/tokensig/me/init/", data="{}", content_type="application/json", HTTP_X_CSRFTOKEN=csrf)
+assert init.status_code == 201, init.content
+token = init.json()["writeToken"]
+profile = TokenSigProfile.objects.get(user=user)
+today = timezone.localdate().isoformat()
+month = today[:7]
+
+# Seed two active devices to delete concurrently and one pre-archived device to re-sync concurrently
+TokenSigDevice.objects.create(
+    profile=profile, device_id="del-a", today_date=today,
+    recent_days_json=json.dumps({today: 100}), month_key=month,
+    month_tokens=100, all_tokens=1_000, by_tool_json=json.dumps({"Claude Code": 1_000}),
+    collected_at_ms=100,
+)
+TokenSigDevice.objects.create(
+    profile=profile, device_id="del-b", today_date=today,
+    recent_days_json=json.dumps({today: 200}), month_key=month,
+    month_tokens=200, all_tokens=2_000, by_tool_json=json.dumps({"Codex CLI": 2_000}),
+    collected_at_ms=100,
+)
+profile.archived_devices_json = json.dumps({
+    "resync-c": {
+        "todayDate": today, "allTokens": 3_000, "monthKey": month,
+        "monthTokens": 300, "recentDays": {today: 300},
+        "byTool": {"Gemini CLI": 3_000}, "collectedAtMs": 100, "archivedAtMs": 100,
+    }
+})
+profile.save(update_fields=["archived_devices_json"])
+connections.close_all()
+
+barrier, statuses, errors, lock = threading.Barrier(3), {}, [], threading.Lock()
+
+def delete_worker(dev_id):
+    try:
+        c = Client(HTTP_HOST="127.0.0.1", enforce_csrf_checks=True)
+        c.force_login(user)
+        c_csrf = c.get("/api/me/").json()["csrfToken"]
+        barrier.wait(timeout=10)
+        res = c.post(
+            f"/api/tokensig/me/devices/{dev_id}/delete/",
+            data="{}",
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=c_csrf,
+        )
+        with lock:
+            statuses[dev_id] = res.status_code
+    except BaseException as exc:
+        with lock:
+            errors.append(repr(exc))
+    finally:
+        connections.close_all()
+
+def report_worker():
+    try:
+        c = Client(HTTP_HOST="127.0.0.1")
+        payload = {
+            "deviceId": "resync-c",
+            "deviceName": "Resync C",
+            "dayTz": "Asia/Shanghai",
+            "todayDate": today,
+            "recentDays": {today: 400},
+            "monthKey": month,
+            "monthTokens": 400,
+            "allTokens": 4_000,
+            "byTool": {"Gemini CLI": 4_000},
+            "collectedAtMs": int(time.time() * 1000) - 1000,
+        }
+        barrier.wait(timeout=10)
+        res = c.post(
+            "/api/tokensig/report/",
+            data=json.dumps(payload),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        with lock:
+            statuses["resync-c"] = res.status_code
+    except BaseException as exc:
+        with lock:
+            errors.append(repr(exc))
+    finally:
+        connections.close_all()
+
+threads = [
+    threading.Thread(target=delete_worker, args=("del-a",)),
+    threading.Thread(target=delete_worker, args=("del-b",)),
+    threading.Thread(target=report_worker),
+]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join(timeout=15)
+
+profile.refresh_from_db()
+active_devs = list(profile.devices.all())
+totals = aggregate_profile_devices(active_devs, profile=profile)
+archived_keys = sorted(parse_archived_devices(profile.archived_devices_json).keys())
+connections.close_all()
+print(json.dumps({
+    "statuses": statuses,
+    "errors": errors,
+    "archived_keys": archived_keys,
+    "active_ids": [d.device_id for d in active_devs],
+    "total_all": totals["all"],
+    "total_month": totals["month"],
+    "total_today": totals["today"],
+}))
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env.update(
+                {
+                    "DJANGO_DEBUG": "true",
+                    "DJANGO_SETTINGS_MODULE": "config.settings",
+                    "SQLITE_PATH": str(Path(tmp) / "archive-race.sqlite3"),
+                    "DJANGO_CACHE_PATH": str(Path(tmp) / "cache"),
+                    "EMAIL_FILE_PATH": str(Path(tmp) / "mail"),
+                    "PYTHONPATH": str(SERVER_DIR),
+                }
+            )
+            subprocess.run(
+                [sys.executable, str(SERVER_DIR / "manage.py"), "migrate", "--noinput"],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            result = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertEqual(result["errors"], [])
+            self.assertEqual(
+                result["statuses"], {"del-a": 200, "del-b": 200, "resync-c": 200}
+            )
+            self.assertEqual(result["archived_keys"], ["del-a", "del-b"])
+            self.assertEqual(result["active_ids"], ["resync-c"])
+            self.assertEqual(result["total_all"], 7_000)
+            self.assertEqual(result["total_month"], 700)
+            self.assertEqual(result["total_today"], 700)
+
 
 class TokenSigAppScopedIconMapTests(TestCase):
     def test_callback_maps_preset_icons_per_app_id_and_omits_for_unmapped_apps(self) -> None:
@@ -1585,3 +1755,759 @@ class TokenSigChatCardAndCrawlerTests(TestCase):
         self.assertEqual(res_orphan.status_code, 200)
         self.assertIn(FALLBACK_PREVIEW_TITLE, res_orphan.content.decode("utf-8"))
         self.assertNotIn("2.52B", res_orphan.content.decode("utf-8"))
+
+
+class TokenSigMonotonicTotalsTests(TestCase):
+    REAL_LARK_CRAWLER_UA = TokenSigChatCardAndCrawlerTests.REAL_LARK_CRAWLER_UA
+
+    def setUp(self) -> None:
+        super().setUp()
+        cache.clear()
+        self.user = _create_user("monotonic@example.com", verified=True)
+        self.client = Client(enforce_csrf_checks=True)
+        self.client.force_login(self.user)
+        self.csrf = self.client.get("/api/me/").json()["csrfToken"]
+        init_res = self.client.post(
+            "/api/tokensig/me/init/",
+            data="{}",
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=self.csrf,
+        )
+        self.assertEqual(init_res.status_code, 201)
+        body = init_res.json()
+        self.profile_data = body["profile"]
+        self.public_id = self.profile_data["publicId"]
+        self.write_token = body["writeToken"]
+        self.profile = TokenSigProfile.objects.get(public_id=self.public_id)
+
+    def _post_report(self, payload: dict[str, object]):
+        return self.client.post(
+            "/api/tokensig/report/",
+            data=json.dumps(payload),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self.write_token}",
+        )
+
+    def _delete_device(self, device_id: str):
+        return self.client.post(
+            f"/api/tokensig/me/devices/{device_id}/delete/",
+            data="{}",
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=self.csrf,
+        )
+
+    def test_merge_device_fields_monotonic_returns_exact_9_model_fields_and_max_collected_at_ms(
+        self,
+    ) -> None:
+        today = date(2026, 12, 9)
+        prev = {
+            "today_date": "2026-12-09",
+            "recent_days": {"2026-12-09": 500, "2026-12-08": 300},
+            "month_key": "2026-12",
+            "month_tokens": 1_000,
+            "all_tokens": 5_000,
+            "by_tool": {"Claude Code": 4_000, "Codex CLI": 1_000},
+            "collected_at_ms": 2_000_000,
+        }
+        incoming_cleaned = {
+            "device_id": "laptop-01",
+            "device_name": "Laptop Renamed",
+            "today_date": "2026-12-08",
+            "recent_days_json": json.dumps({"2026-12-09": 200, "2026-12-07": 400}),
+            "month_key": "2026-12",
+            "month_tokens": 700,
+            "all_tokens": 3_000,
+            "by_tool_json": json.dumps({"Claude Code": 2_000, "Gemini CLI": 600}),
+            "collected_at_ms": 1_500_000,
+        }
+        merged = merge_device_fields_monotonic(prev, incoming_cleaned, today=today)
+        expected_keys = {
+            f.name
+            for f in TokenSigDevice._meta.concrete_fields
+            if f.name not in {"id", "profile", "updated_at"}
+        }
+        self.assertEqual(set(merged.keys()), expected_keys)
+        self.assertEqual(len(merged), 9)
+        self.assertEqual(merged["device_id"], "laptop-01")
+        self.assertEqual(merged["device_name"], "Laptop Renamed")
+        self.assertEqual(merged["today_date"], "2026-12-09")
+        self.assertEqual(merged["month_key"], "2026-12")
+        self.assertEqual(merged["month_tokens"], 1_000)
+        self.assertEqual(merged["all_tokens"], 5_000)
+        self.assertEqual(merged["collected_at_ms"], 2_000_000)
+        self.assertEqual(
+            json.loads(merged["recent_days_json"]),
+            {"2026-12-07": 400, "2026-12-08": 300, "2026-12-09": 500},
+        )
+        self.assertEqual(
+            json.loads(merged["by_tool_json"]),
+            {"Claude Code": 4_000, "Codex CLI": 1_000, "Gemini CLI": 600},
+        )
+
+    def test_future_date_and_mismatched_month_rejected_without_poisoning(self) -> None:
+        today = timezone.localdate()
+        today_iso = today.isoformat()
+        month_key = today.strftime("%Y-%m")
+        future_iso = (today + timedelta(days=5)).isoformat()
+        past_iso = (today - timedelta(days=20)).isoformat()
+        base_ts = int(time.time() * 1000) - 60_000
+
+        bad_payloads = [
+            _sample_report_payload(
+                today_date="2099-01-01",
+                month_key="2099-01",
+                recent_days={"2099-01-01": 999},
+                collected_at_ms=base_ts,
+            ),
+            _sample_report_payload(
+                today_date=past_iso,
+                month_key=past_iso[:7],
+                recent_days={past_iso: 999},
+                collected_at_ms=base_ts + 1,
+            ),
+            _sample_report_payload(
+                today_date=today_iso,
+                month_key="2099-01",
+                recent_days={today_iso: 999},
+                collected_at_ms=base_ts + 2,
+            ),
+            _sample_report_payload(
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 100, future_iso: 999},
+                collected_at_ms=base_ts + 3,
+            ),
+        ]
+        for bad in bad_payloads:
+            res = self._post_report(bad)
+            self.assertEqual(res.status_code, 400, res.content)
+            self.assertEqual(res.json()["error"], "invalid_payload")
+        self.assertEqual(TokenSigDevice.objects.filter(profile=self.profile).count(), 0)
+
+        # Subsequent legitimate report succeeds cleanly with normal today/week/month totals
+        cache.clear()
+        ok_res = self._post_report(
+            _sample_report_payload(
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 320_000},
+                month_tokens=800_000,
+                all_tokens=1_500_000,
+                collected_at_ms=base_ts + 10,
+            )
+        )
+        self.assertEqual(ok_res.status_code, 200)
+        me_totals = self.client.get("/api/tokensig/me/").json()["profile"]["totals"]
+        self.assertEqual(me_totals["today"], 320_000)
+        self.assertEqual(me_totals["week"], 320_000)
+        self.assertEqual(me_totals["month"], 800_000)
+        self.assertEqual(me_totals["all"], 1_500_000)
+
+    def test_smaller_report_retains_high_water_mark_and_unions_tools_and_days_with_other_overflow(
+        self,
+    ) -> None:
+        today = timezone.localdate()
+        today_iso = today.isoformat()
+        month_key = today.strftime("%Y-%m")
+        base_ts = int(time.time() * 1000) - 60_000
+
+        # Report 1: high values + 7 days + 20 tools
+        days_1 = {(today - timedelta(days=i)).isoformat(): (i + 1) * 100 for i in range(7)}
+        tools_1 = {f"Tool-{i:02d}": 1_000 + i * 10 for i in range(20)}
+        r1 = self._post_report(
+            _sample_report_payload(
+                device_id="dev-mono",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days=days_1,
+                month_tokens=500_000,
+                all_tokens=2_000_000,
+                by_tool=tools_1,
+                collected_at_ms=base_ts,
+            )
+        )
+        self.assertEqual(r1.status_code, 200)
+
+        # Report 2: log cleared -> smaller totals, older days union, 20 different tools (total 40 > 20)
+        cache.clear()
+        days_2 = {
+            today_iso: 50,
+            (today - timedelta(days=7)).isoformat(): 900,
+            (today - timedelta(days=8)).isoformat(): 950,
+        }
+        tools_2 = {f"Tool-{i:02d}": 2_000 + i for i in range(20, 40)}
+        tools_2["Tool-00"] = 0
+        # Keep <= 20 keys per single report
+        tools_2 = dict(list(tools_2.items())[:20])
+        r2 = self._post_report(
+            _sample_report_payload(
+                device_id="dev-mono",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days=days_2,
+                month_tokens=100_000,
+                all_tokens=400_000,
+                by_tool=tools_2,
+                collected_at_ms=base_ts + 5_000,
+            )
+        )
+        self.assertEqual(r2.status_code, 200)
+
+        dev = TokenSigDevice.objects.get(profile=self.profile, device_id="dev-mono")
+        self.assertEqual(dev.all_tokens, 2_000_000)
+        self.assertEqual(dev.month_tokens, 500_000)
+        stored_days = json.loads(dev.recent_days_json)
+        self.assertEqual(stored_days[today_iso], 100)
+        self.assertEqual(len(stored_days), 9)
+        for day_k, day_v in days_1.items():
+            self.assertEqual(stored_days[day_k], day_v)
+        stored_tools = json.loads(dev.by_tool_json)
+        self.assertEqual(len(stored_tools), 40)
+        self.assertEqual(stored_tools["Tool-00"], 1_000)
+
+        # Report 3: push 20 more unique tools -> 60 total > 50, top 50 retained without synthetic bucket
+        cache.clear()
+        tools_3 = {f"Tool-{i:02d}": 500 + i for i in range(40, 60)}
+        r3 = self._post_report(
+            _sample_report_payload(
+                device_id="dev-mono",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 150},
+                month_tokens=600_000,
+                all_tokens=2_500_000,
+                by_tool=tools_3,
+                collected_at_ms=base_ts + 10_000,
+            )
+        )
+        self.assertEqual(r3.status_code, 200)
+        dev.refresh_from_db()
+        final_tools = json.loads(dev.by_tool_json)
+        self.assertEqual(len(final_tools), MAX_MERGED_BY_TOOL_ENTRIES)
+        self.assertNotIn("Other", final_tools)
+        trimmed_sum = sum(final_tools.values())
+
+        # Report 4: re-reporting the trimmed lower-ranked tools must NEVER double-count or inflate sum(byTool)
+        cache.clear()
+        r4 = self._post_report(
+            _sample_report_payload(
+                device_id="dev-mono",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 150},
+                month_tokens=600_000,
+                all_tokens=2_500_000,
+                by_tool=tools_3,
+                collected_at_ms=base_ts + 15_000,
+            )
+        )
+        self.assertEqual(r4.status_code, 200)
+        dev.refresh_from_db()
+        tools_after_re_report = json.loads(dev.by_tool_json)
+        self.assertEqual(tools_after_re_report, final_tools)
+        self.assertEqual(sum(tools_after_re_report.values()), trimmed_sum)
+        self.assertEqual(dev.all_tokens, 2_500_000)
+
+    def test_month_rollover_stale_month_guard_and_offline_calendar_window(self) -> None:
+        prev_nov = {
+            "today_date": "2026-11-30",
+            "recent_days": {"2026-11-30": 400},
+            "month_key": "2026-11",
+            "month_tokens": 9_000,
+            "all_tokens": 50_000,
+            "by_tool": {"Claude Code": 50_000},
+            "collected_at_ms": 1_000,
+        }
+        # Advance to new month 2026-12
+        dec_incoming = {
+            "device_id": "dev-cal",
+            "device_name": "Cal",
+            "today_date": "2026-12-01",
+            "recent_days_json": json.dumps({"2026-12-01": 250}),
+            "month_key": "2026-12",
+            "month_tokens": 250,
+            "all_tokens": 50_250,
+            "by_tool_json": json.dumps({"Claude Code": 50_250}),
+            "collected_at_ms": 2_000,
+        }
+        merged_dec = merge_device_fields_monotonic(
+            prev_nov, dec_incoming, today=date(2026, 12, 1)
+        )
+        self.assertEqual(merged_dec["month_key"], "2026-12")
+        self.assertEqual(merged_dec["month_tokens"], 250)
+        self.assertEqual(merged_dec["all_tokens"], 50_250)
+
+        # Late/stale November report does NOT roll month_key back from 2026-12 to 2026-11
+        dev_dec = TokenSigDevice.objects.create(profile=self.profile, **merged_dec)
+        stale_nov_incoming = {
+            "device_id": "dev-cal",
+            "device_name": "Cal",
+            "today_date": "2026-11-30",
+            "recent_days_json": json.dumps({"2026-11-30": 600}),
+            "month_key": "2026-11",
+            "month_tokens": 9_999,
+            "all_tokens": 49_000,
+            "by_tool_json": json.dumps({"Claude Code": 49_000}),
+            "collected_at_ms": 3_000,
+        }
+        after_stale = merge_device_fields_monotonic(
+            {
+                "today_date": dev_dec.today_date,
+                "recent_days": json.loads(dev_dec.recent_days_json),
+                "month_key": dev_dec.month_key,
+                "month_tokens": dev_dec.month_tokens,
+                "all_tokens": dev_dec.all_tokens,
+                "by_tool": json.loads(dev_dec.by_tool_json),
+                "collected_at_ms": dev_dec.collected_at_ms,
+            },
+            stale_nov_incoming,
+            today=date(2026, 12, 2),
+        )
+        self.assertEqual(after_stale["month_key"], "2026-12")
+        self.assertEqual(after_stale["month_tokens"], 250)
+        self.assertEqual(after_stale["all_tokens"], 50_250)
+
+        # Cross-month +1d fast-clock protection: on 2026-12-31, a client reporting 2027-01-01 / 2027-01
+        # must NOT advance month_key and drop December totals, and subsequent 2026-12 reports still merge.
+        cache.clear()
+        dec_ts = int(time.time() * 1000) - 20_000
+        with mock.patch("django.utils.timezone.localdate", return_value=date(2026, 12, 31)):
+            r_dec_1 = self._post_report(
+                _sample_report_payload(
+                    device_id="dev-nye",
+                    today_date="2026-12-31",
+                    month_key="2026-12",
+                    recent_days={"2026-12-31": 100_000},
+                    month_tokens=2_000_000,
+                    all_tokens=10_000_000,
+                    collected_at_ms=dec_ts,
+                )
+            )
+            self.assertEqual(r_dec_1.status_code, 200)
+
+            cache.clear()
+            r_fast_jan = self._post_report(
+                _sample_report_payload(
+                    device_id="dev-nye",
+                    today_date="2027-01-01",
+                    month_key="2027-01",
+                    recent_days={"2027-01-01": 5_000},
+                    month_tokens=5_000,
+                    all_tokens=10_005_000,
+                    collected_at_ms=dec_ts + 1_000,
+                )
+            )
+            self.assertEqual(r_fast_jan.status_code, 400)
+            self.assertEqual(r_fast_jan.json()["error"], "invalid_payload")
+
+            # Subsequent valid 2026-12-31 report still merges cleanly into 2026-12 without loss
+            cache.clear()
+            r_dec_2 = self._post_report(
+                _sample_report_payload(
+                    device_id="dev-nye",
+                    today_date="2026-12-31",
+                    month_key="2026-12",
+                    recent_days={"2026-12-31": 150_000},
+                    month_tokens=2_050_000,
+                    all_tokens=10_050_000,
+                    collected_at_ms=dec_ts + 2_000,
+                )
+            )
+            self.assertEqual(r_dec_2.status_code, 200)
+            nye_dev = TokenSigDevice.objects.get(profile=self.profile, device_id="dev-nye")
+            self.assertEqual(nye_dev.month_key, "2026-12")
+            self.assertEqual(nye_dev.month_tokens, 2_050_000)
+
+        # Offline device weeks later: all & byTool remain intact while today/week/month roll naturally
+        later_totals = aggregate_profile_devices(
+            [dev_dec], profile=self.profile, today=date(2027, 1, 15)
+        )
+        self.assertEqual(later_totals["all"], 50_250)
+        self.assertEqual(later_totals["byTool"], {"Claude Code": 50_250})
+        self.assertEqual(later_totals["today"], 0)
+        self.assertEqual(later_totals["week"], 0)
+        self.assertEqual(later_totals["month"], 0)
+
+    def test_delete_device_archives_totals_across_me_callback_and_lark_crawler(self) -> None:
+        today = timezone.localdate()
+        today_iso = today.isoformat()
+        month_key = today.strftime("%Y-%m")
+        base_ts = int(time.time() * 1000) - 30_000
+
+        r1 = self._post_report(
+            _sample_report_payload(
+                device_id="retired-mac",
+                device_name="Retired Mac",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 300_000},
+                month_tokens=1_200_000,
+                all_tokens=5_000_000,
+                by_tool={"Claude Code": 3_500_000, "Codex CLI": 1_500_000},
+                collected_at_ms=base_ts,
+            )
+        )
+        self.assertEqual(r1.status_code, 200)
+
+        me_before = self.client.get("/api/tokensig/me/").json()
+        totals_before = me_before["profile"]["totals"]
+        self.assertEqual(totals_before["all"], 5_000_000)
+        self.assertEqual(totals_before["deviceCount"], 1)
+
+        del_res = self._delete_device("retired-mac")
+        self.assertEqual(del_res.status_code, 200)
+        del_body = del_res.json()
+        self.assertTrue(del_body["ok"])
+        self.assertEqual(del_body["deletedDeviceId"], "retired-mac")
+        self.assertEqual(del_body["devices"], [])
+        self.assertEqual(del_body["profile"]["deviceCount"], 0)
+        self.assertEqual(del_body["profile"]["totals"]["deviceCount"], 0)
+        for key in ("all", "month", "week", "today", "byTool"):
+            self.assertEqual(del_body["profile"]["totals"][key], totals_before[key])
+
+        # Feishu callback (im_message & signature) still sees archived totals
+        cb_res = self.client.post(
+            "/api/tokensig/feishu/callback/",
+            data=json.dumps(
+                {
+                    "schema": "2.0",
+                    "header": {"event_type": "url.preview.get"},
+                    "event": {
+                        "host": "im_message",
+                        "context": {
+                            "url": f"https://www.wangjinghong.com/api/tokensig/u/{self.public_id}"
+                        },
+                    },
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(cb_res.status_code, 200)
+        cb_body = cb_res.json()
+        self.assertIn("5M", cb_body["inline"]["title"])
+        self.assertIn("300K", cb_body["inline"]["title"])
+        self.assertIn("5M", json.dumps(cb_body["card"], ensure_ascii=False))
+
+        # LarkUrl crawler OG HTML still sees archived totals
+        og_res = self.client.get(
+            f"/api/tokensig/u/{self.public_id}",
+            HTTP_USER_AGENT=self.REAL_LARK_CRAWLER_UA,
+        )
+        self.assertEqual(og_res.status_code, 200)
+        og_html = og_res.content.decode("utf-8")
+        self.assertIn("5M", og_html)
+        self.assertIn("累计 5M", og_html)
+        self.assertIn("今日 300K", og_html)
+
+        # Adding a brand-new device accumulates on top of archived history
+        cache.clear()
+        r2 = self._post_report(
+            _sample_report_payload(
+                device_id="new-linux",
+                device_name="New Linux",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 100_000},
+                month_tokens=400_000,
+                all_tokens=1_000_000,
+                by_tool={"Claude Code": 1_000_000},
+                collected_at_ms=base_ts + 5_000,
+            )
+        )
+        self.assertEqual(r2.status_code, 200)
+        self.assertIn("6M", r2.json()["previewText"])
+        me_after = self.client.get("/api/tokensig/me/").json()
+        self.assertEqual(me_after["profile"]["deviceCount"], 1)
+        self.assertEqual(me_after["profile"]["totals"]["all"], 6_000_000)
+        self.assertEqual(me_after["profile"]["totals"]["month"], 1_600_000)
+        self.assertEqual(me_after["profile"]["totals"]["today"], 400_000)
+        self.assertEqual(
+            me_after["profile"]["totals"]["byTool"],
+            {"Claude Code": 4_500_000, "Codex CLI": 1_500_000},
+        )
+
+    def test_delete_and_same_device_resync_prevents_double_counting_and_preserves_stale_guard(
+        self,
+    ) -> None:
+        today = timezone.localdate()
+        today_iso = today.isoformat()
+        month_key = today.strftime("%Y-%m")
+        t1 = int(time.time() * 1000) - 50_000
+        t2 = t1 + 10_000
+        t3 = t2 + 10_000
+
+        # 1) Initial report for laptop-01: 1M at T2
+        r_init = self._post_report(
+            _sample_report_payload(
+                device_id="laptop-01",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 200_000},
+                month_tokens=500_000,
+                all_tokens=1_000_000,
+                by_tool={"Claude Code": 1_000_000},
+                collected_at_ms=t2,
+            )
+        )
+        self.assertEqual(r_init.status_code, 200)
+
+        # 2) Delete laptop-01 -> archived under "laptop-01", total stays 1M
+        self.assertEqual(self._delete_device("laptop-01").status_code, 200)
+        self.profile.refresh_from_db()
+        self.assertIn("laptop-01", parse_archived_devices(self.profile.archived_devices_json))
+
+        # 3) Case A: laptop-01 re-reports smaller 800k (cleared local logs) with T3 -> popped & merged -> stays 1M (NO 1.8M double count!)
+        cache.clear()
+        r_smaller = self._post_report(
+            _sample_report_payload(
+                device_id="laptop-01",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 100_000},
+                month_tokens=300_000,
+                all_tokens=800_000,
+                by_tool={"Claude Code": 800_000},
+                collected_at_ms=t3,
+            )
+        )
+        self.assertEqual(r_smaller.status_code, 200)
+        self.profile.refresh_from_db()
+        self.assertNotIn("laptop-01", parse_archived_devices(self.profile.archived_devices_json))
+        me_a = self.client.get("/api/tokensig/me/").json()
+        self.assertEqual(me_a["profile"]["deviceCount"], 1)
+        self.assertEqual(me_a["profile"]["totals"]["all"], 1_000_000)
+
+        # 4) Delete again, then Case B: laptop-01 re-reports larger 1.2M -> popped & merged -> 1.2M (NO 2.2M!)
+        self.assertEqual(self._delete_device("laptop-01").status_code, 200)
+        cache.clear()
+        r_larger = self._post_report(
+            _sample_report_payload(
+                device_id="laptop-01",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 250_000},
+                month_tokens=600_000,
+                all_tokens=1_200_000,
+                by_tool={"Claude Code": 1_200_000},
+                collected_at_ms=t3 + 5_000,
+            )
+        )
+        self.assertEqual(r_larger.status_code, 200)
+        me_b = self.client.get("/api/tokensig/me/").json()
+        self.assertEqual(me_b["profile"]["totals"]["all"], 1_200_000)
+
+        # 5) Delete again, then Case C: stale replay with T1 < T3+5000 -> restores row preserving collected_at_ms >= T3+5000
+        self.assertEqual(self._delete_device("laptop-01").status_code, 200)
+        cache.clear()
+        r_stale_after_del = self._post_report(
+            _sample_report_payload(
+                device_id="laptop-01",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 50_000},
+                month_tokens=100_000,
+                all_tokens=600_000,
+                by_tool={"Claude Code": 600_000},
+                collected_at_ms=t1,
+            )
+        )
+        self.assertEqual(r_stale_after_del.status_code, 200)
+        restored = TokenSigDevice.objects.get(profile=self.profile, device_id="laptop-01")
+        self.assertEqual(restored.all_tokens, 1_200_000)
+        self.assertEqual(restored.collected_at_ms, t3 + 5_000)
+
+        # Follow-up stale replay at T2 (< T3+5000) is ignored!
+        cache.clear()
+        r_ignored = self._post_report(
+            _sample_report_payload(
+                device_id="laptop-01",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 50_000},
+                month_tokens=100_000,
+                all_tokens=700_000,
+                by_tool={"Claude Code": 700_000},
+                collected_at_ms=t2,
+            )
+        )
+        self.assertEqual(r_ignored.status_code, 200)
+        self.assertTrue(r_ignored.json()["ignored"])
+
+    def test_archived_devices_cap_rejects_excess_without_eviction_or_double_counting(
+        self,
+    ) -> None:
+        today = date(2026, 12, 9)
+        today_iso = today.isoformat()
+        yesterday_iso = (today - timedelta(days=1)).isoformat()
+        for i in range(MAX_ARCHIVED_DEVICES):
+            dev = TokenSigDevice.objects.create(
+                profile=self.profile,
+                device_id=f"old-dev-{i:03d}",
+                today_date=today_iso,
+                recent_days_json=json.dumps({today_iso: 100, yesterday_iso: 50}),
+                month_key="2026-12",
+                month_tokens=1_000,
+                all_tokens=10_000,
+                by_tool_json=json.dumps({"Claude Code": 10_000}),
+                collected_at_ms=10_000 + i,
+            )
+            archive_device_into_profile(
+                self.profile, dev, today=today, now_ms=1_000_000 + i
+            )
+            dev.delete()
+
+        self.profile.refresh_from_db()
+        archived = parse_archived_devices(self.profile.archived_devices_json)
+        self.assertEqual(len(archived), MAX_ARCHIVED_DEVICES)
+
+        # ALL totals (including today & week) remain 100% strictly monotonic across all 200 archived devices
+        totals = aggregate_profile_devices([], profile=self.profile, today=today)
+        self.assertEqual(totals["all"], MAX_ARCHIVED_DEVICES * 10_000)
+        self.assertEqual(totals["month"], MAX_ARCHIVED_DEVICES * 1_000)
+        self.assertEqual(totals["today"], MAX_ARCHIVED_DEVICES * 100)
+        self.assertEqual(totals["week"], MAX_ARCHIVED_DEVICES * 150)
+        self.assertEqual(totals["byTool"]["Claude Code"], MAX_ARCHIVED_DEVICES * 10_000)
+
+        # Attempting to delete a 201st distinct device returns 409 archive_limit_reached & preserves active row
+        extra_dev = TokenSigDevice.objects.create(
+            profile=self.profile,
+            device_id="extra-dev-201",
+            today_date=today_iso,
+            recent_days_json=json.dumps({today_iso: 100}),
+            month_key="2026-12",
+            month_tokens=1_000,
+            all_tokens=10_000,
+            by_tool_json=json.dumps({"Claude Code": 10_000}),
+            collected_at_ms=50_000,
+        )
+        res_409 = self._delete_device("extra-dev-201")
+        self.assertEqual(res_409.status_code, 409)
+        self.assertEqual(res_409.json()["error"], "archive_limit_reached")
+        self.assertTrue(TokenSigDevice.objects.filter(pk=extra_dev.pk).exists())
+        extra_dev.delete()
+
+        # Re-reporting the oldest archived device (old-dev-000) pops its named archive -> zero double-counting
+        cache.clear()
+        with mock.patch("django.utils.timezone.localdate", return_value=today):
+            res_resync = self._post_report(
+                _sample_report_payload(
+                    device_id="old-dev-000",
+                    today_date=today_iso,
+                    month_key="2026-12",
+                    recent_days={today_iso: 100, yesterday_iso: 50},
+                    month_tokens=1_000,
+                    all_tokens=10_000,
+                    by_tool={"Claude Code": 10_000},
+                    collected_at_ms=int(time.time() * 1000) - 5_000,
+                )
+            )
+            self.assertEqual(res_resync.status_code, 200)
+            self.profile.refresh_from_db()
+            totals_after = aggregate_profile_devices(
+                list(self.profile.devices.all()), profile=self.profile, today=today
+            )
+            self.assertEqual(totals_after["all"], MAX_ARCHIVED_DEVICES * 10_000)
+            self.assertEqual(totals_after["month"], MAX_ARCHIVED_DEVICES * 1_000)
+            self.assertEqual(totals_after["today"], MAX_ARCHIVED_DEVICES * 100)
+            self.assertEqual(totals_after["week"], MAX_ARCHIVED_DEVICES * 150)
+            self.assertEqual(
+                totals_after["byTool"]["Claude Code"], MAX_ARCHIVED_DEVICES * 10_000
+            )
+
+        # Delete endpoint rate limiting enforces 429 + Retry-After
+        cache.clear()
+        with override_settings(TOKENSIG_DELETE_DEVICE_RATE_LIMITS=((2, 60),)):
+            self.assertEqual(self._delete_device("missing-1").status_code, 404)
+            self.assertEqual(self._delete_device("missing-2").status_code, 404)
+            limited = self._delete_device("missing-3")
+            self.assertEqual(limited.status_code, 429)
+            self.assertEqual(limited.json()["error"], "rate_limited")
+            self.assertTrue(limited.get("Retry-After"))
+
+    def test_delete_device_transaction_rollback_on_delete_failure_and_int64_clamp(self) -> None:
+        today = timezone.localdate()
+        today_iso = today.isoformat()
+        TokenSigDevice.objects.create(
+            profile=self.profile,
+            device_id="atomic-dev",
+            today_date=today_iso,
+            recent_days_json=json.dumps({today_iso: 123}),
+            month_key=today.strftime("%Y-%m"),
+            month_tokens=456,
+            all_tokens=789,
+            by_tool_json=json.dumps({"Claude Code": 789}),
+            collected_at_ms=1_000,
+        )
+        with mock.patch.object(TokenSigDevice, "delete", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self._delete_device("atomic-dev")
+
+        self.profile.refresh_from_db()
+        self.assertEqual(parse_archived_devices(self.profile.archived_devices_json), {})
+        self.assertTrue(
+            TokenSigDevice.objects.filter(profile=self.profile, device_id="atomic-dev").exists()
+        )
+
+        # int64 clamp when active + archived exceed MAX_SQLITE_INT64
+        self.profile.archived_devices_json = json.dumps(
+            {
+                "huge-archived": {
+                    "todayDate": today_iso,
+                    "allTokens": MAX_SQLITE_INT64 - 10,
+                    "monthKey": today.strftime("%Y-%m"),
+                    "monthTokens": MAX_SQLITE_INT64 - 10,
+                    "recentDays": {today_iso: MAX_SQLITE_INT64 - 10},
+                    "byTool": {"Claude Code": MAX_SQLITE_INT64 - 10},
+                    "collectedAtMs": 1_000,
+                    "archivedAtMs": 1_000,
+                }
+            }
+        )
+        self.profile.save(update_fields=["archived_devices_json"])
+        huge_active = TokenSigDevice.objects.create(
+            profile=self.profile,
+            device_id="huge-active",
+            today_date=today_iso,
+            recent_days_json=json.dumps({today_iso: 500}),
+            month_key=today.strftime("%Y-%m"),
+            month_tokens=500,
+            all_tokens=500,
+            by_tool_json=json.dumps({"Claude Code": 500}),
+            collected_at_ms=2_000,
+        )
+        totals = aggregate_profile_devices([huge_active], profile=self.profile, today=today)
+        self.assertEqual(totals["all"], MAX_SQLITE_INT64)
+        self.assertEqual(totals["month"], MAX_SQLITE_INT64)
+        self.assertEqual(totals["today"], MAX_SQLITE_INT64)
+        self.assertEqual(totals["week"], MAX_SQLITE_INT64)
+        self.assertEqual(totals["byTool"]["Claude Code"], MAX_SQLITE_INT64)
+
+    def test_admin_permissions_and_0002_migration_schema_default_and_constraints(self) -> None:
+        from tokensig.admin import TokenSigDeviceAdmin, TokenSigDeviceInline, TokenSigProfileAdmin
+
+        profile_admin = admin.site._registry[TokenSigProfile]
+        device_admin = admin.site._registry[TokenSigDevice]
+        self.assertIsInstance(profile_admin, TokenSigProfileAdmin)
+        self.assertIsInstance(device_admin, TokenSigDeviceAdmin)
+        self.assertIn("archived_devices_json", profile_admin.readonly_fields)
+        self.assertFalse(TokenSigDeviceInline.can_delete)
+
+        req = RequestFactory().get("/admin/")
+        req.user = self.user
+        self.assertFalse(device_admin.has_delete_permission(req))
+
+        # Verify PRAGMA table_info has exact dflt_value "'{}'" and zero extra CHECK/FK constraints
+        with connection.cursor() as cursor:
+            cursor.execute("PRAGMA table_info(tokensig_tokensigprofile)")
+            cols = {row[1]: row for row in cursor.fetchall()}
+            self.assertIn("archived_devices_json", cols)
+            self.assertEqual(cols["archived_devices_json"][4], "'{}'")
+
+            cursor.execute("PRAGMA foreign_key_list(tokensig_tokensigprofile)")
+            self.assertEqual(cursor.fetchall(), [])
+
+            cursor.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='tokensig_tokensigprofile'"
+            )
+            table_sql = cursor.fetchone()[0]
+            self.assertNotIn("CHECK", table_sql.upper())

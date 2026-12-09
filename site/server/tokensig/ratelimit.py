@@ -53,3 +53,18 @@ def consume_rotate_rate_limit(user_id: int) -> tuple[bool, int]:
         lock_filename=".tokensig_ratelimit.lock",
         process_lock=_PROCESS_LOCK,
     )
+
+
+def consume_delete_device_rate_limit(user_id: int) -> tuple[bool, int]:
+    """Rate limit device unbind/archive mutations per user."""
+    rules = getattr(settings, "TOKENSIG_DELETE_DEVICE_RATE_LIMITS", None) or ()
+    buckets = [
+        ("delete_dev_user", str(user_id), limit, window)
+        for limit, window in sorted_rate_limit_rules(rules)
+    ]
+    return consume_rate_limit_buckets(
+        buckets,
+        key_prefix="tokensig_rl",
+        lock_filename=".tokensig_ratelimit.lock",
+        process_lock=_PROCESS_LOCK,
+    )
