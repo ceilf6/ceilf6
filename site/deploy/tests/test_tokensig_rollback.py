@@ -136,27 +136,30 @@ class TokenSigRollbackTests(unittest.TestCase):
             / "migrations"
             / "0002_tokensigprofile_archived_devices_json.py"
         )
-        if mig_0002.exists():
-            mig_0002.unlink()
+        self.assertTrue(mig_0002.exists())
+        mig_0002.unlink()
+        self.assertFalse(mig_0002.exists())
+
         models_py = staged_v2 / "tokensig" / "models.py"
-        models_py.write_text(
-            models_py.read_text(encoding="utf-8").replace(
-                '    archived_devices_json = models.TextField(\n'
-                '        default="{}",\n'
-                '        db_default="{}",\n'
-                '        verbose_name="已解绑设备历史高水位 JSON",\n'
-                '    )\n',
-                "",
-            ),
-            encoding="utf-8",
+        models_before = models_py.read_text(encoding="utf-8")
+        models_after = models_before.replace(
+            '    archived_devices_json = models.TextField(\n'
+            '        default="{}",\n'
+            '        db_default="{}",\n'
+            '        verbose_name="已解绑设备历史高水位 JSON",\n'
+            '    )\n',
+            "",
         )
+        self.assertNotEqual(models_after, models_before)
+        self.assertNotIn("archived_devices_json", models_after)
+        models_py.write_text(models_after, encoding="utf-8")
+
         admin_py = staged_v2 / "tokensig" / "admin.py"
-        admin_py.write_text(
-            admin_py.read_text(encoding="utf-8").replace(
-                '        "archived_devices_json",\n', ""
-            ),
-            encoding="utf-8",
-        )
+        admin_before = admin_py.read_text(encoding="utf-8")
+        admin_after = admin_before.replace('        "archived_devices_json",\n', "")
+        self.assertNotEqual(admin_after, admin_before)
+        self.assertNotIn("archived_devices_json", admin_after)
+        admin_py.write_text(admin_after, encoding="utf-8")
         remote_server.deploy_release(cfg, staged_server=staged_v2, release_id="v2-0001-only")
 
         # 2. Deploy current release with 0002_tokensigprofile_archived_devices_json

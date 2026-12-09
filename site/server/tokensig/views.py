@@ -245,6 +245,11 @@ def _is_valid_iso_date(value: object) -> bool:
 def _validate_report_payload(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate `POST /api/tokensig/report/` JSON matching the CLI Asia/Shanghai contract.
+
+    `todayDate` must fall within `[server_today - 14d, server_today + 1d]`, `monthKey` must
+    equal `todayDate[:7]`, and `recentDays` keys cannot exceed `server_today + 1d`.
+    """
     unknown = set(payload.keys()) - ALLOWED_REPORT_KEYS
     if unknown:
         return None, f"Unexpected keys: {', '.join(sorted(unknown))}"
@@ -564,6 +569,9 @@ def _me_delete_device_post(request: HttpRequest, device_id: str) -> JsonResponse
             status=400,
         )
 
+    # `settings.DATABASES["default"]["OPTIONS"]["transaction_mode"] == "IMMEDIATE"` acquires
+    # the SQLite write lock upon entering `transaction.atomic()`, serializing read-modify-write
+    # updates to `profile.archived_devices_json` against concurrent deletes and reports.
     with transaction.atomic():
         profile = TokenSigProfile.objects.filter(user_id=request.user.pk).first()
         if profile is None:

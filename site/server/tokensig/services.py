@@ -35,11 +35,12 @@ MAX_TEMPLATE_LENGTH = 200
 MAX_DEVICE_NAME_LENGTH = 80
 MAX_REDIRECT_URL_LENGTH = 512
 MAX_RECENT_DAYS_ENTRIES = 7
+# Stored per-device retention bounds exceed single-report inbound limits (7 days / 20 tools)
+# so multi-report unions keep full rolling 7-day windows and tool history without unbounded growth.
 MAX_RETAINED_RECENT_DAYS = 14
 MAX_RECENT_DAYS_JSON_BYTES = 512
 MAX_BY_TOOL_ENTRIES = 20
 MAX_MERGED_BY_TOOL_ENTRIES = 50
-OVERFLOW_TOOL_LABEL = "Other"
 MAX_DETAILED_ARCHIVED_DEVICES = 50
 MAX_REPORT_PAST_DAYS = 14
 MAX_REPORT_FUTURE_DAYS = 1
@@ -331,7 +332,12 @@ def _prune_recent_days(
 
 
 def _normalize_by_tool(tool_map: dict[str, int]) -> dict[str, int]:
-    """Keep all positive tools; fold overflow past 50 entries into `Other` without losing totals."""
+    """Keep up to `MAX_MERGED_BY_TOOL_ENTRIES` positive tools by descending high-water-mark.
+
+    Avoids folding overflow into a synthetic bucket so re-reporting a previously trimmed tool
+    cannot double-count tokens against an anonymous bucket; lifetime totals remain exact in
+    `all_tokens`.
+    """
     positive: dict[str, int] = {}
     for name, val in tool_map.items():
         if (
@@ -345,10 +351,7 @@ def _normalize_by_tool(tool_map: dict[str, int]) -> dict[str, int]:
     if len(positive) <= MAX_MERGED_BY_TOOL_ENTRIES:
         return positive
     ordered = sorted(positive.items(), key=lambda item: (-item[1], item[0]))
-    kept = dict(ordered[: MAX_MERGED_BY_TOOL_ENTRIES - 1])
-    overflow = sum(val for _, val in ordered[MAX_MERGED_BY_TOOL_ENTRIES - 1 :])
-    kept[OVERFLOW_TOOL_LABEL] = _clamp_int64(kept.get(OVERFLOW_TOOL_LABEL, 0) + overflow)
-    return kept
+    return dict(ordered[:MAX_MERGED_BY_TOOL_ENTRIES])
 
 
 def device_to_snapshot(dev: TokenSigDevice) -> dict[str, Any]:

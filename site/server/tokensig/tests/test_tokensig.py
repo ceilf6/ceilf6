@@ -30,7 +30,6 @@ from tokensig.services import (
     MAX_DETAILED_ARCHIVED_DEVICES,
     MAX_MERGED_BY_TOOL_ENTRIES,
     MAX_SQLITE_INT64,
-    OVERFLOW_TOOL_LABEL,
     aggregate_profile_devices,
     archive_device_into_profile,
     build_feishu_inline_payload,
@@ -1110,6 +1109,170 @@ class TokenSigConcurrencyTests(TestCase):
             self.assertEqual(result["statuses"], [200, 409])
             self.assertEqual(result["count"], 20)
 
+    def test_concurrent_delete_and_report_preserves_archived_totals(self) -> None:
+        script = '''
+import json, threading, time, django
+django.setup()
+from allauth.account.models import EmailAddress
+from django.contrib.auth import get_user_model
+from django.db import connections
+from django.test import Client
+from django.utils import timezone
+from accounts.tests.helpers import gen_test_credential
+from tokensig.models import TokenSigDevice, TokenSigProfile
+from tokensig.services import aggregate_profile_devices, parse_archived_devices
+
+User = get_user_model()
+user = User.objects.create_user("u_arc", "arc@example.com", gen_test_credential(), display_name="arc")
+EmailAddress.objects.create(user=user, email=user.email, verified=True, primary=True)
+
+client = Client(HTTP_HOST="127.0.0.1")
+client.force_login(user)
+csrf = client.get("/api/me/").json()["csrfToken"]
+init = client.post("/api/tokensig/me/init/", data="{}", content_type="application/json", HTTP_X_CSRFTOKEN=csrf)
+assert init.status_code == 201, init.content
+token = init.json()["writeToken"]
+profile = TokenSigProfile.objects.get(user=user)
+today = timezone.localdate().isoformat()
+month = today[:7]
+
+# Seed two active devices to delete concurrently and one pre-archived device to re-sync concurrently
+TokenSigDevice.objects.create(
+    profile=profile, device_id="del-a", today_date=today,
+    recent_days_json=json.dumps({today: 100}), month_key=month,
+    month_tokens=100, all_tokens=1_000, by_tool_json=json.dumps({"Claude Code": 1_000}),
+    collected_at_ms=100,
+)
+TokenSigDevice.objects.create(
+    profile=profile, device_id="del-b", today_date=today,
+    recent_days_json=json.dumps({today: 200}), month_key=month,
+    month_tokens=200, all_tokens=2_000, by_tool_json=json.dumps({"Codex CLI": 2_000}),
+    collected_at_ms=100,
+)
+profile.archived_devices_json = json.dumps({
+    "resync-c": {
+        "todayDate": today, "allTokens": 3_000, "monthKey": month,
+        "monthTokens": 300, "recentDays": {today: 300},
+        "byTool": {"Gemini CLI": 3_000}, "collectedAtMs": 100, "archivedAtMs": 100,
+    }
+})
+profile.save(update_fields=["archived_devices_json"])
+connections.close_all()
+
+barrier, statuses, errors, lock = threading.Barrier(3), {}, [], threading.Lock()
+
+def delete_worker(dev_id):
+    try:
+        c = Client(HTTP_HOST="127.0.0.1", enforce_csrf_checks=True)
+        c.force_login(user)
+        c_csrf = c.get("/api/me/").json()["csrfToken"]
+        barrier.wait(timeout=10)
+        res = c.post(
+            f"/api/tokensig/me/devices/{dev_id}/delete/",
+            data="{}",
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=c_csrf,
+        )
+        with lock:
+            statuses[dev_id] = res.status_code
+    except BaseException as exc:
+        with lock:
+            errors.append(repr(exc))
+    finally:
+        connections.close_all()
+
+def report_worker():
+    try:
+        c = Client(HTTP_HOST="127.0.0.1")
+        payload = {
+            "deviceId": "resync-c",
+            "deviceName": "Resync C",
+            "dayTz": "Asia/Shanghai",
+            "todayDate": today,
+            "recentDays": {today: 400},
+            "monthKey": month,
+            "monthTokens": 400,
+            "allTokens": 4_000,
+            "byTool": {"Gemini CLI": 4_000},
+            "collectedAtMs": int(time.time() * 1000) - 1000,
+        }
+        barrier.wait(timeout=10)
+        res = c.post(
+            "/api/tokensig/report/",
+            data=json.dumps(payload),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        with lock:
+            statuses["resync-c"] = res.status_code
+    except BaseException as exc:
+        with lock:
+            errors.append(repr(exc))
+    finally:
+        connections.close_all()
+
+threads = [
+    threading.Thread(target=delete_worker, args=("del-a",)),
+    threading.Thread(target=delete_worker, args=("del-b",)),
+    threading.Thread(target=report_worker),
+]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join(timeout=15)
+
+profile.refresh_from_db()
+active_devs = list(profile.devices.all())
+totals = aggregate_profile_devices(active_devs, profile=profile)
+archived_keys = sorted(parse_archived_devices(profile.archived_devices_json).keys())
+connections.close_all()
+print(json.dumps({
+    "statuses": statuses,
+    "errors": errors,
+    "archived_keys": archived_keys,
+    "active_ids": [d.device_id for d in active_devs],
+    "total_all": totals["all"],
+    "total_month": totals["month"],
+    "total_today": totals["today"],
+}))
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env.update(
+                {
+                    "DJANGO_DEBUG": "true",
+                    "DJANGO_SETTINGS_MODULE": "config.settings",
+                    "SQLITE_PATH": str(Path(tmp) / "archive-race.sqlite3"),
+                    "DJANGO_CACHE_PATH": str(Path(tmp) / "cache"),
+                    "EMAIL_FILE_PATH": str(Path(tmp) / "mail"),
+                    "PYTHONPATH": str(SERVER_DIR),
+                }
+            )
+            subprocess.run(
+                [sys.executable, str(SERVER_DIR / "manage.py"), "migrate", "--noinput"],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            result = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertEqual(result["errors"], [])
+            self.assertEqual(
+                result["statuses"], {"del-a": 200, "del-b": 200, "resync-c": 200}
+            )
+            self.assertEqual(result["archived_keys"], ["del-a", "del-b"])
+            self.assertEqual(result["active_ids"], ["resync-c"])
+            self.assertEqual(result["total_all"], 7_000)
+            self.assertEqual(result["total_month"], 700)
+            self.assertEqual(result["total_today"], 700)
+
 
 class TokenSigAppScopedIconMapTests(TestCase):
     def test_callback_maps_preset_icons_per_app_id_and_omits_for_unmapped_apps(self) -> None:
@@ -1802,10 +1965,9 @@ class TokenSigMonotonicTotalsTests(TestCase):
         self.assertEqual(len(stored_tools), 40)
         self.assertEqual(stored_tools["Tool-00"], 1_000)
 
-        # Report 3: push 20 more unique tools -> 60 total > 50, overflow folded into "Other" with zero token loss
+        # Report 3: push 20 more unique tools -> 60 total > 50, top 50 retained without synthetic bucket
         cache.clear()
         tools_3 = {f"Tool-{i:02d}": 500 + i for i in range(40, 60)}
-        expected_total_tool_tokens = sum(stored_tools.values()) + sum(tools_3.values())
         r3 = self._post_report(
             _sample_report_payload(
                 device_id="dev-mono",
@@ -1821,9 +1983,30 @@ class TokenSigMonotonicTotalsTests(TestCase):
         self.assertEqual(r3.status_code, 200)
         dev.refresh_from_db()
         final_tools = json.loads(dev.by_tool_json)
-        self.assertLessEqual(len(final_tools), MAX_MERGED_BY_TOOL_ENTRIES)
-        self.assertIn(OVERFLOW_TOOL_LABEL, final_tools)
-        self.assertEqual(sum(final_tools.values()), expected_total_tool_tokens)
+        self.assertEqual(len(final_tools), MAX_MERGED_BY_TOOL_ENTRIES)
+        self.assertNotIn("Other", final_tools)
+        trimmed_sum = sum(final_tools.values())
+
+        # Report 4: re-reporting the trimmed lower-ranked tools must NEVER double-count or inflate sum(byTool)
+        cache.clear()
+        r4 = self._post_report(
+            _sample_report_payload(
+                device_id="dev-mono",
+                today_date=today_iso,
+                month_key=month_key,
+                recent_days={today_iso: 150},
+                month_tokens=600_000,
+                all_tokens=2_500_000,
+                by_tool=tools_3,
+                collected_at_ms=base_ts + 15_000,
+            )
+        )
+        self.assertEqual(r4.status_code, 200)
+        dev.refresh_from_db()
+        tools_after_re_report = json.loads(dev.by_tool_json)
+        self.assertEqual(tools_after_re_report, final_tools)
+        self.assertEqual(sum(tools_after_re_report.values()), trimmed_sum)
+        self.assertEqual(dev.all_tokens, 2_500_000)
 
     def test_month_rollover_stale_month_guard_and_offline_calendar_window(self) -> None:
         prev_nov = {
