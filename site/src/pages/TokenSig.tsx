@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { PageTransition } from "../components/PageTransition";
+import { useToast } from "../components/ToastProvider";
 import { TokenSigAccountSection } from "../components/tokensig/TokenSigAccountSection";
 import { TokenSigPreviewStudio } from "../components/tokensig/TokenSigPreviewStudio";
 import {
@@ -28,11 +29,6 @@ import {
 import { isAbortLike, type SessionUser, type ViewerSession } from "../data/comments";
 import { useSession, type SessionStatus } from "../session/SessionProvider";
 import "./TokenSig.css";
-
-interface ActionFeedback {
-  tone: "ok" | "error";
-  text: string;
-}
 
 type ActiveMutation = "init" | "save" | "rotate" | `delete:${string}` | null;
 
@@ -76,6 +72,17 @@ function TokenSigWorkspace({
   refreshSession,
 }: TokenSigWorkspaceProps) {
   const userId = user?.id ?? null;
+  const { showToast, dismissToast } = useToast();
+  const lastToastIdRef = useRef<string | null>(null);
+
+  const notify = useCallback(
+    (input: Parameters<typeof showToast>[0]) => {
+      const id = showToast(input);
+      lastToastIdRef.current = id || null;
+      return id;
+    },
+    [showToast],
+  );
 
   const [template, setTemplate] = useState(DEFAULT_TEMPLATE);
   const [unit, setUnit] = useState<TokenSigUnit>("en");
@@ -94,7 +101,6 @@ function TokenSigWorkspace({
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [confirmRotate, setConfirmRotate] = useState(false);
   const [activeMutation, setActiveMutation] = useState<ActiveMutation>(null);
-  const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const [copiedTarget, setCopiedTarget] = useState<string | null>(null);
 
   // 单调递增代数：任何写操作递增并中止在途 GET，确保过期 GET 绝不覆盖最新写结果
@@ -202,13 +208,16 @@ function TokenSigWorkspace({
       requestGenRef.current += 1;
       setLoadingMe(false);
       setActiveMutation(kind);
-      setFeedback(null);
+      if (lastToastIdRef.current) {
+        dismissToast(lastToastIdRef.current);
+        lastToastIdRef.current = null;
+      }
 
       try {
         const token = await ensureCsrfToken();
         if (!mountedRef.current) return;
         if (!token) {
-          setFeedback({ tone: "error", text: "会话凭据缺失，请刷新页面后重试。" });
+          notify({ tone: "error", text: "会话凭据缺失，请刷新页面后重试。" });
           return;
         }
         await action(token);
@@ -224,11 +233,11 @@ function TokenSigWorkspace({
             error.code === "profile_not_found" ||
             error.code === "already_initialized")
         ) {
-          setFeedback({ tone: "error", text: error.message });
+          notify({ tone: "error", text: error.message });
           setReloadSeq((n) => n + 1);
           return;
         }
-        setFeedback({
+        notify({
           tone: "error",
           text: error instanceof TokenSigApiError ? error.message : fallbackMessage,
         });
@@ -238,7 +247,7 @@ function TokenSigWorkspace({
         }
       }
     },
-    [ensureCsrfToken, isMutating, serviceUnavailable, userId],
+    [dismissToast, ensureCsrfToken, isMutating, notify, serviceUnavailable, userId],
   );
 
   const activeTotals = useMemo(() => {
@@ -270,13 +279,15 @@ function TokenSigWorkspace({
 
   const handleCopy = async (id: string, text: string) => {
     const ok = await copyText(text);
+    if (!mountedRef.current) return;
     if (ok) {
       setCopiedTarget(id);
       window.setTimeout(() => {
+        if (!mountedRef.current) return;
         setCopiedTarget((prev) => (prev === id ? null : prev));
       }, 2000);
     } else {
-      setFeedback({ tone: "error", text: "复制失败，请手动选中复制。" });
+      notify({ tone: "error", text: "复制失败，请手动选中复制。" });
     }
   };
 
@@ -299,7 +310,7 @@ function TokenSigWorkspace({
         syncFormFromProfile(res.profile);
       }
       setRevealedToken(res.writeToken);
-      setFeedback({
+      notify({
         tone: "ok",
         text: dirtyRef.current
           ? "已开通 tokenSig 服务，请保存下方一次性写入密钥；点击「保存配置到云端」即可应用你刚才调试的配置。"
@@ -309,14 +320,7 @@ function TokenSigWorkspace({
 
   const handleSaveConfig = (event: React.FormEvent) => {
     event.preventDefault();
-    if (!profile || profile.isSuspended) return;
-    if (!iconKeyValid) {
-      setFeedback({
-        tone: "error",
-        text: "图标 Key 格式无效，请留空或填入合法的 img_* 标识。",
-      });
-      return;
-    }
+    if (!profile || profile.isSuspended || !iconKeyValid) return;
     void runWrite("save", "保存配置失败，请检查输入后重试。", async (token) => {
       const res = await updateTokenSigProfile(token, {
         template: template.trim(),
@@ -330,7 +334,7 @@ function TokenSigWorkspace({
         syncFormFromProfile(res.profile);
       }
       setDevices(res.devices);
-      setFeedback({ tone: "ok", text: "签名配置已保存并实时生效。" });
+      notify({ tone: "ok", text: "签名配置已保存并实时生效。" });
     });
   };
 
@@ -342,7 +346,7 @@ function TokenSigWorkspace({
       setProfile(res.profile);
       setRevealedToken(res.writeToken);
       setConfirmRotate(false);
-      setFeedback({
+      notify({
         tone: "ok",
         text: "已生成新写入密钥，旧密钥已立即失效。",
       });
@@ -358,7 +362,7 @@ function TokenSigWorkspace({
         setProfile(res.profile);
       }
       setDevices(res.devices);
-      setFeedback({
+      notify({
         tone: "ok",
         text: `已清除设备「${deviceId}」的服务端记录。`,
       });
@@ -461,17 +465,6 @@ function TokenSigWorkspace({
         }}
         onSubmit={handleSaveConfig}
       />
-
-      {feedback && (
-        <div
-          className={`tokensig-banner ${
-            feedback.tone === "ok" ? "tokensig-banner-ok" : "tokensig-banner-error"
-          }`}
-          role={feedback.tone === "error" ? "alert" : "status"}
-        >
-          <span>{feedback.text}</span>
-        </div>
-      )}
 
       <TokenSigAccountSection
         sessionStatus={sessionStatus}

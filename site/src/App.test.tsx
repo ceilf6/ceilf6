@@ -672,3 +672,100 @@ describe("主题装饰挂载", () => {
   });
 });
 
+describe("全站 Toast 挂载位置与跨账号清空", () => {
+  it("ToastProvider 挂在 .route-shell 之外且为路由祖先，切账号刷新会话后立即清空上一账号 Toast", async () => {
+    sessionStorage.setItem(SPLASH_KEY, "1");
+    let nowMs = 1_796_700_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    let activeUser = { id: 11, displayName: "账号A", isCommentAdmin: false };
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              user: { ...activeUser },
+              csrfToken: `csrf-${activeUser.id}`,
+              guestCommentsAllowed: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/tokensig/me/" && (method === "GET" || method === "POST")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              profile: {
+                publicId: activeUser.id === 11 ? "u_app_toast_a" : "u_app_toast_b",
+                signatureUrl: `https://www.wangjinghong.com/api/tokensig/u/${
+                  activeUser.id === 11 ? "u_app_toast_a" : "u_app_toast_b"
+                }`,
+                writeTokenPrefix: "ts_live_abcd…",
+                template: "总计 tokens: {all} · 今日 {today}",
+                unit: "en",
+                iconKey: "",
+                redirectUrl: "https://www.wangjinghong.com/tokensig",
+                isSuspended: false,
+                previewText: "总计 tokens: 1.5M · 今日 200K",
+                totals: {
+                  todayDate: "2026-12-09",
+                  all: 1_500_000,
+                  today: 200_000,
+                  week: 800_000,
+                  month: 1_200_000,
+                  byTool: {},
+                  deviceCount: 1,
+                },
+                deviceCount: 1,
+                maxDevices: 20,
+                updatedAt: "2026-12-09T10:00:00+08:00",
+              },
+              devices: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected test fetch: ${method} ${url}`));
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/tokensig"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId("tokensig-signature-url")).toHaveTextContent(
+      "u_app_toast_a",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "保存配置到云端" }));
+    const toast = await screen.findByTestId("site-toast");
+    expect(toast).toHaveTextContent("签名配置已保存并实时生效。");
+
+    const viewport = screen.getByTestId("site-toast-viewport");
+    const routeShell = container.querySelector(".route-shell");
+    expect(routeShell).not.toBeNull();
+    expect(routeShell?.contains(viewport)).toBe(false);
+    expect(viewport.contains(toast)).toBe(true);
+
+    // 仅推进 Date.now 越过 SessionProvider 10s 节流，不触发 4.5s 自动过期；先确认 Toast 仍在 DOM
+    activeUser = { id: 12, displayName: "账号B", isCommentAdmin: false };
+    nowMs += 11_000;
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    expect(screen.getByTestId("site-toast")).toBeInTheDocument();
+
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("site-toast")).toBeNull();
+    });
+  });
+});
+
+

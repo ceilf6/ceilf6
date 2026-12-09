@@ -324,11 +324,22 @@ export function TokenSigPreviewStudio({
               id="tokensig-icon-key"
               type="text"
               className={`tokensig-input tokensig-mono ${!iconKeyValid ? "is-invalid" : ""}`}
+              aria-invalid={!iconKeyValid}
+              aria-describedby={!iconKeyValid ? "tokensig-icon-key-error" : undefined}
               value={iconKey}
               onChange={(e) => onChangeIconKey(e.target.value)}
               placeholder="点选上方动图自动填入，留空则使用默认链接图标，也可粘贴自定义 img_v3_*"
             />
           </div>
+          {!iconKeyValid && (
+            <p
+              id="tokensig-icon-key-error"
+              className="tokensig-field-error"
+              aria-live="polite"
+            >
+              图标 Key 格式无效，请留空或填入合法的 img_* 标识。
+            </p>
+          )}
 
           <p className="tokensig-hint">
             跳转白名单：支持 <code>wangjinghong.com</code>、<code>github.com</code> 与飞书官方云文档域名（

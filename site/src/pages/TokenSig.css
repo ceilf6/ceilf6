@@ -96,15 +96,16 @@
   color: var(--text-main);
 }
 
-.tokensig-banner-ok {
-  background: rgba(var(--accent-cyan-rgb), 0.12);
-  border: 1px solid rgba(var(--accent-cyan-rgb), 0.38);
-  color: var(--text-main);
-}
-
 .tokensig-banner-error {
   background: rgba(var(--danger-bg-rgb), 0.14);
   border: 1px solid rgba(var(--danger-border-rgb), 0.48);
+  color: rgb(var(--danger-text-rgb));
+}
+
+.tokensig-field-error {
+  margin: -4px 0 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
   color: rgb(var(--danger-text-rgb));
 }
 

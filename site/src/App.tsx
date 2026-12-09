@@ -1,4 +1,4 @@
-import { Suspense, lazy, useRef, useState } from "react";
+import { Suspense, lazy, useRef, useState, type ReactNode } from "react";
 import {
   Navigate,
   Route,
@@ -10,7 +10,8 @@ import {
 import { AnimatePresence } from "framer-motion";
 import { SiteHeader } from "./components/SiteHeader";
 import { SplashScreen } from "./components/SplashScreen";
-import { SessionProvider } from "./session/SessionProvider";
+import { ToastProvider } from "./components/ToastProvider";
+import { SessionProvider, useSession } from "./session/SessionProvider";
 import { hasPageTransition, isViewerPath, showsGlobalDecor } from "./routePaths";
 import { ThemeDecor } from "./components/ThemeDecor";
 import Home from "./pages/Home";
@@ -60,6 +61,25 @@ export function AppRoutes({ location }: { location?: Location }) {
   );
 }
 
+/** 将当前登录态 userId 桥接给全局 ToastProvider，确保跨账号切换或登出时立即清空上一会话提示 */
+export function SessionToastBridge({
+  hideSiteHeader = false,
+  children,
+}: {
+  hideSiteHeader?: boolean;
+  children: ReactNode;
+}) {
+  const { session } = useSession();
+  return (
+    <ToastProvider
+      hideSiteHeader={hideSiteHeader}
+      sessionKey={session?.user?.id ?? null}
+    >
+      {children}
+    </ToastProvider>
+  );
+}
+
 export default function App() {
   const location = useLocation();
   const navigationType = useNavigationType();
@@ -80,22 +100,24 @@ export default function App() {
 
   return (
     <SessionProvider>
-      <SplashScreen />
-      {showsGlobalDecor(presentedPath) && <ThemeDecor placement="global" />}
-      {!hideSiteHeader && <SiteHeader />}
-      <AnimatePresence
-        mode="wait"
-        onExitComplete={() => {
-          setPresentedPath(latestPathRef.current);
-          if (latestNavRef.current.navigationType !== "POP" && !latestNavRef.current.hash) {
-            window.scrollTo(0, 0);
-          }
-        }}
-      >
-        <div key={location.pathname} className="route-shell">
-          <AppRoutes location={location} />
-        </div>
-      </AnimatePresence>
+      <SessionToastBridge hideSiteHeader={hideSiteHeader}>
+        <SplashScreen />
+        {showsGlobalDecor(presentedPath) && <ThemeDecor placement="global" />}
+        {!hideSiteHeader && <SiteHeader />}
+        <AnimatePresence
+          mode="wait"
+          onExitComplete={() => {
+            setPresentedPath(latestPathRef.current);
+            if (latestNavRef.current.navigationType !== "POP" && !latestNavRef.current.hash) {
+              window.scrollTo(0, 0);
+            }
+          }}
+        >
+          <div key={location.pathname} className="route-shell">
+            <AppRoutes location={location} />
+          </div>
+        </AnimatePresence>
+      </SessionToastBridge>
     </SessionProvider>
   );
 }

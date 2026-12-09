@@ -19,6 +19,11 @@
 - 当仓库变量 `REPO_GUARD_RUNNER` 为 `repo-guard-cc-mt` 时，最终评审固定使用 Claude Code 引擎，模型顺序由该 runner 的 CC Switch 队列决定。使用其他 runner 时，PR 按下述规则选择跨厂商引擎。工作流读取 PR 最新提交的尾注块（标题后的最后一段），按 `Co-Authored-By` 署名的厂商邮箱域名推断开发方（可多家合写），自动排除所有参与开发的厂商引擎：Claude 开发时用 `codex,agy,dsh`，且 agy 改用 Gemini 模型；链中的 agy 模型同样排除开发方厂商。需要指定时，在提交尾注块写 `Repo-Guard-Engine: codex,agy`（可选 `Repo-Guard-Agy-Model: <slug>`）；声明中与开发方同厂商的引擎会被剔除。PR / Issue 正文不参与选择，Issue 事件使用仓库变量 `REPO_GUARD_ENGINE`。规则见 [.github/scripts/repo_guard_engine.py](.github/scripts/repo_guard_engine.py)，选择依据记录在该次运行的 `Select review engine` 步骤输出中。
 - 合并触发 ECS 静态发布时，跟踪该合并提交的发布结果。发布失败时查明源站与公网探测结果，修复并重试，依赖此次上线的工作等验证通过再继续。下一步依赖线上行为时，先从公开域名验证。发布入口和触发路径见 [deploy/README.md](deploy/README.md) 和 [部署工作流](.github/workflows/deploy-ecs.yml)。
 
+## 前端交互规范
+
+- **系统通知类反馈统一使用 Toast**：全站瞬态操作与系统通知（如配置保存成功、密钥轮换成功、设备删除成功、复制失败、瞬态接口报错）统一通过顶部悬浮 Toast 展示（SPA 侧经 `site/src/components/ToastProvider.tsx` 的 `useToast()` 触发，账号中心服务端页面经 `account/base.html` 的 `.auth-toast` 展示）。Toast 由常驻 DOM 的 live region 容器承载（`polite` 用于成功/常规信息、`assertive` 用于错误），默认 `4500ms` 自动收起、悬停或键盘聚焦暂停、支持手动关闭与 `prefers-reduced-motion`、不改变页面文档流高度；层级高于顶栏（`z-index: 220` > `SiteHeader: 100`），开屏遮罩与全屏配图灯箱期间由其全屏层级覆盖。
+- **持久状态与字段校验保留内联**：后端维护横幅、账号停用警示、首屏加载失败重试区以及表单字段级即时校验提示必须保留内联渲染，不得使用自动消失的 Toast 掩盖持久上下文问题。
+
 ## 课程作业的文件范围
 
 作业实现、后端、验证脚本、运行说明和 AI 使用声明都放在 `site/`。根 `README.md` 用于 GitHub Profile，课程入口直接指向 `site/README.md`。提交前以 PR 相对 `main` 的文件清单核对范围。
