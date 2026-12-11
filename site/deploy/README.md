@@ -195,3 +195,61 @@
     --to <previous_release_id> \
     --restore-db db-<timestamp>-<migrating_release_id>.sqlite3
   ```
+
+---
+
+## 5. 研究创作在线会话（`/creation/online`）日常接入与运维 SOP
+
+架构与安全边界详见 [`docs/adr/0001-creation-multi-session-live-sync-architecture.md`](../../docs/adr/0001-creation-multi-session-live-sync-architecture.md) 与 [`docs/adr/0002-creation-dialogue-first-ux-and-minimal-open-copy.md`](../../docs/adr/0002-creation-dialogue-first-ux-and-minimal-open-copy.md)。
+
+### 5.1 本机守护进程布局（macOS LaunchAgent）
+
+- **运行副本路径**：`~/.local/share/agy-session-sync/agy_session_sync.py`（故意部署在 `~/Desktop` 之外以规避 macOS TCC 权限拦截；仓内源码位于 `site/scripts/agy_session_sync.py`，更新脚本后执行 `/opt/homebrew/bin/python3 site/scripts/agy_session_sync.py install-launchd --python /opt/homebrew/bin/python3` 同步副本并重载）。
+- **LaunchAgent 标识**：`com.wangjinghong.agy-session-sync`（`~/Library/LaunchAgents/com.wangjinghong.agy-session-sync.plist`）。
+- **配置文件（权限 `0600`）**：`~/.config/agy-session-sync/config.json`（保存 `server_origin`、`sync_token` 及 `sessions` 列表；守护进程按文件 `mtime` 自动热加载新增或修改的会话条目，严禁在日志或回答中打印 `csync_` 写入令牌）。
+- **游标状态与日志目录**：`~/.cache/agy-session-sync/sessions/`（每会话独立 `fcntl.flock` 状态文件）与 `~/.cache/agy-session-sync/logs/daemon.{out,err}.log`。
+
+### 5.2 新增同步会话标准流程（支持多会话同时在线，会话结束后永久归档）
+
+1. **查看本机可同步会话 UUID**：
+   ```bash
+   /opt/homebrew/bin/python3 ~/.local/share/agy-session-sync/agy_session_sync.py discover --limit 20
+   ```
+
+2. **在 ECS 源站创建/更新会话记录**（必须以 `sudo -E -u www-data` 运行，防止 `/var/lib/wangjinghong/db.sqlite3*` 属主变为 `root`）：
+   - **场景 A：公开会话（免授权码）**
+     ```bash
+     ssh root@<ECS_HOST> 'set -a && . /etc/wangjinghong/server.env && set +a &&        export DJANGO_DOTENV_PATH=/dev/null DJANGO_DEBUG=false          SQLITE_PATH=/var/lib/wangjinghong/db.sqlite3          DJANGO_CACHE_PATH=/var/lib/wangjinghong/cache          EMAIL_FILE_PATH=/var/lib/wangjinghong/mail &&        cd /opt/wangjinghong/current/server &&        sudo -E -u www-data /opt/wangjinghong/shared/venv/bin/python manage.py creation_admin upsert-session          --slug <slug> --source-tool agy --source-id <session-uuid>          --title "<简洁中性标题>" --subtitle "" --workspace-label ""          --published --listed --public'
+     ```
+   - **场景 B：受保护会话（生成 12 位 60-bit 授权码，并可选预建永久授权账号）**
+     ```bash
+     # 1) 创建受保护会话并在 stderr 一次性输出 12 位授权码
+     ssh root@<ECS_HOST> 'set -a && . /etc/wangjinghong/server.env && set +a &&        export DJANGO_DOTENV_PATH=/dev/null DJANGO_DEBUG=false          SQLITE_PATH=/var/lib/wangjinghong/db.sqlite3          DJANGO_CACHE_PATH=/var/lib/wangjinghong/cache          EMAIL_FILE_PATH=/var/lib/wangjinghong/mail &&        cd /opt/wangjinghong/current/server &&        sudo -E -u www-data /opt/wangjinghong/shared/venv/bin/python manage.py creation_admin upsert-session          --slug <slug> --source-tool agy --source-id <session-uuid>          --title "<简洁中性标题>" --subtitle "" --workspace-label ""          --published --listed --generate-passcode'
+
+     # 2) （可选）为指定账号开通免输授权码的永久直读权限（新账号用 --generate-password，已有账号追加会话用 --grant-only）
+     ssh root@<ECS_HOST> 'set -a && . /etc/wangjinghong/server.env && set +a &&        export DJANGO_DOTENV_PATH=/dev/null DJANGO_DEBUG=false          SQLITE_PATH=/var/lib/wangjinghong/db.sqlite3          DJANGO_CACHE_PATH=/var/lib/wangjinghong/cache          EMAIL_FILE_PATH=/var/lib/wangjinghong/mail &&        cd /opt/wangjinghong/current/server &&        sudo -E -u www-data /opt/wangjinghong/shared/venv/bin/python manage.py creation_admin provision-viewer          --email "<viewer@example.com>" --display-name "<显示昵称>"          --grant-slug <slug> --grant-only'
+     ```
+
+3. **加入本机同步配置并验证同步进度**：
+   ```bash
+   # --workspace 仅供本机只读识别 Git 分支，--workspace-label "" 确保不在网页展示本地目录路径
+   /opt/homebrew/bin/python3 ~/.local/share/agy-session-sync/agy_session_sync.py add      --slug <slug> --source-tool agy --source-id <session-uuid>      --workspace /abs/path/to/workspace --workspace-label ""      --title "<简洁中性标题>" --subtitle ""
+
+   # 等待 5 秒后检查 ackStepIndex 推进且 haltedReason 为 null
+   sleep 5
+   /opt/homebrew/bin/python3 ~/.local/share/agy-session-sync/agy_session_sync.py status
+
+   # 公网核验列表与会话页（本机代理可能抖动时加 --noproxy '*'）
+   curl -sS --noproxy '*' "https://www.wangjinghong.com/api/creation/sessions/<slug>/?mode=dialogue"
+   ```
+
+### 5.3 会话无损改名、归档与异常恢复
+
+- **无损改名或修改标题/可见性**（保留全部已同步步骤、授权码哈希与永久授权关系）：
+  先暂停或同步更新本机 `~/.config/agy-session-sync/config.json` 中的 `slug`，再在源站执行：
+  ```bash
+  ... manage.py creation_admin upsert-session --slug <old-slug> --rename-to <new-slug> --title "<新标题>" --subtitle "" --workspace-label ""
+  ```
+- **停止采集但永久保留线上历史**：在 `~/.config/agy-session-sync/config.json` 中将该会话的 `"enabled"` 设为 `false`（或设 `"archived": true` 推送一次归档态后再设 `"enabled": false`），线上历史记录将永久保留在 `/creation/online/<slug>`。
+- **清除单会话异常暂停态**：`python3 ~/.local/share/agy-session-sync/agy_session_sync.py reset --slug <slug>`（加 `--full` 重置本地全量游标摘要缓存）。
+
