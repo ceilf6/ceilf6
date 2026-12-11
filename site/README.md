@@ -12,7 +12,7 @@
   - 首页个人名片与粒子动效长卷（`/`）、获奖证书瀑布流画廊及大图查看器（`/viewer`）、视频外链舞台页（`/vlog`）、构建期编译静态 Markdown 的技术札记阅读页（`/blog`、`/blog/:slug`），以及仓库根目录服务于 GitHub 个人主页的统计卡片流水线（`README.md`、`stats/`、`assets/`）。
 - **本次作业 1 新增全栈动态与全站导航能力（全部收敛在 `site/` 内，仓库根目录 `README.md` 零改动）**：
   1. **账号、身份认证与个人设置系统（`site/server/accounts/`、`site/server/templates/account/`）**：邮箱 + 密码 + 公开昵称（`display_name`）注册（`/accounts/signup/`）、邮件验证链接确认（本地默认零外部密钥 `filebased.EmailBackend` 落盘，线上生产通过阿里云邮件推送 `smtpdm.aliyun.com:465` SSL 真实发信；匿名确认邮箱后跳到登录页并提示「邮箱已确认，请登录。」）、密码重置（重设密码后跳回登录页并显示「密码已更新。」toast）、CSRF `POST /accounts/logout/` 退出登录、统一登录入口 `/accounts/login/`（收拢自定义后台入口并严格校验站内 `next` 回跳）、受登录保护的账号设置页 `GET/POST /accounts/settings/`（支持修改公开昵称与「自动 + 8 种深色调色板」头像底色，含无 JS 服务端首字母预览与 PRG 回跳）及当前会话查询接口 `GET /api/me/`（已登录时输出 `avatarColor`）。
-  2. **全站统一顶栏、证书画廊独立页、数字工坊与会话联动（`site/src/session/SessionProvider.tsx`、`site/src/components/SiteHeader.tsx`、`site/src/components/AccountPanel.tsx`、`site/src/pages/Awards.tsx`、`site/src/pages/Workshop.tsx`、`site/src/pages/TokenSig.tsx`）**：在不破坏首页长卷 `sticky` 窗帘与入场动效结构的前提下，为除沉浸式看图页 `/awards/viewer`（及旧直链 `/viewer`、`/viewer.html`）外的全站页面接入统一单行固定顶栏（左侧「首页 · 研究创作 · 博客论坛 · 项目视频 · 证书画廊 · 数字工坊」六栏目统一导航与当前项高亮、已在首页点击「首页」平滑回顶，右侧主题切换器、GitHub 外链与三种登录态账号区），新增研究创作总览与多会话实时进展终端（`/creation`、`/creation/online`、`/creation/online/:slug`）、证书画廊独立页 `/awards`（大图查看器 `/awards/viewer`）、数字工坊总览页 `/workshop` 与 `tokenSig` 飞书签名工坊 `/workshop/tokensig`（保留 `/viewer`、`/viewer.html`、`/tokensig` 兼容重定向）、主页两节居中标题跳转（`/awards`、`/blog`）、跨页滚动复位、看图页 `/awards/viewer` 来源锁存回跳及全站统一的 `王景宏 · …` 浏览器标签标题规范。
+  2. **全站统一顶栏、证书画廊独立页、数字工坊与会话联动（`site/src/session/SessionProvider.tsx`、`site/src/components/SiteHeader.tsx`、`site/src/components/AccountPanel.tsx`、`site/src/pages/Awards.tsx`、`site/src/pages/Workshop.tsx`、`site/src/pages/TokenSig.tsx`）**：在不破坏首页长卷 `sticky` 窗帘与入场动效结构的前提下，为除沉浸式看图页 `/awards/viewer`（及旧直链 `/viewer`、`/viewer.html`）外的全站页面接入统一单行固定顶栏（左侧「首页 · 研究创作 · 博客论坛 · 项目视频 · 证书画廊 · 数字工坊」六栏目统一导航与当前项高亮、已在首页点击「首页」平滑回顶，右侧主题切换器、GitHub 外链与三种登录态账号区），新增研究创作总览、原创音乐作品演进历程与多会话实时进展终端（`/creation`、`/creation/:slug`、`/creation/online`、`/creation/online/:slug`）、证书画廊独立页 `/awards`（大图查看器 `/awards/viewer`）、数字工坊总览页 `/workshop` 与 `tokenSig` 飞书签名工坊 `/workshop/tokensig`（保留 `/viewer`、`/viewer.html`、`/tokensig` 兼容重定向）、主页两节居中标题跳转（`/awards`、`/blog`）、跨页滚动复位、看图页 `/awards/viewer` 来源锁存回跳及全站统一的 `王景宏 · …` 浏览器标签标题规范。
   3. **札记动态评论与权限系统（`site/server/comments/`）**：支持未登录访客直发（`author = NULL`，固定展示为「未登录用户」，`author.avatarColor` 为 `null`）与已验证账号署名发言（`author.avatarColor` 与 `/api/me/` 同源输出 `#RRGGBB` 头像底色）、服务端 `ALLOW_GUEST_COMMENTS` 环境变量开关、`before` 游标分页、文件缓存原子限频与蜜罐校验、作者本人删评及站主跨札记全站审核。
   4. **前端札记评论交互组件（`site/src/data/avatar.ts`、`site/src/data/comments.ts`、`site/src/components/CommentAvatar.tsx`、`site/src/components/NoteComment*.tsx`）**：在 `/blog/:slug` 正文底部接入评论列表游标分页、每条评论左侧 `28px` 评论者头像（已注册成员显示与顶栏一致的首字母和底色，访客显示统一的灰色人形图标）、纯文本防 XSS 渲染、访客/成员发表、按札记隔离的 `sessionStorage` 草稿保护、跨标签页登录/CSRF 轮换自动同步、与全站顶栏 `SessionProvider` 的双向会话身份同步，以及行内二次确认删评。
   5. **独立持久化部署与回退工具链（`site/deploy/`、`site/scripts/vite-local-proxy.mjs`）**：本地 Vite 同源反代（保护 `/`、`/creation`、`/blog`、`/vlog`、`/awards`、`/workshop`、`/viewer` 等前端路由前缀不被后台配置误劫持），以及与静态站点原子切换目录完全隔离的后端版本发布、SQLite WAL 在线热备、兼容纯代码回退的迁移结构安全校验与一键回退脚本。
@@ -88,19 +88,21 @@
 ```text
 site/
 ├── src/
-│   ├── App.tsx                           # 根路由（/、/creation、/creation/online、/creation/online/:slug、/blog、/blog/:slug、/vlog、/awards、/awards/viewer、/workshop、/workshop/tokensig 及旧链兼容重定向）、顶栏挂载与跨页滚动复位
+│   ├── App.tsx                           # 根路由（/、/creation、/creation/:slug、/creation/online、/creation/online/:slug、/blog、/blog/:slug、/vlog、/awards、/awards/viewer、/workshop、/workshop/tokensig 及旧链兼容重定向）、顶栏挂载与跨页滚动复位
 │   ├── session/
 │   │   └── SessionProvider.tsx           # 全站会话上下文（/api/me/ 拉取、visibilitychange 节流刷新与 syncSession 双向同步）
 │   ├── data/
 │   │   ├── site.ts                       # 站级共享常量（GITHUB_URL 等）
 │   │   ├── avatar.ts                     # 顶栏与评论区共享的首字母字素提取与 avatarColor 十六进制色值校验
 │   │   ├── platforms.tsx                 # 博客论坛与项目视频栏目舞台数据及统一标签标题
+│   │   ├── creationWorks.ts              # 研究创作音乐作品真值源加载（site/content/creations/*.json）、评论键派生与时间轴歌词二分定位
 │   │   ├── creation.ts                   # 研究创作实时会话列表、授权码解锁（含 403 csrf_failed 自动重取重试）与历史/增量轮询客户端
 │   │   ├── tokensig.ts                   # tokenSig 同源 API 客户端（全写操作走 POST + X-CSRFToken）与实时签名格式化/预览
 │   │   └── comments.ts                   # 同源 API 客户端（/api/me/ 与评论 author.avatarColor 校验、分页、发评、删评与草稿存储）
 │   ├── components/
 │   │   ├── SiteHeader.tsx                # 全站单行固定顶栏（左对齐六栏目导航高亮、首页平滑回顶、主题切换、GitHub 外链与三种登录态账号区）
 │   │   ├── creation/SessionMarkdown.tsx  # 运行时不可信会话 Markdown 安全渲染器（零 dangerouslySetInnerHTML、禁外部 <img> 请求、GFM 表格与 http/https 白名单）
+│   │   ├── creation/exclusiveAudio.ts    # 跨组件单实例互斥音频播放协调器与时间格式化
 │   │   ├── ToastProvider.tsx             # 全站顶部悬浮 Toast 通知容器（常驻双 live region、4.5s 自动收起、悬停/聚焦暂停、跨账号清空与零布局抖动）
 │   │   ├── AccountPanel.tsx              # 32px 首字母圆形头像与常驻 DOM 的 WAI-ARIA Disclosure 账号面板
 │   │   ├── CommentAvatar.tsx             # 28px 评论者装饰头像组件（成员首字母配色 + 访客人形图标，配 CommentAvatar.css）
@@ -112,7 +114,8 @@ site/
 │   │   └── PlatformStage.tsx             # 二级外链平台舞台组件
 │   └── pages/
 │       ├── Home.tsx                      # 主页长卷（名片粒子首屏、证书画廊与博客论坛居中标题跳转）
-│       ├── Creation.tsx                  # 研究创作总览页（/creation）
+│       ├── Creation.tsx                  # 研究创作总览页（/creation，含实时同步会话入口与音乐作品卡片原地内联试听）
+│       ├── CreationWork.tsx              # 研究创作音乐作品演进历程详情页（/creation/:slug，定稿主播放器、双语同步歌词、四轮演进试听与评论复用）
 │       ├── CreationOnline.tsx            # 多会话实时与历史归档列表页（/creation/online）
 │       ├── CreationSession.tsx           # 单会话实时进展终端、后台任务抽屉与历史连续翻页页（/creation/online/:slug）
 │       ├── Awards.tsx                    # 证书画廊独立页（/awards）
@@ -207,9 +210,10 @@ npm run build
 node --test scripts/*.test.mjs
 python3 -m unittest discover -s deploy/tests -t .
 
-# 4. 真实浏览器极光 WebGL 对比度门禁与主题装饰几何/对齐/交互门禁（需先 npm run build 且本机装有 Chrome/Chromium）
+# 4. 真实浏览器极光 WebGL 对比度门禁、主题装饰几何/对齐/交互门禁与研究创作音频首屏零预取门禁（需先 npm run build 且本机装有 Chrome/Chromium）
 node scripts/verify-aurora-contrast.mjs --headless
 node scripts/verify-theme-decor.mjs --headless
+node scripts/verify-creation-audio.mjs
 
 # 5. 部署后对目标地址执行三主题双视口（默认 1440x900,390x844）真实浏览器公网验收（无需本地 dist/，支持 --viewports= 自定义）
 node scripts/verify-theme-decor.mjs --headless --url=https://www.wangjinghong.com

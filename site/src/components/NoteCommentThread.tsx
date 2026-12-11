@@ -76,6 +76,8 @@ export interface NoteCommentThreadProps {
   onWriteStart?: (target: CommentWriteTarget) => void;
   /** 写入落定：交给容器持有的稳定回调（只写 store）。 */
   onWriteSettled?: (outcome: CommentWriteOutcome) => void;
+  /** 登录、注册与退出登录后的站内安全回跳路径。 */
+  returnPath?: string;
 }
 
 type ThreadStatus = "loading" | "ready" | "error";
@@ -115,6 +117,7 @@ export function NoteCommentThread({
   onRootDeleted,
   onWriteStart,
   onWriteSettled,
+  returnPath,
 }: NoteCommentThreadProps) {
   const rootId = root.id;
   const rootKey = commentRootKey(slug, rootId);
@@ -950,6 +953,7 @@ export function NoteCommentThread({
                   onWriteStart={onWriteStart}
                   onWriteSettled={onWriteSettled}
                   keepRequestOnUnmount
+                  returnPath={returnPath}
                 />
                 {notice ? (
                   <p className="note-comment-thread-notice" role="status">

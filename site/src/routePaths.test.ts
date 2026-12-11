@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { isCreationPath, isHomePath, isViewerPath, normalizePath } from "./routePaths";
+import {
+  isCreationPath,
+  isCreationWorkPath,
+  isHomePath,
+  isViewerPath,
+  normalizePath,
+} from "./routePaths";
 
 describe("routePaths", () => {
   it("normalizePath 解码百分号编码；非法编码整串保持原样", () => {
@@ -37,16 +43,24 @@ describe("routePaths", () => {
     }
   });
 
-  it("isCreationPath 覆盖 /creation、/creation/online 与 /creation/online/:slug", () => {
+  it("isCreationPath 与 isCreationWorkPath 覆盖 /creation、/creation/online、/creation/online/:slug 及已知作品 /creation/:slug", () => {
     for (const p of [
       "/creation",
       "/creation/",
       "/Creation/Online",
       "/creation/online/harness-study",
       "/creation/online/harness-study/",
+      "/creation/up-to-the-moon",
+      "/creation/up-to-the-moon/",
+      "/Creation/Up-To-The-Moon",
     ]) {
       expect(isCreationPath(p)).toBe(true);
     }
+    expect(isCreationWorkPath("/creation/up-to-the-moon")).toBe(true);
+    expect(isCreationWorkPath("/Creation/Up-To-The-Moon/")).toBe(true);
+    expect(isCreationWorkPath("/creation/online")).toBe(false);
+    expect(isCreationWorkPath("/creation/other")).toBe(false);
+
     for (const p of ["/", "/creation/other", "/creation/online/a/b", "/blog"]) {
       expect(isCreationPath(p)).toBe(false);
     }
@@ -70,6 +84,8 @@ describe("装饰相关路由判断", () => {
       "/creation",
       "/creation/online",
       "/creation/online/harness-study",
+      "/creation/up-to-the-moon",
+      "/Creation/Up-To-The-Moon/",
       "/awards",
       "/awards/viewer",
       "/awards/viewer/",
