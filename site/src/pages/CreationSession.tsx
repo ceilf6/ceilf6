@@ -1,0 +1,1068 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+import { Link, useParams } from "react-router";
+import { PageTransition } from "../components/PageTransition";
+import { useToast } from "../components/ToastProvider";
+import { SessionMarkdown } from "../components/creation/SessionMarkdown";
+import { isAbortLike } from "../data/comments";
+import {
+  CreationApiError,
+  fetchCreationSessionDetail,
+  fetchCreationStepsBefore,
+  fetchCreationStepsSince,
+  formatEffectiveStatusLabel,
+  formatSourceToolLabel,
+  formatUnlockMethodLabel,
+  isCreationServiceUnavailable,
+  unlockCreationSession,
+  type PublicSessionCard,
+  type SyncedStep,
+  type UnlockedSessionDetail,
+  type UnlockedSessionPayload,
+} from "../data/creation";
+import { useSession } from "../session/SessionProvider";
+import "./CreationOnline.css";
+import "./CreationSession.css";
+
+const POLL_INTERVAL_MS = 15_000;
+const MAINT_BACKOFF_STEPS_MS = [15_000, 30_000, 60_000] as const;
+const MAX_REVISION_PAGES_PER_POLL = 5;
+
+interface StashedRevisionEntry {
+  generation: string;
+  step: SyncedStep;
+}
+
+function formatShortTime(iso: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(d);
+  } catch {
+    return d.toISOString();
+  }
+}
+
+function formatStepRoleLabel(step: SyncedStep): string {
+  switch (step.kind) {
+    case "user":
+      return "> 用户指令 / 课题输入";
+    case "tool":
+      return "⚙ 工具执行回执";
+    case "system":
+      return "◈ 系统事件";
+    case "assistant":
+    default:
+      return step.modelName ? `◆ Agent (${step.modelName})` : "◆ Agent 回复";
+  }
+}
+
+function StepCard({ step }: { step: SyncedStep }) {
+  const [thoughtOpen, setThoughtOpen] = useState(false);
+  const [toolOutputOpen, setToolOutputOpen] = useState(step.kind !== "tool");
+
+  const hasThought = Boolean(step.thinkingText.trim());
+  const hasTools = step.toolCalls.length > 0;
+  const hasContent = Boolean(step.contentMd.trim());
+  const totalTokens = step.inputTokens + step.outputTokens;
+
+  return (
+    <article
+      className={`creation-step creation-step--${step.kind}${
+        step.status === "error" ? " creation-step--error" : ""
+      }`}
+      data-testid={`creation-step-${step.stepIndex}`}
+      data-step-index={step.stepIndex}
+    >
+      <header className="creation-step-meta">
+        <span className="creation-step-role">
+          <span>{formatStepRoleLabel(step)}</span>
+          {step.status === "running" && (
+            <span className="creation-step-running-tag">生成中</span>
+          )}
+          {step.status === "error" && (
+            <span className="creation-step-error-tag">异常</span>
+          )}
+        </span>
+        <span>
+          #{step.stepIndex}
+          {step.createdAtSource ? ` · ${formatShortTime(step.createdAtSource)}` : ""}
+          {totalTokens > 0
+            ? ` · in ${step.inputTokens.toLocaleString()} / out ${step.outputTokens.toLocaleString()}`
+            : ""}
+        </span>
+      </header>
+
+      {hasThought && (
+        <div className="creation-fold">
+          <button
+            type="button"
+            className="creation-fold-btn"
+            aria-expanded={thoughtOpen}
+            onClick={() => setThoughtOpen((prev) => !prev)}
+          >
+            <span aria-hidden="true">{thoughtOpen ? "▾" : "▸"}</span>
+            <span>Thought（推理思考过程，点击{thoughtOpen ? "收起" : "展开"}）</span>
+          </button>
+          {thoughtOpen && (
+            <div className="creation-fold-body" data-testid={`step-thought-${step.stepIndex}`}>
+              <SessionMarkdown content={step.thinkingText} />
+            </div>
+          )}
+        </div>
+      )}
+
+      {hasTools && (
+        <div className="creation-toolcalls" aria-label="工具调用列表">
+          {step.toolCalls.map((tc, idx) => (
+            <div key={`${tc.name}-${idx}`} className="creation-toolcall-item">
+              <div className="creation-toolcall-head">
+                <span>∟ {tc.name}</span>
+                <span>{tc.status}</span>
+              </div>
+              {tc.summary && (
+                <div className="creation-toolcall-summary">{tc.summary}</div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {hasContent &&
+        (step.kind === "tool" ? (
+          <div className="creation-fold">
+            <button
+              type="button"
+              className="creation-fold-btn"
+              aria-expanded={toolOutputOpen}
+              onClick={() => setToolOutputOpen((prev) => !prev)}
+            >
+              <span aria-hidden="true">{toolOutputOpen ? "▾" : "▸"}</span>
+              <span>工具输出详情（{toolOutputOpen ? "点击收起" : "点击展开"}）</span>
+            </button>
+            {toolOutputOpen && (
+              <div className="creation-fold-body">
+                <SessionMarkdown content={step.contentMd} />
+              </div>
+            )}
+          </div>
+        ) : (
+          <SessionMarkdown content={step.contentMd} />
+        ))}
+    </article>
+  );
+}
+
+export default function CreationSession() {
+  const { slug = "" } = useParams();
+  const { status: sessionStatus, session: viewerSession, refresh: refreshViewerSession } =
+    useSession();
+  const viewerUserId = viewerSession?.user?.id ?? null;
+  const { showToast } = useToast();
+
+  const [loadingInitial, setLoadingInitial] = useState(true);
+  const [serviceUnavailable, setServiceUnavailable] = useState(false);
+  const [notFound, setNotFound] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [lockedCard, setLockedCard] = useState<PublicSessionCard | null>(null);
+  const [unlockedSession, setUnlockedSession] = useState<UnlockedSessionDetail | null>(
+    null,
+  );
+  const [stepsByIndex, setStepsByIndex] = useState<Map<number, SyncedStep>>(
+    () => new Map(),
+  );
+  const [windowStartStepIndex, setWindowStartStepIndex] = useState<number | null>(null);
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  const [nextBeforeStepIndex, setNextBeforeStepIndex] = useState<number | null>(null);
+  const [loadingHistoryMode, setLoadingHistoryMode] = useState<"page" | "all" | null>(
+    null,
+  );
+
+  const [passcodeInput, setPasscodeInput] = useState("");
+  const [passcodeFieldError, setPasscodeFieldError] = useState<string | null>(null);
+  const [unlocking, setUnlocking] = useState(false);
+  const [tasksOpen, setTasksOpen] = useState(true);
+  const [autoFollow, setAutoFollow] = useState(false);
+
+  const mountedRef = useRef(true);
+  const requestEpochRef = useRef(0);
+  const activeCtrlRef = useRef<AbortController | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const maintTimerRef = useRef<number | null>(null);
+  const maintAttemptRef = useRef(0);
+
+  const loadedGenerationRef = useRef<string | null>(null);
+  const lastRevisionRef = useRef<number>(0);
+  const windowStartRef = useRef<number | null>(null);
+  const hasMoreHistoryRef = useRef<boolean>(false);
+  const nextBeforeRef = useRef<number | null>(null);
+  const preWindowRevisionsRef = useRef<Map<number, StashedRevisionEntry>>(new Map());
+  const streamEndRef = useRef<HTMLDivElement | null>(null);
+
+  const clearTimers = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (maintTimerRef.current !== null) {
+      window.clearTimeout(maintTimerRef.current);
+      maintTimerRef.current = null;
+    }
+  }, []);
+
+  /**
+   * 统一彻底清场：在 403 / 404 / 503 / resyncRequired (generation 变更) /
+   * 登录态 userId 变化 / 路由 slug 切换 六类场景统一调用，确保零旧内存与零旧代次暂存回流。
+   */
+  const resetLoadedSessionView = useCallback(() => {
+    requestEpochRef.current += 1;
+    activeCtrlRef.current?.abort();
+    activeCtrlRef.current = null;
+    clearTimers();
+    preWindowRevisionsRef.current.clear();
+    loadedGenerationRef.current = null;
+    lastRevisionRef.current = 0;
+    windowStartRef.current = null;
+    hasMoreHistoryRef.current = false;
+    nextBeforeRef.current = null;
+
+    setUnlockedSession(null);
+    setStepsByIndex(new Map());
+    setWindowStartStepIndex(null);
+    setHasMoreHistory(false);
+    setNextBeforeStepIndex(null);
+    setLoadingHistoryMode(null);
+  }, [clearTimers]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeCtrlRef.current?.abort();
+      clearTimers();
+    };
+  }, [clearTimers]);
+
+  const applyUnlockedPayload = useCallback(
+    (payload: UnlockedSessionPayload) => {
+      clearTimers();
+      maintAttemptRef.current = 0;
+      preWindowRevisionsRef.current.clear();
+
+      const gen = payload.pagination.generation || payload.session.generation;
+      const rev = payload.pagination.currentRevision;
+      const nextMap = new Map<number, SyncedStep>();
+      for (const s of payload.steps) {
+        nextMap.set(s.stepIndex, s);
+      }
+      const sortedIndices = [...nextMap.keys()].sort((a, b) => a - b);
+      const nextHasMore = Boolean(payload.pagination.hasMoreHistory);
+      const nextWinStart =
+        nextHasMore && sortedIndices.length > 0 ? sortedIndices[0] : 0;
+      const nextBefore =
+        nextHasMore && payload.pagination.nextBeforeStepIndex !== null
+          ? payload.pagination.nextBeforeStepIndex
+          : nextHasMore && sortedIndices.length > 0
+            ? sortedIndices[0]
+            : null;
+
+      loadedGenerationRef.current = gen;
+      lastRevisionRef.current = rev;
+      windowStartRef.current = nextWinStart;
+      hasMoreHistoryRef.current = nextHasMore;
+      nextBeforeRef.current = nextBefore;
+
+      setServiceUnavailable(false);
+      setNotFound(false);
+      setLoadError(null);
+      setLockedCard(null);
+      setUnlockedSession(payload.session);
+      setStepsByIndex(nextMap);
+      setWindowStartStepIndex(nextWinStart);
+      setHasMoreHistory(nextHasMore);
+      setNextBeforeStepIndex(nextBefore);
+    },
+    [clearTimers],
+  );
+
+  const loadInitialDetailRef = useRef<((fromProbe?: boolean) => Promise<void>) | null>(
+    null,
+  );
+
+  const enterServiceUnavailable = useCallback(() => {
+    resetLoadedSessionView();
+    setLockedCard(null);
+    setNotFound(false);
+    setLoadError(null);
+    setServiceUnavailable(true);
+
+    const delay =
+      MAINT_BACKOFF_STEPS_MS[
+        Math.min(maintAttemptRef.current, MAINT_BACKOFF_STEPS_MS.length - 1)
+      ];
+    maintAttemptRef.current += 1;
+    maintTimerRef.current = window.setTimeout(() => {
+      if (!mountedRef.current) return;
+      void loadInitialDetailRef.current?.(true);
+    }, delay);
+  }, [resetLoadedSessionView]);
+
+  const loadInitialDetail = useCallback(
+    async (fromProbe = false) => {
+      if (!slug) {
+        resetLoadedSessionView();
+        setLockedCard(null);
+        setNotFound(true);
+        setLoadingInitial(false);
+        return;
+      }
+
+      resetLoadedSessionView();
+      const epoch = requestEpochRef.current;
+      const ctrl = new AbortController();
+      activeCtrlRef.current = ctrl;
+
+      if (!fromProbe) {
+        setLoadingInitial(true);
+      }
+      setLoadError(null);
+
+      try {
+        const detail = await fetchCreationSessionDetail(slug, ctrl.signal);
+        if (!mountedRef.current || ctrl.signal.aborted || epoch !== requestEpochRef.current) {
+          return;
+        }
+        maintAttemptRef.current = 0;
+        setServiceUnavailable(false);
+        setNotFound(false);
+
+        if (!detail.unlocked) {
+          setLockedCard(detail.session);
+          return;
+        }
+        applyUnlockedPayload({
+          session: detail.session,
+          steps: detail.steps,
+          pagination: detail.pagination,
+        });
+      } catch (err: unknown) {
+        if (
+          !mountedRef.current ||
+          isAbortLike(err, ctrl.signal) ||
+          epoch !== requestEpochRef.current
+        ) {
+          return;
+        }
+        if (isCreationServiceUnavailable(err)) {
+          enterServiceUnavailable();
+          return;
+        }
+        if (err instanceof CreationApiError && err.status === 404) {
+          resetLoadedSessionView();
+          setLockedCard(null);
+          setServiceUnavailable(false);
+          setNotFound(true);
+          return;
+        }
+        setLoadError(
+          err instanceof CreationApiError
+            ? err.message
+            : "加载研究会话详情失败，请稍后重试。",
+        );
+      } finally {
+        if (mountedRef.current && activeCtrlRef.current === ctrl) {
+          activeCtrlRef.current = null;
+          setLoadingInitial(false);
+        } else if (mountedRef.current && epoch === requestEpochRef.current) {
+          setLoadingInitial(false);
+        }
+      }
+    },
+    [slug, resetLoadedSessionView, applyUnlockedPayload, enterServiceUnavailable],
+  );
+
+  loadInitialDetailRef.current = loadInitialDetail;
+
+  // 监听 slug 与登录账号 viewerUserId 切换，清场并重拉首屏
+  const lastFetchedContextRef = useRef<{ slug: string; userId: number | null } | null>(
+    null,
+  );
+  useEffect(() => {
+    if (sessionStatus === "loading") return;
+    const prev = lastFetchedContextRef.current;
+    if (prev && prev.slug === slug && prev.userId === viewerUserId) {
+      return;
+    }
+    lastFetchedContextRef.current = { slug, userId: viewerUserId };
+    setPasscodeInput("");
+    setPasscodeFieldError(null);
+    void loadInitialDetail(false);
+  }, [slug, sessionStatus, viewerUserId, loadInitialDetail]);
+
+  // 页面标题同步
+  const activeTitle = unlockedSession?.title || lockedCard?.title || slug;
+  useEffect(() => {
+    document.title = activeTitle
+      ? `王景宏 · 研究创作 · ${activeTitle}`
+      : "王景宏 · 研究创作 · 实时同步";
+  }, [activeTitle]);
+
+  // 15s 串行增量轮询（?since_revision=&generation=）
+  const runIncrementalPoll = useCallback(async () => {
+    const gen = loadedGenerationRef.current;
+    if (!slug || !gen || !mountedRef.current) return;
+    const epoch = requestEpochRef.current;
+
+    try {
+      let pagesFetched = 0;
+      let shouldContinue = true;
+      let appendedNewStep = false;
+
+      while (shouldContinue && pagesFetched < MAX_REVISION_PAGES_PER_POLL) {
+        const res = await fetchCreationStepsSince(slug, {
+          generation: gen,
+          sinceRevision: lastRevisionRef.current,
+        });
+        if (!mountedRef.current || epoch !== requestEpochRef.current) return;
+
+        if (
+          res.resyncRequired ||
+          (res.session.generation && res.session.generation !== gen)
+        ) {
+          resetLoadedSessionView();
+          void loadInitialDetail(false);
+          return;
+        }
+
+        setUnlockedSession(res.session);
+
+        if (res.steps.length > 0) {
+          const visibleIncoming: SyncedStep[] = [];
+          for (const step of res.steps) {
+            if (
+              hasMoreHistoryRef.current &&
+              windowStartRef.current !== null &&
+              step.stepIndex < windowStartRef.current
+            ) {
+              const existingStash = preWindowRevisionsRef.current.get(step.stepIndex);
+              if (
+                !existingStash ||
+                existingStash.generation !== gen ||
+                step.revision > existingStash.step.revision
+              ) {
+                preWindowRevisionsRef.current.set(step.stepIndex, {
+                  generation: gen,
+                  step,
+                });
+              }
+            } else {
+              visibleIncoming.push(step);
+            }
+          }
+
+          if (visibleIncoming.length > 0) {
+            setStepsByIndex((prevMap) => {
+              let changed = false;
+              const nextMap = new Map(prevMap);
+              for (const step of visibleIncoming) {
+                const prevStep = nextMap.get(step.stepIndex);
+                if (!prevStep) {
+                  appendedNewStep = true;
+                }
+                if (!prevStep || step.revision > prevStep.revision) {
+                  nextMap.set(step.stepIndex, step);
+                  changed = true;
+                }
+              }
+              return changed ? nextMap : prevMap;
+            });
+          }
+        }
+
+        lastRevisionRef.current = res.pagination.nextRevision;
+        pagesFetched += 1;
+        shouldContinue = res.pagination.hasMoreRevisions;
+      }
+
+      if (appendedNewStep && autoFollow) {
+        streamEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current || epoch !== requestEpochRef.current) return;
+      if (isCreationServiceUnavailable(err)) {
+        enterServiceUnavailable();
+        return;
+      }
+      if (err instanceof CreationApiError && (err.status === 403 || err.status === 404)) {
+        resetLoadedSessionView();
+        void loadInitialDetail(false);
+        return;
+      }
+    }
+
+    if (
+      mountedRef.current &&
+      epoch === requestEpochRef.current &&
+      loadedGenerationRef.current === gen
+    ) {
+      pollTimerRef.current = window.setTimeout(() => {
+        if (document.visibilityState === "hidden") {
+          pollTimerRef.current = window.setTimeout(() => {
+            void runIncrementalPoll();
+          }, POLL_INTERVAL_MS);
+          return;
+        }
+        void runIncrementalPoll();
+      }, POLL_INTERVAL_MS);
+    }
+  }, [slug, autoFollow, enterServiceUnavailable, loadInitialDetail, resetLoadedSessionView]);
+
+  useEffect(() => {
+    if (!unlockedSession || serviceUnavailable || loadingInitial) return;
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+    }
+    pollTimerRef.current = window.setTimeout(() => {
+      void runIncrementalPoll();
+    }, POLL_INTERVAL_MS);
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, [unlockedSession?.generation, Boolean(unlockedSession), serviceUnavailable, loadingInitial, runIncrementalPoll]);
+
+  // 向前历史连续翻页（?before=<nextBeforeStepIndex>&generation=<gen>）
+  const handleLoadHistory = useCallback(
+    async (mode: "page" | "all") => {
+      const gen = loadedGenerationRef.current;
+      if (
+        !slug ||
+        !gen ||
+        loadingHistoryMode !== null ||
+        !hasMoreHistoryRef.current ||
+        nextBeforeRef.current === null
+      ) {
+        return;
+      }
+      const epoch = requestEpochRef.current;
+      setLoadingHistoryMode(mode);
+
+      try {
+        let keepPaging = true;
+        let safetyCounter = 0;
+
+        while (
+          keepPaging &&
+          safetyCounter < 250 &&
+          hasMoreHistoryRef.current &&
+          nextBeforeRef.current !== null
+        ) {
+          const cursorBefore = nextBeforeRef.current;
+          const res = await fetchCreationStepsBefore(slug, {
+            generation: gen,
+            beforeStepIndex: cursorBefore,
+          });
+          if (!mountedRef.current || epoch !== requestEpochRef.current) return;
+
+          if (res.resyncRequired) {
+            resetLoadedSessionView();
+            void loadInitialDetail(false);
+            return;
+          }
+
+          const newHasMore = Boolean(res.pagination.hasMoreHistory);
+          let minIncoming = windowStartRef.current ?? cursorBefore;
+          for (const s of res.steps) {
+            if (s.stepIndex < minIncoming) {
+              minIncoming = s.stepIndex;
+            }
+          }
+          const newWindowStart = newHasMore ? minIncoming : 0;
+          const newNextBefore = newHasMore
+            ? res.pagination.nextBeforeStepIndex
+            : null;
+
+          // 取出 preWindowRevisionsRef 中代次匹配且已落入新可见窗口的暂存修订
+          const promotedFromStash: SyncedStep[] = [];
+          for (const [stashedIdx, entry] of preWindowRevisionsRef.current.entries()) {
+            if (entry.generation !== gen) {
+              preWindowRevisionsRef.current.delete(stashedIdx);
+              continue;
+            }
+            if (stashedIdx >= newWindowStart) {
+              promotedFromStash.push(entry.step);
+              preWindowRevisionsRef.current.delete(stashedIdx);
+            }
+          }
+
+          windowStartRef.current = newWindowStart;
+          hasMoreHistoryRef.current = newHasMore;
+          nextBeforeRef.current = newNextBefore;
+
+          setWindowStartStepIndex(newWindowStart);
+          setHasMoreHistory(newHasMore);
+          setNextBeforeStepIndex(newNextBefore);
+          setStepsByIndex((prevMap) => {
+            const nextMap = new Map(prevMap);
+            for (const step of [...res.steps, ...promotedFromStash]) {
+              const existing = nextMap.get(step.stepIndex);
+              if (!existing || step.revision > existing.revision) {
+                nextMap.set(step.stepIndex, step);
+              }
+            }
+            return nextMap;
+          });
+
+          safetyCounter += 1;
+          keepPaging = mode === "all" && newHasMore && newNextBefore !== null;
+        }
+      } catch (err: unknown) {
+        if (!mountedRef.current || epoch !== requestEpochRef.current) return;
+        if (isCreationServiceUnavailable(err)) {
+          enterServiceUnavailable();
+          return;
+        }
+        if (err instanceof CreationApiError && (err.status === 403 || err.status === 404)) {
+          resetLoadedSessionView();
+          void loadInitialDetail(false);
+          return;
+        }
+        showToast({
+          tone: "error",
+          text:
+            err instanceof CreationApiError
+              ? err.message
+              : "加载更早历史步骤失败，请稍后重试。",
+        });
+      } finally {
+        if (mountedRef.current && epoch === requestEpochRef.current) {
+          setLoadingHistoryMode(null);
+        }
+      }
+    },
+    [
+      slug,
+      loadingHistoryMode,
+      enterServiceUnavailable,
+      loadInitialDetail,
+      resetLoadedSessionView,
+      showToast,
+    ],
+  );
+
+  // 授权码解锁提交：空口令内联提示零 Toast；接口错误统一 Toast；503 转内联维护横幅零 Toast
+  const handleUnlockSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (unlocking || serviceUnavailable || !slug) return;
+
+    const trimmed = passcodeInput.trim();
+    if (!trimmed) {
+      setPasscodeFieldError("请输入访问授权码。");
+      return;
+    }
+    setPasscodeFieldError(null);
+    setUnlocking(true);
+
+    try {
+      const unlocked = await unlockCreationSession(slug, trimmed, {
+        csrfToken: viewerSession?.csrfToken ?? "",
+        refreshCsrfToken: async () => {
+          const latest = await refreshViewerSession();
+          return latest?.csrfToken ?? "";
+        },
+      });
+      if (!mountedRef.current) return;
+      setPasscodeInput("");
+      applyUnlockedPayload(unlocked);
+      showToast({ tone: "ok", text: "已解锁实时研究会话" });
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      if (isCreationServiceUnavailable(err)) {
+        enterServiceUnavailable();
+        return;
+      }
+      if (err instanceof CreationApiError && err.status === 404) {
+        resetLoadedSessionView();
+        setLockedCard(null);
+        setNotFound(true);
+        return;
+      }
+      showToast({
+        tone: "error",
+        text:
+          err instanceof CreationApiError
+            ? err.message
+            : "解锁请求失败，请检查网络连接后重试。",
+      });
+    } finally {
+      if (mountedRef.current) {
+        setUnlocking(false);
+      }
+    }
+  };
+
+  const orderedSteps = useMemo(() => {
+    return [...stepsByIndex.values()].sort((a, b) => a.stepIndex - b.stepIndex);
+  }, [stepsByIndex]);
+
+  const loginNextHref = `/accounts/login/?next=${encodeURIComponent(
+    `/creation/online/${slug}`,
+  )}`;
+
+  return (
+    <PageTransition testId="page-creation-session">
+      <main className="creation-session-page">
+        <div className="creation-session-inner">
+          <div className="creation-session-navrow">
+            <Link to="/creation/online" className="creation-session-back">
+              ← 返回会话列表
+            </Link>
+            {unlockedSession && !serviceUnavailable && (
+              <div className="creation-session-nav-actions">
+                <button
+                  type="button"
+                  className={`creation-session-action-btn${
+                    autoFollow ? " is-active" : ""
+                  }`}
+                  onClick={() => setAutoFollow((prev) => !prev)}
+                >
+                  {autoFollow ? "● 自动跟随最新输出" : "○ 自动跟随最新输出"}
+                </button>
+                <button
+                  type="button"
+                  className="creation-session-action-btn"
+                  onClick={() => void runIncrementalPoll()}
+                >
+                  ↻ 立即拉取更新
+                </button>
+              </div>
+            )}
+          </div>
+
+          {serviceUnavailable && (
+            <div
+              className="creation-session-banner creation-session-banner--warn"
+              role="status"
+              data-testid="creation-session-maintenance-banner"
+            >
+              <strong>研究创作实时同步服务维护中</strong>
+              <span>
+                当前同步端点正在升级或临时热熔断维护，页面已安全清空缓存并将自动退避重连。
+              </span>
+            </div>
+          )}
+
+          {!serviceUnavailable && loadError && (
+            <div
+              className="creation-session-banner creation-session-banner--error"
+              role="alert"
+              data-testid="creation-session-load-error"
+            >
+              <strong>加载会话失败</strong>
+              <span>{loadError}</span>
+              <button
+                type="button"
+                className="creation-online-retry-btn"
+                onClick={() => void loadInitialDetail(false)}
+              >
+                重新连接
+              </button>
+            </div>
+          )}
+
+          {!serviceUnavailable && notFound && (
+            <section
+              className="creation-notfound-card"
+              data-testid="creation-session-not-found"
+            >
+              <h1 className="creation-lock-title">未找到该研究会话</h1>
+              <p className="creation-lock-sub">
+                该会话不存在、尚未发布，或仅对特定授权账号开放。如持有专属导师/评审账号，请先登录后访问。
+              </p>
+              <div>
+                {!viewerSession?.user ? (
+                  <a href={loginNextHref} className="creation-session-back">
+                    前往登录账号 →
+                  </a>
+                ) : (
+                  <Link to="/creation/online" className="creation-session-back">
+                    返回实时同步列表
+                  </Link>
+                )}
+              </div>
+            </section>
+          )}
+
+          {!serviceUnavailable && !notFound && lockedCard && !unlockedSession && (
+            <section
+              className="creation-lock-card"
+              data-testid="creation-session-locked"
+            >
+              <div className="creation-session-badges">
+                <span
+                  className={`creation-status-chip creation-status-chip--${lockedCard.effectiveStatus}`}
+                >
+                  <span className="creation-status-dot" aria-hidden="true" />
+                  {formatEffectiveStatusLabel(lockedCard.effectiveStatus)}
+                </span>
+                <span className="creation-tool-chip">
+                  {formatSourceToolLabel(lockedCard.sourceTool)}
+                </span>
+                {lockedCard.workspaceLabel && (
+                  <span className="creation-session-mono">
+                    {lockedCard.workspaceLabel}
+                  </span>
+                )}
+              </div>
+
+              <h1 className="creation-lock-title">{lockedCard.title}</h1>
+              {lockedCard.subtitle && (
+                <p className="creation-lock-sub">{lockedCard.subtitle}</p>
+              )}
+              <p className="creation-lock-sub">
+                该课题会话当前包含 {lockedCard.stepCount} 步完整上下文记录，受访问授权保护。您可以直接输入访问授权码解锁，或登录已授权账号免输码直读。
+              </p>
+
+              <form
+                className="creation-lock-form"
+                onSubmit={(e) => void handleUnlockSubmit(e)}
+                noValidate
+              >
+                <label
+                  htmlFor="creation-passcode-input"
+                  className="creation-lock-label"
+                >
+                  访问授权码
+                </label>
+                <div className="creation-lock-input-row">
+                  <input
+                    id="creation-passcode-input"
+                    type="password"
+                    autoComplete="off"
+                    placeholder="输入 12 位授权码…"
+                    value={passcodeInput}
+                    aria-invalid={passcodeFieldError ? "true" : "false"}
+                    className={`creation-lock-input${
+                      passcodeFieldError ? " is-invalid" : ""
+                    }`}
+                    onChange={(e) => {
+                      setPasscodeInput(e.target.value);
+                      if (passcodeFieldError) {
+                        setPasscodeFieldError(null);
+                      }
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    className="creation-lock-submit"
+                    disabled={unlocking}
+                  >
+                    {unlocking ? "验证中…" : "解锁会话"}
+                  </button>
+                </div>
+                {passcodeFieldError && (
+                  <p
+                    className="creation-field-error"
+                    role="alert"
+                    data-testid="creation-passcode-field-error"
+                  >
+                    {passcodeFieldError}
+                  </p>
+                )}
+              </form>
+
+              {!viewerSession?.user && (
+                <div className="creation-lock-alt">
+                  持有预先配置的专属账号？{" "}
+                  <a href={loginNextHref} className="session-md-link">
+                    直接登录账号查看 →
+                  </a>
+                </div>
+              )}
+            </section>
+          )}
+
+          {!serviceUnavailable && unlockedSession && (
+            <section
+              className="creation-terminal"
+              aria-label="研究会话实时终端"
+              data-testid="creation-session-terminal"
+            >
+              <header className="creation-terminal-head">
+                <div className="creation-terminal-titlebar">
+                  <div className="creation-session-badges">
+                    <span className="creation-terminal-dots" aria-hidden="true">
+                      <span className="creation-terminal-dot creation-terminal-dot--a" />
+                      <span className="creation-terminal-dot creation-terminal-dot--b" />
+                      <span className="creation-terminal-dot creation-terminal-dot--c" />
+                    </span>
+                    <span
+                      className={`creation-status-chip creation-status-chip--${unlockedSession.effectiveStatus}`}
+                    >
+                      <span className="creation-status-dot" aria-hidden="true" />
+                      {formatEffectiveStatusLabel(unlockedSession.effectiveStatus)}
+                    </span>
+                    <span className="creation-tool-chip">
+                      {formatSourceToolLabel(unlockedSession.sourceTool)}
+                    </span>
+                    <span className="creation-access-chip">
+                      {formatUnlockMethodLabel(unlockedSession.unlockMethod)}
+                    </span>
+                  </div>
+                  <span className="creation-session-mono">
+                    心跳：{formatShortTime(unlockedSession.lastHeartbeatAt) || "等待连接"}
+                  </span>
+                </div>
+
+                <div>
+                  <h1 className="creation-terminal-title">{unlockedSession.title}</h1>
+                  {unlockedSession.subtitle && (
+                    <p className="creation-terminal-sub">{unlockedSession.subtitle}</p>
+                  )}
+                </div>
+
+                <div className="creation-statusbar" aria-label="工作区运行状态栏">
+                  {unlockedSession.workspaceLabel && (
+                    <span className="creation-stat-pill creation-stat-pill--accent">
+                      {unlockedSession.workspaceLabel}
+                    </span>
+                  )}
+                  {unlockedSession.gitBranch && (
+                    <span className="creation-stat-pill">
+                      ⎇ {unlockedSession.gitBranch}
+                    </span>
+                  )}
+                  {unlockedSession.activeModel && (
+                    <span className="creation-stat-pill">
+                      模型：{unlockedSession.activeModel}
+                    </span>
+                  )}
+                  <span className="creation-stat-pill">
+                    代理：{unlockedSession.agentCount}
+                  </span>
+                  <span className="creation-stat-pill">
+                    总步数：{unlockedSession.stepCount}
+                  </span>
+                </div>
+              </header>
+
+              {(unlockedSession.runningTasks.length > 0 ||
+                unlockedSession.omittedTaskCount > 0) && (
+                <div
+                  className="creation-tasks-drawer"
+                  data-testid="creation-running-tasks-drawer"
+                >
+                  <button
+                    type="button"
+                    className="creation-tasks-toggle"
+                    aria-expanded={tasksOpen}
+                    onClick={() => setTasksOpen((prev) => !prev)}
+                  >
+                    <span>
+                      {tasksOpen ? "▾" : "▸"} 后台实时运行任务（
+                      {unlockedSession.runningTasks.length +
+                        unlockedSession.omittedTaskCount}{" "}
+                      项运行中）
+                    </span>
+                    <span>{tasksOpen ? "收起抽屉" : "展开查看"}</span>
+                  </button>
+                  {tasksOpen && (
+                    <>
+                      <ul className="creation-tasks-list">
+                        {unlockedSession.runningTasks.map((task) => (
+                          <li key={task.id} className="creation-task-row">
+                            <span className="creation-task-bullet" aria-hidden="true">
+                              ●
+                            </span>
+                            {task.startedAt && (
+                              <span className="creation-task-time">
+                                [{task.startedAt}]
+                              </span>
+                            )}
+                            <span className="creation-task-cmd">{task.title}</span>
+                            <span className="creation-task-state">{task.status}</span>
+                          </li>
+                        ))}
+                      </ul>
+                      {unlockedSession.omittedTaskCount > 0 && (
+                        <p
+                          className="creation-tasks-omitted"
+                          data-testid="creation-omitted-tasks-notice"
+                        >
+                          … 另有 {unlockedSession.omittedTaskCount} 项后台任务已省略以控制传输体积
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {hasMoreHistory && nextBeforeStepIndex !== null && (
+                <div
+                  className="creation-history-bar"
+                  data-testid="creation-history-pagination"
+                >
+                  <span className="creation-history-info">
+                    当前展示自第 #{windowStartStepIndex ?? 0} 步起的最新上下文（更早还有历史步骤）
+                  </span>
+                  <div className="creation-history-btns">
+                    <button
+                      type="button"
+                      className="creation-history-btn"
+                      disabled={loadingHistoryMode !== null}
+                      onClick={() => void handleLoadHistory("page")}
+                    >
+                      {loadingHistoryMode === "page"
+                        ? "加载中…"
+                        : "↑ 加载更早历史（80 步）"}
+                    </button>
+                    <button
+                      type="button"
+                      className="creation-history-btn"
+                      disabled={loadingHistoryMode !== null}
+                      onClick={() => void handleLoadHistory("all")}
+                    >
+                      {loadingHistoryMode === "all"
+                        ? "连续回溯中…"
+                        : "⇈ 连续加载至会话开篇"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="creation-stream" data-testid="creation-step-stream">
+                {orderedSteps.length === 0 ? (
+                  <div className="creation-stream-empty">
+                    会话已连接，等待首个同步步骤写入…
+                  </div>
+                ) : (
+                  orderedSteps.map((step) => (
+                    <StepCard key={step.stepIndex} step={step} />
+                  ))
+                )}
+                <div ref={streamEndRef} />
+              </div>
+            </section>
+          )}
+        </div>
+      </main>
+    </PageTransition>
+  );
+}

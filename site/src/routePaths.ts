@@ -36,6 +36,16 @@ export function isHomePath(pathname: string): boolean {
   return p === "" || p === "/index.html";
 }
 
+/** 研究创作栏目路由：/creation、/creation/online 与 /creation/online/:slug */
+export function isCreationPath(pathname: string): boolean {
+  const p = normalizePath(pathname);
+  return (
+    p === "/creation" ||
+    p === "/creation/online" ||
+    /^\/creation\/online\/[^/]+$/.test(p)
+  );
+}
+
 /**
  * 由 PageTransition 包裹、切换时有退场动画的页面路由。其余路径（/viewer、/viewer.html、
  * /tokensig、/index.html、/blog.html、/vlog.html 及未知路径）是不挂 PageTransition 的重定向路由，
@@ -45,6 +55,7 @@ export function hasPageTransition(pathname: string): boolean {
   const p = normalizePath(pathname);
   return (
     p === "" ||
+    isCreationPath(pathname) ||
     p === "/awards" ||
     p === "/awards/viewer" ||
     p === "/blog" ||

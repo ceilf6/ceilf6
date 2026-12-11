@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isHomePath, isViewerPath, normalizePath } from "./routePaths";
+import { isCreationPath, isHomePath, isViewerPath, normalizePath } from "./routePaths";
 
 describe("routePaths", () => {
   it("normalizePath 解码百分号编码；非法编码整串保持原样", () => {
@@ -37,6 +37,21 @@ describe("routePaths", () => {
     }
   });
 
+  it("isCreationPath 覆盖 /creation、/creation/online 与 /creation/online/:slug", () => {
+    for (const p of [
+      "/creation",
+      "/creation/",
+      "/Creation/Online",
+      "/creation/online/paper-thesis",
+      "/creation/online/paper-thesis/",
+    ]) {
+      expect(isCreationPath(p)).toBe(true);
+    }
+    for (const p of ["/", "/creation/other", "/creation/online/a/b", "/blog"]) {
+      expect(isCreationPath(p)).toBe(false);
+    }
+  });
+
   it("isHomePath 覆盖根路径与 /index.html", () => {
     for (const p of ["/", "", "/index.html", "/INDEX.html/"]) {
       expect(isHomePath(p)).toBe(true);
@@ -52,6 +67,9 @@ describe("装饰相关路由判断", () => {
     const { hasPageTransition } = await import("./routePaths");
     for (const p of [
       "/",
+      "/creation",
+      "/creation/online",
+      "/creation/online/paper-thesis",
       "/awards",
       "/awards/viewer",
       "/awards/viewer/",
@@ -75,6 +93,8 @@ describe("装饰相关路由判断", () => {
       "/vlog.html",
       "/notes/x",
       "/blog/a/b",
+      "/creation/other",
+      "/creation/online/a/b",
     ]) {
       expect(hasPageTransition(p)).toBe(false);
     }
@@ -83,6 +103,9 @@ describe("装饰相关路由判断", () => {
   it("showsGlobalDecor：首页与查看器不显示二级页全局装饰层", async () => {
     const { showsGlobalDecor } = await import("./routePaths");
     for (const p of [
+      "/creation",
+      "/creation/online",
+      "/creation/online/paper-thesis",
       "/blog",
       "/awards",
       "/vlog",

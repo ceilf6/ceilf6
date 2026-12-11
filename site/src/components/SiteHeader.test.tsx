@@ -91,7 +91,7 @@ describe("SiteHeader 全站单行顶栏", () => {
     vi.restoreAllMocks();
   });
 
-  it("主导航按顺序渲染「首页 · 博客论坛 · 项目视频 · 证书画廊 · 数字工坊」五项链接且保留 GitHub 外链", () => {
+  it("主导航按顺序渲染「首页 · 研究创作 · 博客论坛 · 项目视频 · 证书画廊 · 数字工坊」六项链接且保留 GitHub 外链", () => {
     expect(GITHUB_URL).toBe("https://github.com/ceilf6");
     expect(readmeCards[0].href).toBe(GITHUB_URL);
 
@@ -108,13 +108,23 @@ describe("SiteHeader 全站单行顶栏", () => {
     const navLinks = within(nav).getAllByRole("link");
     expect(navLinks.map((el) => el.textContent)).toEqual([
       "首页",
+      "研究创作",
       "博客论坛",
       "项目视频",
       "证书画廊",
       "数字工坊",
     ]);
+    expect(navLinks.map((el) => el.getAttribute("data-short-label"))).toEqual([
+      "首页",
+      "创作",
+      "博客",
+      "视频",
+      "证书",
+      "工坊",
+    ]);
     expect(navLinks.map((el) => el.getAttribute("href"))).toEqual([
       "/",
+      "/creation",
       "/blog",
       "/vlog",
       "/awards",
@@ -211,6 +221,9 @@ describe("SiteHeader 全站单行顶栏", () => {
   it("各路径下主导航仅对应的一项带 aria-current=page", () => {
     const cases: Array<{ path: string; activeName: string }> = [
       { path: "/", activeName: "首页" },
+      { path: "/creation", activeName: "研究创作" },
+      { path: "/creation/online", activeName: "研究创作" },
+      { path: "/creation/online/paper-thesis", activeName: "研究创作" },
       { path: "/blog", activeName: "博客论坛" },
       { path: "/blog/harness-cold-start", activeName: "博客论坛" },
       { path: "/vlog", activeName: "项目视频" },
@@ -229,7 +242,7 @@ describe("SiteHeader 全站单行顶栏", () => {
       );
 
       const nav = screen.getByRole("navigation", { name: "主导航" });
-      for (const label of ["首页", "博客论坛", "项目视频", "证书画廊", "数字工坊"]) {
+      for (const label of ["首页", "研究创作", "博客论坛", "项目视频", "证书画廊", "数字工坊"]) {
         const link = within(nav).getByRole("link", { name: label });
         if (label === activeName) {
           expect(link).toHaveAttribute("aria-current", "page");
