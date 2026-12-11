@@ -1,4 +1,11 @@
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const defaultNotesDir = new URL("../content/notes/", import.meta.url);
@@ -7,15 +14,109 @@ const defaultManifestFile = new URL(
   import.meta.url,
 );
 
+export const CREATION_COMMENT_SLUG_PREFIX = "creation-";
+export const RESERVED_CREATION_SLUGS = new Set(["online"]);
+
 // 与 site/src/data/notes.ts 的 slugFromPath(path) 保持 100% 一致
 export function slugFromNotePath(path) {
   return String(path).replace(/\\/g, "/").split("/").pop().replace(/\.md$/, "");
 }
 
 const VALID_NOTE_SLUG_RE = /^[-a-zA-Z0-9_]{1,120}$/;
+// 研究创作作品文件名主干严格限定小写 kebab-case，且加 creation- 前缀后 <= 120 字符（主干 <= 111）
+const VALID_CREATION_STEM_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const MAX_CREATION_STEM_LENGTH = 120 - CREATION_COMMENT_SLUG_PREFIX.length;
 
-export function discoverNoteSlugs(notesDir = defaultNotesDir) {
-  return readdirSync(notesDir, { withFileTypes: true })
+function resolveDefaultCreationsDir(notesDir) {
+  if (notesDir instanceof URL) {
+    const normalizedHref = notesDir.href.endsWith("/")
+      ? notesDir.href
+      : `${notesDir.href}/`;
+    return new URL("../creations/", normalizedHref);
+  }
+  return resolve(String(notesDir), "..", "creations");
+}
+
+function joinChildFile(dir, fileName) {
+  if (dir instanceof URL) {
+    const normalizedHref = dir.href.endsWith("/") ? dir.href : `${dir.href}/`;
+    return new URL(fileName, normalizedHref);
+  }
+  return resolve(String(dir), fileName);
+}
+
+function isExistingDirectory(dir) {
+  try {
+    return statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function discoverCreationCommentSlugs(
+  creationsDir,
+  { required = false } = {},
+) {
+  if (!isExistingDirectory(creationsDir)) {
+    if (required) {
+      throw new Error(
+        `Creations content directory not found: ${String(creationsDir)}`,
+      );
+    }
+    return [];
+  }
+
+  return readdirSync(creationsDir, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        !entry.name.startsWith(".") &&
+        entry.name.endsWith(".json"),
+    )
+    .map((entry) => {
+      const stem = entry.name.slice(0, -5);
+      if (
+        stem.length === 0 ||
+        stem.length > MAX_CREATION_STEM_LENGTH ||
+        !VALID_CREATION_STEM_RE.test(stem)
+      ) {
+        throw new Error(
+          `Invalid creation slug "${stem}" derived from "${entry.name}" under site/content/creations/ (expected lowercase kebab-case <= ${MAX_CREATION_STEM_LENGTH} chars)`,
+        );
+      }
+      if (RESERVED_CREATION_SLUGS.has(stem)) {
+        throw new Error(
+          `Reserved creation slug "${stem}" in "${entry.name}" conflicts with static /creation/${stem} route`,
+        );
+      }
+
+      const filePath = joinChildFile(creationsDir, entry.name);
+      let parsed;
+      try {
+        parsed = JSON.parse(readFileSync(filePath, "utf8"));
+      } catch (err) {
+        throw new Error(
+          `Invalid JSON in creation file "${entry.name}": ${err.message}`,
+        );
+      }
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed) ||
+        parsed.slug !== stem
+      ) {
+        throw new Error(
+          `Creation JSON slug "${parsed?.slug}" does not match filename stem "${stem}" in "${entry.name}"`,
+        );
+      }
+
+      return `${CREATION_COMMENT_SLUG_PREFIX}${stem}`;
+    })
+    .sort();
+}
+
+export function discoverNoteSlugs(notesDir = defaultNotesDir, options = {}) {
+  const noteSlugs = readdirSync(notesDir, { withFileTypes: true })
     .filter(
       (entry) =>
         entry.isFile() &&
@@ -30,8 +131,34 @@ export function discoverNoteSlugs(notesDir = defaultNotesDir) {
         );
       }
       return slug;
-    })
-    .sort();
+    });
+
+  const hasExplicitCreationsDir =
+    options !== null &&
+    typeof options === "object" &&
+    options.creationsDir !== undefined;
+  const effectiveCreationsDir = hasExplicitCreationsDir
+    ? options.creationsDir
+    : resolveDefaultCreationsDir(notesDir);
+
+  const creationCommentSlugs = discoverCreationCommentSlugs(
+    effectiveCreationsDir,
+    { required: hasExplicitCreationsDir },
+  );
+
+  const seen = new Set();
+  const merged = [];
+  for (const slug of [...noteSlugs, ...creationCommentSlugs]) {
+    if (seen.has(slug)) {
+      throw new Error(
+        `Duplicate comment slug "${slug}" across site/content/notes/ and site/content/creations/`,
+      );
+    }
+    seen.add(slug);
+    merged.push(slug);
+  }
+
+  return merged.sort();
 }
 
 export function formatNoteSlugs(slugs) {
@@ -41,9 +168,13 @@ export function formatNoteSlugs(slugs) {
 export function updateNoteSlugs({
   check = false,
   notesDir = defaultNotesDir,
+  creationsDir,
   manifestFile = defaultManifestFile,
 } = {}) {
-  const slugs = discoverNoteSlugs(notesDir);
+  const slugs = discoverNoteSlugs(
+    notesDir,
+    creationsDir !== undefined ? { creationsDir } : {},
+  );
   if (slugs.length === 0) {
     throw new Error("No markdown notes found under site/content/notes/");
   }
@@ -59,7 +190,7 @@ export function updateNoteSlugs({
 
   if (check) {
     throw new Error(
-      "site/server/comments/note_slugs.json is out of sync with site/content/notes/*.md. Run: node site/scripts/update-note-slugs.mjs",
+      "site/server/comments/note_slugs.json is out of sync with site/content/notes/*.md and site/content/creations/*.json. Run: node site/scripts/update-note-slugs.mjs",
     );
   }
 

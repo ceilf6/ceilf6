@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -17,6 +18,13 @@ DEFAULT_CONTENT_NOTES_DIR = (
     Path(__file__).resolve().parents[2] / "content" / "notes"
 )
 
+CREATION_COMMENT_SLUG_PREFIX = "creation-"
+RESERVED_CREATION_SLUGS: frozenset[str] = frozenset({"online"})
+VALID_CREATION_STEM_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+MAX_CREATION_STEM_LENGTH = MAX_NOTE_SLUG_LENGTH - len(
+    CREATION_COMMENT_SLUG_PREFIX
+)
+
 
 def slug_from_note_path(path: str | Path) -> str:
     """Derive note slug identically to `slugFromPath` in `site/src/data/notes.ts`."""
@@ -24,20 +32,89 @@ def slug_from_note_path(path: str | Path) -> str:
     return filename[:-3] if filename.endswith(".md") else filename
 
 
+def _discover_creation_comment_slugs(
+    creations_dir: Path,
+    *,
+    required: bool = False,
+) -> list[str]:
+    if not creations_dir.is_dir():
+        if required:
+            raise FileNotFoundError(
+                f"Creations content directory not found: {creations_dir}"
+            )
+        return []
+
+    derived: list[str] = []
+    for entry in sorted(creations_dir.iterdir(), key=lambda p: p.name):
+        if (
+            not entry.is_file()
+            or entry.name.startswith(".")
+            or not entry.name.endswith(".json")
+        ):
+            continue
+        stem = entry.name[:-5]
+        if (
+            not stem
+            or len(stem) > MAX_CREATION_STEM_LENGTH
+            or not VALID_CREATION_STEM_RE.fullmatch(stem)
+        ):
+            raise ImproperlyConfigured(
+                f"Invalid creation slug {stem!r} derived from {entry.name!r} "
+                f"under {creations_dir}"
+            )
+        if stem in RESERVED_CREATION_SLUGS:
+            raise ImproperlyConfigured(
+                f"Reserved creation slug {stem!r} in {entry.name!r} "
+                f"conflicts with static /creation/{stem} route"
+            )
+        try:
+            parsed = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ImproperlyConfigured(
+                f"Invalid JSON in creation file {entry}: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict) or parsed.get("slug") != stem:
+            raise ImproperlyConfigured(
+                f"Creation JSON slug {parsed.get('slug') if isinstance(parsed, dict) else None!r} "
+                f"does not match filename stem {stem!r} in {entry}"
+            )
+        derived.append(f"{CREATION_COMMENT_SLUG_PREFIX}{stem}")
+
+    return derived
+
+
 def discover_content_note_slugs(
     notes_dir: Path = DEFAULT_CONTENT_NOTES_DIR,
+    creations_dir: Path | None = None,
 ) -> list[str]:
-    """Scan `content/notes/*.md` and return sorted note slugs."""
+    """Scan `content/notes/*.md` (and sibling `content/creations/*.json`) and return sorted comment slugs."""
     if not notes_dir.is_dir():
         raise FileNotFoundError(f"Notes content directory not found: {notes_dir}")
-    slugs = [
+    note_slugs = [
         slug_from_note_path(entry.name)
         for entry in notes_dir.iterdir()
         if entry.is_file()
         and not entry.name.startswith(".")
         and entry.name.endswith(".md")
     ]
-    return sorted(slugs)
+
+    explicit_creations = creations_dir is not None
+    effective_creations_dir = (
+        creations_dir
+        if creations_dir is not None
+        else (notes_dir.parent / "creations")
+    )
+    creation_slugs = _discover_creation_comment_slugs(
+        effective_creations_dir,
+        required=explicit_creations,
+    )
+
+    merged = [*note_slugs, *creation_slugs]
+    if len(merged) != len(set(merged)):
+        raise ImproperlyConfigured(
+            f"Duplicate comment slug detected across {notes_dir} and {effective_creations_dir}"
+        )
+    return sorted(merged)
 
 
 def _validate_manifest_slug_entry(item: object, manifest_path: Path) -> str:

@@ -186,9 +186,31 @@ test("已有不兼容虚拟环境时报错提示且绝不删除用户目录", ()
   }
 });
 
-test("update-note-slugs.mjs 保持 comments/note_slugs.json 与 content/notes/*.md 完全同步", () => {
+test("update-note-slugs.mjs 保持 comments/note_slugs.json 与 content/notes/*.md 及 content/creations/*.json 完全同步", () => {
   assert.equal(updateNoteSlugs({ check: true }), false);
-  assert.ok(discoverNoteSlugs().length > 0);
+  const repoSlugs = discoverNoteSlugs();
+  assert.ok(repoSlugs.length > 0);
+  assert.ok(repoSlugs.includes("creation-up-to-the-moon"));
+
+  // 校验仓库内 up-to-the-moon.json 全部必填字段与无冗余 commentSlug 契约
+  const upToTheMoonPath = resolve(SITE_DIR, "content", "creations", "up-to-the-moon.json");
+  const workRecord = JSON.parse(readFileSync(upToTheMoonPath, "utf8"));
+  assert.equal(workRecord.slug, "up-to-the-moon");
+  assert.equal("commentSlug" in workRecord, false);
+  assert.equal(workRecord.createdAt, "2026-12-11");
+  assert.equal(workRecord.title, "Up to the Moon");
+  assert.match(workRecord.neteaseUrl, /^https:\/\/music\.163\.com\/song\?id=3472194523$/);
+  assert.match(workRecord.coverSrc, /^\/creation-media\/up-to-the-moon\/cover\.v1\.webp$/);
+  assert.equal(Array.isArray(workRecord.stages), true);
+  assert.equal(workRecord.stages.length, 4);
+  for (const stage of workRecord.stages) {
+    assert.ok(stage.id && stage.stepLabel && stage.title && stage.meta && stage.verdict && stage.story);
+    assert.match(stage.audioSrc, /^\/creation-media\/up-to-the-moon\/stage-\d{2}-.+\.v1\.m4a$/);
+    assert.equal(typeof stage.durationSec, "number");
+    assert.ok(stage.durationSec > 0);
+  }
+  assert.equal(Array.isArray(workRecord.lyrics), true);
+  assert.equal(workRecord.lyrics.length, 27);
 
   const scratch = mkdtempSync(join(tmpdir(), "site-note-slugs-"));
   try {
@@ -214,6 +236,61 @@ test("update-note-slugs.mjs 保持 comments/note_slugs.json 与 content/notes/*.
     assert.equal(
       updateNoteSlugs({ check: true, notesDir, manifestFile }),
       false,
+    );
+
+    // 兄弟目录 creations/*.json 自动派生 creation-<slug> 并做严格校验
+    const creationsDir = join(scratch, "creations");
+    mkdirSync(creationsDir, { recursive: true });
+    writeFileSync(
+      join(creationsDir, "moon-song.json"),
+      JSON.stringify({ slug: "moon-song", title: "Moon Song" }),
+      "utf8",
+    );
+    assert.throws(
+      () => updateNoteSlugs({ check: true, notesDir, manifestFile }),
+      /site\/content\/creations\/\*\.json/,
+    );
+    assert.equal(
+      updateNoteSlugs({ check: false, notesDir, manifestFile }),
+      true,
+    );
+    assert.deepEqual(JSON.parse(readFileSync(manifestFile, "utf8")), [
+      "alpha-post",
+      "creation-moon-song",
+      "zeta-post",
+    ]);
+
+    for (const [badCreationFile, badContent, expectedPattern] of [
+      ["UpperCase.json", '{"slug":"UpperCase"}', /Invalid creation slug/],
+      ["bad space.json", '{"slug":"bad space"}', /Invalid creation slug/],
+      ["bad.dot.json", '{"slug":"bad.dot"}', /Invalid creation slug/],
+      [`${"a".repeat(112)}.json`, JSON.stringify({ slug: "a".repeat(112) }), /Invalid creation slug/],
+      ["online.json", '{"slug":"online"}', /Reserved creation slug/],
+      ["broken.json", "{not-json", /Invalid JSON/],
+      ["mismatch.json", '{"slug":"other-slug"}', /does not match filename/],
+    ]) {
+      const badCreationPath = join(creationsDir, badCreationFile);
+      writeFileSync(badCreationPath, badContent, "utf8");
+      try {
+        assert.throws(() => discoverNoteSlugs(notesDir), expectedPattern);
+      } finally {
+        rmSync(badCreationPath, { force: true });
+      }
+    }
+
+    // 碰撞校验：若札记中已存在同名 creation-moon-song.md，必须报错拦截
+    const collidingNote = join(notesDir, "creation-moon-song.md");
+    writeFileSync(collidingNote, "# collision\n", "utf8");
+    try {
+      assert.throws(() => discoverNoteSlugs(notesDir), /Duplicate comment slug/);
+    } finally {
+      rmSync(collidingNote, { force: true });
+    }
+
+    // 显式传入不存在的 creationsDir 时必须报错而不静默忽略
+    assert.throws(
+      () => discoverNoteSlugs(notesDir, { creationsDir: join(scratch, "missing-creations") }),
+      /Creations content directory not found/,
     );
 
     for (const invalidFile of [
