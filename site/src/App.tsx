@@ -21,6 +21,9 @@ import Vlog from "./pages/Vlog";
 import Viewer from "./pages/Viewer";
 import Workshop from "./pages/Workshop";
 import TokenSig from "./pages/TokenSig";
+import Creation from "./pages/Creation";
+import CreationOnline from "./pages/CreationOnline";
+import CreationSession from "./pages/CreationSession";
 
 const Note = lazy(() => import("./pages/Note"));
 
@@ -44,6 +47,9 @@ export function AppRoutes({ location }: { location?: Location }) {
   return (
     <Routes location={location}>
       <Route path="/" element={<Home />} />
+      <Route path="/creation" element={<Creation />} />
+      <Route path="/creation/online" element={<CreationOnline />} />
+      <Route path="/creation/online/:slug" element={<CreationSession />} />
       <Route path="/awards" element={<Awards />} />
       <Route path="/awards/viewer" element={<Viewer />} />
       <Route path="/blog" element={<Blog />} />

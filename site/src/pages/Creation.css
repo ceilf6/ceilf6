@@ -1,0 +1,223 @@
+.creation-page {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  padding: calc(var(--site-header-h) + 32px) 20px 64px;
+}
+
+.creation-inner {
+  width: 100%;
+  max-width: 960px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.creation-hero {
+  text-align: center;
+  max-width: 680px;
+}
+
+.creation-eyebrow {
+  font-family: "Azeret Mono", monospace;
+  font-size: 0.74rem;
+  font-weight: 500;
+  letter-spacing: 0.4em;
+  text-transform: uppercase;
+  color: var(--accent-cyan);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.7em;
+}
+
+.creation-eyebrow::before,
+.creation-eyebrow::after {
+  content: "";
+  width: 26px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(var(--accent-cyan-rgb), 0.7)
+  );
+}
+
+.creation-eyebrow::before {
+  transform: scaleX(-1);
+}
+
+.creation-headline {
+  margin: 16px 0 0;
+  font-family: "ZCOOL XiaoWei", "Noto Sans SC", serif;
+  font-size: clamp(2.2rem, 6vw, 3.5rem);
+  line-height: 1.12;
+  letter-spacing: 0.04em;
+  background: linear-gradient(
+    120deg,
+    var(--text-main) 0%,
+    var(--accent-gold) 58%,
+    var(--accent-cyan) 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.creation-subtitle {
+  margin: 14px 0 0;
+  font-family: "Noto Sans SC", sans-serif;
+  font-size: clamp(0.92rem, 2vw, 1.02rem);
+  line-height: 1.72;
+  color: var(--text-muted);
+  letter-spacing: 0.03em;
+}
+
+.creation-grid {
+  margin-top: 40px;
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+}
+
+.creation-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 30px 28px;
+  border-radius: 20px;
+  text-decoration: none;
+  color: var(--text-main);
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--card-shadow);
+  transition:
+    transform 0.24s ease,
+    border-color 0.24s ease,
+    box-shadow 0.24s ease;
+}
+
+.creation-card:hover,
+.creation-card:focus-visible {
+  transform: translateY(-3px);
+  border-color: rgba(var(--accent-gold-rgb), 0.5);
+  box-shadow:
+    var(--card-shadow),
+    0 0 0 1px rgba(var(--accent-gold-rgb), 0.2);
+}
+
+.creation-card:focus-visible {
+  outline: 2px solid var(--accent-gold);
+  outline-offset: 3px;
+}
+
+.creation-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.creation-card-tag {
+  font-family: "Azeret Mono", monospace;
+  font-size: 0.72rem;
+  letter-spacing: 0.16em;
+  color: var(--accent-cyan);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(var(--accent-cyan-rgb), 0.12);
+  border: 1px solid rgba(var(--accent-cyan-rgb), 0.28);
+}
+
+.creation-card-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.78rem;
+  color: var(--accent-gold);
+  padding: 3px 11px;
+  border-radius: 999px;
+  background: rgba(var(--accent-gold-rgb), 0.12);
+  border: 1px solid rgba(var(--accent-gold-rgb), 0.28);
+}
+
+.creation-card-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-cyan);
+  box-shadow: 0 0 8px rgba(var(--accent-cyan-rgb), 0.8);
+}
+
+.creation-card-title {
+  margin: 4px 0 0;
+  font-family: "ZCOOL XiaoWei", "Noto Sans SC", serif;
+  font-size: clamp(1.45rem, 3.2vw, 1.85rem);
+  line-height: 1.3;
+  color: var(--text-main);
+}
+
+.creation-card-subtitle {
+  margin: 0;
+  font-size: 0.96rem;
+  color: var(--accent-gold-light);
+  line-height: 1.55;
+}
+
+.creation-card-desc {
+  margin: 0;
+  font-size: 0.92rem;
+  line-height: 1.75;
+  color: var(--text-muted);
+}
+
+.creation-card-pills {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.creation-card-pill {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: rgba(var(--sheen-rgb), 0.05);
+  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.16);
+}
+
+.creation-card-cta {
+  margin-top: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--accent-gold);
+}
+
+.creation-card-arrow {
+  transition: transform 0.2s ease;
+}
+
+.creation-card:hover .creation-card-arrow,
+.creation-card:focus-visible .creation-card-arrow {
+  transform: translateX(4px);
+}
+
+@media (max-width: 640px) {
+  .creation-page {
+    padding: calc(var(--site-header-h) + 24px) 16px 48px;
+  }
+
+  .creation-card {
+    padding: 22px 18px;
+  }
+}

@@ -46,6 +46,7 @@ function ThemeIcon({ theme, size }: { theme: ThemeId; size: number }) {
 
 interface NavItem {
   label: string;
+  shortLabel: string;
   to: string;
   matches: (pathname: string) => boolean;
 }
@@ -53,27 +54,39 @@ interface NavItem {
 const NAV_ITEMS: readonly NavItem[] = [
   {
     label: "首页",
+    shortLabel: "首页",
     to: "/",
     matches: (pathname) => pathname === "/",
   },
   {
+    label: "研究创作",
+    shortLabel: "创作",
+    to: "/creation",
+    matches: (pathname) =>
+      pathname === "/creation" || pathname.startsWith("/creation/"),
+  },
+  {
     label: "博客论坛",
+    shortLabel: "博客",
     to: "/blog",
     matches: (pathname) => pathname === "/blog" || pathname.startsWith("/blog/"),
   },
   {
     label: "项目视频",
+    shortLabel: "视频",
     to: "/vlog",
     matches: (pathname) => pathname === "/vlog" || pathname.startsWith("/vlog/"),
   },
   {
     label: "证书画廊",
+    shortLabel: "证书",
     to: "/awards",
     matches: (pathname) =>
       pathname === "/awards" || pathname.startsWith("/awards/"),
   },
   {
     label: "数字工坊",
+    shortLabel: "工坊",
     to: "/workshop",
     matches: (pathname) =>
       pathname === "/workshop" ||
@@ -91,7 +104,9 @@ export function SiteHeader() {
     () => typeof window !== "undefined" && window.scrollY > 8,
   );
   const [themeOpen, setThemeOpen] = useState(false);
+  const [navScrollable, setNavScrollable] = useState(false);
 
+  const navRef = useRef<HTMLElement | null>(null);
   const themeContainerRef = useRef<HTMLDivElement | null>(null);
   const themeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -107,6 +122,33 @@ export function SiteHeader() {
       window.removeEventListener("scroll", syncScrollState);
     };
   }, [location.pathname]);
+
+  useEffect(() => {
+    const navEl = navRef.current;
+    if (!navEl || typeof window === "undefined") return;
+
+    const checkOverflow = () => {
+      const current = navRef.current;
+      if (!current) return;
+      const overflowing = current.scrollWidth > current.clientWidth + 1;
+      setNavScrollable((prev) => (prev === overflowing ? prev : overflowing));
+    };
+
+    checkOverflow();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(checkOverflow);
+      observer.observe(navEl);
+      if (navEl.parentElement) {
+        observer.observe(navEl.parentElement);
+      }
+    }
+    window.addEventListener("resize", checkOverflow, { passive: true });
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", checkOverflow);
+    };
+  }, []);
 
   useEffect(() => {
     setThemeOpen(false);
@@ -239,18 +281,24 @@ export function SiteHeader() {
       className={`site-header ${isTransparent ? "is-transparent" : "is-frosted"}`}
     >
       <div className="site-header-inner">
-        <nav className="site-header-nav" aria-label="主导航">
+        <nav
+          ref={navRef}
+          className={`site-header-nav${navScrollable ? " is-scrollable" : ""}`}
+          aria-label="主导航"
+        >
           {NAV_ITEMS.map((item) => {
             const active = item.matches(location.pathname);
             return (
               <Link
                 key={item.to}
                 to={item.to}
+                aria-label={item.label}
+                data-short-label={item.shortLabel}
                 className={`site-header-nav-link${active ? " is-active" : ""}`}
                 aria-current={active ? "page" : undefined}
                 onClick={item.to === "/" ? handleHomeClick : undefined}
               >
-                {item.label}
+                <span className="site-header-nav-label">{item.label}</span>
               </Link>
             );
           })}

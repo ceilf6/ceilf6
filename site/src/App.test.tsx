@@ -27,6 +27,40 @@ beforeEach(() => {
         ),
       );
     }
+    if (url === "/api/creation/sessions/") {
+      return Promise.resolve(
+        new Response(JSON.stringify({ sessions: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    }
+    if (url.startsWith("/api/creation/sessions/")) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            session: {
+              slug: "paper-thesis",
+              title: "本科毕设实验",
+              subtitle: "",
+              sourceTool: "agy",
+              workspaceLabel: "~/Desktop/workspace/paper",
+              effectiveStatus: "running",
+              stepCount: 10,
+              lastHeartbeatAt: "2026-12-11T08:00:00Z",
+              lastActivityAt: "2026-12-11T08:00:00Z",
+              requiresPasscode: true,
+              unlocked: false,
+              unlockMethod: null,
+            },
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      );
+    }
     if (url.startsWith("/api/notes/")) {
       return Promise.resolve(
         new Response(JSON.stringify({ items: [], nextBefore: null }), {
@@ -72,6 +106,19 @@ describe("routes", () => {
 
     at("/workshop/tokensig");
     expect(screen.getByTestId("page-tokensig")).toBeInTheDocument();
+  });
+  it("/creation、/creation/online 与 /creation/online/:slug 渲染对应研究创作页面", () => {
+    const u1 = at("/creation");
+    expect(screen.getByTestId("page-creation")).toBeInTheDocument();
+    u1.unmount();
+
+    const u2 = at("/creation/online");
+    expect(screen.getByTestId("page-creation-online")).toBeInTheDocument();
+    u2.unmount();
+
+    const u3 = at("/creation/online/paper-thesis");
+    expect(screen.getByTestId("page-creation-session")).toBeInTheDocument();
+    u3.unmount();
   });
   it.each([
     ["/blog.html", "page-blog"],
@@ -282,6 +329,8 @@ describe("全站顶栏挂载边界与会话同步", () => {
 
     for (const normalPath of [
       "/",
+      "/creation",
+      "/creation/online",
       "/blog",
       "/vlog",
       "/awards",
@@ -678,7 +727,7 @@ describe("主题装饰挂载", () => {
 
   it("二级页渲染全局层；首页不渲染全局层，但首幕与窗帘各一份", async () => {
     sessionStorage.setItem(SPLASH_KEY, "1");
-    for (const path of ["/blog", "/awards", "/vlog", "/workshop", "/workshop/tokensig", "/blog/student"]) {
+    for (const path of ["/creation", "/creation/online", "/blog", "/awards", "/vlog", "/workshop", "/workshop/tokensig", "/blog/student"]) {
       const { unmount } = render(
         <MemoryRouter initialEntries={[path]}>
           <App />
