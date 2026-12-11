@@ -198,43 +198,66 @@ export default function CreationSession() {
   const [unlocking, setUnlocking] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(true);
   const [autoFollow, setAutoFollow] = useState(false);
+  const [liveAppendSeq, setLiveAppendSeq] = useState(0);
 
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
   const activeCtrlRef = useRef<AbortController | null>(null);
+  const pollCtrlRef = useRef<AbortController | null>(null);
+  const unlockCtrlRef = useRef<AbortController | null>(null);
+  const pollInFlightRef = useRef(false);
   const pollTimerRef = useRef<number | null>(null);
   const maintTimerRef = useRef<number | null>(null);
   const maintAttemptRef = useRef(0);
+  const serviceUnavailableRef = useRef(false);
+  const autoFollowRef = useRef(false);
+  autoFollowRef.current = autoFollow;
 
   const loadedGenerationRef = useRef<string | null>(null);
   const lastRevisionRef = useRef<number>(0);
   const windowStartRef = useRef<number | null>(null);
   const hasMoreHistoryRef = useRef<boolean>(false);
   const nextBeforeRef = useRef<number | null>(null);
+  const knownVisibleIndicesRef = useRef<Set<number>>(new Set());
   const preWindowRevisionsRef = useRef<Map<number, StashedRevisionEntry>>(new Map());
   const streamEndRef = useRef<HTMLDivElement | null>(null);
 
-  const clearTimers = useCallback(() => {
+  const clearPollTimer = useCallback(() => {
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+  }, []);
+
+  const clearMaintTimer = useCallback(() => {
     if (maintTimerRef.current !== null) {
       window.clearTimeout(maintTimerRef.current);
       maintTimerRef.current = null;
     }
   }, []);
 
+  const clearTimers = useCallback(() => {
+    clearPollTimer();
+    clearMaintTimer();
+  }, [clearPollTimer, clearMaintTimer]);
+
   /**
    * 统一彻底清场：在 403 / 404 / 503 / resyncRequired (generation 变更) /
-   * 登录态 userId 变化 / 路由 slug 切换 六类场景统一调用，确保零旧内存与零旧代次暂存回流。
+   * 登录态 userId 变化 / 路由 slug 切换 六类场景统一调用，中止所有在途请求与单飞轮询链。
    */
   const resetLoadedSessionView = useCallback(() => {
     requestEpochRef.current += 1;
     activeCtrlRef.current?.abort();
     activeCtrlRef.current = null;
+    pollCtrlRef.current?.abort();
+    pollCtrlRef.current = null;
+    unlockCtrlRef.current?.abort();
+    unlockCtrlRef.current = null;
+    pollInFlightRef.current = false;
     clearTimers();
+
     preWindowRevisionsRef.current.clear();
+    knownVisibleIndicesRef.current.clear();
     loadedGenerationRef.current = null;
     lastRevisionRef.current = 0;
     windowStartRef.current = null;
@@ -247,6 +270,7 @@ export default function CreationSession() {
     setHasMoreHistory(false);
     setNextBeforeStepIndex(null);
     setLoadingHistoryMode(null);
+    setUnlocking(false);
   }, [clearTimers]);
 
   useEffect(() => {
@@ -254,6 +278,8 @@ export default function CreationSession() {
     return () => {
       mountedRef.current = false;
       activeCtrlRef.current?.abort();
+      pollCtrlRef.current?.abort();
+      unlockCtrlRef.current?.abort();
       clearTimers();
     };
   }, [clearTimers]);
@@ -262,13 +288,16 @@ export default function CreationSession() {
     (payload: UnlockedSessionPayload) => {
       clearTimers();
       maintAttemptRef.current = 0;
+      serviceUnavailableRef.current = false;
       preWindowRevisionsRef.current.clear();
 
       const gen = payload.pagination.generation || payload.session.generation;
       const rev = payload.pagination.currentRevision;
       const nextMap = new Map<number, SyncedStep>();
+      const nextKnown = new Set<number>();
       for (const s of payload.steps) {
         nextMap.set(s.stepIndex, s);
+        nextKnown.add(s.stepIndex);
       }
       const sortedIndices = [...nextMap.keys()].sort((a, b) => a - b);
       const nextHasMore = Boolean(payload.pagination.hasMoreHistory);
@@ -281,6 +310,7 @@ export default function CreationSession() {
             ? sortedIndices[0]
             : null;
 
+      knownVisibleIndicesRef.current = nextKnown;
       loadedGenerationRef.current = gen;
       lastRevisionRef.current = rev;
       windowStartRef.current = nextWinStart;
@@ -304,28 +334,40 @@ export default function CreationSession() {
     null,
   );
 
+  const scheduleMaintenanceProbe = useCallback(
+    (expectedEpoch: number) => {
+      clearMaintTimer();
+      const delay =
+        MAINT_BACKOFF_STEPS_MS[
+          Math.min(maintAttemptRef.current, MAINT_BACKOFF_STEPS_MS.length - 1)
+        ];
+      maintAttemptRef.current += 1;
+      maintTimerRef.current = window.setTimeout(() => {
+        maintTimerRef.current = null;
+        if (!mountedRef.current || expectedEpoch !== requestEpochRef.current) return;
+        void loadInitialDetailRef.current?.(true);
+      }, delay);
+    },
+    [clearMaintTimer],
+  );
+
   const enterServiceUnavailable = useCallback(() => {
     resetLoadedSessionView();
+    const epoch = requestEpochRef.current;
+    serviceUnavailableRef.current = true;
     setLockedCard(null);
     setNotFound(false);
     setLoadError(null);
     setServiceUnavailable(true);
-
-    const delay =
-      MAINT_BACKOFF_STEPS_MS[
-        Math.min(maintAttemptRef.current, MAINT_BACKOFF_STEPS_MS.length - 1)
-      ];
-    maintAttemptRef.current += 1;
-    maintTimerRef.current = window.setTimeout(() => {
-      if (!mountedRef.current) return;
-      void loadInitialDetailRef.current?.(true);
-    }, delay);
-  }, [resetLoadedSessionView]);
+    scheduleMaintenanceProbe(epoch);
+  }, [resetLoadedSessionView, scheduleMaintenanceProbe]);
 
   const loadInitialDetail = useCallback(
     async (fromProbe = false) => {
       if (!slug) {
         resetLoadedSessionView();
+        serviceUnavailableRef.current = false;
+        setServiceUnavailable(false);
         setLockedCard(null);
         setNotFound(true);
         setLoadingInitial(false);
@@ -348,6 +390,7 @@ export default function CreationSession() {
           return;
         }
         maintAttemptRef.current = 0;
+        serviceUnavailableRef.current = false;
         setServiceUnavailable(false);
         setNotFound(false);
 
@@ -368,15 +411,20 @@ export default function CreationSession() {
         ) {
           return;
         }
-        if (isCreationServiceUnavailable(err)) {
-          enterServiceUnavailable();
-          return;
-        }
         if (err instanceof CreationApiError && err.status === 404) {
           resetLoadedSessionView();
+          serviceUnavailableRef.current = false;
           setLockedCard(null);
           setServiceUnavailable(false);
           setNotFound(true);
+          return;
+        }
+        if (
+          isCreationServiceUnavailable(err) ||
+          fromProbe ||
+          serviceUnavailableRef.current
+        ) {
+          enterServiceUnavailable();
           return;
         }
         setLoadError(
@@ -409,6 +457,9 @@ export default function CreationSession() {
       return;
     }
     lastFetchedContextRef.current = { slug, userId: viewerUserId };
+    serviceUnavailableRef.current = false;
+    maintAttemptRef.current = 0;
+    setServiceUnavailable(false);
     setPasscodeInput("");
     setPasscodeFieldError(null);
     void loadInitialDetail(false);
@@ -422,11 +473,48 @@ export default function CreationSession() {
       : "王景宏 · 研究创作 · 实时同步";
   }, [activeTitle]);
 
-  // 15s 串行增量轮询（?since_revision=&generation=）
+  // 单飞 15s 串行增量轮询（?since_revision=&generation=）：绝不产生孤儿并行定时器链
+  const runIncrementalPollRef = useRef<(() => Promise<void>) | null>(null);
+
+  const scheduleNextPoll = useCallback(
+    (expectedEpoch: number, expectedGen: string) => {
+      clearPollTimer();
+      if (
+        !mountedRef.current ||
+        expectedEpoch !== requestEpochRef.current ||
+        loadedGenerationRef.current !== expectedGen
+      ) {
+        return;
+      }
+      pollTimerRef.current = window.setTimeout(() => {
+        pollTimerRef.current = null;
+        if (
+          !mountedRef.current ||
+          expectedEpoch !== requestEpochRef.current ||
+          loadedGenerationRef.current !== expectedGen
+        ) {
+          return;
+        }
+        if (document.visibilityState === "hidden") {
+          scheduleNextPoll(expectedEpoch, expectedGen);
+          return;
+        }
+        void runIncrementalPollRef.current?.();
+      }, POLL_INTERVAL_MS);
+    },
+    [clearPollTimer],
+  );
+
   const runIncrementalPoll = useCallback(async () => {
     const gen = loadedGenerationRef.current;
     if (!slug || !gen || !mountedRef.current) return;
+    if (pollInFlightRef.current) return;
+
+    clearPollTimer();
     const epoch = requestEpochRef.current;
+    const ctrl = new AbortController();
+    pollCtrlRef.current = ctrl;
+    pollInFlightRef.current = true;
 
     try {
       let pagesFetched = 0;
@@ -434,11 +522,21 @@ export default function CreationSession() {
       let appendedNewStep = false;
 
       while (shouldContinue && pagesFetched < MAX_REVISION_PAGES_PER_POLL) {
-        const res = await fetchCreationStepsSince(slug, {
-          generation: gen,
-          sinceRevision: lastRevisionRef.current,
-        });
-        if (!mountedRef.current || epoch !== requestEpochRef.current) return;
+        const res = await fetchCreationStepsSince(
+          slug,
+          {
+            generation: gen,
+            sinceRevision: lastRevisionRef.current,
+          },
+          ctrl.signal,
+        );
+        if (
+          !mountedRef.current ||
+          ctrl.signal.aborted ||
+          epoch !== requestEpochRef.current
+        ) {
+          return;
+        }
 
         if (
           res.resyncRequired ||
@@ -471,6 +569,10 @@ export default function CreationSession() {
                 });
               }
             } else {
+              if (!knownVisibleIndicesRef.current.has(step.stepIndex)) {
+                knownVisibleIndicesRef.current.add(step.stepIndex);
+                appendedNewStep = true;
+              }
               visibleIncoming.push(step);
             }
           }
@@ -481,9 +583,6 @@ export default function CreationSession() {
               const nextMap = new Map(prevMap);
               for (const step of visibleIncoming) {
                 const prevStep = nextMap.get(step.stepIndex);
-                if (!prevStep) {
-                  appendedNewStep = true;
-                }
                 if (!prevStep || step.revision > prevStep.revision) {
                   nextMap.set(step.stepIndex, step);
                   changed = true;
@@ -499,11 +598,17 @@ export default function CreationSession() {
         shouldContinue = res.pagination.hasMoreRevisions;
       }
 
-      if (appendedNewStep && autoFollow) {
-        streamEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+      if (appendedNewStep && autoFollowRef.current) {
+        setLiveAppendSeq((n) => n + 1);
       }
     } catch (err: unknown) {
-      if (!mountedRef.current || epoch !== requestEpochRef.current) return;
+      if (
+        !mountedRef.current ||
+        isAbortLike(err, ctrl.signal) ||
+        epoch !== requestEpochRef.current
+      ) {
+        return;
+      }
       if (isCreationServiceUnavailable(err)) {
         enterServiceUnavailable();
         return;
@@ -513,40 +618,45 @@ export default function CreationSession() {
         void loadInitialDetail(false);
         return;
       }
+    } finally {
+      if (pollCtrlRef.current === ctrl) {
+        pollCtrlRef.current = null;
+      }
+      pollInFlightRef.current = false;
     }
 
-    if (
-      mountedRef.current &&
-      epoch === requestEpochRef.current &&
-      loadedGenerationRef.current === gen
-    ) {
-      pollTimerRef.current = window.setTimeout(() => {
-        if (document.visibilityState === "hidden") {
-          pollTimerRef.current = window.setTimeout(() => {
-            void runIncrementalPoll();
-          }, POLL_INTERVAL_MS);
-          return;
-        }
-        void runIncrementalPoll();
-      }, POLL_INTERVAL_MS);
-    }
-  }, [slug, autoFollow, enterServiceUnavailable, loadInitialDetail, resetLoadedSessionView]);
+    scheduleNextPoll(epoch, gen);
+  }, [
+    slug,
+    clearPollTimer,
+    enterServiceUnavailable,
+    loadInitialDetail,
+    resetLoadedSessionView,
+    scheduleNextPoll,
+  ]);
+
+  runIncrementalPollRef.current = runIncrementalPoll;
 
   useEffect(() => {
-    if (!unlockedSession || serviceUnavailable || loadingInitial) return;
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current);
-    }
-    pollTimerRef.current = window.setTimeout(() => {
-      void runIncrementalPoll();
-    }, POLL_INTERVAL_MS);
+    const gen = unlockedSession?.generation;
+    if (!gen || serviceUnavailable || loadingInitial) return;
+    scheduleNextPoll(requestEpochRef.current, gen);
     return () => {
-      if (pollTimerRef.current !== null) {
-        window.clearTimeout(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
+      clearPollTimer();
     };
-  }, [unlockedSession?.generation, Boolean(unlockedSession), serviceUnavailable, loadingInitial, runIncrementalPoll]);
+  }, [
+    unlockedSession?.generation,
+    serviceUnavailable,
+    loadingInitial,
+    scheduleNextPoll,
+    clearPollTimer,
+  ]);
+
+  // DOM 提交新增步骤后再触发平滑跟随滚动
+  useEffect(() => {
+    if (liveAppendSeq === 0 || !autoFollow) return;
+    streamEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [liveAppendSeq, autoFollow]);
 
   // 向前历史连续翻页（?before=<nextBeforeStepIndex>&generation=<gen>）
   const handleLoadHistory = useCallback(
@@ -562,6 +672,8 @@ export default function CreationSession() {
         return;
       }
       const epoch = requestEpochRef.current;
+      const ctrl = new AbortController();
+      activeCtrlRef.current = ctrl;
       setLoadingHistoryMode(mode);
 
       try {
@@ -575,11 +687,21 @@ export default function CreationSession() {
           nextBeforeRef.current !== null
         ) {
           const cursorBefore = nextBeforeRef.current;
-          const res = await fetchCreationStepsBefore(slug, {
-            generation: gen,
-            beforeStepIndex: cursorBefore,
-          });
-          if (!mountedRef.current || epoch !== requestEpochRef.current) return;
+          const res = await fetchCreationStepsBefore(
+            slug,
+            {
+              generation: gen,
+              beforeStepIndex: cursorBefore,
+            },
+            ctrl.signal,
+          );
+          if (
+            !mountedRef.current ||
+            ctrl.signal.aborted ||
+            epoch !== requestEpochRef.current
+          ) {
+            return;
+          }
 
           if (res.resyncRequired) {
             resetLoadedSessionView();
@@ -612,6 +734,10 @@ export default function CreationSession() {
             }
           }
 
+          for (const s of [...res.steps, ...promotedFromStash]) {
+            knownVisibleIndicesRef.current.add(s.stepIndex);
+          }
+
           windowStartRef.current = newWindowStart;
           hasMoreHistoryRef.current = newHasMore;
           nextBeforeRef.current = newNextBefore;
@@ -634,7 +760,13 @@ export default function CreationSession() {
           keepPaging = mode === "all" && newHasMore && newNextBefore !== null;
         }
       } catch (err: unknown) {
-        if (!mountedRef.current || epoch !== requestEpochRef.current) return;
+        if (
+          !mountedRef.current ||
+          isAbortLike(err, ctrl.signal) ||
+          epoch !== requestEpochRef.current
+        ) {
+          return;
+        }
         if (isCreationServiceUnavailable(err)) {
           enterServiceUnavailable();
           return;
@@ -652,6 +784,9 @@ export default function CreationSession() {
               : "加载更早历史步骤失败，请稍后重试。",
         });
       } finally {
+        if (activeCtrlRef.current === ctrl) {
+          activeCtrlRef.current = null;
+        }
         if (mountedRef.current && epoch === requestEpochRef.current) {
           setLoadingHistoryMode(null);
         }
@@ -667,7 +802,7 @@ export default function CreationSession() {
     ],
   );
 
-  // 授权码解锁提交：空口令内联提示零 Toast；接口错误统一 Toast；503 转内联维护横幅零 Toast
+  // 授权码解锁提交：绑定 epoch 与 AbortController，路由/账号切换时立即丢弃在途解锁响应
   const handleUnlockSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (unlocking || serviceUnavailable || !slug) return;
@@ -680,20 +815,38 @@ export default function CreationSession() {
     setPasscodeFieldError(null);
     setUnlocking(true);
 
+    const epochAtSubmit = requestEpochRef.current;
+    unlockCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    unlockCtrlRef.current = ctrl;
+
     try {
       const unlocked = await unlockCreationSession(slug, trimmed, {
         csrfToken: viewerSession?.csrfToken ?? "",
+        signal: ctrl.signal,
         refreshCsrfToken: async () => {
           const latest = await refreshViewerSession();
           return latest?.csrfToken ?? "";
         },
       });
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        epochAtSubmit !== requestEpochRef.current
+      ) {
+        return;
+      }
       setPasscodeInput("");
       applyUnlockedPayload(unlocked);
       showToast({ tone: "ok", text: "已解锁实时研究会话" });
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        isAbortLike(err, ctrl.signal) ||
+        epochAtSubmit !== requestEpochRef.current
+      ) {
+        return;
+      }
       if (isCreationServiceUnavailable(err)) {
         enterServiceUnavailable();
         return;
@@ -712,7 +865,10 @@ export default function CreationSession() {
             : "解锁请求失败，请检查网络连接后重试。",
       });
     } finally {
-      if (mountedRef.current) {
+      if (unlockCtrlRef.current === ctrl) {
+        unlockCtrlRef.current = null;
+      }
+      if (mountedRef.current && epochAtSubmit === requestEpochRef.current) {
         setUnlocking(false);
       }
     }
@@ -766,6 +922,13 @@ export default function CreationSession() {
               <span>
                 当前同步端点正在升级或临时热熔断维护，页面已安全清空缓存并将自动退避重连。
               </span>
+              <button
+                type="button"
+                className="creation-online-retry-btn"
+                onClick={() => void loadInitialDetail(true)}
+              >
+                立即重试连接
+              </button>
             </div>
           )}
 

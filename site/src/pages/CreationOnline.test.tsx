@@ -122,6 +122,14 @@ describe("CreationOnline 实时同步会话列表页", () => {
             }),
           );
         }
+        if (sessionsCalls === 2) {
+          return Promise.resolve(
+            new Response("<html><body>502 Bad Gateway</body></html>", {
+              status: 502,
+              headers: { "Content-Type": "text/html" },
+            }),
+          );
+        }
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -159,9 +167,15 @@ describe("CreationOnline 实时同步会话列表页", () => {
     expect(screen.getByTestId("creation-maintenance-banner")).toBeInTheDocument();
     expect(screen.queryAllByTestId("site-toast")).toHaveLength(0);
 
-    // 推进 15s 退避自动恢复
+    // 第 1 次 15s 探测遇到重启窗口 502：仍保持维护横幅并排入第 2 次 30s 退避探测
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_100);
+    });
+    expect(screen.getByTestId("creation-maintenance-banner")).toBeInTheDocument();
+
+    // 第 2 次 30s 退避探测返回 200 自动恢复
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_100);
     });
 
     expect(screen.queryByTestId("creation-maintenance-banner")).toBeNull();

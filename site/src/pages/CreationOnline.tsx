@@ -50,6 +50,7 @@ export default function CreationOnline() {
   const activeCtrlRef = useRef<AbortController | null>(null);
   const maintTimerRef = useRef<number | null>(null);
   const maintStepRef = useRef(0);
+  const serviceUnavailableRef = useRef(false);
 
   const clearMaintTimer = useCallback(() => {
     if (maintTimerRef.current !== null) {
@@ -68,8 +69,29 @@ export default function CreationOnline() {
     };
   }, [clearMaintTimer]);
 
+  const loadListRef = useRef<((silent?: boolean, fromMaintProbe?: boolean) => Promise<void>) | null>(
+    null,
+  );
+
+  const scheduleMaintRetry = useCallback(
+    (expectedEpoch: number) => {
+      clearMaintTimer();
+      const delay =
+        MAINT_BACKOFF_STEPS_MS[
+          Math.min(maintStepRef.current, MAINT_BACKOFF_STEPS_MS.length - 1)
+        ];
+      maintStepRef.current += 1;
+      maintTimerRef.current = window.setTimeout(() => {
+        maintTimerRef.current = null;
+        if (!mountedRef.current || expectedEpoch !== epochRef.current) return;
+        void loadListRef.current?.(true, true);
+      }, delay);
+    },
+    [clearMaintTimer],
+  );
+
   const loadList = useCallback(
-    async (silent = false) => {
+    async (silent = false, fromMaintProbe = false) => {
       clearMaintTimer();
       activeCtrlRef.current?.abort();
       const ctrl = new AbortController();
@@ -88,25 +110,23 @@ export default function CreationOnline() {
           return;
         }
         maintStepRef.current = 0;
+        serviceUnavailableRef.current = false;
         setServiceUnavailable(false);
         setSessions(list);
       } catch (err: unknown) {
         if (!mountedRef.current || isAbortLike(err, ctrl.signal) || epoch !== epochRef.current) {
           return;
         }
-        if (isCreationServiceUnavailable(err)) {
+        if (
+          isCreationServiceUnavailable(err) ||
+          fromMaintProbe ||
+          serviceUnavailableRef.current
+        ) {
+          serviceUnavailableRef.current = true;
           setServiceUnavailable(true);
           setSessions([]);
           setLoadError(null);
-          const delay =
-            MAINT_BACKOFF_STEPS_MS[
-              Math.min(maintStepRef.current, MAINT_BACKOFF_STEPS_MS.length - 1)
-            ];
-          maintStepRef.current += 1;
-          maintTimerRef.current = window.setTimeout(() => {
-            if (!mountedRef.current) return;
-            void loadList(true);
-          }, delay);
+          scheduleMaintRetry(epoch);
           return;
         }
         if (!silent) {
@@ -123,8 +143,10 @@ export default function CreationOnline() {
         }
       }
     },
-    [clearMaintTimer],
+    [clearMaintTimer, scheduleMaintRetry],
   );
+
+  loadListRef.current = loadList;
 
   // 初次加载与账号切换（匿名 <-> 已登录）重拉列表
   const prevUserIdRef = useRef<number | null | undefined>(undefined);
@@ -134,7 +156,7 @@ export default function CreationOnline() {
       setSessions([]);
     }
     prevUserIdRef.current = viewerUserId;
-    void loadList(false);
+    void loadList(false, false);
   }, [sessionStatus, viewerUserId, reloadSeq, loadList]);
 
   // 正常态后台轻量状态轮询（30s）
@@ -142,7 +164,7 @@ export default function CreationOnline() {
     if (serviceUnavailable || sessionStatus === "loading") return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "hidden") return;
-      void loadList(true);
+      void loadList(true, false);
     }, LIST_POLL_INTERVAL_MS);
     return () => {
       window.clearInterval(timer);
@@ -185,6 +207,14 @@ export default function CreationOnline() {
               <span>
                 后端同步通道正在升级或临时熔断维护，页面将按指数退避自动重连恢复，请稍候。
               </span>
+              <button
+                type="button"
+                className="creation-online-retry-btn"
+                disabled={loading}
+                onClick={() => setReloadSeq((n) => n + 1)}
+              >
+                立即重试连接
+              </button>
             </div>
           )}
 

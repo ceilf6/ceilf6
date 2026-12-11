@@ -479,4 +479,180 @@ describe("CreationSession 实时研究会话终端页", () => {
     expect(screen.queryByText("敏感课题实验正文内容")).toBeNull();
     expect(screen.queryAllByTestId("site-toast")).toHaveLength(0);
   });
+
+  it("单飞串行轮询与自动跟随：连点多次「立即拉取更新」并切换自动跟随不产生并行孤儿定时器链，且新步骤提交 DOM 后触发 scrollIntoView", async () => {
+    vi.useFakeTimers();
+    let stepsPollCount = 0;
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ user: null, csrfToken: "csrf-1", guestCommentsAllowed: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/paper-thesis/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({ stepCount: 1, currentRevision: 1 }),
+              steps: [makeStep(0, 1, "初始步骤 0")],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 0,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("/steps/?") && url.includes("since_revision=")) {
+        stepsPollCount += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              resyncRequired: false,
+              session: makeUnlockedSessionJson({
+                stepCount: 1 + stepsPollCount,
+                currentRevision: 1 + stepsPollCount,
+              }),
+              steps: [makeStep(stepsPollCount, 1 + stepsPollCount, `增量步骤-${stepsPollCount}`)],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1 + stepsPollCount,
+                nextRevision: 1 + stepsPollCount,
+                hasMoreRevisions: false,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    renderSessionRoute();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText("初始步骤 0")).toBeInTheDocument();
+
+    // 开启自动跟随
+    fireEvent.click(screen.getByRole("button", { name: /自动跟随最新输出/ }));
+
+    // 连续点击 3 次「立即拉取更新」（单飞锁应合并同一时刻点击，且清除旧 15s 定时器不留孤儿链）
+    const manualBtn = screen.getByRole("button", { name: /立即拉取更新/ });
+    await act(async () => {
+      fireEvent.click(manualBtn);
+      fireEvent.click(manualBtn);
+      fireEvent.click(manualBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(stepsPollCount).toBe(1);
+    expect(screen.getByText("增量步骤-1")).toBeInTheDocument();
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
+
+    // 再连点 2 次（顺序完成 2 次手动刷新），随后推进 15s：只允许有唯一 1 条定时器链触发 1 次请求
+    await act(async () => {
+      fireEvent.click(manualBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(manualBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(stepsPollCount).toBe(3);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_100);
+    });
+    expect(stepsPollCount).toBe(4);
+  });
+
+  it("维护态连续退避恢复：503 -> 502（重启窗口）-> 200 自动恢复且不卡死在维护横幅", async () => {
+    vi.useFakeTimers();
+    let detailCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ user: null, csrfToken: "csrf-1", guestCommentsAllowed: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/paper-thesis/") {
+        detailCalls += 1;
+        if (detailCalls === 1) {
+          return Promise.resolve(
+            new Response("<html><body>503 Maintenance</body></html>", {
+              status: 503,
+              headers: { "Content-Type": "text/html" },
+            }),
+          );
+        }
+        if (detailCalls === 2) {
+          return Promise.resolve(
+            new Response("<html><body>502 Bad Gateway</body></html>", {
+              status: 502,
+              headers: { "Content-Type": "text/html" },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({ stepCount: 1, currentRevision: 1 }),
+              steps: [makeStep(0, 1, "重启恢复后的会话正文")],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 0,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    renderSessionRoute();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("creation-session-maintenance-banner")).toBeInTheDocument();
+
+    // 15s 后第 2 次请求遇到 502：不卡死，继续排 30s 退避探测
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_100);
+    });
+    expect(detailCalls).toBe(2);
+    expect(screen.getByTestId("creation-session-maintenance-banner")).toBeInTheDocument();
+
+    // 30s 后第 3 次请求返回 200：自动退出维护态并渲染会话正文
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_100);
+    });
+    expect(detailCalls).toBe(3);
+    expect(screen.queryByTestId("creation-session-maintenance-banner")).toBeNull();
+    expect(screen.getByText("重启恢复后的会话正文")).toBeInTheDocument();
+  });
 });
