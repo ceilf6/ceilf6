@@ -33,7 +33,7 @@ export const ACCOUNT_OVERRIDES = Object.freeze({
 });
 
 /**
- * 允许在 `account/base.html` 规范主题块（`:root` 与 `:root[data-theme="<id>"]`）中声明裸 RGB 三元组的 17 个通道变量完整清单。
+ * 允许在 `account/base.html` 规范主题块（`:root` 与 `:root[data-theme="<id>"]`）中声明裸 RGB 三元组的 19 个通道变量完整清单。
  */
 export const ALLOWED_ACCOUNT_RGB_CHANNELS = new Set([
   "--bg-void-rgb",
@@ -45,7 +45,9 @@ export const ALLOWED_ACCOUNT_RGB_CHANNELS = new Set([
   "--text-main-rgb",
   "--text-muted-rgb",
   "--accent-gold-rgb",
+  "--accent-gold-light-rgb",
   "--accent-gold-pale-rgb",
+  "--accent-gold-mist-rgb",
   "--accent-dawn-rgb",
   "--accent-violet-rgb",
   "--sheen-rgb",
@@ -280,7 +282,7 @@ test("2) 两边共有的同名变量在 :root（及各主题块）取值一致�
     assert.deepEqual(
       bRgbKeys,
       [...ALLOWED_ACCOUNT_RGB_CHANNELS].sort(),
-      `${bRule.selector} 必须完整声明全部 17 个账号页通道变量`,
+      `${bRule.selector} 必须完整声明全部 19 个账号页通道变量`,
     );
     const tMap = buildSelectorVarMap(tokensRules, bRule.selector);
     if (!tMap) {

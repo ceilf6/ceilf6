@@ -282,19 +282,23 @@
 }
 
 .note-comment-reply-btn {
-  color: var(--comment-meta-fg);
-  opacity: 0.85;
+  color: var(--action-btn-fg);
+  font-weight: 500;
 }
 
-.note-comment-reply-btn:hover {
-  color: var(--accent-gold);
-  opacity: 1;
+.note-comment-reply-btn:hover,
+.note-comment-reply-btn:focus-visible {
+  color: var(--action-btn-hover-fg);
+  text-decoration: underline;
 }
 
-.note-comment-delete-trigger,
 .note-comment-cancel-btn {
+  color: var(--text-main);
+}
+
+.note-comment-delete-trigger {
   color: var(--comment-meta-fg);
-  opacity: 0.82;
+  opacity: 0.86;
 }
 
 .note-comment-delete-trigger:hover,
@@ -362,28 +366,32 @@
 
 .note-comments-btn {
   appearance: none;
-  background: rgba(var(--panel-rgb), 0.78);
-  color: var(--accent-gold);
-  border: 1px solid var(--panel-border);
+  background: var(--action-btn-bg);
+  color: var(--action-btn-fg);
+  border: 1px solid var(--action-btn-border);
   border-radius: 999px;
   padding: 7px 18px;
   font-size: 13px;
+  font-weight: 600;
   letter-spacing: 0.04em;
   cursor: pointer;
   transition:
+    color 0.18s ease,
     border-color 0.18s ease,
     background-color 0.18s ease,
     opacity 0.18s ease;
 }
 
-.note-comments-btn:hover:not(:disabled) {
-  border-color: var(--accent-gold);
-  background: rgba(var(--bg-deep-rgb), 0.88);
+.note-comments-btn:hover:not(:disabled),
+.note-comments-btn:focus-visible:not(:disabled) {
+  color: var(--action-btn-hover-fg);
+  border-color: var(--action-btn-hover-border);
+  background: var(--action-btn-hover-bg);
 }
 
 .note-comments-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 
 /* ---- 楼中楼只读视图（S4）：根评论回复预览框 + 评论详情面板 ---- */

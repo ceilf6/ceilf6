@@ -256,7 +256,7 @@ export default function CreationOnline() {
                   <Link
                     key={item.slug}
                     to={`/creation/online/${encodeURIComponent(item.slug)}`}
-                    className="creation-session-card"
+                    className={`creation-session-card${locked ? " is-locked" : ""}`}
                     data-testid={`creation-session-card-${item.slug}`}
                   >
                     <div className="creation-session-card-head">
@@ -294,7 +294,7 @@ export default function CreationOnline() {
                           最近活跃：{formatTimestamp(item.lastActivityAt ?? item.lastHeartbeatAt)}
                         </span>
                       </div>
-                      <span className="creation-session-enter">
+                      <span className={`creation-session-enter${locked ? " is-locked" : ""}`}>
                         {locked ? "验证并查看 →" : "进入实时终端 →"}
                       </span>
                     </div>

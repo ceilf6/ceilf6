@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { PUBLISHED_THEMES } from "../theme/theme";
+import { contrast, loadThemeVars, over, rgbOf } from "../../scripts/decor-contrast.mjs";
 import {
   ALL_COLOR_FN_RE,
   NAMED_COLOR_RE,
@@ -80,11 +81,31 @@ const REQUIRED_ROOT_COMPOSITES = [
   "--card-shadow",
   "--page-background",
   "--card-index-fg",
+  "--status-ok-bg",
+  "--status-ok-border",
+  "--status-warn-bg",
+  "--status-warn-border",
+  "--action-btn-bg",
+  "--action-btn-border",
+  "--action-btn-fg",
+  "--action-btn-hover-bg",
+  "--action-btn-hover-border",
+  "--action-btn-hover-fg",
 ] as const;
 
 /** 允许在 :root[data-theme="..."] 主题覆盖块中覆盖、且必须在 :root 中存在默认定义的复合与语义变量 */
 const THEME_OVERRIDABLE_ROOT_COMPOSITES = new Set([
   "--panel-bg",
+  "--status-ok-bg",
+  "--status-ok-border",
+  "--status-warn-bg",
+  "--status-warn-border",
+  "--action-btn-bg",
+  "--action-btn-border",
+  "--action-btn-fg",
+  "--action-btn-hover-bg",
+  "--action-btn-hover-border",
+  "--action-btn-hover-fg",
   "--card-index-fg",
   "--footer-fg",
   "--footer-opacity",
@@ -694,5 +715,124 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
 
     expect(discoveredThemes.sort()).toEqual([...expectedNonDefaultThemes].sort());
     expect(violations).toEqual([]);
+  });
+  it("9) 三主题语义状态色（绿/黄）与可点击操作按钮在页面及卡片底色上均满足 WCAG AA (>=4.5:1)，且可用操作按钮静止态严禁置灰", () => {
+    const themeVars = loadThemeVars();
+    const resolveTokenRgba = (
+      vars: Map<string, string>,
+      expr: string,
+    ): { rgb: number[]; alpha: number } => {
+      const trimmed = expr.trim();
+      const varOnly = /^var\(\s*(--[a-z0-9-]+)\s*\)$/i.exec(trimmed);
+      if (varOnly) {
+        const next = vars.get(varOnly[1]);
+        if (!next) throw new Error(`未找到变量 ${varOnly[1]}`);
+        return resolveTokenRgba(vars, next);
+      }
+      const rgbCall = /^rgb\(\s*var\(\s*--([a-z0-9-]+)-rgb\s*\)\s*\)$/i.exec(trimmed);
+      if (rgbCall) {
+        return { rgb: rgbOf(vars, rgbCall[1]), alpha: 1 };
+      }
+      const rgbaCall =
+        /^rgba\(\s*var\(\s*--([a-z0-9-]+)-rgb\s*\)\s*,\s*([0-9.]+)\s*\)$/i.exec(
+          trimmed,
+        );
+      if (rgbaCall) {
+        return { rgb: rgbOf(vars, rgbaCall[1]), alpha: Number(rgbaCall[2]) };
+      }
+      throw new Error(`无法解析语义令牌颜色表达式: ${expr}`);
+    };
+
+    const contrastViolations: string[] = [];
+    for (const theme of PUBLISHED_THEMES) {
+      const vars = themeVars[theme];
+      const panelSpec = resolveTokenRgba(vars, vars.get("--panel-bg")!);
+      const checks = [
+        { label: "status-ok", fg: "--status-ok", bg: "--status-ok-bg" },
+        { label: "status-warn", fg: "--status-warn", bg: "--status-warn-bg" },
+        { label: "action-btn", fg: "--action-btn-fg", bg: "--action-btn-bg" },
+        {
+          label: "action-btn-hover",
+          fg: "--action-btn-hover-fg",
+          bg: "--action-btn-hover-bg",
+        },
+      ] as const;
+
+      for (const pageStop of ["bg-void", "bg-deep", "bg-midnight"] as const) {
+        const pageBg = rgbOf(vars, pageStop);
+        const cardBg = over(pageBg, panelSpec.rgb, panelSpec.alpha);
+        for (const item of checks) {
+          const fgSpec = resolveTokenRgba(vars, vars.get(item.fg)!);
+          const bgSpec = resolveTokenRgba(vars, vars.get(item.bg)!);
+          const onPage = over(pageBg, bgSpec.rgb, bgSpec.alpha);
+          const onCard = over(cardBg, bgSpec.rgb, bgSpec.alpha);
+          const ratioPage = contrast(over(onPage, fgSpec.rgb, fgSpec.alpha), onPage);
+          const ratioCard = contrast(over(onCard, fgSpec.rgb, fgSpec.alpha), onCard);
+          if (ratioPage < 4.5) {
+            contrastViolations.push(
+              `${theme} (${pageStop} 页面底) ${item.label} 对比度 ${ratioPage.toFixed(2)} < 4.5`,
+            );
+          }
+          if (ratioCard < 4.5) {
+            contrastViolations.push(
+              `${theme} (${pageStop} 面板底) ${item.label} 对比度 ${ratioCard.toFixed(2)} < 4.5`,
+            );
+          }
+        }
+      }
+    }
+    expect(contrastViolations).toEqual([]);
+
+    // 可点击操作按钮静止态（非 :disabled）严禁使用 --text-muted / --comment-meta-fg 置灰文字色
+    const interactiveActionSelectors = new Set([
+      ".tokensig-btn-secondary",
+      ".tokensig-btn-ghost",
+      ".tokensig-back-link",
+      ".tokensig-repo-link",
+      ".tokensig-seg-btn",
+      ".creation-online-back",
+      ".creation-online-refresh",
+      ".creation-session-back",
+      ".creation-session-action-btn",
+      ".creation-fold-btn",
+      ".site-header-login",
+      ".note-comments-btn",
+      ".note-comment-reply-btn",
+    ]);
+    const grayButtonViolations: string[] = [];
+    const matchedInteractiveSelectors = new Set<string>();
+
+    for (const [rel, { rules }] of parsedByFile.entries()) {
+      if (rel === TOKENS_REL_PATH) continue;
+      for (const rule of rules) {
+        const branches = splitSelectorList(rule.selector);
+        const hitBranches = branches.filter((b) => interactiveActionSelectors.has(b));
+        if (hitBranches.length === 0) continue;
+        for (const b of hitBranches) matchedInteractiveSelectors.add(b);
+        for (const decl of rule.declarations) {
+          if (
+            decl.prop === "color" &&
+            /var\(\s*--(?:text-muted|comment-meta-fg)\b/.test(decl.value)
+          ) {
+            grayButtonViolations.push(
+              `${decl.file}:${decl.line} (${rule.selector}) 可点击按钮静止态禁止使用置灰文字色: ${decl.value}`,
+            );
+          }
+          if (
+            (decl.prop === "background" || decl.prop === "background-color") &&
+            /var\(\s*--(?:sheen-rgb|text-muted-rgb)\b/.test(decl.value)
+          ) {
+            grayButtonViolations.push(
+              `${decl.file}:${decl.line} (${rule.selector}) 可点击按钮静止态禁止使用中性灰蒙层底色: ${decl.value}`,
+            );
+          }
+        }
+      }
+    }
+
+    expect([...matchedInteractiveSelectors].sort()).toEqual(
+      [...interactiveActionSelectors].sort(),
+    );
+    expect(grayButtonViolations).toEqual([]);
   });
 });
