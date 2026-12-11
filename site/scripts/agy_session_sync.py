@@ -1924,20 +1924,45 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 live_agy_pids.add(pid)
 
         if not live_agy_pids and bg_cmd_candidates:
-            candidate_snippets = [
-                c.strip().splitlines()[0][:48]
-                for c in bg_cmd_candidates[-30:]
-                if len(c.strip()) >= 12
-            ]
+            candidate_snippets: list[str] = []
+            for raw_cand in bg_cmd_candidates[-30:]:
+                for raw_ln in raw_cand.splitlines():
+                    ln = raw_ln.strip()
+                    if (
+                        not ln
+                        or ln.startswith("#")
+                        or ln.startswith("set -")
+                        or ln.startswith("sleep ")
+                        or ln.startswith("cd ")
+                        or len(ln) < 20
+                    ):
+                        continue
+                    candidate_snippets.append(ln[:64])
+                    break
+
+            best_pid: int | None = None
+            best_score = 0
             for pid, _ppid, _etime, cmd in ps_rows:
                 base_bin = cmd.split()[0].split("/")[-1] if cmd.split() else ""
                 if base_bin != "agy":
                     continue
+                # Never match an `agy` process explicitly bound to a DIFFERENT conversation/resume ID
+                explicit_ids = re.findall(
+                    r"--(?:conversation|resume)(?:=|\s+)([0-9a-fA-F-]{8,})", cmd
+                )
+                if explicit_ids and conv_id not in explicit_ids:
+                    continue
+                matched_snips: set[str] = set()
                 for _cpid, _cetime, ccmd in children_by_ppid.get(pid, []):
                     normalized_ccmd = ccmd.replace("\\012", "\n")
-                    if any(snip and snip in normalized_ccmd for snip in candidate_snippets):
-                        live_agy_pids.add(pid)
-                        break
+                    for snip in candidate_snippets:
+                        if snip and snip in normalized_ccmd:
+                            matched_snips.add(snip)
+                if len(matched_snips) > best_score:
+                    best_score = len(matched_snips)
+                    best_pid = pid
+            if best_pid is not None and best_score > 0:
+                live_agy_pids.add(best_pid)
 
         running_tasks: list[dict[str, str]] = []
         for agy_pid in sorted(live_agy_pids):

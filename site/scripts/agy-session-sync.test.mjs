@@ -1416,6 +1416,49 @@ with tempfile.TemporaryDirectory() as tmp:
         srv_mal.steps = {}
         r_hb_realign = w_mal.sync_once(now_sec=170.0)
         assert r_hb_realign["status"] == "ok" and r_hb_realign["ackStepIndex"] == 0 and 0 in srv_mal.steps
+
+        # 7. Multi-session PID isolation: generic set -euo pipefail or explicit --conversation=<other_id> never bleeds tasks across sessions
+        tf_pid = t2_p / "pid_iso.jsonl"
+        tf_pid.write_text(
+            json.dumps({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "launching slot",
+                "tool_calls": [{
+                    "name": "run_command",
+                    "args": {"CommandLine": "set -euo pipefail\\npython3 -u experiments/webbench/orchestrate_no_oracle_colab.py --session-tag 80g_leg1"},
+                }],
+            }) + "\\n" +
+            json.dumps({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": "Tool is running as a background task with task id: conv-target/task-1",
+            }) + "\\n",
+            encoding="utf-8",
+        )
+        fake_ps = [
+            (100, 1, "10:00", "agy --dangerously-skip-permissions --conversation=7eabb690-6324-404a-83b6-8f8aedf1f15f"),
+            (101, 100, "00:15", "zsh -c set -euo pipefail\\\\012deploy_other_project.sh"),
+            (200, 1, "20:00", "agy --dangerously-skip-permissions -c"),
+            (201, 200, "05:00", "zsh -c set -euo pipefail\\\\012python3 -u experiments/webbench/orchestrate_no_oracle_colab.py --session-tag 80g_leg1"),
+        ]
+        iso_adapter = sync_mod.AgyTranscriptAdapter(ps_provider=lambda: fake_ps)
+        iso_res = iso_adapter.scan(
+            {
+                "slug": "harness-study",
+                "source_tool": "agy",
+                "source_session_id": "128f6015-362e-4fdc-8f03-1a78a790ceb8",
+                "transcript_path": str(tf_pid),
+            },
+            corrupt_first_seen={},
+            ignored_corrupt_offsets=set(),
+            corrupt_grace_sec=3.0,
+            now_sec=100.0,
+        )
+        task_ids = [t["id"] for t in iso_res.raw_runtime["runningTasks"]]
+        assert task_ids == ["pid-201"], f"Cross-session PID bleed detected: {iso_res.raw_runtime['runningTasks']}"
 `,
   );
 });

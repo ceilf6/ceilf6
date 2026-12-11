@@ -597,7 +597,9 @@ describe("CreationSession 实时研究会话终端页", () => {
     // 1) 进页首屏默认开启「● 自动跟随最新输出」并立即拉到底部最新处
     const followBtn = screen.getByTestId("creation-auto-follow-toggle");
     expect(followBtn).toHaveAttribute("aria-pressed", "true");
-    expect(followBtn).toHaveTextContent("● 自动跟随最新输出");
+    const sideDock = screen.getByTestId("creation-side-dock");
+    expect(sideDock.parentElement).toBe(document.body);
+    expect(followBtn).toHaveTextContent("自动跟随最新输出");
     expect(scrollSpy).toHaveBeenCalledTimes(1);
 
     // 2) 停留在底部时：连续点击 3 次「立即拉取更新」（单飞合并为 1 次请求）并自动跟随滚动
@@ -619,7 +621,7 @@ describe("CreationSession 实时研究会话终端页", () => {
       window.dispatchEvent(new Event("scroll"));
     });
     expect(followBtn).toHaveAttribute("aria-pressed", "false");
-    expect(followBtn).toHaveTextContent("○ 自动跟随最新输出");
+    expect(followBtn).toHaveTextContent("自动跟随最新输出");
 
     await act(async () => {
       fireEvent.click(manualBtn);

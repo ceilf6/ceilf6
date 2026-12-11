@@ -6,6 +6,8 @@ import {
   useState,
   type FormEvent,
 } from "react";
+import { createPortal } from "react-dom";
+import { useIsPresent } from "framer-motion";
 import { Link, useParams, useSearchParams } from "react-router";
 import { PageTransition } from "../components/PageTransition";
 import { useToast } from "../components/ToastProvider";
@@ -185,6 +187,7 @@ function StepCard({
 }
 
 export default function CreationSession() {
+  const isPresent = useIsPresent();
   const { slug = "" } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const urlViewMode = resolveUrlViewMode(searchParams);
@@ -1120,17 +1123,6 @@ export default function CreationSession() {
                 </button>
                 <button
                   type="button"
-                  className={`creation-session-action-btn${
-                    autoFollow ? " is-active" : ""
-                  }`}
-                  aria-pressed={autoFollow}
-                  data-testid="creation-auto-follow-toggle"
-                  onClick={handleToggleAutoFollow}
-                >
-                  {autoFollow ? "● 自动跟随最新输出" : "○ 自动跟随最新输出"}
-                </button>
-                <button
-                  type="button"
                   className="creation-session-action-btn"
                   onClick={() => void runIncrementalPoll()}
                 >
@@ -1459,6 +1451,31 @@ export default function CreationSession() {
           )}
         </div>
       </main>
+      {isPresent &&
+        unlockedSession &&
+        !serviceUnavailable &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <aside
+            className="creation-side-dock"
+            aria-label="实时会话跟随控制"
+            data-testid="creation-side-dock"
+          >
+            <button
+              type="button"
+              className={`creation-side-follow-btn${autoFollow ? " is-active" : ""}`}
+              aria-pressed={autoFollow}
+              data-testid="creation-auto-follow-toggle"
+              onClick={handleToggleAutoFollow}
+            >
+              <span className="creation-side-follow-dot" aria-hidden="true">
+                {autoFollow ? "●" : "↓"}
+              </span>
+              <span>{autoFollow ? "自动跟随最新输出" : "自动跟随最新输出"}</span>
+            </button>
+          </aside>,
+          document.body,
+        )}
     </PageTransition>
   );
 }
