@@ -5,7 +5,6 @@ import { isAbortLike } from "../data/comments";
 import {
   CreationApiError,
   fetchCreationSessions,
-  formatEffectiveStatusLabel,
   formatUnlockMethodLabel,
   isCreationServiceUnavailable,
   type PublicSessionCard,
@@ -262,12 +261,6 @@ export default function CreationOnline() {
                   >
                     <div className="creation-session-card-head">
                       <div className="creation-session-badges">
-                        <span
-                          className={`creation-status-chip creation-status-chip--${item.effectiveStatus}`}
-                        >
-                          <span className="creation-status-dot" aria-hidden="true" />
-                          {formatEffectiveStatusLabel(item.effectiveStatus)}
-                        </span>
                         <span
                           className={`creation-access-chip${locked ? " is-locked" : ""}`}
                         >

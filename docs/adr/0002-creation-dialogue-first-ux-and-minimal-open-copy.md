@@ -31,7 +31,9 @@
 3. **去 CLI 标签与会话元数据最小化默认（PR #147）**：
    - `/creation`、`/creation/online` 与 `/creation/online/:slug` 全面移除 CLI 工具名称徽章；
    - `creation_admin upsert-session` 支持 `--rename-to` 与 `--workspace-label ""`，`agy_session_sync.py` 支持显式空字符串 `workspace_label: ""` 与 `subtitle: ""`。后续接入新会话时，默认不填暴露个人/机构/本地路径的 `subtitle` 与 `workspace_label`，`slug` 与 `title` 采用简洁中性命名（如 `harness-study` / `Agent harness 研究`）。
-4. **全站栏目页头极简留白准则（PR #150）**：
+4. **移除易误导的四态运行胶囊（`实时运行中 / 在线待命 / 离线保留 / 已归档留存`）（PR #152）**：
+   - AI 会话本身呈“模型回复 ↔ 用户阅读/输入”脉冲节奏，把等待用户输入的间隙标为“在线待命”或合盖离线标为“离线保留”均会误导读者；列表卡片与详情头部彻底移除状态胶囊，统一用客观的「累计步数 + 最近活跃时间」以及详情页有实际后台子进程时才出现的「后台实时运行任务抽屉」与单步「生成中」标记表达进展。
+5. **全站栏目页头极简留白准则（PR #150）**：
    - `/creation`、`/creation/online`、`/workshop` 等栏目页眉仅保留英文 eyebrow 与主标题 `<h1>`，不添加自我设限的解释性副标题；未来新增一级或二级栏目同样遵循此开阔留白原则。
 
 ## 站主判断
