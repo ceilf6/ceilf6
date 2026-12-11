@@ -31,6 +31,8 @@ from creation.services import (
     MAX_UNLOCK_BODY_BYTES,
     UNLOCK_COOKIE_NAME,
     SyncRejectError,
+    apply_step_view_mode_filter,
+    parse_step_view_mode,
     build_unlocked_initial_payload,
     can_view_all_creation_sessions,
     delete_unlock_cookie,
@@ -146,6 +148,14 @@ def session_detail_view(request: HttpRequest, slug: str) -> HttpResponse:
     if err_res is not None or session is None:
         return err_res  # type: ignore[return-value]
 
+    try:
+        view_mode = parse_step_view_mode(request.GET.get("mode"))
+    except ValueError:
+        return json_no_store(
+            {"error": "invalid_mode", "message": "视图模式 mode 仅支持 dialogue 或 full。"},
+            status=400,
+        )
+
     unlocked, unlock_method = resolve_session_access(request, session)
     if not unlocked:
         return json_no_store(
@@ -160,7 +170,7 @@ def session_detail_view(request: HttpRequest, slug: str) -> HttpResponse:
         )
 
     payload = build_unlocked_initial_payload(
-        session, request=request, unlock_method=unlock_method
+        session, request=request, unlock_method=unlock_method, view_mode=view_mode
     )
     return json_no_store(payload, status=200)
 
@@ -183,6 +193,14 @@ def session_steps_view(request: HttpRequest, slug: str) -> HttpResponse:
                 "message": "该研究会话受授权码保护，请先解锁后查看。",
             },
             status=403,
+        )
+
+    try:
+        view_mode = parse_step_view_mode(request.GET.get("mode"))
+    except ValueError:
+        return json_no_store(
+            {"error": "invalid_mode", "message": "视图模式 mode 仅支持 dialogue 或 full。"},
+            status=400,
         )
 
     raw_gen = (request.GET.get("generation") or "").strip()
@@ -276,6 +294,7 @@ def session_steps_view(request: HttpRequest, slug: str) -> HttpResponse:
                     "pagination": {
                         "generation": gen,
                         "currentRevision": snap_rev,
+                        "viewMode": view_mode,
                         "nextRevision": snap_rev,
                         "hasMoreRevisions": False,
                     },
@@ -284,10 +303,13 @@ def session_steps_view(request: HttpRequest, slug: str) -> HttpResponse:
             )
 
         rows = list(
-            SyncedSessionStep.objects.filter(
-                session_id=session_pk,
-                revision__gt=since_rev,
-                revision__lte=snap_rev,
+            apply_step_view_mode_filter(
+                SyncedSessionStep.objects.filter(
+                    session_id=session_pk,
+                    revision__gt=since_rev,
+                    revision__lte=snap_rev,
+                ),
+                view_mode,
             ).order_by("revision")[: limit + 1]
         )
         has_more = len(rows) > limit
@@ -301,6 +323,7 @@ def session_steps_view(request: HttpRequest, slug: str) -> HttpResponse:
                 "pagination": {
                     "generation": gen,
                     "currentRevision": snap_rev,
+                    "viewMode": view_mode,
                     "nextRevision": next_revision,
                     "hasMoreRevisions": has_more,
                 },
@@ -310,9 +333,12 @@ def session_steps_view(request: HttpRequest, slug: str) -> HttpResponse:
 
     assert before_idx is not None
     rows = list(
-        SyncedSessionStep.objects.filter(
-            session_id=session_pk,
-            step_index__lt=before_idx,
+        apply_step_view_mode_filter(
+            SyncedSessionStep.objects.filter(
+                session_id=session_pk,
+                step_index__lt=before_idx,
+            ),
+            view_mode,
         ).order_by("-step_index")[: limit + 1]
     )
     has_more_history = len(rows) > limit
@@ -327,6 +353,7 @@ def session_steps_view(request: HttpRequest, slug: str) -> HttpResponse:
             "pagination": {
                 "generation": gen,
                 "currentRevision": snap_rev,
+                "viewMode": view_mode,
                 "hasMoreHistory": has_more_history,
                 "nextBeforeStepIndex": next_before_step_index,
             },
@@ -362,9 +389,18 @@ def session_unlock_view(request: HttpRequest, slug: str) -> HttpResponse:
             status=400,
         )
 
+    raw_mode = body.get("mode") if "mode" in body and body.get("mode") is not None else request.GET.get("mode")
+    try:
+        view_mode = parse_step_view_mode(raw_mode)
+    except ValueError:
+        return json_no_store(
+            {"error": "invalid_mode", "message": "视图模式 mode 仅支持 dialogue 或 full。"},
+            status=400,
+        )
+
     if not session.requires_passcode:
         payload = build_unlocked_initial_payload(
-            session, request=request, unlock_method="public"
+            session, request=request, unlock_method="public", view_mode=view_mode
         )
         return json_no_store(payload, status=200)
 
@@ -409,7 +445,7 @@ def session_unlock_view(request: HttpRequest, slug: str) -> HttpResponse:
         )
         method = "permanent_grant" if grant.is_permanent else "account_passcode"
         payload = build_unlocked_initial_payload(
-            session, request=request, unlock_method=method
+            session, request=request, unlock_method=method, view_mode=view_mode
         )
         res = json_no_store(payload, status=200)
         if UNLOCK_COOKIE_NAME in request.COOKIES:
@@ -423,7 +459,7 @@ def session_unlock_view(request: HttpRequest, slug: str) -> HttpResponse:
         "v": session.passcode_version,
     }
     payload = build_unlocked_initial_payload(
-        session, request=request, unlock_method="cookie_passcode"
+        session, request=request, unlock_method="cookie_passcode", view_mode=view_mode
     )
     res = json_no_store(payload, status=200)
     write_unlock_cookie(res, request, cookie_entries)

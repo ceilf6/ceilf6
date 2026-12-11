@@ -1422,3 +1422,165 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
         self.assertEqual(v1_user.display_name, "导师甲")
         self.assertTrue(v1_user.check_password(new_stdin_pw))
         self.assertIsNone(v_client.get("/api/me/").json()["user"])
+
+    def test_dialogue_and_full_view_mode_filtering_pagination_and_validation(self) -> None:
+        raw_passcode = gen_test_credential()
+        sess = SyncedSession(
+            slug="dialogue-lab",
+            title="对话精简视图验证",
+            source_tool="agy",
+            source_session_id="conv-dialogue-lab",
+            is_published=True,
+            is_listed=True,
+        )
+        set_session_passcode(sess, raw_passcode=raw_passcode)
+        sess.save()
+
+        # Seed 130 total steps: 85 real dialogue steps (kind user/assistant + non-whitespace content_md)
+        # interleaved with 45 ReAct noise steps (assistant empty/whitespace-only, tool outputs, system events).
+        dialogue_indices: list[int] = []
+        bulk_rows: list[SyncedSessionStep] = []
+        rev = 0
+        for idx in range(130):
+            rev += 1
+            mod = idx % 6
+            if mod == 0:
+                kind, content = "user", f"导师提问 #{idx}"
+                dialogue_indices.append(idx)
+            elif mod in (1, 2, 4):
+                kind, content = "assistant", f"模型阶段结论 #{idx}"
+                dialogue_indices.append(idx)
+            elif mod == 3:
+                # ReAct tool-only assistant step with whitespace-only content_md -> must be excluded in dialogue mode!
+                kind, content = "assistant", " \t\r\n "
+            elif mod == 5 and idx % 12 == 5:
+                kind, content = "tool", f"工具输出噪音 #{idx}"
+            else:
+                kind, content = "system", f"后台唤醒事件 #{idx}"
+            bulk_rows.append(
+                SyncedSessionStep(
+                    session=sess,
+                    step_index=idx,
+                    revision=rev,
+                    source_updated_ns=1000 + idx,
+                    payload_hash=f"{idx:064x}",
+                    kind=kind,
+                    status="done",
+                    thinking_text="内部推理文本",
+                    tool_calls_json='[{"name":"run_command","status":"done","summary":"pytest"}]',
+                    content_md=content,
+                )
+            )
+        SyncedSessionStep.objects.bulk_create(bulk_rows)
+        sess.step_count = 130
+        sess.max_step_index = 129
+        sess.current_revision = rev
+        sess.save()
+
+        self.assertGreater(len(dialogue_indices), 80)
+
+        anon = Client()
+        # 1) Locked session with ?mode=dialogue exposes zero protected fields (no dialogueCount leak)
+        locked_res = anon.get("/api/creation/sessions/dialogue-lab/?mode=dialogue")
+        self.assertEqual(locked_res.status_code, 200)
+        locked_body = locked_res.json()
+        self.assertFalse(locked_body["session"]["unlocked"])
+        self.assertNotIn("dialogueCount", locked_body["session"])
+        self.assertNotIn("steps", locked_body)
+
+        # Locked /steps/ checks passcode_required (403) before mode validation
+        self.assertEqual(
+            anon.get("/api/creation/sessions/dialogue-lab/steps/?mode=bogus&since_revision=0&generation=" + sess.generation).status_code,
+            403,
+        )
+        # Invalid mode on detail or unlock returns 400 invalid_mode
+        bad_det = anon.get("/api/creation/sessions/dialogue-lab/?mode=bogus")
+        self.assertEqual(bad_det.status_code, 400)
+        self.assertEqual(bad_det.json()["error"], "invalid_mode")
+
+        bad_unlock = anon.post(
+            "/api/creation/sessions/dialogue-lab/unlock/",
+            data=json.dumps({"passcode": raw_passcode, "mode": "bogus"}),
+            content_type="application/json",
+        )
+        self.assertEqual(bad_unlock.status_code, 400)
+        self.assertEqual(bad_unlock.json()["error"], "invalid_mode")
+
+        # 2) Unlock directly in dialogue mode -> receives latest 80 dialogue steps & dialogueCount
+        unlock_res = anon.post(
+            "/api/creation/sessions/dialogue-lab/unlock/?mode=dialogue",
+            data=json.dumps({"passcode": raw_passcode}),
+            content_type="application/json",
+        )
+        self.assertEqual(unlock_res.status_code, 200)
+        u_body = unlock_res.json()
+        self.assertEqual(u_body["session"]["stepCount"], 130)
+        self.assertEqual(u_body["session"]["dialogueCount"], len(dialogue_indices))
+        self.assertEqual(u_body["pagination"]["viewMode"], "dialogue")
+        self.assertTrue(u_body["pagination"]["hasMoreHistory"])
+        page1_indices = [s["stepIndex"] for s in u_body["steps"]]
+        self.assertEqual(page1_indices, dialogue_indices[-80:])
+
+        # 3) Paginate ?before= in dialogue mode -> fetches remaining early dialogue steps cleanly to index 0
+        before_cursor = u_body["pagination"]["nextBeforeStepIndex"]
+        self.assertEqual(before_cursor, dialogue_indices[-80])
+        page2_res = anon.get(
+            f"/api/creation/sessions/dialogue-lab/steps/?before={before_cursor}&generation={sess.generation}&mode=dialogue"
+        )
+        self.assertEqual(page2_res.status_code, 200)
+        p2_body = page2_res.json()
+        self.assertFalse(p2_body["pagination"]["hasMoreHistory"])
+        self.assertIsNone(p2_body["pagination"]["nextBeforeStepIndex"])
+        self.assertEqual(
+            [s["stepIndex"] for s in p2_body["steps"]] + page1_indices,
+            dialogue_indices,
+        )
+
+        # 4) Default omitted mode remains backward-compatible 'full' (returns latest 80 raw steps 50..129)
+        full_det = anon.get("/api/creation/sessions/dialogue-lab/").json()
+        self.assertEqual(full_det["pagination"]["viewMode"], "full")
+        self.assertEqual([s["stepIndex"] for s in full_det["steps"]], list(range(50, 130)))
+
+        # 5) Incremental ?since_revision= in dialogue mode ignores pure tool revisions and advances nextRevision
+        SyncedSessionStep.objects.create(
+            session=sess,
+            step_index=130,
+            revision=131,
+            source_updated_ns=2000,
+            payload_hash=f"{130:064x}",
+            kind="tool",
+            status="done",
+            content_md="纯工具输出不应出现在纯对话增量流",
+        )
+        sess.step_count = 131
+        sess.max_step_index = 130
+        sess.current_revision = 131
+        sess.save()
+
+        poll_tool_only = anon.get(
+            f"/api/creation/sessions/dialogue-lab/steps/?since_revision=130&generation={sess.generation}&mode=dialogue"
+        ).json()
+        self.assertEqual(poll_tool_only["steps"], [])
+        self.assertEqual(poll_tool_only["pagination"]["nextRevision"], 131)
+
+        SyncedSessionStep.objects.create(
+            session=sess,
+            step_index=131,
+            revision=132,
+            source_updated_ns=2001,
+            payload_hash=f"{131:064x}",
+            kind="assistant",
+            status="done",
+            content_md="新增正式汇报结论 #131",
+        )
+        sess.step_count = 132
+        sess.max_step_index = 131
+        sess.current_revision = 132
+        sess.save()
+
+        poll_diag = anon.get(
+            f"/api/creation/sessions/dialogue-lab/steps/?since_revision=131&generation={sess.generation}&mode=dialogue"
+        ).json()
+        self.assertEqual([s["stepIndex"] for s in poll_diag["steps"]], [131])
+        self.assertEqual(poll_diag["session"]["dialogueCount"], len(dialogue_indices) + 1)
+

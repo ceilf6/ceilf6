@@ -15,8 +15,9 @@ from typing import Any
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
 from django.core import signing
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import models, transaction
 from django.http import HttpRequest, HttpResponseBase
 from django.utils import timezone
 
@@ -64,6 +65,42 @@ GENERATION_HEX_RE = re.compile(r"^[0-9a-f]{16}$")
 VALID_REPORTED_STATES = frozenset(key for key, _ in REPORTED_STATE_CHOICES)
 VALID_STEP_KINDS = frozenset(key for key, _ in STEP_KIND_CHOICES)
 VALID_STEP_STATUSES = frozenset(key for key, _ in STEP_STATUS_CHOICES)
+STEP_VIEW_MODE_FULL = "full"
+STEP_VIEW_MODE_DIALOGUE = "dialogue"
+VALID_STEP_VIEW_MODES = frozenset({STEP_VIEW_MODE_FULL, STEP_VIEW_MODE_DIALOGUE})
+
+
+def parse_step_view_mode(raw_mode: object) -> str:
+    """Parse optional `?mode=dialogue|full` view mode (defaults to `'full'` when omitted)."""
+    if raw_mode is None or raw_mode == "":
+        return STEP_VIEW_MODE_FULL
+    if not isinstance(raw_mode, str):
+        raise ValueError("invalid_mode")
+    cleaned = raw_mode.strip().lower()
+    if cleaned not in VALID_STEP_VIEW_MODES:
+        raise ValueError("invalid_mode")
+    return cleaned
+
+
+def apply_step_view_mode_filter(
+    qs: models.QuerySet[SyncedSessionStep],
+    view_mode: str,
+) -> models.QuerySet[SyncedSessionStep]:
+    """Filter step queryset for `'dialogue'` (non-blank user/assistant messages) vs `'full'`."""
+    if view_mode == STEP_VIEW_MODE_DIALOGUE:
+        return (
+            qs.filter(kind__in=("user", "assistant"))
+            .annotate(
+                _trimmed_content=models.Func(
+                    models.F("content_md"),
+                    models.Value(" \t\r\n"),
+                    function="TRIM",
+                    output_field=models.TextField(),
+                )
+            )
+            .exclude(_trimmed_content="")
+        )
+    return qs
 REQUIRED_RUNTIME_KEYS = frozenset(
     {
         "runtimeUpdatedNs",
@@ -394,6 +431,22 @@ def serialize_public_session_card(
     return payload
 
 
+def get_cached_dialogue_count(session: SyncedSession) -> int:
+    """Return dialogue step count keyed by `(pk, generation, current_revision)` so 15s polls avoid repeated table scans."""
+    if session.pk is None:
+        return 0
+    cache_key = f"creation:dlg_cnt:{session.pk}:{session.generation}:{session.current_revision}"
+    cached = cache.get(cache_key)
+    if is_strict_int(cached) and cached >= 0:
+        return int(cached)
+    computed = apply_step_view_mode_filter(
+        SyncedSessionStep.objects.filter(session_id=session.pk),
+        STEP_VIEW_MODE_DIALOGUE,
+    ).count()
+    cache.set(cache_key, computed, timeout=3600)
+    return computed
+
+
 def serialize_unlocked_session(
     session: SyncedSession,
     *,
@@ -421,6 +474,7 @@ def serialize_unlocked_session(
             "gitBranch": session.git_branch,
             "activeModel": session.active_model,
             "agentCount": session.agent_count,
+            "dialogueCount": get_cached_dialogue_count(session),
             "runningTasks": running_tasks,
             "omittedTaskCount": session.omitted_task_count,
             "sourceSessionId": session.source_session_id,
@@ -458,16 +512,17 @@ def build_unlocked_initial_payload(
     request: HttpRequest,
     unlock_method: str | None,
     page_size: int = 80,
+    view_mode: str = STEP_VIEW_MODE_FULL,
 ) -> dict[str, Any]:
-    """Snapshot `generation`/`current_revision`, then read latest `page_size` steps without revision filter."""
+    """Snapshot `generation`/`current_revision`, then read latest `page_size` steps for `view_mode`."""
     session_pk = session.pk
     gen = session.generation
     snap_rev = session.current_revision
-    rows = list(
-        SyncedSessionStep.objects.filter(session_id=session_pk).order_by(
-            "-step_index"
-        )[: page_size + 1]
+    base_qs = apply_step_view_mode_filter(
+        SyncedSessionStep.objects.filter(session_id=session.pk),
+        view_mode,
     )
+    rows = list(base_qs.order_by("-step_index")[: page_size + 1])
     has_more_history = len(rows) > page_size
     asc_rows = list(reversed(rows[:page_size]))
     next_before_step_index = (
@@ -482,6 +537,7 @@ def build_unlocked_initial_payload(
         "pagination": {
             "generation": gen,
             "currentRevision": snap_rev,
+            "viewMode": view_mode,
             "hasMoreHistory": has_more_history,
             "nextBeforeStepIndex": next_before_step_index,
             "newestStepIndex": newest_step_index,

@@ -102,7 +102,30 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url === "/api/creation/sessions/paper-thesis/") {
+      if (url.startsWith("/api/creation/sessions/paper-thesis/?mode=full")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({ stepCount: 1, dialogueCount: 1, currentRevision: 1 }),
+              steps: [
+                makeStep(0, 1, "实验初始化完成。", {
+                  thinkingText: "先检查无判分泄漏边界 ADR-0013",
+                  toolCalls: [{ name: "read_file", status: "done", summary: "docs/adr/0013.md" }],
+                }),
+              ],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 0,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/paper-thesis/?") || url === "/api/creation/sessions/paper-thesis/") {
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -125,7 +148,7 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url === "/api/creation/sessions/paper-thesis/unlock/") {
+      if (url.startsWith("/api/creation/sessions/paper-thesis/unlock/")) {
         unlockAttempt += 1;
         if (unlockAttempt === 1) {
           return Promise.resolve(
@@ -228,7 +251,15 @@ describe("CreationSession 实时研究会话终端页", () => {
       "另有 3 项后台任务已省略",
     );
 
-    const thoughtBtn = screen.getByRole("button", { name: /Thought/ });
+    // 默认进入纯对话视图：正文可见，但中间 Thought 与 toolCalls 自动隐藏不干扰阅读
+    expect(screen.getByText("实验初始化完成。")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Thought/ })).toBeNull();
+    expect(screen.queryByText(/read_file/)).toBeNull();
+
+    // 点击右上角「查看完整轨迹」切换至 full 视图后可展开查看 Thought 与工具调用
+    fireEvent.click(screen.getByTestId("creation-view-mode-toggle"));
+    const thoughtBtn = await screen.findByRole("button", { name: /Thought/ });
+    expect(screen.getByText(/read_file/)).toBeInTheDocument();
     expect(screen.queryByTestId("step-thought-0")).toBeNull();
     fireEvent.click(thoughtBtn);
     expect(screen.getByTestId("step-thought-0")).toHaveTextContent("ADR-0013");
@@ -256,7 +287,7 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url === "/api/creation/sessions/paper-thesis/") {
+      if (url.startsWith("/api/creation/sessions/paper-thesis/?") || url === "/api/creation/sessions/paper-thesis/") {
         const isGenA = activeGen === "aaaa1111bbbb2222";
         return Promise.resolve(
           new Response(
@@ -438,7 +469,7 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url === "/api/creation/sessions/paper-thesis/") {
+      if (url.startsWith("/api/creation/sessions/paper-thesis/?") || url === "/api/creation/sessions/paper-thesis/") {
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -496,7 +527,7 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url === "/api/creation/sessions/paper-thesis/") {
+      if (url.startsWith("/api/creation/sessions/paper-thesis/?") || url === "/api/creation/sessions/paper-thesis/") {
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -595,7 +626,7 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url === "/api/creation/sessions/paper-thesis/") {
+      if (url.startsWith("/api/creation/sessions/paper-thesis/?") || url === "/api/creation/sessions/paper-thesis/") {
         detailCalls += 1;
         if (detailCalls === 1) {
           return Promise.resolve(
@@ -654,5 +685,113 @@ describe("CreationSession 实时研究会话终端页", () => {
     expect(detailCalls).toBe(3);
     expect(screen.queryByTestId("creation-session-maintenance-banner")).toBeNull();
     expect(screen.getByText("重启恢复后的会话正文")).toBeInTheDocument();
+  });
+
+
+  it("默认纯对话视图与完整执行轨迹双向切换（含 ?view=full 直链初始化与纯对话分页文案）", async () => {
+    const requestedUrls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ user: null, csrfToken: "csrf-1", guestCommentsAllowed: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("mode=dialogue") && !url.includes("/steps/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                stepCount: 3922,
+                dialogueCount: 295,
+                currentRevision: 3922,
+              }),
+              steps: [
+                makeStep(10, 11, "老师说的 Master-Slave 是什么意思？", { kind: "user" }),
+                makeStep(15, 16, "Master-Slave 是主从分工架构。", {
+                  thinkingText: "内部思考不应在纯对话显示",
+                  toolCalls: [{ name: "run_command", status: "done", summary: "ls" }],
+                }),
+              ],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 3922,
+                hasMoreHistory: true,
+                nextBeforeStepIndex: 10,
+                newestStepIndex: 15,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("mode=full") && !url.includes("/steps/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                stepCount: 3922,
+                dialogueCount: 295,
+                currentRevision: 3922,
+              }),
+              steps: [
+                makeStep(10, 11, "老师说的 Master-Slave 是什么意思？", { kind: "user" }),
+                makeStep(11, 12, "工具回执输出", { kind: "tool" }),
+                makeStep(15, 16, "Master-Slave 是主从分工架构。", {
+                  thinkingText: "完整轨迹可见内部思考",
+                  toolCalls: [{ name: "run_command", status: "done", summary: "ls" }],
+                }),
+              ],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 3922,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 15,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    const view = renderSessionRoute("/creation/online/paper-thesis");
+
+    // 1) 默认加载 mode=dialogue：只展示输入与正式回复，隐藏 #stepIndex / in-out tokens / Thought / toolCalls
+    expect(await screen.findByText("Master-Slave 是主从分工架构。")).toBeInTheDocument();
+    expect(screen.getByText("核心对话：295")).toBeInTheDocument();
+    expect(screen.getByText("总步数：3922")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "↑ 加载更早对话（80 条）" })).toBeInTheDocument();
+    expect(screen.queryByText(/工具执行回执/)).toBeNull();
+    expect(screen.queryByText(/#15/)).toBeNull();
+    expect(screen.queryByText(/in 100 \/ out 50/)).toBeNull();
+
+    // 2) 点击「查看完整轨迹」切换至 mode=full：显示工具执行回执、#15 编号、token 统计与 Thought 折叠
+    fireEvent.click(screen.getByTestId("creation-view-mode-toggle"));
+    expect(await screen.findByText(/工具执行回执/)).toBeInTheDocument();
+    expect(screen.getByText(/#15/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Thought/ })).toBeInTheDocument();
+
+    // 3) 再次点击切回纯对话
+    fireEvent.click(screen.getByTestId("creation-view-mode-toggle"));
+    await waitFor(() => {
+      expect(screen.queryByText(/工具执行回执/)).toBeNull();
+    });
+    view.unmount();
+
+    // 4) 直接访问 ?view=full 直链时首屏即请求 mode=full
+    requestedUrls.length = 0;
+    renderSessionRoute("/creation/online/paper-thesis?view=full");
+    expect(await screen.findByText(/工具执行回执/)).toBeInTheDocument();
+    expect(
+      requestedUrls.some((u) => u.includes("/api/creation/sessions/paper-thesis/?mode=full")),
+    ).toBe(true);
   });
 });

@@ -63,7 +63,7 @@ function resolveDjangoPython() {
     .update(readFileSync(REQUIREMENTS_TXT))
     .digest("hex");
 
-  // Wait briefly if `server-verify.test.mjs` is currently populating `site/.venv`
+  // Wait up to 90s when `site/.venv` exists so we never race `server-verify.test.mjs` during concurrent `pip install` on fresh CI
   const deadline = Date.now() + (existsSync(DEFAULT_VENV_DIR) ? 90_000 : 3_000);
   while (Date.now() < deadline) {
     if (
@@ -373,6 +373,8 @@ try:
         f"Generated passcode (shown once): {secrets[49]}",
         f"Generated password (shown once): {secrets[50]}",
         f"DJANGO_EMAIL_HOST_PASSWORD={secrets[51]}\\nDJANGO_SECRET_KEY={secrets[52]}",
+        f"SESS={secrets[55]}",
+        f'curl -b "sess={secrets[56]}" https://api.example.com',
         # >700B prefix command before trailing --password-stdin continuation
         ("echo " + ("padding_arg_" * 70) + " && printf '" + secrets[53] + "' \\\\\\n  | manage.py provision-viewer --password-stdin"),
     ]
@@ -409,6 +411,7 @@ try:
         'aws configure set region us-west-2',
         '--per_device_train_batch_size=4 --max-tokens 4096',
         'requires_passcode=True',
+        'session_name="wb_no_80g_chain_123" session_tag=80g_leg1 slot=1',
         'tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")',
     ]
 
@@ -476,7 +479,7 @@ try:
         assert res["status"] == "ok" and res["ackStepIndex"] == 3
 
         wire_joined = "\\n".join(received_post_bodies)
-        for idx in range(55):
+        for idx in range(57):
             assert secrets[idx] not in wire_joined, f"Leaked secrets[{idx}] = {secrets[idx]}"
         assert num_sec_auth not in wire_joined, "Leaked numeric auth_tokens"
         assert num_sec_tok not in wire_joined, "Leaked numeric TOKEN"
