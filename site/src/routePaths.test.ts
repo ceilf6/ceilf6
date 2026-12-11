@@ -42,8 +42,8 @@ describe("routePaths", () => {
       "/creation",
       "/creation/",
       "/Creation/Online",
-      "/creation/online/paper-thesis",
-      "/creation/online/paper-thesis/",
+      "/creation/online/harness-study",
+      "/creation/online/harness-study/",
     ]) {
       expect(isCreationPath(p)).toBe(true);
     }
@@ -69,7 +69,7 @@ describe("装饰相关路由判断", () => {
       "/",
       "/creation",
       "/creation/online",
-      "/creation/online/paper-thesis",
+      "/creation/online/harness-study",
       "/awards",
       "/awards/viewer",
       "/awards/viewer/",
@@ -105,7 +105,7 @@ describe("装饰相关路由判断", () => {
     for (const p of [
       "/creation",
       "/creation/online",
-      "/creation/online/paper-thesis",
+      "/creation/online/harness-study",
       "/blog",
       "/awards",
       "/vlog",

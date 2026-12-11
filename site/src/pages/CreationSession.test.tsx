@@ -32,9 +32,9 @@ function makeStep(
 
 function makeUnlockedSessionJson(overrides: Record<string, unknown> = {}) {
   return {
-    slug: "paper-thesis",
-    title: "本科毕设 · Web Agent Harness 实验",
-    subtitle: "陈伦德老师指导",
+    slug: "harness-study",
+    title: "Agent harness 研究",
+    subtitle: "",
     sourceTool: "agy",
     workspaceLabel: "~/Desktop/workspace/paper",
     effectiveStatus: "running",
@@ -63,7 +63,7 @@ function makeUnlockedSessionJson(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function renderSessionRoute(initialEntry = "/creation/online/paper-thesis") {
+function renderSessionRoute(initialEntry = "/creation/online/harness-study") {
   return render(
     <MemoryRouter initialEntries={[initialEntry]}>
       <SessionProvider>
@@ -102,7 +102,7 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url.startsWith("/api/creation/sessions/paper-thesis/?mode=full")) {
+      if (url.startsWith("/api/creation/sessions/harness-study/?mode=full")) {
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -125,13 +125,13 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url.startsWith("/api/creation/sessions/paper-thesis/?") || url === "/api/creation/sessions/paper-thesis/") {
+      if (url.startsWith("/api/creation/sessions/harness-study/?") || url === "/api/creation/sessions/harness-study/") {
         return Promise.resolve(
           new Response(
             JSON.stringify({
               session: {
-                slug: "paper-thesis",
-                title: "本科毕设 · Web Agent Harness 实验",
+                slug: "harness-study",
+                title: "Agent harness 研究",
                 subtitle: "受保护会话",
                 sourceTool: "agy",
                 workspaceLabel: "~/Desktop/workspace/paper",
@@ -148,7 +148,7 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url.startsWith("/api/creation/sessions/paper-thesis/unlock/")) {
+      if (url.startsWith("/api/creation/sessions/harness-study/unlock/")) {
         unlockAttempt += 1;
         if (unlockAttempt === 1) {
           return Promise.resolve(
@@ -287,7 +287,7 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url.startsWith("/api/creation/sessions/paper-thesis/?") || url === "/api/creation/sessions/paper-thesis/") {
+      if (url.startsWith("/api/creation/sessions/harness-study/?") || url === "/api/creation/sessions/harness-study/") {
         const isGenA = activeGen === "aaaa1111bbbb2222";
         return Promise.resolve(
           new Response(
@@ -469,7 +469,7 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url.startsWith("/api/creation/sessions/paper-thesis/?") || url === "/api/creation/sessions/paper-thesis/") {
+      if (url.startsWith("/api/creation/sessions/harness-study/?") || url === "/api/creation/sessions/harness-study/") {
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -511,7 +511,7 @@ describe("CreationSession 实时研究会话终端页", () => {
     expect(screen.queryAllByTestId("site-toast")).toHaveLength(0);
   });
 
-  it("单飞串行轮询与自动跟随：连点多次「立即拉取更新」并切换自动跟随不产生并行孤儿定时器链，且新步骤提交 DOM 后触发 scrollIntoView", async () => {
+  it("进页自动拉到底部与双向自动跟随状态机：上滑暂停、滑回底部恢复、手动开启「自动跟随最新输出」立即归底持续跟随，且隐藏 CLI 标签", async () => {
     vi.useFakeTimers();
     let stepsPollCount = 0;
     const scrollSpy = vi.fn();
@@ -527,7 +527,7 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url.startsWith("/api/creation/sessions/paper-thesis/?") || url === "/api/creation/sessions/paper-thesis/") {
+      if (url.startsWith("/api/creation/sessions/harness-study/?") || url === "/api/creation/sessions/harness-study/") {
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -570,17 +570,37 @@ describe("CreationSession 实时研究会话终端页", () => {
       return Promise.reject(new Error(`Unexpected fetch: ${url}`));
     });
 
+    // 模拟真实长页面几何高度（总高 4000px，视口高 800px）
+    let mockScrollY = 3200;
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true, writable: true });
+    Object.defineProperty(window, "scrollY", {
+      get: () => mockScrollY,
+      configurable: true,
+    });
+    Object.defineProperty(document.documentElement, "scrollHeight", {
+      value: 4000,
+      configurable: true,
+    });
+    vi.spyOn(window, "scrollTo").mockImplementation((arg1?: ScrollToOptions | number, arg2?: number) => {
+      const targetTop = typeof arg1 === "object" && arg1 !== null ? (arg1.top ?? 0) : (arg2 ?? 0);
+      mockScrollY = Math.min(3200, Math.max(0, targetTop));
+    });
+
     renderSessionRoute();
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
     });
     expect(screen.getByText("初始步骤 0")).toBeInTheDocument();
+    expect(screen.queryByText(/Antigravity CLI/)).toBeNull();
 
-    // 开启自动跟随
-    fireEvent.click(screen.getByRole("button", { name: /自动跟随最新输出/ }));
+    // 1) 进页首屏默认开启「● 自动跟随最新输出」并立即拉到底部最新处
+    const followBtn = screen.getByTestId("creation-auto-follow-toggle");
+    expect(followBtn).toHaveAttribute("aria-pressed", "true");
+    expect(followBtn).toHaveTextContent("● 自动跟随最新输出");
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
 
-    // 连续点击 3 次「立即拉取更新」（单飞锁应合并同一时刻点击，且清除旧 15s 定时器不留孤儿链）
+    // 2) 停留在底部时：连续点击 3 次「立即拉取更新」（单飞合并为 1 次请求）并自动跟随滚动
     const manualBtn = screen.getByRole("button", { name: /立即拉取更新/ });
     await act(async () => {
       fireEvent.click(manualBtn);
@@ -591,25 +611,63 @@ describe("CreationSession 实时研究会话终端页", () => {
     });
     expect(stepsPollCount).toBe(1);
     expect(screen.getByText("增量步骤-1")).toBeInTheDocument();
-    expect(scrollSpy).toHaveBeenCalledTimes(1);
+    expect(scrollSpy).toHaveBeenCalledTimes(2);
 
-    // 再连点 2 次（顺序完成 2 次手动刷新），随后推进 15s：只允许有唯一 1 条定时器链触发 1 次请求
+    // 3) 用户往上滑动离开底部 -> 自动关闭跟随（○ 自动跟随最新输出），新消息到来不再强行拉回底部
+    await act(async () => {
+      mockScrollY = 1200;
+      window.dispatchEvent(new Event("scroll"));
+    });
+    expect(followBtn).toHaveAttribute("aria-pressed", "false");
+    expect(followBtn).toHaveTextContent("○ 自动跟随最新输出");
+
     await act(async () => {
       fireEvent.click(manualBtn);
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(stepsPollCount).toBe(2);
+    expect(screen.getByText("增量步骤-2")).toBeInTheDocument();
+    expect(scrollSpy).toHaveBeenCalledTimes(2);
+
+    // 4) 用户重新向下滑回底部 -> 自动恢复跟随（● 自动跟随最新输出），后续更新继续自动跟随
+    await act(async () => {
+      mockScrollY = 3190;
+      window.dispatchEvent(new Event("scroll"));
+    });
+    expect(followBtn).toHaveAttribute("aria-pressed", "true");
+
     await act(async () => {
       fireEvent.click(manualBtn);
       await Promise.resolve();
       await Promise.resolve();
     });
     expect(stepsPollCount).toBe(3);
+    expect(scrollSpy).toHaveBeenCalledTimes(3);
+
+    // 5) 再次往上滑离底部后，手动点击「○ 自动跟随最新输出」按钮开启 -> 立即滚回底部并在 15s 轮询时持续跟随
+    await act(async () => {
+      mockScrollY = 900;
+      window.dispatchEvent(new Event("scroll"));
+    });
+    expect(followBtn).toHaveAttribute("aria-pressed", "false");
+    await act(async () => {
+      fireEvent.click(followBtn);
+    });
+    expect(followBtn).toHaveAttribute("aria-pressed", "true");
+    expect(scrollSpy).toHaveBeenCalledTimes(4);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_100);
     });
     expect(stepsPollCount).toBe(4);
+    expect(scrollSpy).toHaveBeenCalledTimes(5);
+
+    Object.defineProperty(document.documentElement, "scrollHeight", {
+      value: 0,
+      configurable: true,
+    });
+    mockScrollY = 0;
   });
 
   it("维护态连续退避恢复：503 -> 502（重启窗口）-> 200 自动恢复且不卡死在维护横幅", async () => {
@@ -626,7 +684,7 @@ describe("CreationSession 实时研究会话终端页", () => {
           ),
         );
       }
-      if (url.startsWith("/api/creation/sessions/paper-thesis/?") || url === "/api/creation/sessions/paper-thesis/") {
+      if (url.startsWith("/api/creation/sessions/harness-study/?") || url === "/api/creation/sessions/harness-study/") {
         detailCalls += 1;
         if (detailCalls === 1) {
           return Promise.resolve(
@@ -762,7 +820,7 @@ describe("CreationSession 实时研究会话终端页", () => {
       return Promise.reject(new Error(`Unexpected URL: ${url}`));
     });
 
-    const view = renderSessionRoute("/creation/online/paper-thesis");
+    const view = renderSessionRoute("/creation/online/harness-study");
 
     // 1) 默认加载 mode=dialogue：只展示输入与正式回复，隐藏 #stepIndex / in-out tokens / Thought / toolCalls
     expect(await screen.findByText("Master-Slave 是主从分工架构。")).toBeInTheDocument();
@@ -788,10 +846,10 @@ describe("CreationSession 实时研究会话终端页", () => {
 
     // 4) 直接访问 ?view=full 直链时首屏即请求 mode=full
     requestedUrls.length = 0;
-    renderSessionRoute("/creation/online/paper-thesis?view=full");
+    renderSessionRoute("/creation/online/harness-study?view=full");
     expect(await screen.findByText(/工具执行回执/)).toBeInTheDocument();
     expect(
-      requestedUrls.some((u) => u.includes("/api/creation/sessions/paper-thesis/?mode=full")),
+      requestedUrls.some((u) => u.includes("/api/creation/sessions/harness-study/?mode=full")),
     ).toBe(true);
   });
 });

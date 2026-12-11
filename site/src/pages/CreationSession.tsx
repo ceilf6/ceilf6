@@ -17,7 +17,6 @@ import {
   fetchCreationStepsBefore,
   fetchCreationStepsSince,
   formatEffectiveStatusLabel,
-  formatSourceToolLabel,
   formatUnlockMethodLabel,
   isCreationServiceUnavailable,
   isDialogueStep,
@@ -217,7 +216,8 @@ export default function CreationSession() {
   const [passcodeFieldError, setPasscodeFieldError] = useState<string | null>(null);
   const [unlocking, setUnlocking] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(true);
-  const [autoFollow, setAutoFollow] = useState(false);
+  const [autoFollow, setAutoFollow] = useState(true);
+  const [initialScrollSeq, setInitialScrollSeq] = useState(0);
   const [liveAppendSeq, setLiveAppendSeq] = useState(0);
   const [viewMode, setViewMode] = useState<CreationViewMode>(urlViewMode);
   const viewModeRef = useRef<CreationViewMode>(viewMode);
@@ -233,8 +233,12 @@ export default function CreationSession() {
   const maintTimerRef = useRef<number | null>(null);
   const maintAttemptRef = useRef(0);
   const serviceUnavailableRef = useRef(false);
-  const autoFollowRef = useRef(false);
+  const autoFollowRef = useRef(true);
   autoFollowRef.current = autoFollow;
+  const manualOffAtBottomRef = useRef(false);
+  const programmaticScrollLockUntilRef = useRef(0);
+  const lastScrollYRef = useRef(0);
+  const initialSettleActiveRef = useRef(false);
 
   const loadedGenerationRef = useRef<string | null>(null);
   const lastRevisionRef = useRef<number>(0);
@@ -350,9 +354,13 @@ export default function CreationSession() {
       setLockedCard(null);
       setUnlockedSession(payload.session);
       setStepsByIndex(nextMap);
+      manualOffAtBottomRef.current = false;
+      autoFollowRef.current = true;
+      setAutoFollow(true);
       setWindowStartStepIndex(nextWinStart);
       setHasMoreHistory(nextHasMore);
       setNextBeforeStepIndex(nextBefore);
+      setInitialScrollSeq((n) => n + 1);
     },
     [clearTimers],
   );
@@ -717,11 +725,147 @@ export default function CreationSession() {
     clearPollTimer,
   ]);
 
-  // DOM 提交新增步骤后再触发平滑跟随滚动
+  const scrollToLatestBottom = useCallback(
+    (behavior: ScrollBehavior, lockMs = 500) => {
+      programmaticScrollLockUntilRef.current = performance.now() + lockMs;
+      const endEl = streamEndRef.current;
+      if (endEl && typeof endEl.scrollIntoView === "function") {
+        endEl.scrollIntoView({ behavior, block: "end" });
+      }
+      const docEl = document.scrollingElement || document.documentElement;
+      const maxScrollTop = Math.max(
+        docEl?.scrollHeight ?? 0,
+        document.body?.scrollHeight ?? 0,
+      );
+      if (maxScrollTop > 0 && typeof window.scrollTo === "function") {
+        window.scrollTo({ top: maxScrollTop, behavior });
+      }
+      lastScrollYRef.current = window.scrollY;
+    },
+    [],
+  );
+
+  // 进入会话、解锁成功或切换视图模式后自动定位到底部最新进展
   useEffect(() => {
-    if (liveAppendSeq === 0 || !autoFollow) return;
-    streamEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [liveAppendSeq, autoFollow]);
+    if (initialScrollSeq === 0) return;
+    initialSettleActiveRef.current = true;
+    scrollToLatestBottom("auto", 480);
+
+    const cancelOnUserScroll = () => {
+      initialSettleActiveRef.current = false;
+    };
+    window.addEventListener("wheel", cancelOnUserScroll, { passive: true, once: true });
+    window.addEventListener("touchmove", cancelOnUserScroll, { passive: true, once: true });
+
+    const repinIfNeeded = () => {
+      if (!initialSettleActiveRef.current || !mountedRef.current || !autoFollowRef.current) return;
+      const docEl = document.scrollingElement || document.documentElement;
+      const maxScrollTop = Math.max(
+        docEl?.scrollHeight ?? 0,
+        document.body?.scrollHeight ?? 0,
+      );
+      if (
+        maxScrollTop > window.innerHeight &&
+        window.scrollY + window.innerHeight < maxScrollTop - 2
+      ) {
+        scrollToLatestBottom("auto", 200);
+      }
+    };
+
+    const rafId = window.requestAnimationFrame(repinIfNeeded);
+    const settleTimer = window.setTimeout(repinIfNeeded, 360);
+    return () => {
+      initialSettleActiveRef.current = false;
+      window.removeEventListener("wheel", cancelOnUserScroll);
+      window.removeEventListener("touchmove", cancelOnUserScroll);
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(settleTimer);
+    };
+  }, [initialScrollSeq, scrollToLatestBottom]);
+
+  // 自动跟随开启时，增量轮询提交新步骤后平滑滚动至底部最新输出
+  useEffect(() => {
+    if (liveAppendSeq === 0 || !autoFollowRef.current) return;
+    scrollToLatestBottom("smooth", 700);
+  }, [liveAppendSeq, scrollToLatestBottom]);
+
+  // 监听用户滚动位置：向上滑离底部自动暂停跟随；重新滑回底部自动恢复跟随
+  useEffect(() => {
+    if (!unlockedSession || serviceUnavailable) return;
+    lastScrollYRef.current = window.scrollY;
+
+    const handleWindowScroll = () => {
+      if (!mountedRef.current || !loadedGenerationRef.current) return;
+      const currentY = window.scrollY;
+      const prevY = lastScrollYRef.current;
+      lastScrollYRef.current = currentY;
+
+      const docEl = document.scrollingElement || document.documentElement;
+      const maxScrollTop = Math.max(
+        docEl?.scrollHeight ?? 0,
+        document.body?.scrollHeight ?? 0,
+      );
+      if (maxScrollTop <= window.innerHeight) {
+        if (!manualOffAtBottomRef.current && !autoFollowRef.current) {
+          autoFollowRef.current = true;
+          setAutoFollow(true);
+        }
+        return;
+      }
+
+      const distanceFromBottom = maxScrollTop - (currentY + window.innerHeight);
+      const inProgrammaticScroll =
+        performance.now() < programmaticScrollLockUntilRef.current;
+
+      // 用户主动向上滚动离开底部 -> 立即解除自动跟随（同时终止首屏补钉）
+      if (currentY < prevY - 2 && distanceFromBottom > 80) {
+        initialSettleActiveRef.current = false;
+        programmaticScrollLockUntilRef.current = 0;
+        manualOffAtBottomRef.current = false;
+        if (autoFollowRef.current) {
+          autoFollowRef.current = false;
+          setAutoFollow(false);
+        }
+        return;
+      }
+
+      if (inProgrammaticScroll) {
+        return;
+      }
+
+      if (distanceFromBottom > 96) {
+        manualOffAtBottomRef.current = false;
+        if (autoFollowRef.current) {
+          autoFollowRef.current = false;
+          setAutoFollow(false);
+        }
+      } else if (distanceFromBottom <= 48) {
+        if (!manualOffAtBottomRef.current && !autoFollowRef.current) {
+          autoFollowRef.current = true;
+          setAutoFollow(true);
+        }
+      }
+    };
+
+    window.addEventListener("scroll", handleWindowScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", handleWindowScroll);
+    };
+  }, [unlockedSession, serviceUnavailable]);
+
+  const handleToggleAutoFollow = useCallback(() => {
+    if (!autoFollowRef.current) {
+      manualOffAtBottomRef.current = false;
+      autoFollowRef.current = true;
+      setAutoFollow(true);
+      scrollToLatestBottom("smooth", 700);
+    } else {
+      manualOffAtBottomRef.current = true;
+      programmaticScrollLockUntilRef.current = 0;
+      autoFollowRef.current = false;
+      setAutoFollow(false);
+    }
+  }, [scrollToLatestBottom]);
 
   // 向前历史连续翻页（?before=<nextBeforeStepIndex>&generation=<gen>）
   const handleLoadHistory = useCallback(
@@ -979,7 +1123,9 @@ export default function CreationSession() {
                   className={`creation-session-action-btn${
                     autoFollow ? " is-active" : ""
                   }`}
-                  onClick={() => setAutoFollow((prev) => !prev)}
+                  aria-pressed={autoFollow}
+                  data-testid="creation-auto-follow-toggle"
+                  onClick={handleToggleAutoFollow}
                 >
                   {autoFollow ? "● 自动跟随最新输出" : "○ 自动跟随最新输出"}
                 </button>
@@ -1039,7 +1185,7 @@ export default function CreationSession() {
             >
               <h1 className="creation-lock-title">未找到该研究会话</h1>
               <p className="creation-lock-sub">
-                该会话不存在、尚未发布，或仅对特定授权账号开放。如持有专属导师/评审账号，请先登录后访问。
+                该会话不存在、尚未发布，或仅对特定授权账号开放。如持有专属授权账号，请先登录后访问。
               </p>
               <div>
                 {!viewerSession?.user ? (
@@ -1066,9 +1212,6 @@ export default function CreationSession() {
                 >
                   <span className="creation-status-dot" aria-hidden="true" />
                   {formatEffectiveStatusLabel(lockedCard.effectiveStatus)}
-                </span>
-                <span className="creation-tool-chip">
-                  {formatSourceToolLabel(lockedCard.sourceTool)}
                 </span>
                 {lockedCard.workspaceLabel && (
                   <span className="creation-session-mono">
@@ -1163,9 +1306,6 @@ export default function CreationSession() {
                     >
                       <span className="creation-status-dot" aria-hidden="true" />
                       {formatEffectiveStatusLabel(unlockedSession.effectiveStatus)}
-                    </span>
-                    <span className="creation-tool-chip">
-                      {formatSourceToolLabel(unlockedSession.sourceTool)}
                     </span>
                     <span className="creation-access-chip">
                       {formatUnlockMethodLabel(unlockedSession.unlockMethod)}

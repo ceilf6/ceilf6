@@ -66,6 +66,12 @@ class Command(BaseCommand):
             help="Create a new synced session or update title/visibility/passcode on an existing one.",
         )
         self._add_common_session_args(upsert_p, require_access_group=False, require_source=False)
+        upsert_p.add_argument(
+            "--rename-to",
+            type=str,
+            default=None,
+            help="Atomically rename an existing session's slug while preserving steps and grants.",
+        )
 
         # 3. replace-session
         replace_p = subparsers.add_parser(
@@ -181,6 +187,12 @@ class Command(BaseCommand):
         )
         parser.add_argument("--title", type=str, default=None, help="Session title.")
         parser.add_argument("--subtitle", type=str, default=None, help="Session subtitle.")
+        parser.add_argument(
+            "--workspace-label",
+            type=str,
+            default=None,
+            help="Optional workspace label override (pass empty string to clear).",
+        )
         parser.add_argument("--sort-order", type=int, default=None, help="Sort weight.")
 
         pub_group = parser.add_mutually_exclusive_group(required=False)
@@ -323,6 +335,16 @@ class Command(BaseCommand):
         cleaned_title, cleaned_subtitle = self._validate_optional_title_fields(
             options.get("title"), options.get("subtitle")
         )
+        raw_rename_to = options.get("rename_to")
+        rename_to_slug = _validate_cli_slug(raw_rename_to) if raw_rename_to is not None else None
+        raw_ws_label = options.get("workspace_label")
+        cleaned_ws_label: str | None = None
+        if raw_ws_label is not None:
+            cleaned_ws_label = raw_ws_label.strip()
+            if len(cleaned_ws_label) > 160 or has_illegal_text_control_chars(
+                cleaned_ws_label, allow_newlines=False
+            ):
+                raise CommandError("--workspace-label must be at most 160 safe characters.")
         raw_source_tool = options.get("source_tool")
         raw_source_id = options.get("source_id")
         published_flag: bool | None = options.get("published_flag")
@@ -337,6 +359,8 @@ class Command(BaseCommand):
                 SyncedSession.objects.select_for_update().filter(slug=slug).first()
             )
             if existing is None:
+                if rename_to_slug is not None:
+                    raise CommandError(f"Cannot --rename-to because session {slug!r} does not exist.")
                 if raw_source_tool is None or raw_source_id is None:
                     raise CommandError(
                         "Creating a new session requires both --source-tool and --source-id."
@@ -359,6 +383,7 @@ class Command(BaseCommand):
                     slug=slug,
                     title=cleaned_title or slug,
                     subtitle=cleaned_subtitle or "",
+                    workspace_label=cleaned_ws_label or "",
                     source_tool=source_tool,
                     source_session_id=source_id,
                     is_published=bool(published_flag) if published_flag is not None else False,
@@ -386,10 +411,19 @@ class Command(BaseCommand):
                         "use a different slug or run `replace-session --confirm-replace`."
                     )
 
+                if rename_to_slug is not None and rename_to_slug != existing.slug:
+                    if SyncedSession.objects.select_for_update().filter(slug=rename_to_slug).exists():
+                        raise CommandError(
+                            f"Target slug {rename_to_slug!r} already exists; delete or replace it first."
+                        )
+                    SyncedSessionTombstone.objects.filter(slug=rename_to_slug).delete()
+                    existing.slug = rename_to_slug
                 if cleaned_title is not None:
                     existing.title = cleaned_title
                 if cleaned_subtitle is not None:
                     existing.subtitle = cleaned_subtitle
+                if cleaned_ws_label is not None:
+                    existing.workspace_label = cleaned_ws_label
                 if published_flag is not None:
                     existing.is_published = published_flag
                 if listed_flag is not None:

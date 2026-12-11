@@ -39,7 +39,7 @@ describe("creation API client", () => {
     await expect(fetchCreationSessions()).rejects.toSatisfy((err: unknown) => {
       return isCreationServiceUnavailable(err) && err instanceof CreationApiError && err.status === 503;
     });
-    await expect(fetchCreationSessionDetail("paper-thesis")).rejects.toSatisfy((err: unknown) => {
+    await expect(fetchCreationSessionDetail("harness-study")).rejects.toSatisfy((err: unknown) => {
       return isCreationServiceUnavailable(err);
     });
   });
@@ -62,7 +62,7 @@ describe("creation API client", () => {
           ),
         );
       }
-      if (url === "/api/creation/sessions/paper-thesis/unlock/") {
+      if (url === "/api/creation/sessions/harness-study/unlock/") {
         unlockCalls += 1;
         const headers = new Headers(init?.headers);
         seenHeaders.push(headers.get("X-CSRFToken"));
@@ -81,8 +81,8 @@ describe("creation API client", () => {
           new Response(
             JSON.stringify({
               session: {
-                slug: "paper-thesis",
-                title: "本科毕设实验",
+                slug: "harness-study",
+                title: "Agent harness 研究",
                 subtitle: "",
                 sourceTool: "agy",
                 workspaceLabel: "~/Desktop/workspace/paper",
@@ -118,7 +118,7 @@ describe("creation API client", () => {
       return Promise.reject(new Error(`Unexpected URL: ${url}`));
     });
 
-    const result = await unlockCreationSession("paper-thesis", "ABCD2345EFGH", {
+    const result = await unlockCreationSession("harness-study", "ABCD2345EFGH", {
       csrfToken: "stale-csrf-token",
     });
 
@@ -138,7 +138,7 @@ describe("creation API client", () => {
           JSON.stringify({
             resyncRequired: false,
             session: {
-              slug: "paper-thesis",
+              slug: "harness-study",
               title: "毕设",
               subtitle: "",
               sourceTool: "agy",
@@ -176,22 +176,22 @@ describe("creation API client", () => {
       );
     });
 
-    const det = await fetchCreationSessionDetail("paper-thesis", { mode: "dialogue" });
+    const det = await fetchCreationSessionDetail("harness-study", { mode: "dialogue" });
     expect(det.unlocked && det.session.dialogueCount).toBe(12);
-    await fetchCreationStepsSince("paper-thesis", {
+    await fetchCreationStepsSince("harness-study", {
       generation: "0123456789abcdef",
       sinceRevision: 5,
       mode: "dialogue",
     });
-    await fetchCreationStepsBefore("paper-thesis", {
+    await fetchCreationStepsBefore("harness-study", {
       generation: "0123456789abcdef",
       beforeStepIndex: 80,
       mode: "full",
     });
     expect(seenUrls).toEqual([
-      "/api/creation/sessions/paper-thesis/?mode=dialogue",
-      "/api/creation/sessions/paper-thesis/steps/?generation=0123456789abcdef&since_revision=5&mode=dialogue",
-      "/api/creation/sessions/paper-thesis/steps/?generation=0123456789abcdef&before=80&mode=full",
+      "/api/creation/sessions/harness-study/?mode=dialogue",
+      "/api/creation/sessions/harness-study/steps/?generation=0123456789abcdef&since_revision=5&mode=dialogue",
+      "/api/creation/sessions/harness-study/steps/?generation=0123456789abcdef&before=80&mode=full",
     ]);
 
     expect(

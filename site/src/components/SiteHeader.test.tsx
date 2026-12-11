@@ -223,7 +223,7 @@ describe("SiteHeader 全站单行顶栏", () => {
       { path: "/", activeName: "首页" },
       { path: "/creation", activeName: "研究创作" },
       { path: "/creation/online", activeName: "研究创作" },
-      { path: "/creation/online/paper-thesis", activeName: "研究创作" },
+      { path: "/creation/online/harness-study", activeName: "研究创作" },
       { path: "/blog", activeName: "博客论坛" },
       { path: "/blog/harness-cold-start", activeName: "博客论坛" },
       { path: "/vlog", activeName: "项目视频" },

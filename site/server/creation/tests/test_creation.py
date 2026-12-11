@@ -139,16 +139,16 @@ class CreationArchitectureAndEnvTests(TestCase):
         expected_routes = {
             "creation-sessions": ({}, "/api/creation/sessions/"),
             "creation-session-detail": (
-                {"slug": "paper-thesis"},
-                "/api/creation/sessions/paper-thesis/",
+                {"slug": "harness-study"},
+                "/api/creation/sessions/harness-study/",
             ),
             "creation-session-steps": (
-                {"slug": "paper-thesis"},
-                "/api/creation/sessions/paper-thesis/steps/",
+                {"slug": "harness-study"},
+                "/api/creation/sessions/harness-study/steps/",
             ),
             "creation-session-unlock": (
-                {"slug": "paper-thesis"},
-                "/api/creation/sessions/paper-thesis/unlock/",
+                {"slug": "harness-study"},
+                "/api/creation/sessions/harness-study/unlock/",
             ),
             "creation-sync-cursor": ({}, "/api/creation/sync/cursor/"),
             "creation-sync": ({}, "/api/creation/sync/"),
@@ -199,7 +199,7 @@ class CreationArchitectureAndEnvTests(TestCase):
         with self.assertRaises(TypeError):
             compute_step_payload_hash({**golden_input, "toolCalls": "[]"})
 
-        self.assertEqual(validate_session_slug("paper-thesis"), "paper-thesis")
+        self.assertEqual(validate_session_slug("harness-study"), "harness-study")
         self.assertEqual(validate_session_slug("a"), "a")
         for bad_slug in (
             "",
@@ -253,7 +253,7 @@ class CreationSyncProtocolTests(TestCase):
 
     def test_auth_errors_and_in_lock_token_deactivation_race(self) -> None:
         for url, method in (
-            ("/api/creation/sync/cursor/?slug=paper-thesis&source_tool=agy&source_session_id=s1", "GET"),
+            ("/api/creation/sync/cursor/?slug=harness-study&source_tool=agy&source_session_id=s1", "GET"),
             ("/api/creation/sync/", "POST"),
         ):
             res_missing = (
@@ -740,8 +740,8 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
         cache.clear()
         self.passcode = generate_passcode()
         self.protected = SyncedSession.objects.create(
-            slug="paper-thesis",
-            title="本科毕设 · Web Agent",
+            slug="harness-study",
+            title="Agent harness 研究",
             subtitle="实时实验记录",
             source_tool="agy",
             source_session_id="128f6015-362e-4fdc-8f03-1a78a790ceb8",
@@ -772,9 +772,9 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             with override_settings(CREATION_DISABLE_FILE=marker):
                 for method, path in (
                     ("GET", "/api/creation/sessions/"),
-                    ("GET", "/api/creation/sessions/paper-thesis/"),
-                    ("GET", f"/api/creation/sessions/paper-thesis/steps/?since_revision=0&generation={self.protected.generation}"),
-                    ("POST", "/api/creation/sessions/paper-thesis/unlock/"),
+                    ("GET", "/api/creation/sessions/harness-study/"),
+                    ("GET", f"/api/creation/sessions/harness-study/steps/?since_revision=0&generation={self.protected.generation}"),
+                    ("POST", "/api/creation/sessions/harness-study/unlock/"),
                     ("GET", "/api/creation/sync/cursor/"),
                     ("POST", "/api/creation/sync/"),
                 ):
@@ -797,7 +797,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
                 self.assertEqual(res_list.status_code, 200)
                 # Without CSRF token, POST /unlock/ now reaches CsrfViewMiddleware -> 403 csrf_failed
                 res_csrf = csrf_client.post(
-                    "/api/creation/sessions/paper-thesis/unlock/",
+                    "/api/creation/sessions/harness-study/unlock/",
                     data=b"{}",
                     content_type="application/json",
                 )
@@ -810,7 +810,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             self.protected.last_heartbeat_at = now - timedelta(seconds=secs)
             self.protected.save(update_fields=["last_heartbeat_at"])
             with patch("django.utils.timezone.now", return_value=now):
-                card = self.client.get("/api/creation/sessions/paper-thesis/").json()["session"]
+                card = self.client.get("/api/creation/sessions/harness-study/").json()["session"]
                 self.assertEqual(card["effectiveStatus"], expected)
                 for forbidden in FORBIDDEN_LOCKED_KEYS:
                     self.assertNotIn(forbidden, card)
@@ -850,7 +850,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
         del s_pub_listed
 
         anon_list = self.client.get("/api/creation/sessions/").json()["sessions"]
-        self.assertEqual({c["slug"] for c in anon_list}, {"paper-thesis", "public-listed"})
+        self.assertEqual({c["slug"] for c in anon_list}, {"harness-study", "public-listed"})
         self.assertNotIn("isPublished", anon_list[0])
         # Direct link to public-unlisted works (200), draft-secret returns 404
         self.assertEqual(self.client.get("/api/creation/sessions/public-unlisted/").status_code, 200)
@@ -869,7 +869,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
         c_staff.force_login(comment_admin)
         self.assertEqual(
             {c["slug"] for c in c_staff.get("/api/creation/sessions/").json()["sessions"]},
-            {"paper-thesis", "public-listed"},
+            {"harness-study", "public-listed"},
         )
         self.assertEqual(c_staff.get("/api/creation/sessions/draft-secret/").status_code, 404)
         self.assertEqual(
@@ -925,7 +925,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
         # 1. Anonymous passcode unlock sets HttpOnly cookie scoped to /api/creation/
         anon_client = Client()
         bad_unlock = anon_client.post(
-            "/api/creation/sessions/paper-thesis/unlock/",
+            "/api/creation/sessions/harness-study/unlock/",
             data=json.dumps({"passcode": "WRONG-CODE"}),
             content_type="application/json",
         )
@@ -933,7 +933,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
         self.assertEqual(bad_unlock.json()["error"], "invalid_passcode")
 
         ok_unlock = anon_client.post(
-            "/api/creation/sessions/paper-thesis/unlock/",
+            "/api/creation/sessions/harness-study/unlock/",
             data=json.dumps({"passcode": self.passcode}),
             content_type="application/json",
         )
@@ -949,7 +949,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
 
         # Missing generation on /steps/ returns 400 invalid_cursor
         self.assertEqual(
-            anon_client.get("/api/creation/sessions/paper-thesis/steps/?before=120").status_code,
+            anon_client.get("/api/creation/sessions/harness-study/steps/?before=120").status_code,
             400,
         )
 
@@ -962,7 +962,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
 
         gen = self.protected.generation
         page2 = anon_client.get(
-            f"/api/creation/sessions/paper-thesis/steps/?before=120&generation={gen}"
+            f"/api/creation/sessions/harness-study/steps/?before=120&generation={gen}"
         ).json()
         self.assertEqual([s["stepIndex"] for s in page2["steps"]], list(range(40, 120)))
         step50_item = next(s for s in page2["steps"] if s["stepIndex"] == 50)
@@ -971,7 +971,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
         self.assertEqual(page2["pagination"]["nextBeforeStepIndex"], 40)
 
         page3 = anon_client.get(
-            f"/api/creation/sessions/paper-thesis/steps/?before=40&generation={gen}"
+            f"/api/creation/sessions/harness-study/steps/?before=40&generation={gen}"
         ).json()
         self.assertEqual([s["stepIndex"] for s in page3["steps"]], list(range(0, 40)))
         self.assertFalse(page3["pagination"]["hasMoreHistory"])
@@ -1003,7 +1003,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
 
         # Re-inject stale unlock cookie onto logged-in client -> locked + Set-Cookie deletion!
         anon_client.cookies[UNLOCK_COOKIE_NAME] = saved_unlock_val
-        authed_probe = anon_client.get("/api/creation/sessions/paper-thesis/")
+        authed_probe = anon_client.get("/api/creation/sessions/harness-study/")
         self.assertEqual(authed_probe.status_code, 200)
         self.assertFalse(authed_probe.json()["session"]["unlocked"])
         self.assertEqual(authed_probe.cookies[UNLOCK_COOKIE_NAME]["max-age"], 0)
@@ -1012,7 +1012,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
         # Account passcode unlock writes DB grant without setting anonymous unlock cookie
         anon_client.cookies.pop(UNLOCK_COOKIE_NAME, None)
         acc_unlock = anon_client.post(
-            "/api/creation/sessions/paper-thesis/unlock/",
+            "/api/creation/sessions/harness-study/unlock/",
             data=json.dumps({"passcode": self.passcode}),
             content_type="application/json",
         )
@@ -1027,11 +1027,11 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             "creation_admin",
             "provision-viewer",
             "--email",
-            "advisor@shu.edu.cn",
+            "reviewer@example.org",
             "--display-name",
-            "陈伦德老师",
+            "特邀协作者",
             "--grant-slug",
-            "paper-thesis",
+            "harness-study",
             _GEN_PW_OPT,
             stdout=advisor_out,
             stderr=advisor_err,
@@ -1045,24 +1045,24 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
         self.assertEqual(
             advisor_client.post(
                 "/accounts/login/",
-                data=build_login_data("advisor@shu.edu.cn", advisor_pw),
+                data=build_login_data("reviewer@example.org", advisor_pw),
             ).status_code,
             302,
         )
         self.assertEqual(
-            advisor_client.get("/api/creation/sessions/paper-thesis/").json()["session"]["unlockMethod"],
+            advisor_client.get("/api/creation/sessions/harness-study/").json()["session"]["unlockMethod"],
             "permanent_grant",
         )
 
         # Fresh anonymous cookie client before rotation
         cookie_only_client = Client()
         cookie_only_client.post(
-            "/api/creation/sessions/paper-thesis/unlock/",
+            "/api/creation/sessions/harness-study/unlock/",
             data=json.dumps({"passcode": self.passcode}),
             content_type="application/json",
         )
         self.assertTrue(
-            cookie_only_client.get("/api/creation/sessions/paper-thesis/").json()["session"]["unlocked"]
+            cookie_only_client.get("/api/creation/sessions/harness-study/").json()["session"]["unlocked"]
         )
 
         # Rotate passcode in place via CLI upsert-session --generate-passcode
@@ -1072,7 +1072,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             "creation_admin",
             "upsert-session",
             "--slug",
-            "paper-thesis",
+            "harness-study",
             _GEN_PC_OPT,
             stdout=rot_out,
             stderr=rot_err,
@@ -1084,13 +1084,13 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
 
         # Old anonymous cookie & old account_passcode immediately re-locked; permanent advisor remains unlocked!
         self.assertFalse(
-            cookie_only_client.get("/api/creation/sessions/paper-thesis/").json()["session"]["unlocked"]
+            cookie_only_client.get("/api/creation/sessions/harness-study/").json()["session"]["unlocked"]
         )
         self.assertFalse(
-            anon_client.get("/api/creation/sessions/paper-thesis/").json()["session"]["unlocked"]
+            anon_client.get("/api/creation/sessions/harness-study/").json()["session"]["unlocked"]
         )
         self.assertTrue(
-            advisor_client.get("/api/creation/sessions/paper-thesis/").json()["session"]["unlocked"]
+            advisor_client.get("/api/creation/sessions/harness-study/").json()["session"]["unlocked"]
         )
 
         # Revoke advisor -> deletes grant, rotates passcode again, and invalidates advisor login session!
@@ -1099,16 +1099,16 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             "creation_admin",
             "revoke-viewer",
             "--email",
-            "advisor@shu.edu.cn",
+            "reviewer@example.org",
             "--slug",
-            "paper-thesis",
+            "harness-study",
             stdout=io.StringIO(),
             stderr=rev_err,
         )
         self.assertIsNotNone(_GEN_PASSCODE_RE.match(rev_err.getvalue().strip()))
         self.assertIsNone(advisor_client.get("/api/me/").json()["user"])
         self.assertFalse(
-            advisor_client.get("/api/creation/sessions/paper-thesis/").json()["session"]["unlocked"]
+            advisor_client.get("/api/creation/sessions/harness-study/").json()["session"]["unlocked"]
         )
 
     def test_cli_upsert_replace_tombstone_and_provision_viewer_full_matrix(self) -> None:
@@ -1142,14 +1142,14 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             )
         self.assertFalse(SyncedSession.objects.filter(slug="missing-access").exists())
 
-        # 3. upsert-session source mismatch on existing paper-thesis aborts before mutating title/published/passcode
+        # 3. upsert-session source mismatch on existing harness-study aborts before mutating title/published/passcode
         orig_ver = self.protected.passcode_version
         with self.assertRaises(CommandError):
             call_command(
                 "creation_admin",
                 "upsert-session",
                 "--slug",
-                "paper-thesis",
+                "harness-study",
                 "--source-id",
                 "wrong-source-id",
                 "--title",
@@ -1157,7 +1157,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
                 "--unpublished",
             )
         self.protected.refresh_from_db()
-        self.assertEqual(self.protected.title, "本科毕设 · Web Agent")
+        self.assertEqual(self.protected.title, "Agent harness 研究")
         self.assertTrue(self.protected.is_published)
         self.assertEqual(self.protected.passcode_version, orig_ver)
 
@@ -1166,7 +1166,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             "creation_admin",
             "upsert-session",
             "--slug",
-            "paper-thesis",
+            "harness-study",
             "--title",
             "新标题不换码",
             "--unlisted",
@@ -1183,7 +1183,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             "creation_admin",
             "replace-session",
             "--slug",
-            "paper-thesis",
+            "harness-study",
             "--source-tool",
             "agy",
             "--source-id",
@@ -1192,7 +1192,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             "--confirm-replace",
             stdout=io.StringIO(),
         )
-        replaced = SyncedSession.objects.get(slug="paper-thesis")
+        replaced = SyncedSession.objects.get(slug="harness-study")
         self.assertFalse(replaced.is_listed)
         self.assertNotEqual(replaced.generation, old_gen)
         SyncedSessionStep.objects.create(
@@ -1209,7 +1209,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
         replaced.save(update_fields=["current_revision"])
         # Even though new current_revision (5) > since_revision (2), stale generation triggers resyncRequired!
         poll_res = self.client.get(
-            f"/api/creation/sessions/paper-thesis/steps/?since_revision=2&generation={old_gen}"
+            f"/api/creation/sessions/harness-study/steps/?since_revision=2&generation={old_gen}"
         ).json()
         self.assertTrue(poll_res["resyncRequired"])
         self.assertEqual(poll_res["pagination"]["generation"], replaced.generation)
@@ -1219,12 +1219,12 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             "creation_admin",
             "delete-session",
             "--slug",
-            "paper-thesis",
+            "harness-study",
             stdout=io.StringIO(),
         )
-        self.assertTrue(SyncedSessionTombstone.objects.filter(slug="paper-thesis").exists())
+        self.assertTrue(SyncedSessionTombstone.objects.filter(slug="harness-study").exists())
         cursor_410 = self.client.get(
-            "/api/creation/sync/cursor/?slug=paper-thesis&source_tool=agy&source_session_id=brand-new-source",
+            "/api/creation/sync/cursor/?slug=harness-study&source_tool=agy&source_session_id=brand-new-source",
             HTTP_AUTHORIZATION=f"Bearer {raw_tok}",
         )
         self.assertEqual(cursor_410.status_code, 410)
@@ -1233,7 +1233,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             "creation_admin",
             "upsert-session",
             "--slug",
-            "paper-thesis",
+            "harness-study",
             "--source-tool",
             "agy",
             "--source-id",
@@ -1244,7 +1244,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             "--published",
             stdout=io.StringIO(),
         )
-        self.assertFalse(SyncedSessionTombstone.objects.filter(slug="paper-thesis").exists())
+        self.assertFalse(SyncedSessionTombstone.objects.filter(slug="harness-study").exists())
 
         # 6. provision-viewer full 5-branch matrix & non-existent slug atomic rollback
         SyncedSession.objects.create(
@@ -1264,7 +1264,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
                 "--email",
                 "newviewer@example.com",
                 "--grant-slug",
-                "paper-thesis",
+                "harness-study",
                 _GEN_PW_OPT,
             )
         self.assertFalse(User.objects.filter(email="newviewer@example.com").exists())
@@ -1280,7 +1280,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
                 "--display-name",
                 "导师甲",
                 "--grant-slug",
-                "paper-thesis",
+                "harness-study",
                 _PW_ENV_OPT,
                 "TEST_VIEWER_CRED",
                 stdout=io.StringIO(),
@@ -1336,7 +1336,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
                 "--email",
                 "viewer1@example.com",
                 "--grant-slug",
-                "paper-thesis",
+                "harness-study",
                 "--grant-only",
             )
         call_command(
@@ -1345,7 +1345,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             "--email",
             "viewer1@example.com",
             "--grant-slug",
-            "paper-thesis",
+            "harness-study",
             "--grant-only",
             "--reactivate",
             stdout=io.StringIO(),
@@ -1371,7 +1371,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
                 "--email",
                 "squat@example.com",
                 "--grant-slug",
-                "paper-thesis",
+                "harness-study",
                 "--grant-only",
             )
         with self.assertRaises(CommandError):
@@ -1381,7 +1381,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
                 "--email",
                 "squat@example.com",
                 "--grant-slug",
-                "paper-thesis",
+                "harness-study",
                 _GEN_PW_OPT,
             )
         call_command(
@@ -1392,7 +1392,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             "--display-name",
             "正式导师",
             "--grant-slug",
-            "paper-thesis",
+            "harness-study",
             _GEN_PW_OPT,
             _RESET_PW_OPT,
             stdout=io.StringIO(),
@@ -1414,7 +1414,7 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
                 "--email",
                 "viewer1@example.com",
                 "--grant-slug",
-                "paper-thesis",
+                "harness-study",
                 _PW_STDIN_OPT,
                 stdout=io.StringIO(),
             )
@@ -1584,3 +1584,52 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
         self.assertEqual([s["stepIndex"] for s in poll_diag["steps"]], [131])
         self.assertEqual(poll_diag["session"]["dialogueCount"], len(dialogue_indices) + 1)
 
+
+
+    def test_upsert_session_rename_to_and_clear_workspace_label(self) -> None:
+        session = SyncedSession.objects.create(
+            slug="old-study",
+            title="Old Title",
+            subtitle="Old Subtitle",
+            workspace_label="~/Desktop/workspace/old",
+            source_tool="agy",
+            source_session_id="conv-rename-1",
+            is_published=True,
+            is_listed=True,
+        )
+        set_session_passcode(session, raw_passcode="RENAMETEST12")
+        session.save()
+        SyncedSessionStep.objects.create(
+            session=session,
+            step_index=0,
+            revision=1,
+            source_updated_ns=100,
+            payload_hash="a" * 64,
+            kind="user",
+            status="done",
+            content_md="首问记录",
+        )
+
+        out = io.StringIO()
+        call_command(
+            "creation_admin",
+            "upsert-session",
+            "--slug",
+            "old-study",
+            "--rename-to",
+            "harness-study-renamed",
+            "--title",
+            "Agent harness 研究",
+            "--subtitle",
+            "",
+            "--workspace-label",
+            "",
+            stdout=out,
+        )
+        self.assertFalse(SyncedSession.objects.filter(slug="old-study").exists())
+        renamed = SyncedSession.objects.get(slug="harness-study-renamed")
+        self.assertEqual(renamed.pk, session.pk)
+        self.assertEqual(renamed.title, "Agent harness 研究")
+        self.assertEqual(renamed.subtitle, "")
+        self.assertEqual(renamed.workspace_label, "")
+        self.assertEqual(renamed.steps.count(), 1)

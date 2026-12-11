@@ -6,7 +6,6 @@ import {
   CreationApiError,
   fetchCreationSessions,
   formatEffectiveStatusLabel,
-  formatSourceToolLabel,
   formatUnlockMethodLabel,
   isCreationServiceUnavailable,
   type PublicSessionCard,
@@ -271,9 +270,6 @@ export default function CreationOnline() {
                         >
                           <span className="creation-status-dot" aria-hidden="true" />
                           {formatEffectiveStatusLabel(item.effectiveStatus)}
-                        </span>
-                        <span className="creation-tool-chip">
-                          {formatSourceToolLabel(item.sourceTool)}
                         </span>
                         <span
                           className={`creation-access-chip${locked ? " is-locked" : ""}`}
