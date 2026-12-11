@@ -1924,8 +1924,8 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 live_agy_pids.add(pid)
 
         if not live_agy_pids and bg_cmd_candidates:
-            candidate_snippets: list[str] = []
-            for raw_cand in bg_cmd_candidates[-30:]:
+            candidate_snippets: set[str] = set()
+            for raw_cand in bg_cmd_candidates:
                 for raw_ln in raw_cand.splitlines():
                     ln = raw_ln.strip()
                     if (
@@ -1934,11 +1934,11 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                         or ln.startswith("set -")
                         or ln.startswith("sleep ")
                         or ln.startswith("cd ")
-                        or len(ln) < 20
                     ):
                         continue
-                    candidate_snippets.append(ln[:64])
-                    break
+                    ln_norm = re.sub(r"^python3?\s+", "", ln)
+                    if len(ln_norm) >= 20:
+                        candidate_snippets.add(ln_norm[:64])
 
             best_pid: int | None = None
             best_score = 0
