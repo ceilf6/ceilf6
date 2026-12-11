@@ -1,0 +1,92 @@
+{
+  "slug": "up-to-the-moon",
+  "tag": "MUSIC · SINGLE",
+  "createdAt": "2026-12-11",
+  "title": "Up to the Moon",
+  "summary": "从微醺中文 R&B 初稿到抽离全部鼓点的夜空灵魂乐：四轮听感推演与定稿历程。",
+  "coverSrc": "/creation-media/up-to-the-moon/cover.v1.webp",
+  "coverAlt": "翻涌云海之上巨大发光满月与失重漂浮剪影专辑封面",
+  "neteaseUrl": "https://music.163.com/song?id=3472194523",
+  "finalStageId": "stage-04",
+  "highlights": [
+    "82 BPM · 无鼓点",
+    "四版演进试听",
+    "双语同步歌词",
+    "网易云无损"
+  ],
+  "stages": [
+    {
+      "id": "stage-01",
+      "stepLabel": "STAGE 01",
+      "title": "微醺在云端（第一版）",
+      "meta": "94 BPM · 汉语 · 满配器 Neo-Soul 初稿",
+      "verdict": "频段拥挤 · 中文吞字",
+      "story": "起手想捕捉复古电钢琴的微醺松弛感与满月云端仰头大笑的肆意律动。第一版前奏的 Rhodes 电钢琴与吉他舔奏很对味，但进入副歌后铜管、扫弦吉他与多层伴唱同时挤占中高频段（响度推至 -13.7 LUFS），破坏了松弛留白；同时单句十三字的高密度中文歌词在转音处出现了明显吞字与咬字含糊。",
+      "audioSrc": "/creation-media/up-to-the-moon/stage-01-tipsy-v1.v1.m4a",
+      "durationSec": 175,
+      "isFinal": false
+    },
+    {
+      "id": "stage-02",
+      "stepLabel": "STAGE 02",
+      "title": "微醺在云端（第二版）",
+      "meta": "86 BPM · 汉语 · 极简三件套短句版",
+      "verdict": "混音干净 · 平淡缺钩子",
+      "story": "针对第一版的嘈杂与吞字做减法：速度降至 86 BPM，砍掉全部铜管与合唱，仅保留电钢琴、圆润贝斯与干脆响指三件套，并将歌词精简为整齐的五字短句。空间动态立刻拉宽（LRA 9.3 LU）、嘈杂感彻底消失，但等长短句与全程温吞慢拍磨平了切分棱角和情绪起伏，听感像一首不功不过的咖啡馆背景音乐，且个别汉字仍留有轻微洋腔。",
+      "audioSrc": "/creation-media/up-to-the-moon/stage-02-tipsy-v2.v1.m4a",
+      "durationSec": 182,
+      "isFinal": false
+    },
+    {
+      "id": "stage-03",
+      "stepLabel": "STAGE 03",
+      "title": "Bounce on the Moon",
+      "meta": "100 BPM · 英语 · 复古灵魂采样说唱",
+      "verdict": "咬字立住 · 鼓点过燥",
+      "story": "尝试切入英语语境并引入灵魂乐人声切片、唱诗班和声与重型鼓点来打破平淡。英文吐字与内押韵切分的律动感瞬间立住，开场钩子也很有冲击力；但密集厚重的打击乐与明亮铜管依然偏吵，和心底真正向往的那种深夜漂浮在云海之上的宁静失重感背道而驰。",
+      "audioSrc": "/creation-media/up-to-the-moon/stage-03-bounce-on-the-moon.v1.m4a",
+      "durationSec": 136,
+      "isFinal": false
+    },
+    {
+      "id": "stage-04",
+      "stepLabel": "STAGE 04",
+      "title": "Up to the Moon",
+      "meta": "82 BPM · 英语 · 无鼓点夜空灵魂乐",
+      "verdict": "抽离鼓点 · 一击定稿",
+      "story": "回到《Moon》的声学本质才彻底豁然开朗：既想要极度安静不吵、又绝不沦为平庸背景音的秘诀，是彻底抽掉整首歌的所有鼓点与打击乐。只用一段带合唱与星空混响的干净电吉他分解和弦循环建立辨识度，底下铺缓慢如潮汐呼吸的深沉低频与温暖风琴，人声化作飘渺的高空假音与低沉哼鸣。在两版候选中盲听淘汰了中途偷加鼓点的版本，留下的这一版从头至尾纯粹失重，2 分 00 秒起有一段二十余秒的星空电吉他独奏，结尾自然混响渐隐至静音（-13.5 LUFS），最终定稿并以无损音质上架网易云音乐。",
+      "audioSrc": "/creation-media/up-to-the-moon/stage-04-up-to-the-moon.v1.m4a",
+      "durationSec": 179,
+      "isFinal": true
+    }
+  ],
+  "lyrics": [
+    { "timeSec": 12.0, "en": "Take me past the clouds, right up to the moon", "zh": "带我穿过云层，直抵那轮满月" },
+    { "timeSec": 15.0, "en": "Don't pull me back down, don't wake me too soon", "zh": "别太快将我拽回地面，别太早将我唤醒" },
+    { "timeSec": 18.0, "en": "Weightless in the dark, floating in the silver glow", "zh": "在夜色里失重，漂浮在银色的月华之中" },
+    { "timeSec": 22.5, "en": "How did we get this high? I don't even need to know", "zh": "我们是如何飞得这样高？我甚至无需知晓" },
+    { "timeSec": 26.5, "en": "Just float up to the moon...", "zh": "就这样飘向月球吧……" },
+    { "timeSec": 29.5, "en": "Don't come down so soon...", "zh": "别太匆忙降落……" },
+    { "timeSec": 38.5, "en": "Leave the heavy world asleep below", "zh": "把沉重的世界留在脚下安睡" },
+    { "timeSec": 44.5, "en": "Streetlights fading out like embers in the snow", "zh": "街灯渐渐隐去，像雪地里熄灭的余烬" },
+    { "timeSec": 50.5, "en": "Hear my quiet heartbeat drifting through the air", "zh": "听我安静的心跳，在夜风里轻轻漂流" },
+    { "timeSec": 57.0, "en": "No noise, no gravity, nothing left to carry there", "zh": "没有喧嚣，没有重力，再也没有什么需要背负" },
+    { "timeSec": 66.0, "en": "Reach your hand to mine, let the night wind lift our feet", "zh": "把手交给我，让晚风托起我们的双脚" },
+    { "timeSec": 70.5, "en": "Up where the quiet stars and the white clouds meet", "zh": "飞向寂静群星与翻涌白云交汇的地方" },
+    { "timeSec": 72.2, "en": "Take me past the clouds, right up to the moon", "zh": "带我穿过云层，直抵那轮满月" },
+    { "timeSec": 75.2, "en": "Don't pull me back down, don't wake me too soon", "zh": "别太快将我拽回地面，别太早将我唤醒" },
+    { "timeSec": 78.2, "en": "Weightless in the dark, floating in the silver glow", "zh": "在夜色里失重，漂浮在银色的月华之中" },
+    { "timeSec": 82.5, "en": "How did we get this high? I don't even need to know", "zh": "我们是如何飞得这样高？我甚至无需知晓" },
+    { "timeSec": 86.5, "en": "Just float up to the moon...", "zh": "就这样飘向月球吧……" },
+    { "timeSec": 95.5, "en": "Don't come down so soon...", "zh": "别太匆忙降落……" },
+    { "timeSec": 108.0, "en": "Higher than the storm, softer than a dream", "zh": "比风暴更高远，比梦境更轻柔" },
+    { "timeSec": 111.5, "en": "Drifting on a quiet silver beam", "zh": "顺着一束静谧的银光漂流" },
+    { "timeSec": 115.5, "en": "Let it all go... let it all go...", "zh": "全都放下吧……全都松开手……" },
+    { "timeSec": 144.0, "en": "Take me past the clouds, right up to the moon", "zh": "带我穿过云层，直抵那轮满月" },
+    { "timeSec": 147.0, "en": "Don't pull me back down, don't wake me too soon", "zh": "别太快将我拽回地面，别太早将我唤醒" },
+    { "timeSec": 150.0, "en": "Weightless in the dark, floating in the silver glow", "zh": "在夜色里失重，漂浮在银色的月华之中" },
+    { "timeSec": 154.5, "en": "Stay right here tonight, never let this feeling go", "zh": "今夜就留在这里，永远别放开这种感觉" },
+    { "timeSec": 159.0, "en": "Mmm-hmm... right up to the moon...", "zh": "嗯……直抵那轮满月……" },
+    { "timeSec": 166.5, "en": "Don't wake me too soon...", "zh": "别太早将我唤醒……" }
+  ]
+}

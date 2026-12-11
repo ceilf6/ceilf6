@@ -122,7 +122,7 @@
   可选环境变量：`DEPLOY_KEY`（默认 `~/.ssh/wangjinghong-mac-2026.pem`）、`DEPLOY_USER`（默认 `root`）、`RELEASE_ID`（默认 `<UTC时间>-<git短SHA>`）。
 
   发布流程会自动完成：
-  1. 本地运行 `node site/scripts/update-note-slugs.mjs --check` 校验札记 slug 白名单同步；
+  1. 本地运行 `node site/scripts/update-note-slugs.mjs --check` 校验札记与研究创作作品 slug 白名单同步；
   2. 远端获取 `/var/lock/wangjinghong-server-deploy.lock` 排他锁并校验 `/etc/wangjinghong/server.env` 权限与语法；
   3. 按 `requirements.txt` 哈希准备独立虚拟环境 `shared/venvs/<req_sha>`（不干扰正在运行的旧进程），在新版本目录执行 `collectstatic --noinput` 与 `check --deploy`；
   4. 通过 `manage.py migrate --check --noinput` 检测是否存在待执行迁移：

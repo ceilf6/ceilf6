@@ -7,6 +7,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -186,9 +187,121 @@ test("已有不兼容虚拟环境时报错提示且绝不删除用户目录", ()
   }
 });
 
-test("update-note-slugs.mjs 保持 comments/note_slugs.json 与 content/notes/*.md 完全同步", () => {
+function validateCreationWorkRecord(stem, workRecord) {
+  assert.ok(
+    workRecord && typeof workRecord === "object" && !Array.isArray(workRecord),
+    `Creation record "${stem}" must be a JSON object`,
+  );
+  assert.equal(workRecord.slug, stem);
+  assert.equal("commentSlug" in workRecord, false);
+  assert.match(String(workRecord.createdAt ?? ""), /^\d{4}-\d{2}-\d{2}$/);
+  for (const requiredStr of ["tag", "title", "summary", "coverAlt", "finalStageId"]) {
+    assert.equal(typeof workRecord[requiredStr], "string", `${stem}.${requiredStr} must be string`);
+    assert.ok(workRecord[requiredStr].trim().length > 0, `${stem}.${requiredStr} must not be empty`);
+  }
+  const mediaPrefix = `/creation-media/${stem}/`;
+  assert.equal(typeof workRecord.coverSrc, "string");
+  assert.ok(
+    workRecord.coverSrc.startsWith(mediaPrefix),
+    `${stem}.coverSrc must live under ${mediaPrefix}`,
+  );
+  assert.match(workRecord.coverSrc, /\.v\d+\.(?:webp|png|jpe?g)$/);
+  assert.equal(typeof workRecord.neteaseUrl, "string");
+  assert.match(workRecord.neteaseUrl, /^https:\/\/music\.163\.com\/song\?id=\d+/);
+
+  assert.ok(Array.isArray(workRecord.highlights) && workRecord.highlights.length > 0);
+  for (const hl of workRecord.highlights) {
+    assert.ok(typeof hl === "string" && hl.trim().length > 0);
+  }
+
+  assert.ok(Array.isArray(workRecord.stages) && workRecord.stages.length > 0);
+  const stageIds = new Set();
+  let finalStage = null;
+  for (const stage of workRecord.stages) {
+    assert.ok(stage && typeof stage === "object");
+    for (const field of ["id", "stepLabel", "title", "meta", "verdict", "story", "audioSrc"]) {
+      assert.ok(typeof stage[field] === "string" && stage[field].trim().length > 0);
+    }
+    assert.equal(stageIds.has(stage.id), false, `Duplicate stage id "${stage.id}" in ${stem}`);
+    stageIds.add(stage.id);
+    assert.ok(
+      stage.audioSrc.startsWith(mediaPrefix),
+      `${stem} stage "${stage.id}" audioSrc must live under ${mediaPrefix}`,
+    );
+    assert.match(stage.audioSrc, /\.v\d+\.m4a$/);
+    assert.equal(typeof stage.durationSec, "number");
+    assert.ok(Number.isFinite(stage.durationSec) && stage.durationSec > 0);
+    assert.equal(typeof stage.isFinal, "boolean");
+    if (stage.id === workRecord.finalStageId) {
+      finalStage = stage;
+    }
+  }
+  assert.ok(finalStage !== null, `${stem}.finalStageId "${workRecord.finalStageId}" not found in stages`);
+  assert.equal(finalStage.isFinal, true, `${stem} final stage "${finalStage.id}" must have isFinal=true`);
+
+  assert.ok(Array.isArray(workRecord.lyrics));
+  let prevTimeSec = -1;
+  for (const line of workRecord.lyrics) {
+    assert.ok(line && typeof line === "object");
+    assert.equal(typeof line.timeSec, "number");
+    assert.ok(Number.isFinite(line.timeSec) && line.timeSec >= 0);
+    assert.ok(
+      line.timeSec > prevTimeSec,
+      `${stem} lyrics timeSec must strictly increase (${line.timeSec} <= ${prevTimeSec})`,
+    );
+    assert.ok(
+      line.timeSec <= finalStage.durationSec,
+      `${stem} lyric timeSec ${line.timeSec} exceeds finalStage.durationSec ${finalStage.durationSec}`,
+    );
+    assert.ok(typeof line.en === "string" && line.en.trim().length > 0);
+    assert.ok(typeof line.zh === "string" && line.zh.trim().length > 0);
+    prevTimeSec = line.timeSec;
+  }
+}
+
+test("content/creations/*.json 满足作品结构、独立媒体前缀与单调时间轴歌词通用契约", () => {
+  const creationsDir = resolve(SITE_DIR, "content", "creations");
+  const jsonEntries = readdirSync(creationsDir, { withFileTypes: true }).filter(
+    (entry) => entry.isFile() && !entry.name.startsWith(".") && entry.name.endsWith(".json"),
+  );
+  assert.ok(jsonEntries.length > 0, "expected at least one creation JSON under site/content/creations/");
+
+  for (const entry of jsonEntries) {
+    const stem = entry.name.slice(0, -5);
+    const workRecord = JSON.parse(readFileSync(resolve(creationsDir, entry.name), "utf8"));
+    validateCreationWorkRecord(stem, workRecord);
+  }
+
+  // 反例校验：缺 finalStageId 匹配、跨 slug 媒体前缀或非递增歌词时间戳均必须拦截
+  const sample = JSON.parse(
+    readFileSync(resolve(creationsDir, jsonEntries[0].name), "utf8"),
+  );
+  const sampleStem = jsonEntries[0].name.slice(0, -5);
+  assert.throws(() =>
+    validateCreationWorkRecord(sampleStem, { ...sample, finalStageId: "no-such-stage" }),
+  );
+  assert.throws(() =>
+    validateCreationWorkRecord(sampleStem, {
+      ...sample,
+      coverSrc: "/creation-media/other-slug/cover.v1.webp",
+    }),
+  );
+  assert.throws(() =>
+    validateCreationWorkRecord(sampleStem, {
+      ...sample,
+      lyrics: [
+        { timeSec: 20, en: "a", zh: "甲" },
+        { timeSec: 15, en: "b", zh: "乙" },
+      ],
+    }),
+  );
+});
+
+test("update-note-slugs.mjs 保持 comments/note_slugs.json 与 content/notes/*.md 及 content/creations/*.json 完全同步", () => {
   assert.equal(updateNoteSlugs({ check: true }), false);
-  assert.ok(discoverNoteSlugs().length > 0);
+  const repoSlugs = discoverNoteSlugs();
+  assert.ok(repoSlugs.length > 0);
+  assert.ok(repoSlugs.includes("creation-up-to-the-moon"));
 
   const scratch = mkdtempSync(join(tmpdir(), "site-note-slugs-"));
   try {
@@ -214,6 +327,61 @@ test("update-note-slugs.mjs 保持 comments/note_slugs.json 与 content/notes/*.
     assert.equal(
       updateNoteSlugs({ check: true, notesDir, manifestFile }),
       false,
+    );
+
+    // 兄弟目录 creations/*.json 自动派生 creation-<slug> 并做严格校验
+    const creationsDir = join(scratch, "creations");
+    mkdirSync(creationsDir, { recursive: true });
+    writeFileSync(
+      join(creationsDir, "moon-song.json"),
+      JSON.stringify({ slug: "moon-song", title: "Moon Song" }),
+      "utf8",
+    );
+    assert.throws(
+      () => updateNoteSlugs({ check: true, notesDir, manifestFile }),
+      /site\/content\/creations\/\*\.json/,
+    );
+    assert.equal(
+      updateNoteSlugs({ check: false, notesDir, manifestFile }),
+      true,
+    );
+    assert.deepEqual(JSON.parse(readFileSync(manifestFile, "utf8")), [
+      "alpha-post",
+      "creation-moon-song",
+      "zeta-post",
+    ]);
+
+    for (const [badCreationFile, badContent, expectedPattern] of [
+      ["UpperCase.json", '{"slug":"UpperCase"}', /Invalid creation slug/],
+      ["bad space.json", '{"slug":"bad space"}', /Invalid creation slug/],
+      ["bad.dot.json", '{"slug":"bad.dot"}', /Invalid creation slug/],
+      [`${"a".repeat(112)}.json`, JSON.stringify({ slug: "a".repeat(112) }), /Invalid creation slug/],
+      ["online.json", '{"slug":"online"}', /Reserved creation slug/],
+      ["broken.json", "{not-json", /Invalid JSON/],
+      ["mismatch.json", '{"slug":"other-slug"}', /does not match filename/],
+    ]) {
+      const badCreationPath = join(creationsDir, badCreationFile);
+      writeFileSync(badCreationPath, badContent, "utf8");
+      try {
+        assert.throws(() => discoverNoteSlugs(notesDir), expectedPattern);
+      } finally {
+        rmSync(badCreationPath, { force: true });
+      }
+    }
+
+    // 碰撞校验：若札记中已存在同名 creation-moon-song.md，必须报错拦截
+    const collidingNote = join(notesDir, "creation-moon-song.md");
+    writeFileSync(collidingNote, "# collision\n", "utf8");
+    try {
+      assert.throws(() => discoverNoteSlugs(notesDir), /Duplicate comment slug/);
+    } finally {
+      rmSync(collidingNote, { force: true });
+    }
+
+    // 显式传入不存在的 creationsDir 时必须报错而不静默忽略
+    assert.throws(
+      () => discoverNoteSlugs(notesDir, { creationsDir: join(scratch, "missing-creations") }),
+      /Creations content directory not found/,
     );
 
     for (const invalidFile of [

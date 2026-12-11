@@ -174,9 +174,67 @@ class NoteSlugManifestTests(TestCase):
         )
         discovered = discover_content_note_slugs(DEFAULT_CONTENT_NOTES_DIR)
         self.assertGreater(len(discovered), 0)
+        self.assertIn("creation-up-to-the-moon", discovered)
         self.assertEqual(raw_manifest, discovered)
         self.assertEqual(len(raw_manifest), len(set(raw_manifest)))
         self.assertEqual(get_valid_note_slugs(), frozenset(discovered))
+
+    def test_discover_content_note_slugs_merges_and_validates_creations(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ceilf6-creations-") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            notes_dir = tmp_root / "notes"
+            notes_dir.mkdir()
+            (notes_dir / "zeta-note.md").write_text("# z\n", encoding="utf-8")
+            (notes_dir / "alpha-note.md").write_text("# a\n", encoding="utf-8")
+
+            # Absent sibling creations/ directory is tolerated cleanly
+            self.assertEqual(
+                discover_content_note_slugs(notes_dir),
+                ["alpha-note", "zeta-note"],
+            )
+
+            # Explicit non-existent creations_dir raises FileNotFoundError
+            with self.assertRaises(FileNotFoundError):
+                discover_content_note_slugs(
+                    notes_dir, creations_dir=tmp_root / "missing-creations"
+                )
+
+            creations_dir = tmp_root / "creations"
+            creations_dir.mkdir()
+            (creations_dir / "moon-track.json").write_text(
+                '{"slug": "moon-track"}', encoding="utf-8"
+            )
+            self.assertEqual(
+                discover_content_note_slugs(notes_dir),
+                ["alpha-note", "creation-moon-track", "zeta-note"],
+            )
+
+            invalid_creations = [
+                ("UpperCase.json", '{"slug": "UpperCase"}'),
+                ("bad space.json", '{"slug": "bad space"}'),
+                ("bad.dot.json", '{"slug": "bad.dot"}'),
+                (f"{'a' * 112}.json", json.dumps({"slug": "a" * 112})),
+                ("online.json", '{"slug": "online"}'),
+                ("broken.json", "{not-json"),
+                ("mismatch.json", '{"slug": "different"}'),
+            ]
+            for bad_name, bad_body in invalid_creations:
+                with self.subTest(bad_name=bad_name):
+                    bad_file = creations_dir / bad_name
+                    bad_file.write_text(bad_body, encoding="utf-8")
+                    try:
+                        with self.assertRaises(ImproperlyConfigured):
+                            discover_content_note_slugs(notes_dir)
+                    finally:
+                        bad_file.unlink(missing_ok=True)
+
+            colliding = notes_dir / "creation-moon-track.md"
+            colliding.write_text("# collision\n", encoding="utf-8")
+            try:
+                with self.assertRaises(ImproperlyConfigured):
+                    discover_content_note_slugs(notes_dir)
+            finally:
+                colliding.unlink(missing_ok=True)
 
     def test_standalone_manifest_system_check_and_slug_validation(self) -> None:
         self.assertEqual(
