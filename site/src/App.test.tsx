@@ -40,8 +40,8 @@ beforeEach(() => {
         new Response(
           JSON.stringify({
             session: {
-              slug: "paper-thesis",
-              title: "本科毕设实验",
+              slug: "harness-study",
+              title: "Agent harness 研究",
               subtitle: "",
               sourceTool: "agy",
               workspaceLabel: "~/Desktop/workspace/paper",
@@ -116,7 +116,7 @@ describe("routes", () => {
     expect(screen.getByTestId("page-creation-online")).toBeInTheDocument();
     u2.unmount();
 
-    const u3 = at("/creation/online/paper-thesis");
+    const u3 = at("/creation/online/harness-study");
     expect(screen.getByTestId("page-creation-session")).toBeInTheDocument();
     u3.unmount();
   });

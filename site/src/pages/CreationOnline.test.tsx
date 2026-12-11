@@ -44,8 +44,8 @@ describe("CreationOnline 实时同步会话列表页", () => {
             JSON.stringify({
               sessions: [
                 {
-                  slug: "paper-thesis",
-                  title: "本科毕设 · Web Agent Harness 实验",
+                  slug: "harness-study",
+                  title: "Agent harness 研究",
                   subtitle: "多卡并行评测实时进展",
                   sourceTool: "agy",
                   workspaceLabel: "~/Desktop/workspace/paper",
@@ -86,8 +86,8 @@ describe("CreationOnline 实时同步会话列表页", () => {
 
     renderCreationOnline();
 
-    const activeCard = await screen.findByTestId("creation-session-card-paper-thesis");
-    expect(activeCard).toHaveAttribute("href", "/creation/online/paper-thesis");
+    const activeCard = await screen.findByTestId("creation-session-card-harness-study");
+    expect(activeCard).toHaveAttribute("href", "/creation/online/harness-study");
     expect(activeCard).toHaveTextContent("实时运行中");
     expect(activeCard).toHaveTextContent("需授权码或授权账号");
     expect(activeCard).toHaveTextContent("已发布 · 列表可见");
@@ -135,7 +135,7 @@ describe("CreationOnline 实时同步会话列表页", () => {
             JSON.stringify({
               sessions: [
                 {
-                  slug: "paper-thesis",
+                  slug: "harness-study",
                   title: "恢复后的毕设会话",
                   subtitle: "",
                   sourceTool: "agy",
@@ -179,7 +179,7 @@ describe("CreationOnline 实时同步会话列表页", () => {
     });
 
     expect(screen.queryByTestId("creation-maintenance-banner")).toBeNull();
-    expect(screen.getByTestId("creation-session-card-paper-thesis")).toHaveTextContent(
+    expect(screen.getByTestId("creation-session-card-harness-study")).toHaveTextContent(
       "恢复后的毕设会话",
     );
     expect(screen.queryAllByTestId("site-toast")).toHaveLength(0);

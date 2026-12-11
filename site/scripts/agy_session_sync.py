@@ -978,7 +978,7 @@ def redact_text_layer2(
 
     text = ASCII_COLON_KV_RE.sub(_ascii_colon_repl, text)
 
-    # Rule 4f: Chinese credential labels (`授权码: ...` & prose apposition `把授权码 <val> 交给导师`)
+    # Rule 4f: Chinese credential labels (`授权码: ...` & prose apposition `把授权码 <val> 交给协作者`)
     def _zh_colon_repl(match: re.Match[str]) -> str:
         pre, label, post, sep, raw_val = (
             match.group(1),
@@ -1522,7 +1522,7 @@ class _TranscriptFileCache:
 
 
 class AgyTranscriptAdapter(SessionSourceAdapter):
-    """Read-only collector for Antigravity CLI (`~/.gemini/antigravity-cli/brain/<id>/...`)."""
+    """Read-only local session transcript collector (`~/.gemini/antigravity-cli/brain/<id>/...`)."""
 
     source_tool = "agy"
 
@@ -1904,10 +1904,10 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
             )
 
         workspace_path = self._resolve_workspace_path(session_cfg)
-        workspace_label = (
-            str(session_cfg.get("workspace_label") or "")
-            or HOME_USER_PATH_RE.sub("~", workspace_path)
-        )
+        if "workspace_label" in session_cfg and session_cfg.get("workspace_label") is not None:
+            workspace_label = str(session_cfg.get("workspace_label"))
+        else:
+            workspace_label = HOME_USER_PATH_RE.sub("~", workspace_path)
         git_branch = read_git_branch_readonly(workspace_path) if workspace_path else ""
 
         # Correlate live `agy` process & direct background child tasks from read-only `ps`
@@ -3134,9 +3134,11 @@ def cmd_add(args: argparse.Namespace) -> int:
     }
     if args.workspace:
         entry["workspace_path"] = str(Path(args.workspace).expanduser())
-    if args.title:
+    if args.workspace_label is not None:
+        entry["workspace_label"] = args.workspace_label.strip()
+    if args.title is not None:
         entry["title"] = args.title.strip()
-    if args.subtitle:
+    if args.subtitle is not None:
         entry["subtitle"] = args.subtitle.strip()
     sessions.append(entry)
     cfg["sessions"] = sessions
@@ -3337,8 +3339,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--source-tool", default="agy")
     p_add.add_argument("--source-id", required=True)
     p_add.add_argument("--workspace", default="")
-    p_add.add_argument("--title", default="")
-    p_add.add_argument("--subtitle", default="")
+    p_add.add_argument("--workspace-label", default=None)
+    p_add.add_argument("--title", default=None)
+    p_add.add_argument("--subtitle", default=None)
     p_add.add_argument("--server-origin", default="")
     p_add.add_argument("--sync-token-env", default="")
     p_add.set_defaults(func=cmd_add)

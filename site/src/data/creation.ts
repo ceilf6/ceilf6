@@ -649,10 +649,8 @@ export async function unlockCreationSession(
 
 export function formatSourceToolLabel(sourceTool: string): string {
   const lower = sourceTool.trim().toLowerCase();
-  if (lower === "agy" || lower === "antigravity") return "Antigravity CLI";
-  if (lower === "claude" || lower === "claude-code") return "Claude Code";
-  if (lower === "codex") return "Codex CLI";
-  return sourceTool || "AI Agent";
+  if (!lower) return "AI Agent";
+  return "AI Agent";
 }
 
 export function formatEffectiveStatusLabel(status: EffectiveSessionStatus): string {

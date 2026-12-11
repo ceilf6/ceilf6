@@ -23,7 +23,7 @@ const CREATION_ENTRIES: readonly CreationEntry[] = [
     title: "实时同步 · AI 研究会话终端",
     subtitle: "同步展示课题研究会话的完整推理历史、工具调用与后台实验进度",
     description:
-      "本机守护进程以纯只读零干扰方式增量采集研究工作区的 AI 编程会话（支持 Antigravity CLI，并兼容多会话并行扩展），支持从最新步骤一路回翻至开篇上下文、查看实时运行中的后台评测任务，并提供可选授权码与专属账号访问保护；已结束会话亦永久归档留存。",
+      "本机守护进程以纯只读零干扰方式增量采集研究工作区的 AI 研究与工程会话（支持多会话并行同步与断网幂等续传），可查看核心对话与完整执行轨迹、实时跟进后台实验任务，并提供可选授权码与专属账号访问保护；已结束会话亦永久归档留存。",
     highlights: ["纯只读零干扰采集", "全历史无断层回翻", "后台任务实时抽屉", "可选授权码与专属账号"],
     to: "/creation/online",
     actionLabel: "查看实时进展",
@@ -43,7 +43,7 @@ export default function Creation() {
             <span className="creation-eyebrow">RESEARCH &amp; CREATION</span>
             <h1 className="creation-headline">研究创作</h1>
             <p className="creation-subtitle">
-              课题探索、实验设计与人机协同研究记录，让导师与合作者随时同步完整上下文与实时进展
+              课题探索、实验设计与人机协同研究记录，实时同步完整上下文与最新进展
             </p>
           </header>
 

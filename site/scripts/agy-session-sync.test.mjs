@@ -337,7 +337,7 @@ try:
         f"口令: {secrets[15]}",
         f"密码: {secrets[16]}",
         f"同步密钥: {secrets[17]}",
-        f"运行命令：把授权码 {secrets[18]} 交给导师",
+        f"运行命令：把授权码 {secrets[18]} 交给协作者",
         f"api_key: {secrets[19]}",
         f"X-Api-Key: {secrets[20]}",
         f"password: {secrets[21]}",
@@ -624,7 +624,7 @@ step_bytes = len(json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")
 assert step_bytes <= 24576, f"Step exceeded 24576 B: {step_bytes}"
 
 envelope_bytes = sync_mod.encode_sync_payload({
-    "session": {"slug": "paper-thesis", "sourceTool": "agy", "sourceSessionId": "128f6015-362e-4fdc-8f03-1a78a790ceb8"},
+    "session": {"slug": "harness-study", "sourceTool": "agy", "sourceSessionId": "128f6015-362e-4fdc-8f03-1a78a790ceb8"},
     "prevAckStepIndex": -1,
     "batchEndStepIndex": 0,
     "steps": [sanitized],
