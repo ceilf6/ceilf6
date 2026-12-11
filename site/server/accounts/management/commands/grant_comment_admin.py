@@ -2,44 +2,20 @@
 
 from __future__ import annotations
 
-from importlib import import_module
 from typing import Any
 
 from allauth.account.models import EmailAddress
-from django.conf import settings
 from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
-from django.contrib.sessions.models import Session
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 from django.db import transaction
 
 from accounts.models import User
-
-DB_BACKED_SESSION_ENGINES = frozenset(
-    {
-        "django.contrib.sessions.backends.db",
-        "django.contrib.sessions.backends.cached_db",
-    }
+from accounts.services import (
+    DB_BACKED_SESSION_ENGINES,
+    invalidate_user_sessions as _invalidate_user_sessions,
+    invalidate_user_sessions_with_warning,
 )
-
-
-def _invalidate_user_sessions(user_pk: int) -> int:
-    """Delete all active DB-backed sessions belonging to user_pk outside write lock."""
-    target_uid = str(user_pk)
-    keys_to_delete: list[str] = []
-    for session in Session.objects.all().iterator():
-        try:
-            decoded = session.get_decoded()
-        except Exception:  # noqa: BLE001
-            continue
-        if str(decoded.get("_auth_user_id")) == target_uid:
-            keys_to_delete.append(session.session_key)
-    if not keys_to_delete:
-        return 0
-    session_store_cls = import_module(settings.SESSION_ENGINE).SessionStore
-    for session_key in keys_to_delete:
-        session_store_cls(session_key).delete()
-    return len(keys_to_delete)
 
 
 class Command(BaseCommand):
@@ -141,16 +117,9 @@ class Command(BaseCommand):
                 ).exists()
 
         if revoke:
-            if settings.SESSION_ENGINE in DB_BACKED_SESSION_ENGINES:
-                invalidated = _invalidate_user_sessions(user_pk)
-            else:
-                invalidated = 0
-                self.stderr.write(
-                    self.style.WARNING(
-                        f"WARNING: SESSION_ENGINE={settings.SESSION_ENGINE!r} is not "
-                        "database-backed; active sessions could not be purged."
-                    )
-                )
+            invalidated = invalidate_user_sessions_with_warning(
+                user_pk, stderr=self.stderr, style=self.style
+            )
             if is_superuser_flag:
                 self.stderr.write(
                     self.style.WARNING(

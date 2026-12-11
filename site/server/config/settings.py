@@ -37,6 +37,17 @@ TOKENSIG_REPORT_RATE_LIMITS = {
 }
 TOKENSIG_ROTATE_RATE_LIMITS = ((5, 3600),)
 TOKENSIG_DELETE_DEVICE_RATE_LIMITS = ((30, 60),)
+CREATION_ENABLED = _RUNTIME.creation_enabled
+CREATION_DISABLE_FILE = _RUNTIME.creation_disable_file
+CREATION_HEARTBEAT_STALE_SECONDS = 180
+CREATION_UNLOCK_RATE_LIMITS = {
+    "ip_slug": ((10, 900),),
+    "ip": ((30, 900),),
+}
+CREATION_SYNC_RATE_LIMITS = {
+    "ip": ((360, 60),),
+    "token": ((300, 60),),
+}
 COMMENT_RATE_LIMITS = {
     "guest_ip": (
         (5, 60),
@@ -60,6 +71,7 @@ INSTALLED_APPS = [
     "accounts.apps.AccountsConfig",
     "comments.apps.CommentsConfig",
     "tokensig.apps.TokenSigConfig",
+    "creation.apps.CreationConfig",
     "allauth",
     "allauth.account",
 ]
@@ -67,12 +79,14 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "config.middleware.DynamicRouteNoStoreMiddleware",
+    "creation.middleware.CreationKillSwitchMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "allauth.account.middleware.AccountMiddleware",
+    "creation.middleware.CreationUnlockCookieMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 
