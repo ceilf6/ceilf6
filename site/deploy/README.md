@@ -14,6 +14,7 @@
 | `/opt/wangjinghong/shared/venv` | 原子软链 | 指向当前生效版本对应的 `venvs/<req_sha>`（发布与回退同步原子切换） |
 | `/opt/wangjinghong/shared/.maintenance` | 瞬态维护屏障 | 含迁移发布或数据库恢复期间由脚本自动创建，Nginx 动态路由返回 `503 no-store`，验活通过后自动解除 |
 | `/opt/wangjinghong/shared/.tokensig-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/tokensig/*` 免重启秒级降级（API 返回 `503`，短链 `/u/` 对普通 UA `302` 跳转 `/workshop/tokensig`、对 `LarkUrl` 爬虫返回不含用户数据的 `200` 通用 HTML），主站 `/api/me/` 与评论零中断 |
+| `/opt/wangjinghong/shared/.creation-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/creation/*`（含缺 CSRF 的 `POST /unlock/`）由 `CreationKillSwitchMiddleware` 免重启秒级返回 `503 no-store`，受保护正文零下发、零写入，主站 `/api/me/`、评论与 `tokenSig` 零中断 |
 | `/opt/wangjinghong/current` | 原子软链 | 指向当前生效的 `releases/<release_id>`（维护 `.release-history` 激活栈） |
 | `/etc/wangjinghong/server.env` | `root:root` (`0600` 或 `root:www-data 0640`) | `systemd` `EnvironmentFile` 格式生产配置（严禁 `export ` 前缀或宽于 `0640` 的权限） |
 | `/var/lib/wangjinghong/db.sqlite3` | `www-data:www-data` (`0640`) | SQLite WAL 主数据库（含 `-wal`、`-shm`） |
@@ -60,6 +61,9 @@
    # TOKENSIG_EXTRA_REDIRECT_HOSTS=
    # 留空为多企业租户免介入开放预览模式；如需锁定到特定飞书应用可填逗号分隔的 Verification Token
    # TOKENSIG_FEISHU_VERIFICATION_TOKENS=
+   # 研究创作实时会话同步可选配置（均有安全默认值）
+   CREATION_ENABLED=true
+   # CREATION_DISABLE_FILE=/opt/wangjinghong/shared/.creation-disabled
    EOF
      chown root:root /etc/wangjinghong/server.env
      chmod 0600 /etc/wangjinghong/server.env
@@ -148,6 +152,20 @@
   rm -f /opt/wangjinghong/shared/.tokensig-disabled
   ```
 
+- **研究创作（`/api/creation/*`）免重启秒级热熔断与恢复**：
+
+  在生产目录布局下，未显式配置 `CREATION_DISABLE_FILE` 时默认监测 `/opt/wangjinghong/shared/.creation-disabled`（`touch` / `rm -f` 即刻生效，无需重启 `wangjinghong-api`；若通过修改 `/etc/wangjinghong/server.env` 中的 `CREATION_ENABLED=false/true` 切换，则需执行 `systemctl restart wangjinghong-api` 重载环境变量）：
+
+  ```bash
+  # 立即熔断全部 /api/creation/* 读写与解锁端点（统一返回 503 service_unavailable）
+  touch /opt/wangjinghong/shared/.creation-disabled
+
+  # 立即恢复
+  rm -f /opt/wangjinghong/shared/.creation-disabled
+  ```
+
+  若本机同步守护进程因会话被站主删除（`410 session_deleted`）或来源冲突（`409 source_mismatch`）进入单会话暂停态（`haltedReason`），在排障或重建会话后可执行 `python3 ~/.local/share/agy-session-sync/agy_session_sync.py reset --slug <slug>`（加 `--full` 同时清空本地游标摘要缓存）恢复同步。
+
 ---
 
 ## 4. 自动回退机制与手动故障回退
@@ -167,6 +185,8 @@
   > **评论楼中楼迁移（`comments.0002_comment_replies`）的回退影响**：该迁移为 `comments_comment` 新增 `parent` / `reply_to` 两个自引用外键、`comments_parent_id_id_idx` 复合索引与合并 CHECK `comments_reply_thread_shape`，因此**纯代码回退到引入回复功能之前的版本会被 schema 门禁拒绝**（`fks constraints differ` / `checks constraints differ`），只能向前修复，或用 `rollback --to <上一版本> --restore-db <迁移前快照>`（会丢弃迁移后产生的数据）。同一迁移下的**纯代码回退（schema 相同）是安全的**：S1 已落地根列表 `parent__isnull=True` 过滤与删除端点的 `expectedReplyCount` 核对，有回复的根评论在未携带确认数时返回 `409 reply_count_changed`，整楼不会被无声删除。该迁移还会在 SQLite 表重建前后保存并恢复 `sqlite_sequence` 高水位，避免复用已删除评论的主键 id。
 
   > **tokenSig 表迁移（`tokensig.0001_initial`）的回退兼容**：`TokenSigProfile.user` 对 `accounts_user` 采用 `db_constraint=False`，不会在 SQLite 中引入指向既有表的 `NO ACTION` 入站外键，因此不带 `--restore-db` 的纯代码回退可通过 `sqlite_ops.py verify-schema --allow-newer-migrations` 门禁（回归测试见 `site/deploy/tests/test_tokensig_rollback.py`）。
+
+  > **研究创作表迁移（`creation.0001_initial`）的回退兼容**：`SyncedSessionAccess.user` 对 `accounts_user` 同样采用 `db_constraint=False`，不会在 SQLite 中向既有 `accounts_user` 表引入入站外键约束，因此不带 `--restore-db` 的纯代码回退可通过 `sqlite_ops.py verify-schema --allow-newer-migrations` 门禁且旧版登录/设置/评论读写无损（回归测试见 `site/deploy/tests/test_creation_rollback.py`）。
 
 - **回退到指定历史版本并恢复指定数据库快照**（注意：`db-<timestamp>-<migrating_release_id>.sqlite3` 保存的是 `<migrating_release_id>` **执行迁移之前**的数据库状态，因此 `--to` 应指定与之表结构匹配的**前一稳定版本 `<previous_release_id>`**；工具会在开放流量前对目标版本强制执行 `sqlite_ops.py verify-schema` 校验双向迁移图与 ORM 业务表读取兼容性，不匹配或中途异常将自动自愈恢复原版本与原服务）：
 
