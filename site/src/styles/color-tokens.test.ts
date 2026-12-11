@@ -811,7 +811,34 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
 
     // 自动发现全站操作按钮与导航胶囊选择器（排除 AGENTS.md 明确列出的四类低强调外壳控件豁免）
     const actionSelectorRe =
-      /(?:-(?:btn|back|back-link|repo-link)|\.original-link|\.site-header-login)$/;
+      /(?:-(?:btn(?:-[a-z0-9]+)*|back|back-link|repo-link|netease-link|refresh)|\.original-link|\.site-header-login|\.tokensig-var-pill)$/;
+    const requiredCoveredSelectors = [
+      ".tokensig-btn-primary",
+      ".tokensig-btn-secondary",
+      ".tokensig-btn-ghost",
+      ".tokensig-btn-danger",
+      ".tokensig-back-link",
+      ".tokensig-repo-link",
+      ".tokensig-seg-btn",
+      ".tokensig-tab-btn",
+      ".tokensig-clear-btn",
+      ".tokensig-var-pill",
+      ".creation-online-back",
+      ".creation-online-refresh",
+      ".creation-online-retry-btn",
+      ".creation-session-back",
+      ".creation-session-action-btn",
+      ".creation-side-follow-btn",
+      ".creation-fold-btn",
+      ".creation-work-back",
+      ".creation-netease-link",
+      ".creation-lyric-btn",
+      ".site-header-login",
+      ".note-comments-btn",
+      ".note-comment-reply-btn",
+      ".note-back",
+      ".viewer-screen .original-link",
+    ];
     const lowEmphasisChromeExemptions = new Set([
       ".note-comment-delete-trigger",
       ".account-logout-btn",
@@ -855,7 +882,11 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       }
     }
 
-    expect(discoveredActionSelectors.size).toBeGreaterThanOrEqual(20);
+    const missingCovered = requiredCoveredSelectors.filter(
+      (sel) => !discoveredActionSelectors.has(sel),
+    );
+    expect(missingCovered).toEqual([]);
+    expect(discoveredActionSelectors.size).toBeGreaterThanOrEqual(26);
     expect(grayButtonViolations).toEqual([]);
   });
 });
