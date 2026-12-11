@@ -6,7 +6,7 @@ import {
   useState,
   type FormEvent,
 } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 import { PageTransition } from "../components/PageTransition";
 import { useToast } from "../components/ToastProvider";
 import { SessionMarkdown } from "../components/creation/SessionMarkdown";
@@ -20,7 +20,9 @@ import {
   formatSourceToolLabel,
   formatUnlockMethodLabel,
   isCreationServiceUnavailable,
+  isDialogueStep,
   unlockCreationSession,
+  type CreationViewMode,
   type PublicSessionCard,
   type SyncedStep,
   type UnlockedSessionDetail,
@@ -71,14 +73,36 @@ function formatStepRoleLabel(step: SyncedStep): string {
   }
 }
 
-function StepCard({ step }: { step: SyncedStep }) {
+function resolveUrlViewMode(sp: URLSearchParams): CreationViewMode {
+  return sp.get("view") === "full" ? "full" : "dialogue";
+}
+
+function StepCard({
+  step,
+  viewMode,
+}: {
+  step: SyncedStep;
+  viewMode: CreationViewMode;
+}) {
   const [thoughtOpen, setThoughtOpen] = useState(false);
   const [toolOutputOpen, setToolOutputOpen] = useState(step.kind !== "tool");
 
-  const hasThought = Boolean(step.thinkingText.trim());
-  const hasTools = step.toolCalls.length > 0;
+  const isFullMode = viewMode === "full";
+  const hasThought = isFullMode && Boolean(step.thinkingText.trim());
+  const hasTools = isFullMode && step.toolCalls.length > 0;
   const hasContent = Boolean(step.contentMd.trim());
   const totalTokens = step.inputTokens + step.outputTokens;
+  const rightMetaText = isFullMode
+    ? `#${step.stepIndex}${
+        step.createdAtSource ? ` · ${formatShortTime(step.createdAtSource)}` : ""
+      }${
+        totalTokens > 0
+          ? ` · in ${step.inputTokens.toLocaleString()} / out ${step.outputTokens.toLocaleString()}`
+          : ""
+      }`
+    : step.createdAtSource
+      ? formatShortTime(step.createdAtSource)
+      : "";
 
   return (
     <article
@@ -98,13 +122,7 @@ function StepCard({ step }: { step: SyncedStep }) {
             <span className="creation-step-error-tag">异常</span>
           )}
         </span>
-        <span>
-          #{step.stepIndex}
-          {step.createdAtSource ? ` · ${formatShortTime(step.createdAtSource)}` : ""}
-          {totalTokens > 0
-            ? ` · in ${step.inputTokens.toLocaleString()} / out ${step.outputTokens.toLocaleString()}`
-            : ""}
-        </span>
+        {rightMetaText && <span>{rightMetaText}</span>}
       </header>
 
       {hasThought && (
@@ -169,6 +187,8 @@ function StepCard({ step }: { step: SyncedStep }) {
 
 export default function CreationSession() {
   const { slug = "" } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlViewMode = resolveUrlViewMode(searchParams);
   const { status: sessionStatus, session: viewerSession, refresh: refreshViewerSession } =
     useSession();
   const viewerUserId = viewerSession?.user?.id ?? null;
@@ -199,6 +219,9 @@ export default function CreationSession() {
   const [tasksOpen, setTasksOpen] = useState(true);
   const [autoFollow, setAutoFollow] = useState(false);
   const [liveAppendSeq, setLiveAppendSeq] = useState(0);
+  const [viewMode, setViewMode] = useState<CreationViewMode>(urlViewMode);
+  const viewModeRef = useRef<CreationViewMode>(viewMode);
+  viewModeRef.current = viewMode;
 
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
@@ -295,7 +318,11 @@ export default function CreationSession() {
       const rev = payload.pagination.currentRevision;
       const nextMap = new Map<number, SyncedStep>();
       const nextKnown = new Set<number>();
-      for (const s of payload.steps) {
+      const initialSteps =
+        viewModeRef.current === "dialogue"
+          ? payload.steps.filter((s) => isDialogueStep(s))
+          : payload.steps;
+      for (const s of initialSteps) {
         nextMap.set(s.stepIndex, s);
         nextKnown.add(s.stepIndex);
       }
@@ -330,9 +357,9 @@ export default function CreationSession() {
     [clearTimers],
   );
 
-  const loadInitialDetailRef = useRef<((fromProbe?: boolean) => Promise<void>) | null>(
-    null,
-  );
+  const loadInitialDetailRef = useRef<
+    ((fromProbe?: boolean, modeOverride?: CreationViewMode) => Promise<void>) | null
+  >(null);
 
   const scheduleMaintenanceProbe = useCallback(
     (expectedEpoch: number) => {
@@ -363,7 +390,8 @@ export default function CreationSession() {
   }, [resetLoadedSessionView, scheduleMaintenanceProbe]);
 
   const loadInitialDetail = useCallback(
-    async (fromProbe = false) => {
+    async (fromProbe = false, modeOverride?: CreationViewMode) => {
+      const targetMode = modeOverride ?? viewModeRef.current;
       if (!slug) {
         resetLoadedSessionView();
         serviceUnavailableRef.current = false;
@@ -385,7 +413,10 @@ export default function CreationSession() {
       setLoadError(null);
 
       try {
-        const detail = await fetchCreationSessionDetail(slug, ctrl.signal);
+        const detail = await fetchCreationSessionDetail(slug, {
+          mode: targetMode,
+          signal: ctrl.signal,
+        });
         if (!mountedRef.current || ctrl.signal.aborted || epoch !== requestEpochRef.current) {
           return;
         }
@@ -446,24 +477,52 @@ export default function CreationSession() {
 
   loadInitialDetailRef.current = loadInitialDetail;
 
-  // 监听 slug 与登录账号 viewerUserId 切换，清场并重拉首屏
-  const lastFetchedContextRef = useRef<{ slug: string; userId: number | null } | null>(
-    null,
-  );
+  // 监听 slug、登录账号 viewerUserId 与视图模式 urlViewMode 切换，清场并重拉首屏
+  const lastFetchedContextRef = useRef<{
+    slug: string;
+    userId: number | null;
+    mode: CreationViewMode;
+  } | null>(null);
   useEffect(() => {
     if (sessionStatus === "loading") return;
     const prev = lastFetchedContextRef.current;
-    if (prev && prev.slug === slug && prev.userId === viewerUserId) {
+    if (
+      prev &&
+      prev.slug === slug &&
+      prev.userId === viewerUserId &&
+      prev.mode === urlViewMode
+    ) {
       return;
     }
-    lastFetchedContextRef.current = { slug, userId: viewerUserId };
+    lastFetchedContextRef.current = { slug, userId: viewerUserId, mode: urlViewMode };
+    viewModeRef.current = urlViewMode;
+    setViewMode(urlViewMode);
     serviceUnavailableRef.current = false;
     maintAttemptRef.current = 0;
     setServiceUnavailable(false);
-    setPasscodeInput("");
-    setPasscodeFieldError(null);
-    void loadInitialDetail(false);
-  }, [slug, sessionStatus, viewerUserId, loadInitialDetail]);
+    if (!prev || prev.slug !== slug || prev.userId !== viewerUserId) {
+      setPasscodeInput("");
+      setPasscodeFieldError(null);
+    }
+    void loadInitialDetail(false, urlViewMode);
+  }, [slug, sessionStatus, viewerUserId, urlViewMode, loadInitialDetail]);
+
+  const handleToggleViewMode = useCallback(() => {
+    const nextMode: CreationViewMode =
+      viewModeRef.current === "dialogue" ? "full" : "dialogue";
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (nextMode === "full") {
+          next.set("view", "full");
+        } else {
+          next.delete("view");
+        }
+        return next;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
 
   // 页面标题同步
   const activeTitle = unlockedSession?.title || lockedCard?.title || slug;
@@ -521,12 +580,14 @@ export default function CreationSession() {
       let shouldContinue = true;
       let appendedNewStep = false;
 
+      const activeMode = viewModeRef.current;
       while (shouldContinue && pagesFetched < MAX_REVISION_PAGES_PER_POLL) {
         const res = await fetchCreationStepsSince(
           slug,
           {
             generation: gen,
             sinceRevision: lastRevisionRef.current,
+            mode: activeMode,
           },
           ctrl.signal,
         );
@@ -549,9 +610,13 @@ export default function CreationSession() {
 
         setUnlockedSession(res.session);
 
-        if (res.steps.length > 0) {
+        const modeFilteredSteps =
+          activeMode === "dialogue"
+            ? res.steps.filter((s) => isDialogueStep(s))
+            : res.steps;
+        if (modeFilteredSteps.length > 0) {
           const visibleIncoming: SyncedStep[] = [];
-          for (const step of res.steps) {
+          for (const step of modeFilteredSteps) {
             if (
               hasMoreHistoryRef.current &&
               windowStartRef.current !== null &&
@@ -692,6 +757,7 @@ export default function CreationSession() {
             {
               generation: gen,
               beforeStepIndex: cursorBefore,
+              mode: viewModeRef.current,
             },
             ctrl.signal,
           );
@@ -709,9 +775,13 @@ export default function CreationSession() {
             return;
           }
 
+          const incomingSteps =
+            viewModeRef.current === "dialogue"
+              ? res.steps.filter((s) => isDialogueStep(s))
+              : res.steps;
           const newHasMore = Boolean(res.pagination.hasMoreHistory);
           let minIncoming = windowStartRef.current ?? cursorBefore;
-          for (const s of res.steps) {
+          for (const s of incomingSteps) {
             if (s.stepIndex < minIncoming) {
               minIncoming = s.stepIndex;
             }
@@ -734,7 +804,7 @@ export default function CreationSession() {
             }
           }
 
-          for (const s of [...res.steps, ...promotedFromStash]) {
+          for (const s of [...incomingSteps, ...promotedFromStash]) {
             knownVisibleIndicesRef.current.add(s.stepIndex);
           }
 
@@ -747,7 +817,7 @@ export default function CreationSession() {
           setNextBeforeStepIndex(newNextBefore);
           setStepsByIndex((prevMap) => {
             const nextMap = new Map(prevMap);
-            for (const step of [...res.steps, ...promotedFromStash]) {
+            for (const step of [...incomingSteps, ...promotedFromStash]) {
               const existing = nextMap.get(step.stepIndex);
               if (!existing || step.revision > existing.revision) {
                 nextMap.set(step.stepIndex, step);
@@ -824,6 +894,7 @@ export default function CreationSession() {
       const unlocked = await unlockCreationSession(slug, trimmed, {
         csrfToken: viewerSession?.csrfToken ?? "",
         signal: ctrl.signal,
+        mode: viewModeRef.current,
         refreshCsrfToken: async () => {
           const latest = await refreshViewerSession();
           return latest?.csrfToken ?? "";
@@ -892,6 +963,17 @@ export default function CreationSession() {
             </Link>
             {unlockedSession && !serviceUnavailable && (
               <div className="creation-session-nav-actions">
+                <button
+                  type="button"
+                  className={`creation-session-action-btn${
+                    viewMode === "full" ? " is-active" : ""
+                  }`}
+                  aria-pressed={viewMode === "full"}
+                  data-testid="creation-view-mode-toggle"
+                  onClick={handleToggleViewMode}
+                >
+                  {viewMode === "full" ? "● 完整轨迹（切回纯对话）" : "查看完整轨迹"}
+                </button>
                 <button
                   type="button"
                   className={`creation-session-action-btn${
@@ -1120,6 +1202,11 @@ export default function CreationSession() {
                   <span className="creation-stat-pill">
                     代理：{unlockedSession.agentCount}
                   </span>
+                  {unlockedSession.dialogueCount !== undefined && (
+                    <span className="creation-stat-pill">
+                      核心对话：{unlockedSession.dialogueCount}
+                    </span>
+                  )}
                   <span className="creation-stat-pill">
                     总步数：{unlockedSession.stepCount}
                   </span>
@@ -1183,7 +1270,9 @@ export default function CreationSession() {
                   data-testid="creation-history-pagination"
                 >
                   <span className="creation-history-info">
-                    当前展示自第 #{windowStartStepIndex ?? 0} 步起的最新上下文（更早还有历史步骤）
+                    {viewMode === "dialogue"
+                      ? `当前展示最新 ${orderedSteps.length} 条核心对话（更早还有历史对话记录）`
+                      : `当前展示自第 #${windowStartStepIndex ?? 0} 步起的最新上下文（更早还有历史步骤）`}
                   </span>
                   <div className="creation-history-btns">
                     <button
@@ -1194,7 +1283,9 @@ export default function CreationSession() {
                     >
                       {loadingHistoryMode === "page"
                         ? "加载中…"
-                        : "↑ 加载更早历史（80 步）"}
+                        : viewMode === "dialogue"
+                          ? "↑ 加载更早对话（80 条）"
+                          : "↑ 加载更早历史（80 步）"}
                     </button>
                     <button
                       type="button"
@@ -1213,11 +1304,13 @@ export default function CreationSession() {
               <div className="creation-stream" data-testid="creation-step-stream">
                 {orderedSteps.length === 0 ? (
                   <div className="creation-stream-empty">
-                    会话已连接，等待首个同步步骤写入…
+                    {viewMode === "dialogue" && unlockedSession.stepCount > 0
+                      ? `当前尚无文字对话记录（已有 ${unlockedSession.stepCount} 步工具执行轨迹，可点击右上角「查看完整轨迹」查看）。`
+                      : "会话已连接，等待首个同步步骤写入…"}
                   </div>
                 ) : (
                   orderedSteps.map((step) => (
-                    <StepCard key={step.stepIndex} step={step} />
+                    <StepCard key={step.stepIndex} step={step} viewMode={viewMode} />
                   ))
                 )}
                 <div ref={streamEndRef} />

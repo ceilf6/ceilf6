@@ -12,6 +12,7 @@ export type UnlockMethod =
 
 export type SyncedStepKind = "user" | "assistant" | "tool" | "system";
 export type SyncedStepStatus = "running" | "done" | "error";
+export type CreationViewMode = "dialogue" | "full";
 
 export interface RunningTaskItem {
   id: string;
@@ -52,6 +53,7 @@ export interface UnlockedSessionDetail extends PublicSessionCard {
   activeModel: string;
   agentCount: number;
   runningTasks: RunningTaskItem[];
+  dialogueCount?: number;
   omittedTaskCount: number;
   sourceSessionId?: string;
 }
@@ -300,6 +302,10 @@ function parseUnlockedSession(raw: unknown): UnlockedSessionDetail {
       typeof rec.agentCount === "number" && Number.isFinite(rec.agentCount)
         ? rec.agentCount
         : 0,
+    dialogueCount:
+      typeof rec.dialogueCount === "number" && Number.isFinite(rec.dialogueCount)
+        ? rec.dialogueCount
+        : undefined,
     runningTasks,
     omittedTaskCount:
       typeof rec.omittedTaskCount === "number" && Number.isFinite(rec.omittedTaskCount)
@@ -396,16 +402,37 @@ export async function fetchCreationSessions(
   return data.sessions.map((item) => parsePublicSessionCard(item)).filter((s) => Boolean(s.slug));
 }
 
+export function isDialogueStep(step: SyncedStep): boolean {
+  return (
+    (step.kind === "user" || step.kind === "assistant") &&
+    step.contentMd.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "").length > 0
+  );
+}
+
 export async function fetchCreationSessionDetail(
   slug: string,
-  signal?: AbortSignal,
+  options?: AbortSignal | { mode?: CreationViewMode; signal?: AbortSignal },
 ): Promise<CreationSessionDetailResult> {
-  const response = await fetch(`/api/creation/sessions/${encodeURIComponent(slug)}/`, {
-    method: "GET",
-    credentials: "same-origin",
-    headers: { Accept: "application/json" },
-    signal,
-  });
+  const isAbortSig =
+    options !== undefined &&
+    typeof options === "object" &&
+    "aborted" in options;
+  const signal = isAbortSig
+    ? (options as AbortSignal)
+    : (options as { mode?: CreationViewMode; signal?: AbortSignal } | undefined)?.signal;
+  const mode = isAbortSig
+    ? undefined
+    : (options as { mode?: CreationViewMode; signal?: AbortSignal } | undefined)?.mode;
+  const qs = mode ? `?mode=${encodeURIComponent(mode)}` : "";
+  const response = await fetch(
+    `/api/creation/sessions/${encodeURIComponent(slug)}/${qs}`,
+    {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+      signal,
+    },
+  );
   const data = await parseJsonOrThrow(response);
   const rawSession = isRecord(data.session) ? data.session : {};
   if (!rawSession.unlocked) {
@@ -435,6 +462,7 @@ export async function fetchCreationStepsSince(
     generation: string;
     sinceRevision: number;
     limit?: number;
+    mode?: CreationViewMode;
   },
   signal?: AbortSignal,
 ): Promise<CreationStepsSinceResult> {
@@ -444,6 +472,9 @@ export async function fetchCreationStepsSince(
   });
   if (params.limit !== undefined) {
     qs.set("limit", String(params.limit));
+  }
+  if (params.mode !== undefined) {
+    qs.set("mode", params.mode);
   }
   const response = await fetch(
     `/api/creation/sessions/${encodeURIComponent(slug)}/steps/?${qs.toString()}`,
@@ -492,6 +523,7 @@ export async function fetchCreationStepsBefore(
     generation: string;
     beforeStepIndex: number;
     limit?: number;
+    mode?: CreationViewMode;
   },
   signal?: AbortSignal,
 ): Promise<CreationStepsBeforeResult> {
@@ -501,6 +533,9 @@ export async function fetchCreationStepsBefore(
   });
   if (params.limit !== undefined) {
     qs.set("limit", String(params.limit));
+  }
+  if (params.mode !== undefined) {
+    qs.set("mode", params.mode);
   }
   const response = await fetch(
     `/api/creation/sessions/${encodeURIComponent(slug)}/steps/?${qs.toString()}`,
@@ -543,6 +578,7 @@ export interface UnlockSessionOptions {
   csrfToken?: string;
   refreshCsrfToken?: (signal?: AbortSignal) => Promise<string>;
   signal?: AbortSignal;
+  mode?: CreationViewMode;
 }
 
 async function defaultRefreshCsrfToken(signal?: AbortSignal): Promise<string> {
@@ -561,8 +597,10 @@ export async function unlockCreationSession(
     token = (await refreshFn(options.signal)).trim();
   }
 
+  const modeQs = options.mode ? `?mode=${encodeURIComponent(options.mode)}` : "";
+  const unlockBody = options.mode ? { passcode, mode: options.mode } : { passcode };
   const sendUnlock = async (csrf: string) =>
-    fetch(`/api/creation/sessions/${encodeURIComponent(slug)}/unlock/`, {
+    fetch(`/api/creation/sessions/${encodeURIComponent(slug)}/unlock/${modeQs}`, {
       method: "POST",
       credentials: "same-origin",
       headers: {
@@ -570,7 +608,7 @@ export async function unlockCreationSession(
         "Content-Type": "application/json",
         "X-CSRFToken": csrf,
       },
-      body: JSON.stringify({ passcode }),
+      body: JSON.stringify(unlockBody),
       signal: options.signal,
     });
 

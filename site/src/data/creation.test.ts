@@ -3,7 +3,10 @@ import {
   CreationApiError,
   fetchCreationSessionDetail,
   fetchCreationSessions,
+  fetchCreationStepsBefore,
+  fetchCreationStepsSince,
   isCreationServiceUnavailable,
+  isDialogueStep,
   unlockCreationSession,
 } from "./creation";
 
@@ -123,5 +126,124 @@ describe("creation API client", () => {
     expect(seenHeaders).toEqual(["stale-csrf-token", "fresh-csrf-token"]);
     expect(result.session.unlocked).toBe(true);
     expect(result.session.unlockMethod).toBe("cookie_passcode");
+  });
+
+
+  it("支持 dialogue / full 双视图参数透传与 isDialogueStep 空白过滤判定", async () => {
+    const seenUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      seenUrls.push(String(input));
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            resyncRequired: false,
+            session: {
+              slug: "paper-thesis",
+              title: "毕设",
+              subtitle: "",
+              sourceTool: "agy",
+              workspaceLabel: "~/paper",
+              effectiveStatus: "running",
+              stepCount: 100,
+              dialogueCount: 12,
+              lastHeartbeatAt: null,
+              lastActivityAt: null,
+              requiresPasscode: false,
+              unlocked: true,
+              unlockMethod: "public",
+              generation: "0123456789abcdef",
+              currentRevision: 10,
+              reportedState: "running",
+              gitBranch: "main",
+              activeModel: "gemini-4-carbon-high",
+              agentCount: 1,
+              runningTasks: [],
+              omittedTaskCount: 0,
+            },
+            steps: [],
+            pagination: {
+              generation: "0123456789abcdef",
+              currentRevision: 10,
+              nextRevision: 10,
+              hasMoreRevisions: false,
+              hasMoreHistory: false,
+              nextBeforeStepIndex: null,
+              newestStepIndex: null,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+
+    const det = await fetchCreationSessionDetail("paper-thesis", { mode: "dialogue" });
+    expect(det.unlocked && det.session.dialogueCount).toBe(12);
+    await fetchCreationStepsSince("paper-thesis", {
+      generation: "0123456789abcdef",
+      sinceRevision: 5,
+      mode: "dialogue",
+    });
+    await fetchCreationStepsBefore("paper-thesis", {
+      generation: "0123456789abcdef",
+      beforeStepIndex: 80,
+      mode: "full",
+    });
+    expect(seenUrls).toEqual([
+      "/api/creation/sessions/paper-thesis/?mode=dialogue",
+      "/api/creation/sessions/paper-thesis/steps/?generation=0123456789abcdef&since_revision=5&mode=dialogue",
+      "/api/creation/sessions/paper-thesis/steps/?generation=0123456789abcdef&before=80&mode=full",
+    ]);
+
+    expect(
+      isDialogueStep({
+        stepIndex: 0,
+        revision: 1,
+        kind: "user",
+        status: "done",
+        createdAtSource: "",
+        modelName: "",
+        thinkingText: "",
+        toolCalls: [],
+        contentMd: "老师说的 Master-Slave 是什么意思？",
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        updatedAt: null,
+      }),
+    ).toBe(true);
+    expect(
+      isDialogueStep({
+        stepIndex: 1,
+        revision: 2,
+        kind: "assistant",
+        status: "done",
+        createdAtSource: "",
+        modelName: "",
+        thinkingText: "thought",
+        toolCalls: [{ name: "read_file", status: "done", summary: "a.md" }],
+        contentMd: "   \n\t  ",
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadTokens: 0,
+        updatedAt: null,
+      }),
+    ).toBe(false);
+    expect(
+      isDialogueStep({
+        stepIndex: 2,
+        revision: 3,
+        kind: "tool",
+        status: "done",
+        createdAtSource: "",
+        modelName: "",
+        thinkingText: "",
+        toolCalls: [],
+        contentMd: "command output",
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        updatedAt: null,
+      }),
+    ).toBe(false);
   });
 });
