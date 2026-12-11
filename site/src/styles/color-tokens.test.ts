@@ -716,7 +716,7 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
     expect(discoveredThemes.sort()).toEqual([...expectedNonDefaultThemes].sort());
     expect(violations).toEqual([]);
   });
-  it("9) 三主题语义状态色（绿/黄）与可点击操作按钮在页面及卡片底色上均满足 WCAG AA (>=4.5:1)，且可用操作按钮静止态严禁置灰", () => {
+  it("9) 三主题语义状态色（绿/黄）与操作按钮令牌在页面底/面板底/账户面板底均满足 WCAG AA (>=4.5:1)，且自动发现的操作按钮静止态禁止置灰", () => {
     const themeVars = loadThemeVars();
     const resolveTokenRgba = (
       vars: Map<string, string>,
@@ -747,6 +747,7 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
     for (const theme of PUBLISHED_THEMES) {
       const vars = themeVars[theme];
       const panelSpec = resolveTokenRgba(vars, vars.get("--panel-bg")!);
+      const accountPanelRgb = rgbOf(vars, "panel");
       const checks = [
         { label: "status-ok", fg: "--status-ok", bg: "--status-ok-bg" },
         { label: "status-warn", fg: "--status-warn", bg: "--status-warn-bg" },
@@ -761,78 +762,100 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       for (const pageStop of ["bg-void", "bg-deep", "bg-midnight"] as const) {
         const pageBg = rgbOf(vars, pageStop);
         const cardBg = over(pageBg, panelSpec.rgb, panelSpec.alpha);
+        const accountCardBg = over(pageBg, accountPanelRgb, 0.76);
         for (const item of checks) {
           const fgSpec = resolveTokenRgba(vars, vars.get(item.fg)!);
           const bgSpec = resolveTokenRgba(vars, vars.get(item.bg)!);
-          const onPage = over(pageBg, bgSpec.rgb, bgSpec.alpha);
-          const onCard = over(cardBg, bgSpec.rgb, bgSpec.alpha);
-          const ratioPage = contrast(over(onPage, fgSpec.rgb, fgSpec.alpha), onPage);
-          const ratioCard = contrast(over(onCard, fgSpec.rgb, fgSpec.alpha), onCard);
-          if (ratioPage < 4.5) {
-            contrastViolations.push(
-              `${theme} (${pageStop} 页面底) ${item.label} 对比度 ${ratioPage.toFixed(2)} < 4.5`,
+          for (const [surfaceName, baseBg] of [
+            ["页面底", pageBg],
+            ["面板底", cardBg],
+            ["账户面板底", accountCardBg],
+          ] as const) {
+            const compositedBg = over(baseBg, bgSpec.rgb, bgSpec.alpha);
+            const ratio = contrast(
+              over(compositedBg, fgSpec.rgb, fgSpec.alpha),
+              compositedBg,
             );
-          }
-          if (ratioCard < 4.5) {
-            contrastViolations.push(
-              `${theme} (${pageStop} 面板底) ${item.label} 对比度 ${ratioCard.toFixed(2)} < 4.5`,
-            );
+            if (ratio < 4.5) {
+              contrastViolations.push(
+                `${theme} (${pageStop} ${surfaceName}) ${item.label} 对比度 ${ratio.toFixed(2)} < 4.5`,
+              );
+            }
           }
         }
       }
     }
     expect(contrastViolations).toEqual([]);
 
-    // 可点击操作按钮静止态（非 :disabled）严禁使用 --text-muted / --comment-meta-fg 置灰文字色
-    const interactiveActionSelectors = new Set([
-      ".tokensig-btn-secondary",
-      ".tokensig-btn-ghost",
-      ".tokensig-back-link",
-      ".tokensig-repo-link",
-      ".tokensig-seg-btn",
-      ".creation-online-back",
-      ".creation-online-refresh",
-      ".creation-session-back",
-      ".creation-session-action-btn",
-      ".creation-fold-btn",
-      ".site-header-login",
-      ".note-comments-btn",
-      ".note-comment-reply-btn",
+    // 禁止在同一条规则中混搭静止前景色 (--action-btn-fg) 与加深悬停背景 (--action-btn-hover-bg)
+    const mismatchedPairViolations: string[] = [];
+    for (const [rel, { rules }] of parsedByFile.entries()) {
+      if (rel === TOKENS_REL_PATH) continue;
+      for (const rule of rules) {
+        const hasBaseFg = rule.declarations.some(
+          (d) => d.prop === "color" && d.value.includes("--action-btn-fg"),
+        );
+        const hasHoverBg = rule.declarations.some(
+          (d) =>
+            (d.prop === "background" || d.prop === "background-color") &&
+            d.value.includes("--action-btn-hover-bg"),
+        );
+        if (hasBaseFg && hasHoverBg) {
+          mismatchedPairViolations.push(
+            `${rel}:${rule.line} (${rule.selector}) 禁止将 --action-btn-fg 与 --action-btn-hover-bg 混搭（请改用 --action-btn-hover-fg）`,
+          );
+        }
+      }
+    }
+    expect(mismatchedPairViolations).toEqual([]);
+
+    // 自动发现全站操作按钮与导航胶囊选择器（排除 AGENTS.md 明确列出的四类低强调外壳控件豁免）
+    const actionSelectorRe =
+      /(?:-(?:btn|back|back-link|repo-link)|\.original-link|\.site-header-login)$/;
+    const lowEmphasisChromeExemptions = new Set([
+      ".note-comment-delete-trigger",
+      ".account-logout-btn",
     ]);
     const grayButtonViolations: string[] = [];
-    const matchedInteractiveSelectors = new Set<string>();
+    const discoveredActionSelectors = new Set<string>();
 
     for (const [rel, { rules }] of parsedByFile.entries()) {
       if (rel === TOKENS_REL_PATH) continue;
       for (const rule of rules) {
         const branches = splitSelectorList(rule.selector);
-        const hitBranches = branches.filter((b) => interactiveActionSelectors.has(b));
+        const hitBranches = branches.filter((b) => {
+          if (b.includes(":") || b.includes("[")) return false;
+          if (lowEmphasisChromeExemptions.has(b)) return false;
+          if (/-close$/.test(b)) return false;
+          return actionSelectorRe.test(b);
+        });
         if (hitBranches.length === 0) continue;
-        for (const b of hitBranches) matchedInteractiveSelectors.add(b);
+        for (const b of hitBranches) discoveredActionSelectors.add(b);
+
         for (const decl of rule.declarations) {
           if (
             decl.prop === "color" &&
-            /var\(\s*--(?:text-muted|comment-meta-fg)\b/.test(decl.value)
+            /var\(\s*--(?:text-muted|text-muted-rgb|text-faint|text-faint-rgb|comment-meta-fg)\b/.test(
+              decl.value,
+            )
           ) {
             grayButtonViolations.push(
-              `${decl.file}:${decl.line} (${rule.selector}) 可点击按钮静止态禁止使用置灰文字色: ${decl.value}`,
+              `${decl.file}:${decl.line} (${rule.selector}) 操作按钮静止态禁止使用置灰文字色: ${decl.value}`,
             );
           }
           if (
             (decl.prop === "background" || decl.prop === "background-color") &&
-            /var\(\s*--(?:sheen-rgb|text-muted-rgb)\b/.test(decl.value)
+            /var\(\s*--(?:sheen-rgb|text-muted-rgb|text-faint-rgb)\b/.test(decl.value)
           ) {
             grayButtonViolations.push(
-              `${decl.file}:${decl.line} (${rule.selector}) 可点击按钮静止态禁止使用中性灰蒙层底色: ${decl.value}`,
+              `${decl.file}:${decl.line} (${rule.selector}) 操作按钮静止态禁止使用中性灰蒙层底色: ${decl.value}`,
             );
           }
         }
       }
     }
 
-    expect([...matchedInteractiveSelectors].sort()).toEqual(
-      [...interactiveActionSelectors].sort(),
-    );
+    expect(discoveredActionSelectors.size).toBeGreaterThanOrEqual(20);
     expect(grayButtonViolations).toEqual([]);
   });
 });

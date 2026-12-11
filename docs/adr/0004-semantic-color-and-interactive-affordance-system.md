@@ -18,8 +18,8 @@
 
 - **方案 A（采纳）：在 `tokens.css` 建立三主题语义状态令牌（绿/黄/红）与交互按钮令牌（`--action-btn-*`），全站统一升级并写入 `color-tokens.test.ts` 自动门禁**
   - 为 `midnight`（午夜蓝）、`forest`（幽林绿）、`shore`（暖沙浅底）三套主题同步新增 `--status-ok-rgb`（语义绿）与 `--status-warn-rgb`（语义黄）及对应底色/描边复合变量，以及 `--action-btn-bg` / `--action-btn-border` / `--action-btn-fg` 与 `--action-btn-hover-*` 交互控件复合变量；
-  - 所有语义前景与背景在三套主题的三档页面渐变底色及毛玻璃卡片底色上逐一做 alpha 合成对比度验算，确保 100% 满足 WCAG 2.1 AA（`>= 4.5:1`）；
-  - 在 `color-tokens.test.ts` 新增自动化门禁：静态校验三主题 WCAG AA 对比度下限，并禁止核心可点击操作按钮在静止态回退使用 `--text-muted` / `--comment-meta-fg` 置灰文字或 `--sheen-rgb` 中性灰底。
+  - 所有语义状态令牌与交互按钮令牌配对（`--status-ok*`、`--status-warn*`、`--action-btn-*`、`--action-btn-hover-*`，含浅色 `shore` 主题下将警示黄 `--status-warn-rgb: 108, 84, 0` 与红棕暖金操作色拉开色相，并以实心绿点 vs 空心黄环提供双通道编码）在三套主题的三档页面渐变底色、毛玻璃面板底色及账户中心加深面板底色上做 alpha 合成对比度验算，均满足 WCAG 2.1 AA（`>= 4.5:1`）；
+  - 在 `color-tokens.test.ts` 新增自动化门禁：静态校验三主题上述表面组合的 WCAG AA 对比度下限、拦截 `--action-btn-fg` 与 `--action-btn-hover-bg` 跨档混搭，并按选择器命名规则自动扫描全站操作按钮（排除显式登记的低强调外壳控件豁免），禁止静止态回退使用置灰文字或中性灰蒙层底色。
 - **方案 B（放弃）：仅在 `/creation/online` 与 `/workshop/tokensig` 两个页面局部写死样式调整**
   - 无法根治全站其他次级操作控件（顶栏「登录」、会话页「查看完整轨迹 / 立即拉取更新」、评论区操作按钮、账户中心次级按钮）同类置灰体验问题，且缺少令牌层与 CI 门禁约束，后续新增页面容易再次复发。
 
@@ -33,9 +33,9 @@
    - **主行动按钮（Primary CTA）**：实心暖金底 + 高反差深色字（`--accent-gold` + `--on-accent`），用于每块区域唯一核心提交动作（如「登录以开通服务」「保存配置到云端」「解锁会话」）；
    - **次级/工具操作按钮（Secondary / Utility Action）**：默认静止态即采用带明确交互倾向的暖金微底色、清晰描边与高亮文字（`--action-btn-bg` / `--action-btn-border` / `--action-btn-fg`），悬停与键盘聚焦进一步提亮（`--action-btn-hover-*`），无需 hover 即可一眼识别为可点击控件；
    - **激活态切换/导航指示（Active Toggle）**：采用清透青色（`--accent-cyan`）或语义绿（`--status-ok`）标示当前开启状态；
-   - **禁用态与静态元信息（Disabled & Static Metadata）**：低对比度灰色（`--text-muted`）与低不透明度 + `cursor: not-allowed` 严格保留给真正的 `:disabled` 控件及非交互辅助文本，确保“可点”与“不可点”边界分明。
+   - **低强调外壳控件豁免与真禁用边界**：除顶栏非激活导航/图标触发器、弹层/Toast 关闭按钮（`*-close`）、下拉菜单项及二次确认前有意弱化的评论删除触发文字外，低对比度灰色（`--text-muted`）与低不透明度 + `cursor: not-allowed` 严格保留给真正的 `:disabled` 控件及非交互辅助元信息，确保“可点操作按钮”与“不可点禁用态”边界分明。
 3. **跨主题无障碍对比度与测试门禁固化**：
-   - `site/src/styles/color-tokens.test.ts` 第 9 项守卫在每次测试与 CI 中自动核算 `midnight`、`forest`、`shore` 三主题全部背景组合下的合成对比度（`>= 4.5:1`），并拦截可用按钮静止态置灰写法；Django 账户中心模板 `site/server/templates/account/base.html` 同步对齐同一套按钮视觉规范。
+   - `site/src/styles/color-tokens.test.ts` 第 9 项守卫在每次测试与 CI 中自动核算 `midnight`、`forest`、`shore` 三主题在三档页面底、毛玻璃面板底及账户中心面板底上的语义/按钮配对合成对比度（`>= 4.5:1`），自动扫描全站操作按钮选择器拦截静止态置灰与跨档令牌混搭；Django 账户中心模板 `site/server/templates/account/base.html` 同步对齐同一套按钮视觉规范。
 
 ## 站主判断
 

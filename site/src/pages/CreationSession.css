@@ -233,42 +233,6 @@
   flex-wrap: wrap;
 }
 
-.creation-session-badges {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.creation-access-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 0.75rem;
-  font-weight: 600;
-  color: var(--status-ok);
-  background: var(--status-ok-bg);
-  border: 1px solid var(--status-ok-border);
-}
-
-.creation-access-chip::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: var(--status-ok);
-  box-shadow: 0 0 8px rgba(var(--status-ok-rgb), 0.55);
-}
-
-.creation-session-mono {
-  font-family: "Azeret Mono", monospace;
-  font-size: 0.78rem;
-  color: var(--text-muted);
-}
-
 .creation-terminal-dots {
   display: inline-flex;
   align-items: center;
@@ -566,8 +530,8 @@
 
 .creation-fold-btn:hover,
 .creation-fold-btn:focus-visible {
-  color: var(--action-btn-fg);
-  background: rgba(var(--accent-cyan-rgb), 0.08);
+  color: var(--accent-cyan);
+  background: rgba(var(--accent-cyan-rgb), 0.12);
 }
 
 .creation-fold-body {

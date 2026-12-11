@@ -294,7 +294,11 @@
 }
 
 .creation-access-chip.is-locked::before {
-  background: var(--status-warn);
+  width: 7px;
+  height: 7px;
+  box-sizing: border-box;
+  background: transparent;
+  border: 1.5px solid var(--status-warn);
   box-shadow: none;
 }
 

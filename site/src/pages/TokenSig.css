@@ -322,7 +322,7 @@
 }
 
 .tokensig-seg-btn.is-active {
-  color: var(--action-btn-fg);
+  color: var(--action-btn-hover-fg);
   border-color: var(--action-btn-hover-border);
   background: var(--action-btn-hover-bg);
   font-weight: 600;
@@ -359,11 +359,8 @@
 }
 
 .tokensig-tab-btn.is-active {
-  opacity: 1;
-}
-
-.tokensig-tab-btn.is-active {
   color: var(--accent-cyan);
+  opacity: 1;
 }
 
 .tokensig-tab-btn.is-active::after {
