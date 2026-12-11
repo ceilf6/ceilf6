@@ -31,3 +31,4 @@
 |---|---|---|---|
 | [0001](0001-creation-multi-session-live-sync-architecture.md) | 研究创作（`/creation/online`）多会话纯只读实时同步架构、三级可选鉴权与无损回滚边界 | 已采纳 | 2026-12-11 |
 | [0002](0002-creation-dialogue-first-ux-and-minimal-open-copy.md) | 会话详情默认纯对话视图、视口侧边常驻双向自动跟随与全站留白去约束文案准则 | 已采纳 | 2026-12-11 |
+| [0003](0003-creation-music-works-and-comment-namespace.md) | 研究创作音乐作品路由、独立媒体前缀与共用评论命名空间契约 | 已采纳 | 2026-12-11 |
