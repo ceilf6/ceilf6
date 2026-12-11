@@ -40,9 +40,6 @@ export default function Workshop() {
           <header className="workshop-hero">
             <span className="workshop-eyebrow">WORKSHOP</span>
             <h1 className="workshop-headline">数字工坊</h1>
-            <p className="workshop-subtitle">
-              面向日常开发效率的自研小工具与在线配置台，持续迭代打磨中
-            </p>
           </header>
 
           <section className="workshop-grid" aria-label="工坊工具列表">

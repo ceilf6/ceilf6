@@ -189,11 +189,8 @@ export default function CreationOnline() {
           </div>
 
           <header className="creation-online-hero">
-            <span className="creation-online-eyebrow">LIVE RESEARCH SESSIONS</span>
+            <span className="creation-online-eyebrow">LIVE SESSIONS</span>
             <h1 className="creation-online-headline">实时同步会话</h1>
-            <p className="creation-online-subtitle">
-              实时同步正在推进的课题研究与代码实验会话；任务结束后的历史会话亦永久保留供随时查阅
-            </p>
           </header>
 
           {serviceUnavailable && (
