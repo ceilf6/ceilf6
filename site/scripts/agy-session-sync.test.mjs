@@ -1376,6 +1376,43 @@ with tempfile.TemporaryDirectory() as tmp:
     os.utime(cfg_p, ns=(st_c.st_atime_ns, st_c.st_mtime_ns + 5_000_000))
     res_survive = dm.tick(now_sec=105.0)
     assert res_survive["survive-sess"]["status"] == "ok"
+
+    # 6. macOS TLS CA fallback + malformed token ints + runtime heartbeat invalid_patch_step realign + 2-chunk patch 502 no false rollback
+    ctx = sync_mod._build_verified_ssl_context()
+    assert ctx.verify_mode != 0 and ctx.cert_store_stats().get("x509_ca", 0) > 0
+    assert sync_mod._safe_nonneg_int("not-an-int") == 0
+    assert sync_mod._safe_nonneg_int(True) == 0
+    assert sync_mod._safe_nonneg_int("128") == 128
+
+    with tempfile.TemporaryDirectory() as tmp2:
+        t2_p = Path(tmp2)
+        tf_mal = t2_p / "mal_tok.jsonl"
+        tf_mal.write_text(json.dumps({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "ok",
+            "input_tokens": "bad_str",
+            "output_tokens": {"bad": 1},
+            "cache_read_tokens": -5,
+        }) + "\\n", encoding="utf-8")
+        srv_mal = ReplaceableMockServer()
+        w_mal = sync_mod.SessionSyncWorker(
+            session_cfg={"slug": "mal-tok", "source_tool": "agy", "source_session_id": "id-m", "transcript_path": str(tf_mal)},
+            adapter=sync_mod.AgyTranscriptAdapter(ps_provider=lambda: []),
+            transport=srv_mal,
+            state_dir=t2_p / "st_m",
+            heartbeat_interval_sec=60.0,
+        )
+        assert w_mal.sync_once(now_sec=100.0)["status"] == "ok"
+        assert srv_mal.steps[0]["inputTokens"] == 0
+
+        # Idle session server row vanished (exists=False, ack=-1) -> 60s cursorless runtime heartbeat triggers auto-realign!
+        srv_mal.exists = False
+        srv_mal.ack = -1
+        srv_mal.steps = {}
+        r_hb_realign = w_mal.sync_once(now_sec=170.0)
+        assert r_hb_realign["status"] == "ok" and r_hb_realign["ackStepIndex"] == 0 and 0 in srv_mal.steps
 `,
   );
 });

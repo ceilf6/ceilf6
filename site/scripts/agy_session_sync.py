@@ -27,6 +27,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import time
@@ -128,6 +129,15 @@ def strip_illegal_control_chars(text: str, *, allow_newlines: bool = True) -> st
             continue
         out.append(ch)
     return "".join(out)
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1270,9 +1280,9 @@ def sanitize_and_truncate_step(
         "thinkingText": thinking,
         "toolCalls": tool_calls,
         "contentMd": content,
-        "inputTokens": max(0, int(raw_step.get("inputTokens") or 0)),
-        "outputTokens": max(0, int(raw_step.get("outputTokens") or 0)),
-        "cacheReadTokens": max(0, int(raw_step.get("cacheReadTokens") or 0)),
+        "inputTokens": _safe_nonneg_int(raw_step.get("inputTokens")),
+        "outputTokens": _safe_nonneg_int(raw_step.get("outputTokens")),
+        "cacheReadTokens": _safe_nonneg_int(raw_step.get("cacheReadTokens")),
     }
 
     # Stage B.4: Full step JSON `<= 24576` B proportional shrink loop
@@ -1749,9 +1759,9 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 "thinkingText": thinking_text,
                 "toolCalls": tool_calls_out,
                 "contentMd": content_md,
-                "inputTokens": max(0, int(obj.get("input_tokens") or 0)),
-                "outputTokens": max(0, int(obj.get("output_tokens") or 0)),
-                "cacheReadTokens": max(0, int(obj.get("cache_read_tokens") or 0)),
+                "inputTokens": _safe_nonneg_int(obj.get("input_tokens")),
+                "outputTokens": _safe_nonneg_int(obj.get("output_tokens")),
+                "cacheReadTokens": _safe_nonneg_int(obj.get("cache_read_tokens")),
                 "_rawDigest": raw_line_sha,
             }
 
@@ -2098,14 +2108,27 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
+def _build_verified_ssl_context() -> ssl.SSLContext:
+    """Create a verified TLS context, additively loading system CA bundles when OpenSSL loads 0 root CAs (e.g. Homebrew `.keepme`)."""
+    ctx = ssl.create_default_context()
+    if ctx.cert_store_stats().get("x509_ca", 0) == 0:
+        for candidate in ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"):
+            if os.path.isfile(candidate):
+                ctx.load_verify_locations(cafile=candidate)
+                if ctx.cert_store_stats().get("x509_ca", 0) > 0:
+                    break
+    return ctx
+
+
 class UrllibSyncTransport:
     def __init__(self, server_origin: str, sync_token: str, *, timeout_sec: float = 20.0) -> None:
         self.server_origin = validate_server_origin(server_origin)
         self.sync_token = sync_token.strip()
         self.timeout_sec = timeout_sec
-        # Bypass local proxy for direct domestic ECS reliability and block 3xx Bearer leaks
+        # Bypass local proxy for direct domestic ECS reliability, enforce verified TLS CAs, and block 3xx Bearer leaks
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=_build_verified_ssl_context()),
             _NoRedirectHandler(),
         )
 
@@ -2511,6 +2534,18 @@ class SessionSyncWorker:
                     open_set.add(s_idx)
                 else:
                     open_set.discard(s_idx)
+            if isinstance(resp.body.get("currentRevision"), int):
+                state["server_current_revision"] = max(
+                    int(state.get("server_current_revision") or 0),
+                    int(resp.body["currentRevision"]),
+                )
+            ack_max_ns = max((int(s["sourceUpdatedNs"]) for s in patch_steps), default=0)
+            if isinstance(resp.body.get("maxSourceUpdatedNs"), int):
+                ack_max_ns = max(ack_max_ns, int(resp.body["maxSourceUpdatedNs"]))
+            state["server_max_source_ns"] = max(
+                int(state.get("server_max_source_ns") or 0),
+                ack_max_ns,
+            )
             state["open_step_indices"] = sorted(open_set)
             state["pending_gap_indices"] = sorted(gap_set)
             atomic_save_session_state(self.state_path, state)
@@ -2673,6 +2708,7 @@ class SessionSyncWorker:
 
                 pending_gaps_set = set(int(x) for x in (state.get("pending_gap_indices") or []))
                 open_steps_set = set(int(x) for x in (state.get("open_step_indices") or []))
+                running_max_ns = int(state.get("server_max_source_ns") or 0)
                 patch_steps: list[dict[str, Any]] = []
                 for idx in sorted(candidates_to_check):
                     s_obj = sanitized_by_idx.get(idx)
@@ -2685,14 +2721,11 @@ class SessionSyncWorker:
                     if old_h != new_h or in_gaps or (in_open and s_obj["status"] != "running"):
                         prev_ns = int(ns_map.get(str(idx), 0))
                         if prev_ns == 0:
-                            prev_ns = int(state.get("server_max_source_ns") or 0)
+                            prev_ns = running_max_ns
                         patched = dict(s_obj)
                         if patched["sourceUpdatedNs"] <= prev_ns:
                             patched["sourceUpdatedNs"] = prev_ns + 1
-                        state["server_max_source_ns"] = max(
-                            int(state.get("server_max_source_ns") or 0),
-                            int(patched["sourceUpdatedNs"]),
-                        )
+                        running_max_ns = max(running_max_ns, int(patched["sourceUpdatedNs"]))
                         patch_steps.append(patched)
 
                 realign_needed = False
@@ -2863,7 +2896,7 @@ class SessionSyncWorker:
                             rt_payload["prevAckStepIndex"] = -1
                             rt_payload["batchEndStepIndex"] = -1
                         rt_resp = self.transport.post_sync(encode_sync_payload(rt_payload))
-                        rt_action = classify_sync_error(rt_resp)
+                        rt_action = classify_sync_error(rt_resp, is_patch_request=(ack_now != -1))
                         if rt_action == "ok":
                             state["last_runtime_fingerprint"] = rt_fp
                             state["last_heartbeat_sec"] = now
@@ -3201,7 +3234,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     while True:
         res = daemon.tick()
         for slug, info in res.items():
-            if info.get("status") in ("halt", "error"):
+            if info.get("status") in ("halt", "error", "transient"):
                 print(f"[agy-sync] {slug}: {info}", file=sys.stderr, flush=True)
         time.sleep(interval)
 
@@ -3260,10 +3293,20 @@ def cmd_install_launchd(args: argparse.Namespace) -> int:
             capture_output=True,
             check=False,
         )
-        subprocess.run(
-            ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
-            check=True,
-        )
+        for attempt in range(15):
+            boot = subprocess.run(
+                ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if boot.returncode == 0:
+                break
+            if attempt == 14:
+                raise subprocess.CalledProcessError(
+                    boot.returncode, boot.args, output=boot.stdout, stderr=boot.stderr
+                )
+            time.sleep(0.3)
         subprocess.run(
             ["launchctl", "kickstart", "-k", f"gui/{uid}/{LAUNCHD_LABEL}"],
             check=False,
