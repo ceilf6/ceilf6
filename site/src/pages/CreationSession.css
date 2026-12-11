@@ -570,7 +570,75 @@
   word-break: break-word;
 }
 
+
+/* 视口侧边悬浮自动跟随控制（portal 到 body，避免 PageTransition transform 破坏 fixed 视口定位） */
+.creation-side-dock {
+  position: fixed;
+  right: 22px;
+  bottom: 28px;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.creation-side-follow-btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 38px;
+  padding: 7px 15px;
+  border-radius: 999px;
+  font-family: "Noto Sans SC", sans-serif;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-main);
+  background: rgba(var(--panel-rgb), 0.92);
+  border: 1px solid var(--panel-border);
+  box-shadow: var(--card-shadow);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  cursor: pointer;
+  transition:
+    color 0.18s ease,
+    border-color 0.18s ease,
+    background-color 0.18s ease,
+    transform 0.18s ease;
+}
+
+.creation-side-follow-btn:hover,
+.creation-side-follow-btn:focus-visible {
+  color: var(--accent-gold);
+  border-color: rgba(var(--accent-gold-rgb), 0.54);
+  transform: translateY(-1px);
+}
+
+.creation-side-follow-btn.is-active {
+  color: var(--accent-cyan);
+  border-color: rgba(var(--accent-cyan-rgb), 0.5);
+  background: rgba(var(--panel-rgb), 0.94);
+}
+
+.creation-side-follow-dot {
+  font-size: 0.78rem;
+  line-height: 1;
+}
+
 @media (max-width: 640px) {
+  .creation-side-dock {
+    right: 12px;
+    bottom: 16px;
+  }
+
+  .creation-side-follow-btn {
+    min-height: 34px;
+    padding: 6px 13px;
+    font-size: 0.8rem;
+  }
+
   .creation-session-page {
     padding: calc(var(--site-header-h) + 24px) 12px 48px;
   }
