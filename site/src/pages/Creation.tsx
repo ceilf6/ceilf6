@@ -8,7 +8,6 @@ interface CreationEntry {
   tag: string;
   status: string;
   title: string;
-  subtitle: string;
   description: string;
   highlights: readonly string[];
   to: string;
@@ -18,13 +17,12 @@ interface CreationEntry {
 const CREATION_ENTRIES: readonly CreationEntry[] = [
   {
     id: "online",
-    tag: "LIVE · AGENT SYNC",
+    tag: "LIVE · SYNC",
     status: "实时进展",
-    title: "实时同步 · AI 研究会话终端",
-    subtitle: "同步展示课题研究会话的完整推理历史、工具调用与后台实验进度",
+    title: "实时同步 · 在线会话",
     description:
-      "本机守护进程以纯只读零干扰方式增量采集研究工作区的 AI 研究与工程会话（支持多会话并行同步与断网幂等续传），可查看核心对话与完整执行轨迹、实时跟进后台实验任务，并提供可选授权码与专属账号访问保护；已结束会话亦永久归档留存。",
-    highlights: ["纯只读零干扰采集", "全历史无断层回翻", "后台任务实时抽屉", "可选授权码与专属账号"],
+      "本机只读增量同步正在进行的 AI 会话、核心对话与后台任务，支持按需展开完整轨迹、可选授权访问与历史归档留存。",
+    highlights: ["只读零干扰", "全历史回翻", "后台任务抽屉", "可选授权保护"],
     to: "/creation/online",
     actionLabel: "查看实时进展",
   },
@@ -42,9 +40,6 @@ export default function Creation() {
           <header className="creation-hero">
             <span className="creation-eyebrow">RESEARCH &amp; CREATION</span>
             <h1 className="creation-headline">研究创作</h1>
-            <p className="creation-subtitle">
-              课题探索、实验设计与人机协同研究记录，实时同步完整上下文与最新进展
-            </p>
           </header>
 
           <section className="creation-grid" aria-label="研究创作入口列表">
@@ -63,7 +58,6 @@ export default function Creation() {
                   </span>
                 </div>
                 <h2 className="creation-card-title">{item.title}</h2>
-                <p className="creation-card-subtitle">{item.subtitle}</p>
                 <p className="creation-card-desc">{item.description}</p>
                 <ul className="creation-card-pills" aria-label="核心特性">
                   {item.highlights.map((hl) => (
