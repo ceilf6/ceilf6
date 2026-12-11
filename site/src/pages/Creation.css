@@ -172,19 +172,20 @@
   align-items: center;
   gap: 7px;
   font-size: 0.78rem;
-  color: var(--accent-gold);
+  font-weight: 600;
+  color: var(--status-ok);
   padding: 3px 11px;
   border-radius: 999px;
-  background: rgba(var(--accent-gold-rgb), 0.12);
-  border: 1px solid rgba(var(--accent-gold-rgb), 0.28);
+  background: var(--status-ok-bg);
+  border: 1px solid var(--status-ok-border);
 }
 
 .creation-card-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--accent-cyan);
-  box-shadow: 0 0 8px rgba(var(--accent-cyan-rgb), 0.8);
+  background: var(--status-ok);
+  box-shadow: 0 0 8px rgba(var(--status-ok-rgb), 0.72);
 }
 
 .creation-card-music-body {

@@ -24,6 +24,19 @@
 - **系统通知类反馈统一使用 Toast**：全站瞬态操作与系统通知（如配置保存成功、密钥轮换成功、设备删除成功、复制失败、瞬态接口报错）统一通过顶部悬浮 Toast 展示（SPA 侧经 `site/src/components/ToastProvider.tsx` 的 `useToast()` 触发，账号中心服务端页面经 `account/base.html` 的 `.auth-toast` 展示）。Toast 由常驻 DOM 的 live region 容器承载（`polite` 用于成功/常规信息、`assertive` 用于错误），默认 `4500ms` 自动收起、悬停或键盘聚焦暂停、支持手动关闭与 `prefers-reduced-motion`、不改变页面文档流高度；层级高于顶栏（`z-index: 220` > `SiteHeader: 100`），开屏遮罩与全屏配图灯箱期间由其全屏层级覆盖。
 - **持久状态与字段校验保留内联**：后端维护横幅、账号停用警示、首屏加载失败重试区以及表单字段级即时校验提示必须保留内联渲染，不得使用自动消失的 Toast 掩盖持久上下文问题。
 
+## 全站语义色彩与交互可点击性（Affordance）规范
+
+全站状态色与交互控件视觉遵循主流产品直觉与无障碍对比度准则，由 [`site/src/styles/tokens.css`](site/src/styles/tokens.css) 单点定义并经 [`site/src/styles/color-tokens.test.ts`](site/src/styles/color-tokens.test.ts) 自动门禁守卫（详见 [ADR-0004](docs/adr/0004-semantic-color-and-interactive-affordance-system.md)）：
+
+- **状态与访问权限语义色严格遵循大众直觉（绿 = 允许/可用/成功，黄 = 需鉴权/警示，红 = 错误/危险）**：
+  - **语义绿（`--status-ok` / `--status-ok-bg` / `--status-ok-border`）**：专用于**允许直接进入或已获授权**的状态（如 `公开会话`、`本机已验证授权码`、`专属账号永久授权`、`账号已绑定授权码`、`站主全局权限`、`进入实时终端 →`）、功能**在线可用**标记（如 `● 实时进展`、`在线可用`）以及**操作成功即时反馈**（如复制按钮 `.is-copied`「已复制」、`site-toast--ok`、侧栏自动跟随激活态）。
+  - **语义黄（`--status-warn` / `--status-warn-bg` / `--status-warn-border`）**：专用于**需要授权码且当前尚未获得访问权限**的受限态（如 `需授权码或授权账号`、`验证并查看 →`）以及服务维护/退避重连等**非致命警示横幅**。
+  - **语义红（`--danger-bg-rgb` / `--danger-border-rgb` / `--danger-text-rgb`）**：专用于加载/校验错误、不可逆破坏性操作（如删除设备、确认轮换密钥）及错误 Toast。
+- **禁止将可用操作按钮与外链胶囊在默认静止态做成“置灰禁用感”**：
+  - 所有未禁用的主次操作按钮、复制/刷新/重试胶囊、分段切换按钮、返回与外链操作胶囊（含看图页「查看原件」胶囊与顶栏「登录」入口）在**默认静止态（无需依赖 `:hover`）**必须具备一眼可辨的交互视觉提示——常规操作控件统一消费 `--action-btn-bg`、`--action-btn-border`、`--action-btn-fg`（悬浮/聚焦与分段选中态消费 `--action-btn-hover-*`），兼顾桌面端首眼扫读与无 hover 的移动端触屏体验。
+  - 禁止对上述可用操作按钮使用 `--text-muted*`、`--text-faint*`、`--comment-meta-fg` 置灰文字色或中性灰蒙层 `rgba(var(--sheen-rgb), ...)` 底色；仅允许四类常规低强调外壳控件保留中性灰静止态：顶栏非激活导航项/图标触发器、弹层/Toast 关闭图标（`*-close`）、下拉菜单项（如退出登录项）以及二次确认前有意弱化的破坏性文字入口（如评论「删除」触发文字）。其余场景下，低对比度灰色与降透明度严格保留给静态辅助元信息与真 `:disabled` 禁用控件（配 `cursor: not-allowed`）。
+- **三主题全量对齐与 WCAG AA 门禁**：新增或调整任何语义色与按钮令牌时，必须同时覆盖 `midnight`、`forest`、`shore` 三套已发布主题（及服务端账户模板 `site/server/templates/account/base.html`），确保页面底与卡片面板底合成对比度均满足 WCAG AA（`>= 4.5:1`）。
+
 ## 课程作业的文件范围
 
 作业实现、后端、验证脚本、运行说明和 AI 使用声明都放在 `site/`。根 `README.md` 用于 GitHub Profile，课程入口直接指向 `site/README.md`。提交前以 PR 相对 `main` 的文件清单核对范围。

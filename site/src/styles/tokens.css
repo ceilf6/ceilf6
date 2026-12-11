@@ -38,6 +38,8 @@
   --danger-bg-rgb: 239, 68, 68;
   --danger-border-rgb: 248, 113, 113;
   --danger-text-rgb: 254, 202, 202;
+  --status-ok-rgb: 56, 224, 148;
+  --status-warn-rgb: 252, 206, 54;
   --rc-bg-rgb: 26, 27, 39;
   --rc-title-rgb: 112, 165, 253;
   --rc-icon-rgb: 191, 145, 243;
@@ -65,6 +67,8 @@
   --accent-cyan: rgb(var(--accent-cyan-rgb));
   --accent-amber: rgb(var(--accent-amber-rgb));
   --on-accent: rgb(var(--on-accent-rgb));
+  --status-ok: rgb(var(--status-ok-rgb));
+  --status-warn: rgb(var(--status-warn-rgb));
   --rc-bg: rgb(var(--rc-bg-rgb));
   --rc-title: rgb(var(--rc-title-rgb));
   --rc-icon: rgb(var(--rc-icon-rgb));
@@ -74,6 +78,16 @@
   /* 复合变量 */
   --panel-bg: rgba(var(--panel-rgb), 0.56);
   --panel-border: rgba(var(--accent-gold-pale-rgb), 0.2);
+  --status-ok-bg: rgba(var(--status-ok-rgb), 0.14);
+  --status-ok-border: rgba(var(--status-ok-rgb), 0.42);
+  --status-warn-bg: rgba(var(--status-warn-rgb), 0.14);
+  --status-warn-border: rgba(var(--status-warn-rgb), 0.44);
+  --action-btn-bg: rgba(var(--accent-gold-rgb), 0.13);
+  --action-btn-border: rgba(var(--accent-gold-rgb), 0.46);
+  --action-btn-fg: var(--accent-gold-light);
+  --action-btn-hover-bg: rgba(var(--accent-gold-rgb), 0.24);
+  --action-btn-hover-border: rgba(var(--accent-gold-rgb), 0.78);
+  --action-btn-hover-fg: var(--accent-gold-mist);
   --card-index-fg: rgba(var(--text-faint-rgb), 0.4);
   --footer-fg: var(--text-muted);
   --footer-opacity: 0.55;
@@ -167,6 +181,8 @@
   --danger-bg-rgb: 239, 68, 68;
   --danger-border-rgb: 248, 113, 113;
   --danger-text-rgb: 254, 202, 202;
+  --status-ok-rgb: 88, 232, 136;
+  --status-warn-rgb: 245, 202, 62;
   --rc-bg-rgb: 11, 26, 18;
   --rc-title-rgb: 143, 224, 106;
   --rc-icon-rgb: 111, 214, 176;
@@ -220,6 +236,8 @@
   --danger-bg-rgb: 220, 38, 38;
   --danger-border-rgb: 185, 28, 28;
   --danger-text-rgb: 153, 27, 27;
+  --status-ok-rgb: 6, 96, 56;
+  --status-warn-rgb: 108, 84, 0;
   --rc-bg-rgb: 252, 248, 239;
   --rc-title-rgb: 19, 92, 107;
   --rc-icon-rgb: 138, 72, 8;
@@ -233,6 +251,16 @@
 
   /* 浅色主题集中覆盖的复合与局部语义变量（组件 CSS 零 [data-theme] 选择器） */
   --panel-bg: rgba(var(--panel-rgb), 0.62);
+  --status-ok-bg: rgba(var(--status-ok-rgb), 0.11);
+  --status-ok-border: rgba(var(--status-ok-rgb), 0.36);
+  --status-warn-bg: rgba(var(--status-warn-rgb), 0.11);
+  --status-warn-border: rgba(var(--status-warn-rgb), 0.38);
+  --action-btn-bg: rgba(var(--accent-gold-rgb), 0.08);
+  --action-btn-border: rgba(var(--accent-gold-rgb), 0.44);
+  --action-btn-fg: var(--accent-gold);
+  --action-btn-hover-bg: rgba(var(--accent-gold-rgb), 0.12);
+  --action-btn-hover-border: rgba(var(--accent-gold-rgb), 0.72);
+  --action-btn-hover-fg: var(--accent-gold-mist);
   --card-index-fg: rgba(var(--sheen-rgb), 0.72);
   --card-action-fg: var(--text-main);
   --footer-fg: var(--text-main);

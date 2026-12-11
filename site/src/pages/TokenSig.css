@@ -23,24 +23,27 @@
 
 .tokensig-back-link,
 .tokensig-repo-link {
-  font-size: 0.86rem;
-  color: var(--text-muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--action-btn-fg);
   text-decoration: none;
-  padding: 5px 10px;
+  padding: 5px 13px;
   border-radius: 999px;
-  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.16);
-  background: rgba(var(--panel-rgb), 0.45);
+  border: 1px solid var(--action-btn-border);
+  background: var(--action-btn-bg);
   transition:
-    color 0.2s ease,
-    border-color 0.2s ease;
+    color 0.18s ease,
+    border-color 0.18s ease,
+    background-color 0.18s ease;
 }
 
 .tokensig-back-link:hover,
 .tokensig-back-link:focus-visible,
 .tokensig-repo-link:hover,
 .tokensig-repo-link:focus-visible {
-  color: var(--accent-gold);
-  border-color: rgba(var(--accent-gold-rgb), 0.45);
+  color: var(--action-btn-hover-fg);
+  background: var(--action-btn-hover-bg);
+  border-color: var(--action-btn-hover-border);
 }
 
 .tokensig-hero {
@@ -91,8 +94,8 @@
 }
 
 .tokensig-banner-warn {
-  background: rgba(var(--accent-amber-rgb), 0.14);
-  border: 1px solid rgba(var(--accent-amber-rgb), 0.4);
+  background: var(--status-warn-bg);
+  border: 1px solid var(--status-warn-border);
   color: var(--text-main);
 }
 
@@ -232,14 +235,14 @@
 .tokensig-clear-btn {
   position: absolute;
   right: 8px;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   padding: 0;
-  border: none;
+  border: 1px solid var(--action-btn-border);
   border-radius: 50%;
-  background: rgba(var(--text-muted-rgb), 0.22);
-  color: var(--text-main);
-  font-size: 0.84rem;
+  background: var(--action-btn-bg);
+  color: var(--action-btn-fg);
+  font-size: 0.86rem;
   line-height: 1;
   display: inline-flex;
   align-items: center;
@@ -247,13 +250,15 @@
   cursor: pointer;
   transition:
     background-color 0.16s ease,
+    border-color 0.16s ease,
     color 0.16s ease;
 }
 
 .tokensig-clear-btn:hover,
 .tokensig-clear-btn:focus-visible {
-  background: rgba(var(--accent-gold-rgb), 0.32);
-  color: var(--accent-gold-light);
+  background: var(--action-btn-hover-bg);
+  border-color: var(--action-btn-hover-border);
+  color: var(--action-btn-hover-fg);
 }
 
 .tokensig-var-bar {
@@ -293,10 +298,11 @@
 .tokensig-seg-btn {
   padding: 7px 10px;
   border-radius: 10px;
-  border: 1px solid var(--panel-border);
-  background: rgba(var(--bg-ink-rgb), 0.42);
-  color: var(--text-muted);
+  border: 1px solid rgba(var(--accent-gold-rgb), 0.3);
+  background: rgba(var(--panel-rgb), 0.65);
+  color: var(--text-main);
   font-size: 0.82rem;
+  font-weight: 500;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -308,10 +314,18 @@
     background-color 0.18s ease;
 }
 
+.tokensig-seg-btn:hover,
+.tokensig-seg-btn:focus-visible {
+  color: var(--action-btn-fg);
+  border-color: var(--action-btn-border);
+  background: var(--action-btn-bg);
+}
+
 .tokensig-seg-btn.is-active {
-  color: var(--accent-gold);
-  border-color: rgba(var(--accent-gold-rgb), 0.55);
-  background: rgba(var(--accent-gold-rgb), 0.14);
+  color: var(--action-btn-hover-fg);
+  border-color: var(--action-btn-hover-border);
+  background: var(--action-btn-hover-bg);
+  font-weight: 600;
 }
 
 .tokensig-tabs {
@@ -327,21 +341,26 @@
   padding: 7px 2px 9px;
   border: none;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-main);
+  opacity: 0.82;
   font-family: "Noto Sans SC", sans-serif;
   font-size: 0.86rem;
   font-weight: 600;
   cursor: pointer;
-  transition: color 0.18s ease;
+  transition:
+    color 0.18s ease,
+    opacity 0.18s ease;
 }
 
 .tokensig-tab-btn:hover,
 .tokensig-tab-btn:focus-visible {
-  color: var(--text-main);
+  color: var(--action-btn-fg);
+  opacity: 1;
 }
 
 .tokensig-tab-btn.is-active {
   color: var(--accent-cyan);
+  opacity: 1;
 }
 
 .tokensig-tab-btn.is-active::after {
@@ -696,7 +715,7 @@
 }
 
 .tokensig-btn:disabled {
-  opacity: 0.52;
+  opacity: 0.46;
   cursor: not-allowed;
 }
 
@@ -711,15 +730,24 @@
 }
 
 .tokensig-btn-secondary {
-  background: rgba(var(--sheen-rgb), 0.08);
-  border-color: var(--panel-border);
-  color: var(--text-main);
+  background: var(--action-btn-bg);
+  border-color: var(--action-btn-border);
+  color: var(--action-btn-fg);
 }
 
 .tokensig-btn-secondary:hover:not(:disabled),
 .tokensig-btn-secondary:focus-visible:not(:disabled) {
-  border-color: rgba(var(--accent-gold-rgb), 0.5);
-  color: var(--accent-gold);
+  background: var(--action-btn-hover-bg);
+  border-color: var(--action-btn-hover-border);
+  color: var(--action-btn-hover-fg);
+}
+
+.tokensig-btn-secondary.is-copied,
+.tokensig-btn-secondary.is-copied:hover:not(:disabled),
+.tokensig-btn-secondary.is-copied:focus-visible:not(:disabled) {
+  background: var(--status-ok-bg);
+  border-color: var(--status-ok-border);
+  color: var(--status-ok);
 }
 
 .tokensig-btn-danger {
@@ -734,9 +762,16 @@
 }
 
 .tokensig-btn-ghost {
-  background: transparent;
-  border-color: rgba(var(--accent-gold-pale-rgb), 0.2);
-  color: var(--text-muted);
+  background: rgba(var(--panel-rgb), 0.72);
+  border-color: rgba(var(--accent-gold-rgb), 0.34);
+  color: var(--text-main);
+}
+
+.tokensig-btn-ghost:hover:not(:disabled),
+.tokensig-btn-ghost:focus-visible:not(:disabled) {
+  background: var(--action-btn-bg);
+  border-color: var(--action-btn-border);
+  color: var(--action-btn-fg);
 }
 
 .tokensig-empty-cta {

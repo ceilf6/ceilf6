@@ -52,7 +52,10 @@
 }
 
 .site-toast--ok {
-  border-color: rgba(var(--accent-cyan-rgb), 0.52);
+  border-color: var(--status-ok-border);
+  box-shadow:
+    var(--card-shadow),
+    inset 3px 0 0 var(--status-ok);
 }
 
 .site-toast--error {

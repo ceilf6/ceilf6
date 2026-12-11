@@ -830,7 +830,47 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(preview).not.toHaveTextContent("2.52B");
   });
 
-  it("TokenSig.css 全部颜色复用 tokens.css 变量，不含裸十六进制或裸 rgb/hsl 色值，且保留预览卡片山景类", () => {
+  it("复制规则与复制地址默认具备明确可点击样式，点击复制成功后切换语义绿 .is-copied 反馈", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({ user: null, csrfToken: "csrf-guest", guestCommentsAllowed: true }),
+    );
+    const origClipboard = navigator.clipboard;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      render(
+        <MemoryRouter initialEntries={["/workshop/tokensig"]}>
+          <SessionProvider>
+            <SessionToastBridge>
+              <TokenSig />
+            </SessionToastBridge>
+          </SessionProvider>
+        </MemoryRouter>,
+      );
+
+      const copyRuleBtn = await screen.findByRole("button", { name: "复制规则" });
+      const copyAddrBtn = screen.getByRole("button", { name: "复制地址" });
+      expect(copyRuleBtn).toHaveClass("tokensig-btn-secondary");
+      expect(copyRuleBtn).not.toHaveClass("is-copied");
+      expect(copyAddrBtn).toHaveClass("tokensig-btn-secondary");
+
+      fireEvent.click(copyRuleBtn);
+      const copiedBtn = await screen.findByRole("button", { name: "已复制" });
+      expect(copiedBtn).toHaveClass("is-copied");
+      expect(writeText).toHaveBeenCalledWith("https://www.wangjinghong.com/api/tokensig/u/*");
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: origClipboard,
+      });
+    }
+  });
+
+  it("TokenSig.css 全部颜色复用 tokens.css 变量，不含裸十六进制或裸 rgb/hsl 色值，且保留预览卡片山景类与交互按钮令牌绑定", () => {
     expect(tokenSigCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(tokenSigCss).not.toMatch(/\brgba?\(\s*\d+/i);
     expect(tokenSigCss).not.toMatch(/\bhsla?\(\s*\d+/i);
@@ -838,5 +878,7 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(tokenSigCss).toContain(".tokensig-banner-mtn-far");
     expect(tokenSigCss).toContain(".tokensig-banner-mtn-near");
     expect(tokenSigCss).toContain(".tokensig-banner-mist");
+    expect(tokenSigCss).toContain("var(--action-btn-bg)");
+    expect(tokenSigCss).toContain("var(--status-ok-bg)");
   });
 });

@@ -90,12 +90,18 @@ describe("CreationOnline 实时同步会话列表页", () => {
     expect(activeCard).toHaveAttribute("href", "/creation/online/harness-study");
     expect(activeCard).not.toHaveTextContent("实时运行中");
     expect(activeCard).not.toHaveTextContent("在线待命");
+    expect(activeCard).toHaveClass("is-locked");
     expect(activeCard).toHaveTextContent("需授权码或授权账号");
+    expect(activeCard.querySelector(".creation-access-chip")).toHaveClass("is-locked");
+    expect(activeCard.querySelector(".creation-session-enter")).toHaveClass("is-locked");
     expect(activeCard).toHaveTextContent("已发布 · 列表可见");
 
     const archivedCard = screen.getByTestId("creation-session-card-archived-pilot");
+    expect(archivedCard).not.toHaveClass("is-locked");
     expect(archivedCard).not.toHaveTextContent("已归档留存");
     expect(archivedCard).toHaveTextContent("公开会话");
+    expect(archivedCard.querySelector(".creation-access-chip")).not.toHaveClass("is-locked");
+    expect(archivedCard.querySelector(".creation-session-enter")).not.toHaveClass("is-locked");
     expect(archivedCard).toHaveTextContent("已发布 · 未列出");
   });
 

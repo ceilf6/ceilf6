@@ -272,18 +272,19 @@
 
 .site-header-login {
   height: 32px;
-  padding: 0 12px;
+  padding: 0 13px;
   border-radius: 999px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-family: "Noto Sans SC", "PingFang SC", sans-serif;
   font-size: 0.84rem;
+  font-weight: 600;
   letter-spacing: 0.04em;
-  color: var(--text-main);
+  color: var(--action-btn-fg);
   text-decoration: none;
-  background: rgba(var(--panel-rgb), 0.62);
-  border: 1px solid var(--panel-border);
+  background: var(--action-btn-bg);
+  border: 1px solid var(--action-btn-border);
   white-space: nowrap;
   transition:
     color 0.2s ease,
@@ -293,9 +294,9 @@
 
 .site-header-login:hover,
 .site-header-login:focus-visible {
-  color: var(--accent-gold);
-  border-color: rgba(var(--accent-gold-rgb), 0.55);
-  background: rgba(var(--bg-deep-rgb), 0.82);
+  color: var(--action-btn-hover-fg);
+  border-color: var(--action-btn-hover-border);
+  background: var(--action-btn-hover-bg);
 }
 
 .site-header-login:focus-visible {

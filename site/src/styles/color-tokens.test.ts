@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { PUBLISHED_THEMES } from "../theme/theme";
+import { contrast, loadThemeVars, over, rgbOf } from "../../scripts/decor-contrast.mjs";
 import {
   ALL_COLOR_FN_RE,
   NAMED_COLOR_RE,
@@ -80,11 +81,31 @@ const REQUIRED_ROOT_COMPOSITES = [
   "--card-shadow",
   "--page-background",
   "--card-index-fg",
+  "--status-ok-bg",
+  "--status-ok-border",
+  "--status-warn-bg",
+  "--status-warn-border",
+  "--action-btn-bg",
+  "--action-btn-border",
+  "--action-btn-fg",
+  "--action-btn-hover-bg",
+  "--action-btn-hover-border",
+  "--action-btn-hover-fg",
 ] as const;
 
 /** 允许在 :root[data-theme="..."] 主题覆盖块中覆盖、且必须在 :root 中存在默认定义的复合与语义变量 */
 const THEME_OVERRIDABLE_ROOT_COMPOSITES = new Set([
   "--panel-bg",
+  "--status-ok-bg",
+  "--status-ok-border",
+  "--status-warn-bg",
+  "--status-warn-border",
+  "--action-btn-bg",
+  "--action-btn-border",
+  "--action-btn-fg",
+  "--action-btn-hover-bg",
+  "--action-btn-hover-border",
+  "--action-btn-hover-fg",
   "--card-index-fg",
   "--footer-fg",
   "--footer-opacity",
@@ -694,5 +715,178 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
 
     expect(discoveredThemes.sort()).toEqual([...expectedNonDefaultThemes].sort());
     expect(violations).toEqual([]);
+  });
+  it("9) 三主题语义状态色（绿/黄）与操作按钮令牌在页面底/面板底/账户面板底均满足 WCAG AA (>=4.5:1)，且自动发现的操作按钮静止态禁止置灰", () => {
+    const themeVars = loadThemeVars();
+    const resolveTokenRgba = (
+      vars: Map<string, string>,
+      expr: string,
+    ): { rgb: number[]; alpha: number } => {
+      const trimmed = expr.trim();
+      const varOnly = /^var\(\s*(--[a-z0-9-]+)\s*\)$/i.exec(trimmed);
+      if (varOnly) {
+        const next = vars.get(varOnly[1]);
+        if (!next) throw new Error(`未找到变量 ${varOnly[1]}`);
+        return resolveTokenRgba(vars, next);
+      }
+      const rgbCall = /^rgb\(\s*var\(\s*--([a-z0-9-]+)-rgb\s*\)\s*\)$/i.exec(trimmed);
+      if (rgbCall) {
+        return { rgb: rgbOf(vars, rgbCall[1]), alpha: 1 };
+      }
+      const rgbaCall =
+        /^rgba\(\s*var\(\s*--([a-z0-9-]+)-rgb\s*\)\s*,\s*([0-9.]+)\s*\)$/i.exec(
+          trimmed,
+        );
+      if (rgbaCall) {
+        return { rgb: rgbOf(vars, rgbaCall[1]), alpha: Number(rgbaCall[2]) };
+      }
+      throw new Error(`无法解析语义令牌颜色表达式: ${expr}`);
+    };
+
+    const contrastViolations: string[] = [];
+    for (const theme of PUBLISHED_THEMES) {
+      const vars = themeVars[theme];
+      const panelSpec = resolveTokenRgba(vars, vars.get("--panel-bg")!);
+      const accountPanelRgb = rgbOf(vars, "panel");
+      const checks = [
+        { label: "status-ok", fg: "--status-ok", bg: "--status-ok-bg" },
+        { label: "status-warn", fg: "--status-warn", bg: "--status-warn-bg" },
+        { label: "action-btn", fg: "--action-btn-fg", bg: "--action-btn-bg" },
+        {
+          label: "action-btn-hover",
+          fg: "--action-btn-hover-fg",
+          bg: "--action-btn-hover-bg",
+        },
+      ] as const;
+
+      for (const pageStop of ["bg-void", "bg-deep", "bg-midnight"] as const) {
+        const pageBg = rgbOf(vars, pageStop);
+        const cardBg = over(pageBg, panelSpec.rgb, panelSpec.alpha);
+        const accountCardBg = over(pageBg, accountPanelRgb, 0.76);
+        for (const item of checks) {
+          const fgSpec = resolveTokenRgba(vars, vars.get(item.fg)!);
+          const bgSpec = resolveTokenRgba(vars, vars.get(item.bg)!);
+          for (const [surfaceName, baseBg] of [
+            ["页面底", pageBg],
+            ["面板底", cardBg],
+            ["账户面板底", accountCardBg],
+          ] as const) {
+            const compositedBg = over(baseBg, bgSpec.rgb, bgSpec.alpha);
+            const ratio = contrast(
+              over(compositedBg, fgSpec.rgb, fgSpec.alpha),
+              compositedBg,
+            );
+            if (ratio < 4.5) {
+              contrastViolations.push(
+                `${theme} (${pageStop} ${surfaceName}) ${item.label} 对比度 ${ratio.toFixed(2)} < 4.5`,
+              );
+            }
+          }
+        }
+      }
+    }
+    expect(contrastViolations).toEqual([]);
+
+    // 禁止在同一条规则中混搭静止前景色 (--action-btn-fg) 与加深悬停背景 (--action-btn-hover-bg)
+    const mismatchedPairViolations: string[] = [];
+    for (const [rel, { rules }] of parsedByFile.entries()) {
+      if (rel === TOKENS_REL_PATH) continue;
+      for (const rule of rules) {
+        const hasBaseFg = rule.declarations.some(
+          (d) => d.prop === "color" && d.value.includes("--action-btn-fg"),
+        );
+        const hasHoverBg = rule.declarations.some(
+          (d) =>
+            (d.prop === "background" || d.prop === "background-color") &&
+            d.value.includes("--action-btn-hover-bg"),
+        );
+        if (hasBaseFg && hasHoverBg) {
+          mismatchedPairViolations.push(
+            `${rel}:${rule.line} (${rule.selector}) 禁止将 --action-btn-fg 与 --action-btn-hover-bg 混搭（请改用 --action-btn-hover-fg）`,
+          );
+        }
+      }
+    }
+    expect(mismatchedPairViolations).toEqual([]);
+
+    // 自动发现全站操作按钮与导航胶囊选择器（排除 AGENTS.md 明确列出的四类低强调外壳控件豁免）
+    const actionSelectorRe =
+      /(?:-(?:btn(?:-[a-z0-9]+)*|back|back-link|repo-link|netease-link|refresh)|\.original-link|\.site-header-login|\.tokensig-var-pill)$/;
+    const requiredCoveredSelectors = [
+      ".tokensig-btn-primary",
+      ".tokensig-btn-secondary",
+      ".tokensig-btn-ghost",
+      ".tokensig-btn-danger",
+      ".tokensig-back-link",
+      ".tokensig-repo-link",
+      ".tokensig-seg-btn",
+      ".tokensig-tab-btn",
+      ".tokensig-clear-btn",
+      ".tokensig-var-pill",
+      ".creation-online-back",
+      ".creation-online-refresh",
+      ".creation-online-retry-btn",
+      ".creation-session-back",
+      ".creation-session-action-btn",
+      ".creation-side-follow-btn",
+      ".creation-fold-btn",
+      ".creation-work-back",
+      ".creation-netease-link",
+      ".creation-lyric-btn",
+      ".site-header-login",
+      ".note-comments-btn",
+      ".note-comment-reply-btn",
+      ".note-back",
+      ".viewer-screen .original-link",
+    ];
+    const lowEmphasisChromeExemptions = new Set([
+      ".note-comment-delete-trigger",
+      ".account-logout-btn",
+    ]);
+    const grayButtonViolations: string[] = [];
+    const discoveredActionSelectors = new Set<string>();
+
+    for (const [rel, { rules }] of parsedByFile.entries()) {
+      if (rel === TOKENS_REL_PATH) continue;
+      for (const rule of rules) {
+        const branches = splitSelectorList(rule.selector);
+        const hitBranches = branches.filter((b) => {
+          if (b.includes(":") || b.includes("[")) return false;
+          if (lowEmphasisChromeExemptions.has(b)) return false;
+          if (/-close$/.test(b)) return false;
+          return actionSelectorRe.test(b);
+        });
+        if (hitBranches.length === 0) continue;
+        for (const b of hitBranches) discoveredActionSelectors.add(b);
+
+        for (const decl of rule.declarations) {
+          if (
+            decl.prop === "color" &&
+            /var\(\s*--(?:text-muted|text-muted-rgb|text-faint|text-faint-rgb|comment-meta-fg)\b/.test(
+              decl.value,
+            )
+          ) {
+            grayButtonViolations.push(
+              `${decl.file}:${decl.line} (${rule.selector}) 操作按钮静止态禁止使用置灰文字色: ${decl.value}`,
+            );
+          }
+          if (
+            (decl.prop === "background" || decl.prop === "background-color") &&
+            /var\(\s*--(?:sheen-rgb|text-muted-rgb|text-faint-rgb)\b/.test(decl.value)
+          ) {
+            grayButtonViolations.push(
+              `${decl.file}:${decl.line} (${rule.selector}) 操作按钮静止态禁止使用中性灰蒙层底色: ${decl.value}`,
+            );
+          }
+        }
+      }
+    }
+
+    const missingCovered = requiredCoveredSelectors.filter(
+      (sel) => !discoveredActionSelectors.has(sel),
+    );
+    expect(missingCovered).toEqual([]);
+    expect(discoveredActionSelectors.size).toBeGreaterThanOrEqual(26);
+    expect(grayButtonViolations).toEqual([]);
   });
 });

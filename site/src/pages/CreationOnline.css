@@ -27,30 +27,33 @@
   align-items: center;
   gap: 6px;
   min-height: 34px;
-  padding: 5px 12px;
+  padding: 5px 13px;
   border-radius: 999px;
   font-family: "Noto Sans SC", sans-serif;
   font-size: 0.85rem;
-  color: var(--text-muted);
+  font-weight: 600;
+  color: var(--action-btn-fg);
   text-decoration: none;
-  background: rgba(var(--panel-rgb), 0.5);
-  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.18);
+  background: var(--action-btn-bg);
+  border: 1px solid var(--action-btn-border);
   cursor: pointer;
   transition:
     color 0.18s ease,
-    border-color 0.18s ease;
+    border-color 0.18s ease,
+    background-color 0.18s ease;
 }
 
 .creation-online-back:hover,
 .creation-online-back:focus-visible,
 .creation-online-refresh:hover:not(:disabled),
 .creation-online-refresh:focus-visible:not(:disabled) {
-  color: var(--accent-gold);
-  border-color: rgba(var(--accent-gold-rgb), 0.46);
+  color: var(--action-btn-hover-fg);
+  background: var(--action-btn-hover-bg);
+  border-color: var(--action-btn-hover-border);
 }
 
 .creation-online-refresh:disabled {
-  opacity: 0.55;
+  opacity: 0.48;
   cursor: not-allowed;
 }
 
@@ -102,8 +105,8 @@
 }
 
 .creation-online-banner--warn {
-  background: rgba(var(--accent-amber-rgb), 0.14);
-  border: 1px solid rgba(var(--accent-amber-rgb), 0.42);
+  background: var(--status-warn-bg);
+  border: 1px solid var(--status-warn-border);
   color: var(--text-main);
 }
 
@@ -119,13 +122,29 @@
   min-height: 34px;
   padding: 6px 14px;
   border-radius: 999px;
-  border: 1px solid rgba(var(--accent-gold-rgb), 0.42);
-  background: rgba(var(--accent-gold-rgb), 0.14);
-  color: var(--accent-gold-light);
+  border: 1px solid var(--action-btn-border);
+  background: var(--action-btn-bg);
+  color: var(--action-btn-fg);
   font-family: "Noto Sans SC", sans-serif;
   font-size: 0.83rem;
   font-weight: 600;
   cursor: pointer;
+  transition:
+    color 0.18s ease,
+    border-color 0.18s ease,
+    background-color 0.18s ease;
+}
+
+.creation-online-retry-btn:hover:not(:disabled),
+.creation-online-retry-btn:focus-visible:not(:disabled) {
+  color: var(--action-btn-hover-fg);
+  background: var(--action-btn-hover-bg);
+  border-color: var(--action-btn-hover-border);
+}
+
+.creation-online-retry-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 
 .creation-online-empty {
@@ -169,7 +188,12 @@
 .creation-session-card:hover,
 .creation-session-card:focus-visible {
   transform: translateY(-2px);
-  border-color: rgba(var(--accent-gold-rgb), 0.5);
+  border-color: var(--status-ok-border);
+}
+
+.creation-session-card.is-locked:hover,
+.creation-session-card.is-locked:focus-visible {
+  border-color: var(--status-warn-border);
 }
 
 .creation-session-card:focus-visible {
@@ -244,15 +268,38 @@
 }
 
 .creation-access-chip {
-  color: var(--accent-gold-light);
-  background: rgba(var(--accent-gold-rgb), 0.11);
-  border: 1px solid rgba(var(--accent-gold-rgb), 0.26);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--status-ok);
+  background: var(--status-ok-bg);
+  border: 1px solid var(--status-ok-border);
+}
+
+.creation-access-chip::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--status-ok);
+  box-shadow: 0 0 8px rgba(var(--status-ok-rgb), 0.55);
 }
 
 .creation-access-chip.is-locked {
-  color: var(--text-muted);
-  background: rgba(var(--bg-ink-rgb), 0.48);
-  border-color: rgba(var(--accent-gold-pale-rgb), 0.2);
+  color: var(--status-warn);
+  background: var(--status-warn-bg);
+  border-color: var(--status-warn-border);
+}
+
+.creation-access-chip.is-locked::before {
+  width: 7px;
+  height: 7px;
+  box-sizing: border-box;
+  background: transparent;
+  border: 1.5px solid var(--status-warn);
+  box-shadow: none;
 }
 
 .creation-owner-chip {
@@ -303,7 +350,11 @@
 
 .creation-session-enter {
   font-weight: 600;
-  color: var(--accent-gold);
+  color: var(--status-ok);
+}
+
+.creation-session-enter.is-locked {
+  color: var(--status-warn);
 }
 
 @media (max-width: 640px) {

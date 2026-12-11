@@ -154,7 +154,7 @@ export function TokenSigAccountSection({
                   <strong>一次性写入密钥（仅本次展示，服务端只存哈希）</strong>
                   <button
                     type="button"
-                    className="tokensig-btn tokensig-btn-secondary"
+                    className={`tokensig-btn tokensig-btn-secondary${copiedTarget === "write-token" ? " is-copied" : ""}`}
                     onClick={() => onCopy("write-token", revealedToken)}
                   >
                     {copiedTarget === "write-token" ? "已复制密钥" : "复制密钥"}
@@ -168,7 +168,7 @@ export function TokenSigAccountSection({
                   <pre className="tokensig-code-block">{cliInitCommands}</pre>
                   <button
                     type="button"
-                    className="tokensig-btn tokensig-btn-secondary"
+                    className={`tokensig-btn tokensig-btn-secondary${copiedTarget === "cli-cmd" ? " is-copied" : ""}`}
                     onClick={() => onCopy("cli-cmd", cliInitCommands)}
                   >
                     {copiedTarget === "cli-cmd" ? "已复制命令" : "复制命令"}
@@ -189,7 +189,7 @@ export function TokenSigAccountSection({
                   </code>
                   <button
                     type="button"
-                    className="tokensig-btn tokensig-btn-secondary"
+                    className={`tokensig-btn tokensig-btn-secondary${copiedTarget === "sig-url" ? " is-copied" : ""}`}
                     onClick={() => onCopy("sig-url", profile.signatureUrl)}
                   >
                     {copiedTarget === "sig-url" ? "已复制" : "复制短链"}
@@ -251,7 +251,7 @@ export function TokenSigAccountSection({
                   <pre className="tokensig-code-block">{cliInitCommands}</pre>
                   <button
                     type="button"
-                    className="tokensig-btn tokensig-btn-secondary"
+                    className={`tokensig-btn tokensig-btn-secondary${copiedTarget === "cli-cmd-idle" ? " is-copied" : ""}`}
                     onClick={() => onCopy("cli-cmd-idle", cliInitCommands)}
                   >
                     {copiedTarget === "cli-cmd-idle" ? "已复制命令" : "复制命令"}
@@ -334,7 +334,7 @@ export function TokenSigAccountSection({
               <code className="tokensig-inline-code">{TOKENSIG_PREVIEW_RULE}</code>
               <button
                 type="button"
-                className="tokensig-btn tokensig-btn-secondary"
+                className={`tokensig-btn tokensig-btn-secondary${copiedTarget === "rule" ? " is-copied" : ""}`}
                 onClick={() => onCopy("rule", TOKENSIG_PREVIEW_RULE)}
               >
                 {copiedTarget === "rule" ? "已复制" : "复制规则"}
@@ -348,7 +348,7 @@ export function TokenSigAccountSection({
               <code className="tokensig-inline-code">{TOKENSIG_CALLBACK_URL}</code>
               <button
                 type="button"
-                className="tokensig-btn tokensig-btn-secondary"
+                className={`tokensig-btn tokensig-btn-secondary${copiedTarget === "callback" ? " is-copied" : ""}`}
                 onClick={() => onCopy("callback", TOKENSIG_CALLBACK_URL)}
               >
                 {copiedTarget === "callback" ? "已复制" : "复制地址"}

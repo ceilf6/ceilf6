@@ -134,12 +134,25 @@
 }
 
 .workshop-card-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 0.78rem;
-  color: var(--accent-gold);
-  padding: 3px 10px;
+  font-weight: 600;
+  color: var(--status-ok);
+  padding: 3px 11px;
   border-radius: 999px;
-  background: rgba(var(--accent-gold-rgb), 0.12);
-  border: 1px solid rgba(var(--accent-gold-rgb), 0.28);
+  background: var(--status-ok-bg);
+  border: 1px solid var(--status-ok-border);
+}
+
+.workshop-card-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-ok);
+  box-shadow: 0 0 8px rgba(var(--status-ok-rgb), 0.65);
 }
 
 .workshop-card-title {

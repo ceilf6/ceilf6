@@ -27,14 +27,15 @@
   align-items: center;
   gap: 6px;
   min-height: 34px;
-  padding: 5px 12px;
+  padding: 5px 13px;
   border-radius: 999px;
   font-family: "Noto Sans SC", sans-serif;
   font-size: 0.84rem;
-  color: var(--text-muted);
+  font-weight: 600;
+  color: var(--action-btn-fg);
   text-decoration: none;
-  background: rgba(var(--panel-rgb), 0.5);
-  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.18);
+  background: var(--action-btn-bg);
+  border: 1px solid var(--action-btn-border);
   cursor: pointer;
   transition:
     color 0.18s ease,
@@ -46,18 +47,19 @@
 .creation-session-back:focus-visible,
 .creation-session-action-btn:hover:not(:disabled),
 .creation-session-action-btn:focus-visible:not(:disabled) {
-  color: var(--accent-gold);
-  border-color: rgba(var(--accent-gold-rgb), 0.48);
+  color: var(--action-btn-hover-fg);
+  background: var(--action-btn-hover-bg);
+  border-color: var(--action-btn-hover-border);
 }
 
 .creation-session-action-btn.is-active {
   color: var(--accent-cyan);
-  border-color: rgba(var(--accent-cyan-rgb), 0.42);
-  background: rgba(var(--accent-cyan-rgb), 0.11);
+  border-color: rgba(var(--accent-cyan-rgb), 0.46);
+  background: rgba(var(--accent-cyan-rgb), 0.14);
 }
 
 .creation-session-action-btn:disabled {
-  opacity: 0.55;
+  opacity: 0.48;
   cursor: not-allowed;
 }
 
@@ -79,8 +81,8 @@
 }
 
 .creation-session-banner--warn {
-  background: rgba(var(--accent-amber-rgb), 0.14);
-  border: 1px solid rgba(var(--accent-amber-rgb), 0.42);
+  background: var(--status-warn-bg);
+  border: 1px solid var(--status-warn-border);
   color: var(--text-main);
 }
 
@@ -515,9 +517,10 @@
   padding: 7px 11px;
   border: none;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--accent-cyan);
   font-family: "Azeret Mono", "Noto Sans SC", monospace;
   font-size: 0.77rem;
+  font-weight: 500;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -527,8 +530,8 @@
 
 .creation-fold-btn:hover,
 .creation-fold-btn:focus-visible {
-  color: var(--text-main);
-  background: rgba(var(--sheen-rgb), 0.04);
+  color: var(--accent-cyan);
+  background: rgba(var(--accent-cyan-rgb), 0.12);
 }
 
 .creation-fold-body {
@@ -595,9 +598,9 @@
   font-family: "Noto Sans SC", sans-serif;
   font-size: 0.84rem;
   font-weight: 600;
-  color: var(--text-main);
+  color: var(--action-btn-fg);
   background: rgba(var(--panel-rgb), 0.92);
-  border: 1px solid var(--panel-border);
+  border: 1px solid var(--action-btn-border);
   box-shadow: var(--card-shadow);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -611,14 +614,14 @@
 
 .creation-side-follow-btn:hover,
 .creation-side-follow-btn:focus-visible {
-  color: var(--accent-gold);
-  border-color: rgba(var(--accent-gold-rgb), 0.54);
+  color: var(--action-btn-hover-fg);
+  border-color: var(--action-btn-hover-border);
   transform: translateY(-1px);
 }
 
 .creation-side-follow-btn.is-active {
-  color: var(--accent-cyan);
-  border-color: rgba(var(--accent-cyan-rgb), 0.5);
+  color: var(--status-ok);
+  border-color: var(--status-ok-border);
   background: rgba(var(--panel-rgb), 0.94);
 }
 
