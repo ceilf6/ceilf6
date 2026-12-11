@@ -34,3 +34,28 @@
 
 - 凡从一级导航 Tab 进入的二级页面，规范路径必须挂在该一级栏目路径之下（`/<一级栏目>/<子页面>`），例如 `/blog/:slug`、`/awards/viewer`、`/workshop/tokensig`；禁止将附属二级页面新增到根路径。
 - 存量旧路径（如 `/viewer`、`/viewer.html`、`/tokensig`）须保留站内兼容重定向（`replace`），并完整透传 `search`、`hash` 与 `location.state`，避免破坏外部书签或历史链接。
+
+## 架构决策记录（ADR）与极简留白文案准则
+
+- 站点关键架构、安全边界与交互视觉决策沉淀在 [`docs/adr/`](docs/adr/README.md)。修改既有子系统或新增栏目页前须先查阅相关 ADR；选定或推翻关键设计时在同一轮更新 `docs/adr/`。
+- **栏目页眉保持开阔留白，禁止堆砌自我设限的解释性副标题**：如 `/creation`、`/workshop`、`/creation/online` 仅展示简洁标题，不添加限定创作范畴的口号或定义句（见 [ADR-0002](docs/adr/0002-creation-dialogue-first-ux-and-minimal-open-copy.md)）。
+- **去工具品牌化与隐私最小化**：不在公开或受保护会话页面强调具体 AI CLI 名称，不在 URL `slug`、标题、副标题或全仓测试样例中暴露协作者/指导老师个人信息、学校院系或本机私密目录路径。
+
+## 在线实时同步会话（`/creation/online`）快速接入 SOP
+
+将本机任意新的或正在运行的 AI 会话接入 `https://www.wangjinghong.com/creation/online/<slug>` **无需修改站点代码或重新发版**，按以下三步纯只读零干扰接入（详细参数与故障排查见 [`site/deploy/README.md` §5](site/deploy/README.md) 及 [ADR-0001](docs/adr/0001-creation-multi-session-live-sync-architecture.md)）：
+
+1. **只读发现本机目标会话 UUID**（绝不向目标工作区写入或触碰锁文件）：
+   ```bash
+   /opt/homebrew/bin/python3 ~/.local/share/agy-session-sync/agy_session_sync.py discover
+   ```
+2. **在源站登记会话元数据与访问策略**（公开会话传 `--public`；保密会话传 `--generate-passcode`，并可按需执行 `provision-viewer` 预建免输码专属授权账号；默认传 `--subtitle "" --workspace-label ""` 避免暴露本地路径与关联方信息）：
+   ```bash
+   ssh root@<ECS_HOST> 'set -a && . /etc/wangjinghong/server.env && set +a &&      export DJANGO_DOTENV_PATH=/dev/null DJANGO_DEBUG=false        SQLITE_PATH=/var/lib/wangjinghong/db.sqlite3        DJANGO_CACHE_PATH=/var/lib/wangjinghong/cache        EMAIL_FILE_PATH=/var/lib/wangjinghong/mail &&      cd /opt/wangjinghong/current/server &&      sudo -E -u www-data /opt/wangjinghong/shared/venv/bin/python manage.py creation_admin upsert-session        --slug <slug> --source-tool agy --source-id <session-uuid>        --title "<简洁中性标题>" --subtitle "" --workspace-label ""        --published --listed --public'
+   ```
+3. **加入本机常驻守护进程配置并核验状态**（`com.wangjinghong.agy-session-sync` 每 5 秒自动热加载 `~/.config/agy-session-sync/config.json`，与既有会话并行增量同步，无需重启守护进程）：
+   ```bash
+   /opt/homebrew/bin/python3 ~/.local/share/agy-session-sync/agy_session_sync.py add      --slug <slug> --source-tool agy --source-id <session-uuid>      --workspace /abs/path/to/workspace --workspace-label ""      --title "<简洁中性标题>" --subtitle ""
+   /opt/homebrew/bin/python3 ~/.local/share/agy-session-sync/agy_session_sync.py status
+   ```
+
