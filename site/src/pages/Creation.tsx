@@ -1,6 +1,14 @@
-import { useEffect } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { PageTransition } from "../components/PageTransition";
+import { useToast } from "../components/ToastProvider";
+import {
+  claimExclusiveAudio,
+  formatAudioTime,
+  isIgnorablePlayError,
+  releaseExclusiveAudio,
+} from "../components/creation/exclusiveAudio";
+import { CREATION_WORKS, type CreationWork } from "../data/creationWorks";
 import "./Creation.css";
 
 interface CreationEntry {
@@ -28,10 +36,69 @@ const CREATION_ENTRIES: readonly CreationEntry[] = [
   },
 ];
 
+const AUDIO_LOAD_ERROR_TEXT = "音频加载失败，请稍后重试";
+
 export default function Creation() {
+  const { showToast } = useToast();
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const loadedSlugRef = useRef<string | null>(null);
+  const errorNotifiedRef = useRef(false);
+
+  const [activeWorkSlug, setActiveWorkSlug] = useState<string | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+
   useEffect(() => {
     document.title = "王景宏 · 研究创作";
   }, []);
+
+  useEffect(() => {
+    const audioEl = audioRef.current;
+    return () => {
+      releaseExclusiveAudio(audioEl);
+    };
+  }, []);
+
+  const notifyAudioLoadErrorOnce = useCallback(() => {
+    setIsPlaying(false);
+    if (errorNotifiedRef.current) return;
+    errorNotifiedRef.current = true;
+    showToast({ tone: "error", text: AUDIO_LOAD_ERROR_TEXT });
+  }, [showToast]);
+
+  const handleToggleWorkAudio = useCallback(
+    (work: CreationWork) => {
+      const audio = audioRef.current;
+      if (!audio) return;
+
+      const isSameWork = loadedSlugRef.current === work.slug;
+      if (isSameWork && isPlaying) {
+        audio.pause();
+        setIsPlaying(false);
+        return;
+      }
+
+      errorNotifiedRef.current = false;
+      if (!isSameWork || !audio.getAttribute("src")) {
+        loadedSlugRef.current = work.slug;
+        setActiveWorkSlug(work.slug);
+        setCurrentTime(0);
+        audio.src = work.finalStage.audioSrc;
+      } else {
+        setActiveWorkSlug(work.slug);
+      }
+
+      claimExclusiveAudio(audio);
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch((err: unknown) => {
+          if (isIgnorablePlayError(err)) return;
+          notifyAudioLoadErrorOnce();
+        });
+      }
+    },
+    [isPlaying, notifyAudioLoadErrorOnce],
+  );
 
   return (
     <PageTransition testId="page-creation">
@@ -74,7 +141,121 @@ export default function Creation() {
                 </span>
               </Link>
             ))}
+
+            {CREATION_WORKS.map((work) => {
+              const isThisActive = activeWorkSlug === work.slug;
+              const isThisPlaying = isThisActive && isPlaying;
+              const timeLabel = isThisActive
+                ? `${formatAudioTime(currentTime)} / ${formatAudioTime(work.finalStage.durationSec)}`
+                : formatAudioTime(work.finalStage.durationSec);
+
+              return (
+                <article
+                  key={work.slug}
+                  className={`creation-card creation-card--music${isThisPlaying ? " is-playing" : ""}`}
+                  data-testid={`creation-card-${work.slug}`}
+                >
+                  <div className="creation-card-top">
+                    <span className="creation-card-tag">{work.tag}</span>
+                    <time
+                      className="creation-card-date"
+                      dateTime={work.createdAt}
+                    >
+                      {work.createdAt}
+                    </time>
+                  </div>
+
+                  <div className="creation-card-music-body">
+                    <div className="creation-card-cover-wrap" aria-hidden="true">
+                      <img
+                        className="creation-card-cover"
+                        src={work.coverSrc}
+                        alt=""
+                        width={112}
+                        height={112}
+                        loading="lazy"
+                        decoding="async"
+                      />
+                    </div>
+                    <div className="creation-card-music-copy">
+                      <h2 className="creation-card-title">
+                        <Link
+                          to={`/creation/${work.slug}`}
+                          className="creation-card-main-link"
+                        >
+                          {work.title}
+                        </Link>
+                      </h2>
+                      <p className="creation-card-desc">{work.summary}</p>
+                      <ul className="creation-card-pills" aria-label="作品标签">
+                        {work.highlights.map((hl) => (
+                          <li key={hl} className="creation-card-pill">
+                            {hl}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+
+                  <div className="creation-card-music-foot">
+                    <button
+                      type="button"
+                      className={`creation-card-play-btn${isThisPlaying ? " is-playing" : ""}`}
+                      data-testid={`creation-play-${work.slug}`}
+                      aria-label={
+                        isThisPlaying
+                          ? `暂停 ${work.title}`
+                          : `播放 ${work.title}`
+                      }
+                      aria-pressed={isThisPlaying}
+                      onClick={() => handleToggleWorkAudio(work)}
+                    >
+                      <span className="creation-card-play-icon" aria-hidden="true">
+                        {isThisPlaying ? (
+                          <svg viewBox="0 0 16 16" width="14" height="14">
+                            <rect x="3.5" y="2.5" width="3.2" height="11" rx="1" fill="currentColor" />
+                            <rect x="9.3" y="2.5" width="3.2" height="11" rx="1" fill="currentColor" />
+                          </svg>
+                        ) : (
+                          <svg viewBox="0 0 16 16" width="14" height="14">
+                            <path d="M4.2 2.6L13.2 8L4.2 13.4V2.6Z" fill="currentColor" />
+                          </svg>
+                        )}
+                      </span>
+                      <span className="creation-card-play-text">
+                        {isThisPlaying ? "暂停试听" : "试听单曲"}
+                      </span>
+                      <span className="creation-card-play-time">{timeLabel}</span>
+                    </button>
+
+                    <span className="creation-card-cta" aria-hidden="true">
+                      查看创作历程
+                      <span className="creation-card-arrow">→</span>
+                    </span>
+                  </div>
+                </article>
+              );
+            })}
           </section>
+
+          <audio
+            ref={audioRef}
+            preload="none"
+            data-testid="creation-inline-audio"
+            onPlay={() => setIsPlaying(true)}
+            onPause={() => setIsPlaying(false)}
+            onEnded={() => {
+              setIsPlaying(false);
+              setCurrentTime(0);
+            }}
+            onTimeUpdate={(event) => {
+              setCurrentTime(event.currentTarget.currentTime);
+            }}
+            onError={() => {
+              if (!loadedSlugRef.current) return;
+              notifyAudioLoadErrorOnce();
+            }}
+          />
         </div>
       </main>
     </PageTransition>

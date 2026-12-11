@@ -49,6 +49,10 @@ import "./NoteComments.css";
 
 interface NoteCommentsProps {
   slug: string;
+  /** 登录、注册与退出登录后的站内安全回跳路径（缺省为 `/blog/<slug>`）。 */
+  returnPath?: string;
+  /** 根评论输入框自定义占位文案（缺省为 `"写下你对这篇札记的想法…"`）。 */
+  composerPlaceholder?: string;
 }
 
 type ListStatus = "loading" | "ready" | "error";
@@ -56,7 +60,11 @@ type ListStatus = "loading" | "ready" | "error";
 /** 容器实例序号：认领令牌用它区分不同实例发出的认领。 */
 let commentContainerSeq = 0;
 
-export function NoteComments({ slug }: NoteCommentsProps) {
+export function NoteComments({
+  slug,
+  returnPath,
+  composerPlaceholder,
+}: NoteCommentsProps) {
   const {
     status: providerStatus,
     session: providerSession,
@@ -842,6 +850,8 @@ export function NoteComments({ slug }: NoteCommentsProps) {
         onCommentCreated={handleCommentCreated}
         onWriteStart={handleWriteStart}
         onWriteSettled={handleWriteSettled}
+        returnPath={returnPath}
+        composerPlaceholder={composerPlaceholder}
       />
 
       {items.length > 0 ? (
@@ -887,6 +897,7 @@ export function NoteComments({ slug }: NoteCommentsProps) {
           onRootDeleted={handleRootDeleted}
           onWriteStart={handleWriteStart}
           onWriteSettled={handleWriteSettled}
+          returnPath={returnPath}
         />
       ) : null}
 

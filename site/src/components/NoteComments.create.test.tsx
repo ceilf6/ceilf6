@@ -276,4 +276,137 @@ describe("NoteComments 发表交互、回跳链接与草稿保护", () => {
     expect(textarea).toHaveValue("需要保留的访客草稿");
     expect(screen.getByRole("button", { name: "发表评论" })).toBeDisabled();
   });
+
+  it("支持自定义 returnPath 与 composerPlaceholder（覆盖根评论与楼中楼抽屉登录/注册/退出回跳），非法外部路径安全回退 /blog/<slug>", async () => {
+    let loggedIn = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          jsonResponse(
+            loggedIn
+              ? {
+                  user: { id: 12, displayName: "听歌读者", isCommentAdmin: false },
+                  csrfToken: "csrf-music-12",
+                  guestCommentsAllowed: true,
+                }
+              : {
+                  user: null,
+                  csrfToken: "csrf-music-guest",
+                  guestCommentsAllowed: true,
+                },
+          ),
+        );
+      }
+      if (url.startsWith("/api/comments/101/replies/")) {
+        return Promise.resolve(
+          jsonResponse({
+            root: {
+              id: 101,
+              body: "第一条乐评",
+              createdAt: "2026-12-11T10:00:00Z",
+              canDelete: false,
+              replyCount: 0,
+              latestReply: null,
+              author: { kind: "member", id: 2, displayName: "乐迷甲" },
+            },
+            items: [],
+            nextAfter: null,
+          }),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({
+          items: [
+            {
+              id: 101,
+              body: "第一条乐评",
+              createdAt: "2026-12-11T10:00:00Z",
+              canDelete: false,
+              replyCount: 0,
+              latestReply: null,
+              author: { kind: "member", id: 2, displayName: "乐迷甲" },
+            },
+          ],
+          nextBefore: null,
+          repliesEnabled: true,
+        }),
+      );
+    });
+
+    // 1) 未登录态：自定义 returnPath 与 composerPlaceholder 生效
+    const guestRender = render(
+      <NoteComments
+        slug="creation-up-to-the-moon"
+        returnPath="/creation/up-to-the-moon"
+        composerPlaceholder="写下你对这首作品的想法…"
+      />,
+    );
+    expect(
+      await screen.findByText("当前未登录，将以「未登录用户」身份直接发表"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByPlaceholderText("写下你对这首作品的想法…"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "登录" })).toHaveAttribute(
+      "href",
+      "/accounts/login/?next=%2Fcreation%2Fup-to-the-moon",
+    );
+    expect(screen.getByRole("link", { name: "注册" })).toHaveAttribute(
+      "href",
+      "/accounts/signup/?next=%2Fcreation%2Fup-to-the-moon",
+    );
+    guestRender.unmount();
+
+    // 2) 已登录态：根评论与打开楼中楼抽屉后的退出表单均携带 returnPath
+    loggedIn = true;
+    render(
+      <NoteComments
+        slug="creation-up-to-the-moon"
+        returnPath="/creation/up-to-the-moon"
+        composerPlaceholder="写下你对这首作品的想法…"
+      />,
+    );
+    expect(await screen.findByText("第一条乐评")).toBeInTheDocument();
+    expect(await screen.findByText("听歌读者")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "回复 乐迷甲" }));
+    expect(
+      await screen.findByRole("dialog", { name: "评论详情" }),
+    ).toBeInTheDocument();
+
+    const logoutButtons = screen.getAllByRole("button", { name: "退出登录" });
+    expect(logoutButtons.length).toBe(2);
+    for (const btn of logoutButtons) {
+      const form = btn.closest("form");
+      expect(form).toHaveAttribute(
+        "action",
+        "/accounts/logout/?next=%2Fcreation%2Fup-to-the-moon",
+      );
+      expect(form?.querySelector('input[name="next"]')).toHaveValue(
+        "/creation/up-to-the-moon",
+      );
+    }
+
+    // 3) 非法开放重定向路径（//evil.example、/\evil.example、https://...）均安全回退 /blog/<slug>
+    for (const unsafePath of [
+      "//evil.example",
+      "/\\evil.example",
+      "https://evil.example/phish",
+    ]) {
+      loggedIn = false;
+      const badRender = render(
+        <NoteComments
+          slug="creation-up-to-the-moon"
+          returnPath={unsafePath}
+        />,
+      );
+      const links = await screen.findAllByRole("link", { name: "登录" });
+      expect(links[links.length - 1]).toHaveAttribute(
+        "href",
+        "/accounts/login/?next=%2Fblog%2Fcreation-up-to-the-moon",
+      );
+      badRender.unmount();
+    }
+  });
 });

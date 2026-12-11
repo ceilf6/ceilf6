@@ -107,7 +107,7 @@ describe("routes", () => {
     at("/workshop/tokensig");
     expect(screen.getByTestId("page-tokensig")).toBeInTheDocument();
   });
-  it("/creation、/creation/online 与 /creation/online/:slug 渲染对应研究创作页面", () => {
+  it("/creation、/creation/online、/creation/online/:slug 与作品页 /creation/:slug 渲染对应研究创作页面，未知作品子路径回退 /creation", async () => {
     const u1 = at("/creation");
     expect(screen.getByTestId("page-creation")).toBeInTheDocument();
     u1.unmount();
@@ -119,6 +119,14 @@ describe("routes", () => {
     const u3 = at("/creation/online/harness-study");
     expect(screen.getByTestId("page-creation-session")).toBeInTheDocument();
     u3.unmount();
+
+    const u4 = at("/creation/up-to-the-moon");
+    expect(await screen.findByTestId("page-creation-work")).toBeInTheDocument();
+    u4.unmount();
+
+    const u5 = at("/creation/no-such-work");
+    expect(await screen.findByTestId("page-creation")).toBeInTheDocument();
+    u5.unmount();
   });
   it.each([
     ["/blog.html", "page-blog"],

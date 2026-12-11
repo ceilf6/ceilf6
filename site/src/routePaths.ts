@@ -2,6 +2,7 @@
  * 站内路由判断的唯一来源：顶栏显隐与主题装饰显隐共用，避免各写一份后口径漂移。
  * 旧站 .html 直链（/viewer.html、/index.html）与新路由按同一页面处理。
  */
+import { CREATION_WORK_SLUGS } from "./data/creationWorks";
 
 /** 按段解码百分号编码；段内解出的 `/` 重新编码为 %2F，任一段出现非法编码时与 React Router decodePath 一致整串保持原样 */
 function decodePathPreservingEncodedSlashes(pathname: string): string {
@@ -36,13 +37,22 @@ export function isHomePath(pathname: string): boolean {
   return p === "" || p === "/index.html";
 }
 
-/** 研究创作栏目路由：/creation、/creation/online 与 /creation/online/:slug */
+/** 研究创作静态作品详情页：/creation/:slug（仅限已注册在 CREATION_WORK_SLUGS 的作品，不含 /creation/online） */
+export function isCreationWorkPath(pathname: string): boolean {
+  const p = normalizePath(pathname);
+  const match = /^\/creation\/([^/]+)$/.exec(p);
+  if (!match) return false;
+  return CREATION_WORK_SLUGS.has(match[1]);
+}
+
+/** 研究创作栏目路由：/creation、/creation/online、/creation/online/:slug 与已知作品 /creation/:slug */
 export function isCreationPath(pathname: string): boolean {
   const p = normalizePath(pathname);
   return (
     p === "/creation" ||
     p === "/creation/online" ||
-    /^\/creation\/online\/[^/]+$/.test(p)
+    /^\/creation\/online\/[^/]+$/.test(p) ||
+    isCreationWorkPath(pathname)
   );
 }
 

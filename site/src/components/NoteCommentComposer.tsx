@@ -61,6 +61,24 @@ interface NoteCommentComposerProps {
   onWriteSettled?: (outcome: CommentWriteOutcome) => void;
   /** 面板内传 true：卸载时不中止在途请求，也不记为 aborted。 */
   keepRequestOnUnmount?: boolean;
+  /** 登录、注册与退出登录后的站内安全回跳路径（须以单斜杠开头，缺省为 `/blog/<slug>`）。 */
+  returnPath?: string;
+  /** 根评论输入框自定义占位文案（缺省为 `"写下你对这篇札记的想法…"`）。 */
+  composerPlaceholder?: string;
+}
+
+const SAFE_INTERNAL_RETURN_PATH_RE = /^\/(?!\/)/;
+
+export function resolveCommentReturnPath(slug: string, returnPath?: string): string {
+  const trimmed = returnPath?.trim() ?? "";
+  if (
+    trimmed &&
+    SAFE_INTERNAL_RETURN_PATH_RE.test(trimmed) &&
+    !/[\r\n\0\\]/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return `/blog/${encodeURIComponent(slug)}`;
 }
 
 function countNormalizedChars(raw: string): number {
@@ -106,6 +124,8 @@ export function NoteCommentComposer({
   onWriteStart,
   onWriteSettled,
   keepRequestOnUnmount = false,
+  returnPath,
+  composerPlaceholder,
 }: NoteCommentComposerProps) {
   // 控件 id 必须唯一：背景根发表框与面板发表框会同时挂载
   const bodyId = useId();
@@ -191,8 +211,8 @@ export function NoteCommentComposer({
     }
   }
 
-  const notePath = `/blog/${encodeURIComponent(slug)}`;
-  const nextQuery = encodeURIComponent(notePath);
+  const targetReturnPath = resolveCommentReturnPath(slug, returnPath);
+  const nextQuery = encodeURIComponent(targetReturnPath);
   const loginHref = `/accounts/login/?next=${nextQuery}`;
   const signupHref = `/accounts/signup/?next=${nextQuery}`;
   const logoutAction = `/accounts/logout/?next=${nextQuery}`;
@@ -426,13 +446,17 @@ export function NoteCommentComposer({
     }
   };
 
+  const rootPlaceholder =
+    composerPlaceholder && composerPlaceholder.trim().length > 0
+      ? composerPlaceholder
+      : "写下你对这篇札记的想法…";
   const placeholder = isReplyMode
     ? replyToName
       ? `回复 ${replyToName}…`
       : "写下你的回复…"
     : isGuestPaused
       ? "请先登录后发表评论（可在此先行记录草稿）…"
-      : "写下你对这篇札记的想法…";
+      : rootPlaceholder;
 
   return (
     <div className="note-comment-composer">
@@ -467,7 +491,7 @@ export function NoteCommentComposer({
                 name="csrfmiddlewaretoken"
                 value={viewer.csrfToken}
               />
-              <input type="hidden" name="next" value={notePath} />
+              <input type="hidden" name="next" value={targetReturnPath} />
               <button type="submit" className="note-comment-link-btn">
                 退出登录
               </button>
