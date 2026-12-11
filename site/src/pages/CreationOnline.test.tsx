@@ -88,12 +88,13 @@ describe("CreationOnline 实时同步会话列表页", () => {
 
     const activeCard = await screen.findByTestId("creation-session-card-harness-study");
     expect(activeCard).toHaveAttribute("href", "/creation/online/harness-study");
-    expect(activeCard).toHaveTextContent("实时运行中");
+    expect(activeCard).not.toHaveTextContent("实时运行中");
+    expect(activeCard).not.toHaveTextContent("在线待命");
     expect(activeCard).toHaveTextContent("需授权码或授权账号");
     expect(activeCard).toHaveTextContent("已发布 · 列表可见");
 
     const archivedCard = screen.getByTestId("creation-session-card-archived-pilot");
-    expect(archivedCard).toHaveTextContent("已归档留存");
+    expect(archivedCard).not.toHaveTextContent("已归档留存");
     expect(archivedCard).toHaveTextContent("公开会话");
     expect(archivedCard).toHaveTextContent("已发布 · 未列出");
   });

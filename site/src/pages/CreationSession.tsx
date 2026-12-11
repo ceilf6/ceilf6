@@ -18,7 +18,6 @@ import {
   fetchCreationSessionDetail,
   fetchCreationStepsBefore,
   fetchCreationStepsSince,
-  formatEffectiveStatusLabel,
   formatUnlockMethodLabel,
   isCreationServiceUnavailable,
   isDialogueStep,
@@ -1198,26 +1197,20 @@ export default function CreationSession() {
               className="creation-lock-card"
               data-testid="creation-session-locked"
             >
-              <div className="creation-session-badges">
-                <span
-                  className={`creation-status-chip creation-status-chip--${lockedCard.effectiveStatus}`}
-                >
-                  <span className="creation-status-dot" aria-hidden="true" />
-                  {formatEffectiveStatusLabel(lockedCard.effectiveStatus)}
-                </span>
-                {lockedCard.workspaceLabel && (
+              {lockedCard.workspaceLabel && (
+                <div className="creation-session-badges">
                   <span className="creation-session-mono">
                     {lockedCard.workspaceLabel}
                   </span>
-                )}
-              </div>
+                </div>
+              )}
 
               <h1 className="creation-lock-title">{lockedCard.title}</h1>
               {lockedCard.subtitle && (
                 <p className="creation-lock-sub">{lockedCard.subtitle}</p>
               )}
               <p className="creation-lock-sub">
-                该课题会话当前包含 {lockedCard.stepCount} 步完整上下文记录，受访问授权保护。您可以直接输入访问授权码解锁，或登录已授权账号免输码直读。
+                该会话当前包含 {lockedCard.stepCount} 步完整上下文记录，受访问授权保护。您可以直接输入访问授权码解锁，或登录已授权账号免输码直读。
               </p>
 
               <form
@@ -1293,18 +1286,12 @@ export default function CreationSession() {
                       <span className="creation-terminal-dot creation-terminal-dot--b" />
                       <span className="creation-terminal-dot creation-terminal-dot--c" />
                     </span>
-                    <span
-                      className={`creation-status-chip creation-status-chip--${unlockedSession.effectiveStatus}`}
-                    >
-                      <span className="creation-status-dot" aria-hidden="true" />
-                      {formatEffectiveStatusLabel(unlockedSession.effectiveStatus)}
-                    </span>
                     <span className="creation-access-chip">
                       {formatUnlockMethodLabel(unlockedSession.unlockMethod)}
                     </span>
                   </div>
                   <span className="creation-session-mono">
-                    心跳：{formatShortTime(unlockedSession.lastHeartbeatAt) || "等待连接"}
+                    最近活跃：{formatShortTime(unlockedSession.lastActivityAt ?? unlockedSession.lastHeartbeatAt) || "暂无记录"}
                   </span>
                 </div>
 
