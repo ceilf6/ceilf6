@@ -1,0 +1,31 @@
+"""URL routing for `/api/creation/*`."""
+
+from __future__ import annotations
+
+from django.urls import path
+
+from creation.views import (
+    session_detail_view,
+    session_steps_view,
+    session_unlock_view,
+    sessions_list_view,
+    sync_cursor_view,
+    sync_ingest_view,
+)
+
+urlpatterns = [
+    path("sessions/", sessions_list_view, name="creation-sessions"),
+    path("sessions/<str:slug>/", session_detail_view, name="creation-session-detail"),
+    path(
+        "sessions/<str:slug>/steps/",
+        session_steps_view,
+        name="creation-session-steps",
+    ),
+    path(
+        "sessions/<str:slug>/unlock/",
+        session_unlock_view,
+        name="creation-session-unlock",
+    ),
+    path("sync/cursor/", sync_cursor_view, name="creation-sync-cursor"),
+    path("sync/", sync_ingest_view, name="creation-sync"),
+]

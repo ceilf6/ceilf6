@@ -65,6 +65,8 @@ class RuntimeSettings:
     tokensig_icon_map_file: Path | None
     tokensig_extra_redirect_hosts: tuple[str, ...]
     tokensig_feishu_verification_tokens: tuple[str, ...]
+    creation_enabled: bool
+    creation_disable_file: Path | None
 
 
 def load_dotenv_file(
@@ -385,6 +387,21 @@ def resolve_runtime_settings(
         if tok.strip()
     )
 
+    creation_enabled = parse_env_bool(
+        environ, "CREATION_ENABLED", default=True
+    )
+    raw_creation_disable_file = environ.get("CREATION_DISABLE_FILE", "").strip()
+    if raw_creation_disable_file:
+        creation_disable_file: Path | None = _resolve_path(
+            base_dir, raw_creation_disable_file, Path(".creation-disabled")
+        )
+    elif base_dir.parent.parent.name == "releases":
+        creation_disable_file = (
+            base_dir.parent.parent.parent / "shared" / ".creation-disabled"
+        )
+    else:
+        creation_disable_file = None
+
     return RuntimeSettings(
         debug=debug,
         secret_key=secret_key,
@@ -410,4 +427,6 @@ def resolve_runtime_settings(
         tokensig_icon_map_file=tokensig_icon_map_file,
         tokensig_extra_redirect_hosts=tokensig_extra_redirect_hosts,
         tokensig_feishu_verification_tokens=tokensig_feishu_verification_tokens,
+        creation_enabled=creation_enabled,
+        creation_disable_file=creation_disable_file,
     )

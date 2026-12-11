@@ -1,0 +1,274 @@
+"""Fine-grained Django Admin configuration for synced sessions, tokens, and grants."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from django import forms
+from django.contrib import admin
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.db.models import QuerySet
+from django.http import HttpRequest
+
+from creation.models import (
+    CreationSyncToken,
+    SyncedSession,
+    SyncedSessionAccess,
+    SyncedSessionStep,
+    SyncedSessionTombstone,
+    validate_session_slug,
+)
+from creation.services import (
+    can_view_all_creation_sessions,
+    delete_sessions_with_tombstone,
+    set_session_passcode,
+    validate_source_identity,
+)
+
+
+class _CreationFineGrainedPermissionMixin:
+    """Restrict `/ops-console/` module access strictly to superusers or `creation.*` holders."""
+
+    def _perm_codename(self, action: str) -> str:
+        opts = self.model._meta  # type: ignore[attr-defined]
+        return f"{opts.app_label}.{action}_{opts.model_name}"
+
+    def has_module_permission(self, request: HttpRequest) -> bool:
+        return can_view_all_creation_sessions(request.user)
+
+    def has_view_permission(
+        self, request: HttpRequest, obj: Any = None
+    ) -> bool:
+        del obj
+        return can_view_all_creation_sessions(request.user)
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        user = request.user
+        return bool(
+            user.is_authenticated
+            and user.is_active
+            and (user.is_superuser or user.has_perm(self._perm_codename("add")))
+        )
+
+    def has_change_permission(
+        self, request: HttpRequest, obj: Any = None
+    ) -> bool:
+        del obj
+        user = request.user
+        return bool(
+            user.is_authenticated
+            and user.is_active
+            and (user.is_superuser or user.has_perm(self._perm_codename("change")))
+        )
+
+    def has_delete_permission(
+        self, request: HttpRequest, obj: Any = None
+    ) -> bool:
+        del obj
+        user = request.user
+        return bool(
+            user.is_authenticated
+            and user.is_active
+            and (user.is_superuser or user.has_perm(self._perm_codename("delete")))
+        )
+
+
+class SyncedSessionAdminForm(forms.ModelForm):
+    new_passcode = forms.CharField(
+        label="设置 / 轮换授权码",
+        required=False,
+        widget=forms.PasswordInput(render_value=False),
+        help_text="留空保持原口令不变；填写新口令将自动哈希并递增 passcode_version 使旧解锁失效。",
+    )
+    clear_passcode = forms.BooleanField(
+        label="清空口令并设为公开可读",
+        required=False,
+        help_text="勾选后清空口令哈希并将 requires_passcode 置为 False。",
+    )
+
+    class Meta:
+        model = SyncedSession
+        exclude = ("passcode_hash",)
+
+    def clean_slug(self) -> str:
+        slug = (self.cleaned_data.get("slug") or "").strip()
+        validate_session_slug(slug)
+        return slug
+
+    def clean(self) -> dict[str, Any]:
+        cleaned = super().clean()
+        new_passcode = (cleaned.get("new_passcode") or "").strip()
+        clear_passcode = bool(cleaned.get("clear_passcode"))
+
+        if new_passcode and clear_passcode:
+            raise ValidationError("不能同时填写新授权码并勾选“清空口令并设为公开可读”。")
+
+        is_new = self.instance.pk is None
+        if is_new:
+            source_tool = cleaned.get("source_tool")
+            source_id = cleaned.get("source_session_id")
+            try:
+                validate_source_identity(source_tool, source_id)
+            except ValueError as exc:
+                raise ValidationError(
+                    "source_tool 或 source_session_id 格式非法。"
+                ) from exc
+
+            requires_passcode = bool(cleaned.get("requires_passcode", True))
+            if not clear_passcode and requires_passcode and not new_passcode:
+                raise ValidationError(
+                    "新建受保护会话时必须填写初始授权码，或勾选“清空口令并设为公开可读”。"
+                )
+        return cleaned
+
+
+@admin.register(SyncedSession)
+class SyncedSessionAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
+    form = SyncedSessionAdminForm
+    list_display = (
+        "slug",
+        "title",
+        "source_tool",
+        "reported_state",
+        "step_count",
+        "is_published",
+        "is_listed",
+        "requires_passcode",
+        "passcode_version",
+        "last_heartbeat_at",
+    )
+    list_filter = ("is_published", "is_listed", "requires_passcode", "source_tool")
+    search_fields = ("slug", "title", "source_session_id")
+    base_readonly_fields = (
+        "generation",
+        "auth_nonce",
+        "passcode_version",
+        "runtime_updated_ns",
+        "step_count",
+        "max_step_index",
+        "ack_step_index",
+        "max_source_updated_ns",
+        "current_revision",
+        "last_heartbeat_at",
+        "last_activity_at",
+        "created_at",
+        "updated_at",
+    )
+
+    def get_readonly_fields(
+        self, request: HttpRequest, obj: SyncedSession | None = None
+    ) -> tuple[str, ...]:
+        del request
+        if obj is not None and obj.pk is not None:
+            return ("slug", "source_tool", "source_session_id", *self.base_readonly_fields)
+        return self.base_readonly_fields
+
+    def save_model(
+        self,
+        request: HttpRequest,
+        obj: SyncedSession,
+        form: forms.ModelForm,
+        change: bool,
+    ) -> None:
+        new_passcode = (form.cleaned_data.get("new_passcode") or "").strip()
+        clear_passcode = bool(form.cleaned_data.get("clear_passcode"))
+        wants_public = clear_passcode or (not change and not obj.requires_passcode)
+
+        with transaction.atomic():
+            if not change:
+                validate_session_slug(obj.slug)
+                SyncedSessionTombstone.objects.filter(slug=obj.slug).delete()
+                if wants_public:
+                    set_session_passcode(obj, make_public=True)
+                elif new_passcode:
+                    set_session_passcode(obj, raw_passcode=new_passcode)
+                super().save_model(request, obj, form, change)
+            else:
+                super().save_model(request, obj, form, change)
+                if clear_passcode:
+                    set_session_passcode(obj, make_public=True)
+                elif new_passcode:
+                    set_session_passcode(obj, raw_passcode=new_passcode)
+
+    def delete_model(self, request: HttpRequest, obj: SyncedSession) -> None:
+        del request
+        delete_sessions_with_tombstone([obj])
+
+    def delete_queryset(
+        self, request: HttpRequest, queryset: QuerySet[SyncedSession]
+    ) -> None:
+        del request
+        delete_sessions_with_tombstone(list(queryset))
+
+
+@admin.register(CreationSyncToken)
+class CreationSyncTokenAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
+    list_display = ("name", "token_prefix", "is_active", "last_used_at", "created_at")
+    list_filter = ("is_active",)
+    search_fields = ("name", "token_prefix")
+    readonly_fields = ("token_prefix", "last_used_at", "created_at")
+    exclude = ("token_hash",)
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        del request
+        return False
+
+
+@admin.register(SyncedSessionAccess)
+class SyncedSessionAccessAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
+    list_display = (
+        "session",
+        "user",
+        "is_permanent",
+        "redeemed_passcode_version",
+        "note",
+        "updated_at",
+    )
+    list_filter = ("is_permanent",)
+    search_fields = ("session__slug", "note")
+    readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(SyncedSessionTombstone)
+class SyncedSessionTombstoneAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
+    list_display = ("slug", "deleted_at")
+    search_fields = ("slug",)
+    readonly_fields = ("deleted_at",)
+
+
+@admin.register(SyncedSessionStep)
+class SyncedSessionStepAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
+    list_display = (
+        "session",
+        "step_index",
+        "revision",
+        "kind",
+        "status",
+        "model_name",
+        "updated_at",
+    )
+    list_filter = ("kind", "status")
+    search_fields = ("session__slug", "model_name")
+    readonly_fields = (
+        "session",
+        "step_index",
+        "revision",
+        "source_updated_ns",
+        "payload_hash",
+        "kind",
+        "status",
+        "created_at_source",
+        "model_name",
+        "thinking_text",
+        "tool_calls_json",
+        "content_md",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "updated_at",
+    )
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        del request
+        return False
