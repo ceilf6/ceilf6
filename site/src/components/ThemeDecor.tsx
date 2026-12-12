@@ -1,5 +1,5 @@
 import { useIsPresent } from "framer-motion";
-import { useEffect, useId, useState, type CSSProperties, type ReactElement } from "react";
+import { useEffect, useId, useMemo, useState, type CSSProperties, type ReactElement } from "react";
 import { useFxProbeStart, useFxQuality } from "../fx/quality";
 import { useTheme, type ThemeId } from "../theme/theme";
 import { usePageSettled } from "./PageTransition";
@@ -23,6 +23,8 @@ export const ACCENT_MIN_GUTTER_PX = 48;
 export const SHORE_CORE_MIN_GUTTER_PX = 100;
 /** 星夜右上白亮圆月（56×56 含柔光晕，right: 6px）完整落入右侧留白带所需最小留白（56 + 6 = 62 -> clientWidth >= 1356） */
 export const MIDNIGHT_MOON_MIN_GUTTER_PX = 62;
+/** 星夜两侧留白斜拱星河（left/right: 4px，最窄盒宽 W = 52px）挂载所需最小留白（64 -> clientWidth >= 1360） */
+export const MIDNIGHT_RIVER_MIN_GUTTER_PX = 64;
 
 const SHORT_VIEWPORT_MAX_HEIGHT_PX = 540;
 
@@ -433,6 +435,140 @@ const MIDNIGHT_STARS = [
   { side: "right", along: 0.62, top: 84, dur: 8, delay: -3 },
 ] as const;
 
+const MIDNIGHT_RIVER_VIEW_H = 480;
+const MIDNIGHT_RIVER_MAX_W = 280;
+const MIDNIGHT_RIVER_MIN_W = MIDNIGHT_RIVER_MIN_GUTTER_PX - 12;
+const MIDNIGHT_RIVER_DUST_COUNT = 50;
+const MIDNIGHT_RIVER_TWINKLE_COUNT = 6;
+
+export interface MidnightRiverEllipseSpec {
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  transform: string;
+}
+
+export interface MidnightRiverSideGeometry {
+  width: number;
+  ellipses: readonly [MidnightRiverEllipseSpec, MidnightRiverEllipseSpec];
+  dustD: string;
+  twinkleAD: string;
+  twinkleBD: string;
+}
+
+export function computeMidnightRiverWidth(gutter: number): number {
+  return Math.min(Math.max(MIDNIGHT_RIVER_MIN_W, Math.floor(gutter) - 12), MIDNIGHT_RIVER_MAX_W);
+}
+
+function riverHash01(seed: number): number {
+  let h = (seed + 0x9e3779b9) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h / 4294967296;
+}
+
+function clampNum(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function circleArcSubpath(cx: number, cy: number, r: number): string {
+  const x = round2(cx);
+  const y = round2(cy);
+  const rad = round2(r);
+  const d = round2(rad * 2);
+  return `M ${x} ${y} m -${rad} 0 a ${rad} ${rad} 0 1 0 ${d} 0 a ${rad} ${rad} 0 1 0 -${d} 0`;
+}
+
+function buildRiverSide(width: number, side: "left" | "right"): MidnightRiverSideGeometry {
+  const W = clampNum(Math.floor(width), MIDNIGHT_RIVER_MIN_W, MIDNIGHT_RIVER_MAX_W);
+  const H = MIDNIGHT_RIVER_VIEW_H;
+  const x0 = side === "left" ? 0.2 * W : 0.8 * W;
+  const x1 = side === "left" ? 0.8 * W : 0.2 * W;
+  const dx = x1 - x0;
+  const dy = -H;
+  const spineLen = Math.hypot(dx, dy);
+  const nx = -dy / spineLen;
+  const ny = dx / spineLen;
+
+  const tiltDeg = round2(
+    ((side === "left" ? 1 : -1) * Math.atan2(0.6 * W, H) * 180) / Math.PI,
+  );
+  const cx1 = round2(side === "left" ? 0.404 * W : (1 - 0.404) * W);
+  const cy1 = 316.8;
+  const rx1 = round2(Math.min(0.32 * W, 56));
+  const ry1 = 155;
+  const cx2 = round2(side === "left" ? 0.596 * W : (1 - 0.596) * W);
+  const cy2 = 163.2;
+  const rx2 = round2(Math.min(0.28 * W, 48));
+  const ry2 = 145;
+
+  const seedBase = side === "left" ? 173 : 977;
+  const mapDot = (u: number, g: number, spreadFactor: number, maxSpread: number, r: number) => {
+    const spread = Math.min(spreadFactor * W, maxSpread) * (1 - 0.25 * u * u);
+    const v = g * 2 * spread;
+    const rad = round2(r);
+    const pad = rad + 2.05;
+    const cx = clampNum(x0 + dx * u + nx * v, pad, W - pad);
+    const cy = clampNum(H + dy * u + ny * v, pad, H - pad);
+    return circleArcSubpath(cx, cy, rad);
+  };
+
+  const dustParts: string[] = [];
+  for (let i = 0; i < MIDNIGHT_RIVER_DUST_COUNT; i++) {
+    const s = seedBase + i * 17;
+    const u = clampNum(
+      0.03 + ((i + 0.15 + 0.7 * riverHash01(s + 1)) / MIDNIGHT_RIVER_DUST_COUNT) * 0.93,
+      0.03,
+      0.96,
+    );
+    const g = (riverHash01(s + 2) + riverHash01(s + 3) + riverHash01(s + 4)) / 3 - 0.5;
+    const r = 0.6 + 0.72 * Math.pow(riverHash01(s + 5), 1.35);
+    dustParts.push(mapDot(u, g, 0.32, 58, r));
+  }
+
+  const twinkleAParts: string[] = [];
+  const twinkleBParts: string[] = [];
+  for (let k = 0; k < MIDNIGHT_RIVER_TWINKLE_COUNT; k++) {
+    const s = seedBase + 2000 + k * 23;
+    const u = clampNum(
+      0.08 + ((k + 0.2 + 0.6 * riverHash01(s + 1)) / MIDNIGHT_RIVER_TWINKLE_COUNT) * 0.82,
+      0.08,
+      0.9,
+    );
+    const g = (riverHash01(s + 2) + riverHash01(s + 3) + riverHash01(s + 4)) / 3 - 0.5;
+    const r = 1.35 + 0.25 * riverHash01(s + 5);
+    const subpath = mapDot(u, g, 0.22, 38, r);
+    if (k % 2 === 0) {
+      twinkleAParts.push(subpath);
+    } else {
+      twinkleBParts.push(subpath);
+    }
+  }
+
+  return {
+    width: W,
+    ellipses: [
+      { cx: cx1, cy: cy1, rx: rx1, ry: ry1, transform: `rotate(${tiltDeg} ${cx1} ${cy1})` },
+      { cx: cx2, cy: cy2, rx: rx2, ry: ry2, transform: `rotate(${tiltDeg} ${cx2} ${cy2})` },
+    ],
+    dustD: dustParts.join(" "),
+    twinkleAD: twinkleAParts.join(" "),
+    twinkleBD: twinkleBParts.join(" "),
+  };
+}
+
+export function buildMidnightRiverGeometry(width: number): {
+  left: MidnightRiverSideGeometry;
+  right: MidnightRiverSideGeometry;
+} {
+  return {
+    left: buildRiverSide(width, "left"),
+    right: buildRiverSide(width, "right"),
+  };
+}
+
 interface SceneProps {
   accents: boolean;
   gutter: number;
@@ -611,6 +747,14 @@ function MidnightScene({ accents, gutter }: SceneProps): ReactElement {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const haloId = `decor-moon-${uid}-halo`;
   const diskId = `decor-moon-${uid}-disk`;
+  const riverLeftId = `decor-${uid}-river-left`;
+  const riverRightId = `decor-${uid}-river-right`;
+  const showRiver = accents && gutter >= MIDNIGHT_RIVER_MIN_GUTTER_PX;
+  const riverWidth = showRiver ? computeMidnightRiverWidth(gutter) : MIDNIGHT_RIVER_MIN_W;
+  const river = useMemo(
+    () => (showRiver ? buildMidnightRiverGeometry(riverWidth) : null),
+    [showRiver, riverWidth],
+  );
 
   return (
     <>
@@ -652,6 +796,64 @@ function MidnightScene({ accents, gutter }: SceneProps): ReactElement {
             }}
           >
             <path className="decor-glow" d={MIDNIGHT_STAR_D} />
+          </svg>
+        ))}
+      {river &&
+        (
+          [
+            {
+              part: "midnight-river-left",
+              cls: "decor-part decor-river decor-river--left",
+              gradId: riverLeftId,
+              par: "xMinYMax meet",
+              geom: river.left,
+            },
+            {
+              part: "midnight-river-right",
+              cls: "decor-part decor-river decor-river--right",
+              gradId: riverRightId,
+              par: "xMaxYMax meet",
+              geom: river.right,
+            },
+          ] as const
+        ).map((side) => (
+          <svg
+            key={side.part}
+            className={side.cls}
+            data-decor-part={side.part}
+            data-decor-kind="accent"
+            viewBox={`0 0 ${side.geom.width} ${MIDNIGHT_RIVER_VIEW_H}`}
+            preserveAspectRatio={side.par}
+            style={{ width: `${side.geom.width}px` }}
+          >
+            <defs>
+              <radialGradient id={side.gradId} cx="50%" cy="50%" r="50%">
+                <stop offset="0%" className="decor-glow--river-haze" />
+                <stop offset="100%" className="decor-glow--river-haze-fade" />
+              </radialGradient>
+            </defs>
+            <ellipse
+              cx={side.geom.ellipses[0].cx}
+              cy={side.geom.ellipses[0].cy}
+              rx={side.geom.ellipses[0].rx}
+              ry={side.geom.ellipses[0].ry}
+              transform={side.geom.ellipses[0].transform}
+              fill={`url(#${side.gradId})`}
+            />
+            <ellipse
+              cx={side.geom.ellipses[1].cx}
+              cy={side.geom.ellipses[1].cy}
+              rx={side.geom.ellipses[1].rx}
+              ry={side.geom.ellipses[1].ry}
+              transform={side.geom.ellipses[1].transform}
+              fill={`url(#${side.gradId})`}
+            />
+            <path className="decor-glow--river-dust" d={side.geom.dustD} />
+            <path className="decor-glow--river-twinkle" d={side.geom.twinkleAD} />
+            <path
+              className="decor-glow--river-twinkle decor-glow--river-twinkle-b"
+              d={side.geom.twinkleBD}
+            />
           </svg>
         ))}
       <svg

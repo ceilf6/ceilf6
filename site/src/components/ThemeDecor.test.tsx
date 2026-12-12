@@ -11,8 +11,11 @@ import { PageTransition } from "./PageTransition";
 import {
   ACCENT_MIN_GUTTER_PX,
   MIDNIGHT_MOON_MIN_GUTTER_PX,
+  MIDNIGHT_RIVER_MIN_GUTTER_PX,
   SHORE_CORE_MIN_GUTTER_PX,
+  buildMidnightRiverGeometry,
   computeGutter,
+  computeMidnightRiverWidth,
   midnightStarTopCss,
   ThemeDecor,
   type DecorPlacement,
@@ -105,10 +108,21 @@ describe("ThemeDecor 根节点与场景", () => {
       setTheme("midnight");
     });
     rerender(<ThemeDecor placement="global" />);
-    expect(partNames(container)).toEqual(
-      expect.arrayContaining(["midnight-horizon", "midnight-moon", "midnight-star-1", "midnight-star-10"]),
+    const midnightParts = partNames(container);
+    expect(midnightParts).toEqual(
+      expect.arrayContaining([
+        "midnight-horizon",
+        "midnight-moon",
+        "midnight-river-left",
+        "midnight-river-right",
+        "midnight-star-1",
+        "midnight-star-10",
+      ]),
     );
-    expect(partNames(container)).not.toContain("midnight-moon-core");
+    expect(midnightParts).not.toContain("midnight-moon-core");
+    const horizonIdx = midnightParts.indexOf("midnight-horizon");
+    expect(midnightParts.indexOf("midnight-river-left")).toBeLessThan(horizonIdx);
+    expect(midnightParts.indexOf("midnight-river-right")).toBeLessThan(horizonIdx);
   });
 
   it("1920px 全量挂载下三套场景各自 SVG 节点数大于 0 且不超过 60 个", () => {
@@ -189,8 +203,11 @@ describe("ThemeDecor 根节点与场景", () => {
     );
     const idEls = [...container.querySelectorAll("[id]")];
     const ids = idEls.map((el) => el.id);
-    expect(ids.length).toBeGreaterThanOrEqual(4);
+    expect(ids.length).toBeGreaterThanOrEqual(8);
     expect(new Set(ids).size).toBe(ids.length);
+    for (const id of ids) {
+      expect(id).not.toContain(":");
+    }
 
     const moons = [...container.querySelectorAll('[data-decor-part="midnight-moon"]')];
     expect(moons).toHaveLength(2);
@@ -202,6 +219,25 @@ describe("ThemeDecor 根节点与场景", () => {
         const m = /^url\(#([^)]+)\)$/.exec(fill);
         expect(m).not.toBeNull();
         expect(moon.querySelector(`radialGradient[id="${m![1]}"]`)).not.toBeNull();
+      }
+    }
+
+    for (const suffix of ["left", "right"] as const) {
+      const rivers = [...container.querySelectorAll(`[data-decor-part="midnight-river-${suffix}"]`)];
+      expect(rivers).toHaveLength(2);
+      for (const riverSvg of rivers) {
+        const ellipses = [...riverSvg.querySelectorAll("ellipse[fill]")];
+        expect(ellipses).toHaveLength(2);
+        const gradIds = new Set<string>();
+        for (const el of ellipses) {
+          const fill = el.getAttribute("fill") ?? "";
+          const m = /^url\(#([^)]+)\)$/.exec(fill);
+          expect(m).not.toBeNull();
+          expect(m![1].endsWith(`-river-${suffix}`)).toBe(true);
+          expect(riverSvg.querySelector(`radialGradient[id="${m![1]}"]`)).not.toBeNull();
+          gradIds.add(m![1]);
+        }
+        expect(gradIds.size).toBe(1);
       }
     }
   });
@@ -476,6 +512,102 @@ describe("外侧留白与亮点", () => {
     expect(sView.container.querySelector('[data-decor-part="shore-sun-core"]')).toBeNull();
     expect(accents(sView.container)).toHaveLength(4);
     sView.unmount();
+  });
+
+  it("留白星河临界宽度与像素几何：gutter 63/64 翻转挂载、curtain 不渲染、SVG overflow:hidden 裁切且星点与雾带留边合规", () => {
+    expect(MIDNIGHT_RIVER_MIN_GUTTER_PX).toBe(64);
+    expect(computeGutter(1358)).toBe(63);
+    expect(computeGutter(1359)).toBe(63.5);
+    expect(computeGutter(1360)).toBe(64);
+    expect(computeMidnightRiverWidth(64)).toBe(52);
+    expect(computeMidnightRiverWidth(70)).toBe(58);
+    expect(computeMidnightRiverWidth(344)).toBe(280);
+
+    setTheme("midnight");
+    setInnerHeight(900);
+
+    for (const cw of [1358, 1359]) {
+      setClientWidth(cw);
+      const below = render(<ThemeDecor placement="global" />);
+      expect(below.container.querySelector('[data-decor-part="midnight-moon"]')).not.toBeNull();
+      expect(below.container.querySelector('[data-decor-part="midnight-river-left"]')).toBeNull();
+      expect(below.container.querySelector('[data-decor-part="midnight-river-right"]')).toBeNull();
+      below.unmount();
+    }
+
+    setClientWidth(1360);
+    for (const placement of ["global", "hero"] as const) {
+      const mounted = render(<ThemeDecor placement={placement} />);
+      const leftRiver = mounted.container.querySelector('[data-decor-part="midnight-river-left"]');
+      const rightRiver = mounted.container.querySelector('[data-decor-part="midnight-river-right"]');
+      expect(leftRiver).not.toBeNull();
+      expect(rightRiver).not.toBeNull();
+      expect(leftRiver).toHaveAttribute("data-decor-kind", "accent");
+      expect(rightRiver).toHaveAttribute("data-decor-kind", "accent");
+      expect(leftRiver).toHaveAttribute("viewBox", "0 0 52 480");
+      expect(rightRiver).toHaveAttribute("viewBox", "0 0 52 480");
+      expect(leftRiver).toHaveAttribute("preserveAspectRatio", "xMinYMax meet");
+      expect(rightRiver).toHaveAttribute("preserveAspectRatio", "xMaxYMax meet");
+      mounted.unmount();
+    }
+
+    const curtain1360 = render(<ThemeDecor placement="curtain" />);
+    expect(curtain1360.container.querySelector('[data-decor-part="midnight-river-left"]')).toBeNull();
+    expect(curtain1360.container.querySelector('[data-decor-part="midnight-river-right"]')).toBeNull();
+    curtain1360.unmount();
+
+    const riverRule = ruleBody(".decor-river");
+    expect(riverRule).toMatch(/overflow:\s*hidden/);
+    expect(riverRule).toMatch(/bottom:\s*calc\(var\(--decor-band-h\)\s*\*\s*0\.4\)/);
+    expect(riverRule).toMatch(/height:\s*min\(52vh,\s*480px\)/);
+    expect(riverRule).toMatch(/max-height:\s*calc\(100vh\s*-\s*156px\s*-\s*var\(--decor-band-h\)\s*\*\s*0\.4\)/);
+
+    const circleRe =
+      /M\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+m\s+-(\d+(?:\.\d+)?)\s+0\s+a\s+\3\s+\3\s+0\s+1\s+0\s+(\d+(?:\.\d+)?)\s+0\s+a\s+\3\s+\3\s+0\s+1\s+0\s+-\4\s+0/g;
+    const parseCircles = (d: string) =>
+      [...d.matchAll(circleRe)].map((m) => ({
+        cx: Number(m[1]),
+        cy: Number(m[2]),
+        r: Number(m[3]),
+      }));
+
+    const narrow = buildMidnightRiverGeometry(52);
+    const wide = buildMidnightRiverGeometry(280);
+    for (const [W, geom] of [
+      [52, narrow],
+      [280, wide],
+    ] as const) {
+      for (const side of [geom.left, geom.right]) {
+        const dust = parseCircles(side.dustD);
+        const twA = parseCircles(side.twinkleAD);
+        const twB = parseCircles(side.twinkleBD);
+        expect(dust).toHaveLength(50);
+        expect(twA).toHaveLength(3);
+        expect(twB).toHaveLength(3);
+        for (const dot of [...dust, ...twA, ...twB]) {
+          expect(dot.r).toBeGreaterThanOrEqual(0.6);
+          expect(dot.r).toBeLessThanOrEqual(1.6);
+          expect(dot.cx).toBeGreaterThanOrEqual(dot.r + 2);
+          expect(dot.cx).toBeLessThanOrEqual(W - dot.r - 2);
+          expect(dot.cy).toBeGreaterThanOrEqual(dot.r + 2);
+          expect(dot.cy).toBeLessThanOrEqual(480 - dot.r - 2);
+        }
+        for (const el of side.ellipses) {
+          const deg = Number(/rotate\((-?\d+(?:\.\d+)?)/.exec(el.transform)?.[1] ?? "0");
+          const rad = (deg * Math.PI) / 180;
+          const hx = Math.hypot(el.rx * Math.cos(rad), el.ry * Math.sin(rad));
+          const hy = Math.hypot(el.rx * Math.sin(rad), el.ry * Math.cos(rad));
+          expect(el.cx - hx).toBeGreaterThanOrEqual(0);
+          expect(el.cx + hx).toBeLessThanOrEqual(W);
+          expect(el.cy - hy).toBeGreaterThanOrEqual(0);
+          expect(el.cy + hy).toBeLessThanOrEqual(480);
+        }
+      }
+    }
+    // 同一侧星点半径固定，不随 W 变化
+    const narrowRadii = [...narrow.left.dustD.matchAll(circleRe)].map((m) => Number(m[3]));
+    const wideRadii = [...wide.left.dustD.matchAll(circleRe)].map((m) => Number(m[3]));
+    expect(narrowRadii).toEqual(wideRadii);
   });
 });
 
