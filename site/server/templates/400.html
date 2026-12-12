@@ -1,0 +1,12 @@
+{% extends "account/base.html" %}
+
+{% block head_title %}请求无效 (400){% endblock %}
+
+{% block content %}
+  <h1>400 · 请求无效</h1>
+  <p class="auth-subtitle">当前请求参数或报文格式无效，无法继续处理。</p>
+
+  <div class="auth-form">
+    <a class="btn-primary" href="/">返回站点首页</a>
+  </div>
+{% endblock %}

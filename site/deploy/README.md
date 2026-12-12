@@ -302,7 +302,7 @@
 
 ## 6. 访问统计生产管理命令与采集载荷规范
 
-架构决策与隐私安全边界详见 [`docs/adr/0006-page-analytics-privacy-and-collection-boundaries.md`](../../docs/adr/0006-page-analytics-privacy-and-collection-boundaries.md)。采集接口 `POST /api/analytics/collect/` 仅接受 `<= 1024` 字节的严格 JSON 载荷 `{"v": 1, "path": "<站内路径>", "vid": "<UUID>", "ref": "<外部来源裸主机名>" | null}`（`ref` 严禁传入含协议、路径、端口或查询串的完整 URL，违约值会在限流后记脱敏 `WARNING` 并降级为空串 `""`，访问本身仍以 `204` 入库）。
+架构决策与隐私安全边界详见 [`docs/adr/0007-page-analytics-privacy-and-collection-boundaries.md`](../../docs/adr/0007-page-analytics-privacy-and-collection-boundaries.md)。采集接口 `POST /api/analytics/collect/` 仅接受 `<= 1024` 字节的严格 JSON 载荷 `{"v": 1, "path": "<站内路径>", "vid": "<UUID>", "ref": "<外部来源裸主机名>" | null}`（`ref` 严禁传入含协议、路径、端口或查询串的完整 URL，违约值会在限流后记脱敏 `WARNING` 并降级为空串 `""`，访问本身仍以 `204` 入库）。
 
 每次发布或回退仅在健康探测通过、版本正式提交时才会将 `site/deploy/analytics_manage.py` 绑定当前生效的 `DeployConfig` 路径与非 `root` 服务账号/主组后原子安装至 `/opt/wangjinghong/shared/analytics-manage`（`root:root 0755`，已安装脚本默认禁止路径覆盖环境变量）。源站交互式运维与验收查询推荐通过隐藏读取与标准输入 `--vid-stdin` 执行，使原始访客 UUID 既不进入交互式 Shell 历史与包装器自身 `ps` 参数，也不进入 `systemd-run`/`journald`：
 

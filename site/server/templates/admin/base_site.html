@@ -1,0 +1,7 @@
+{% extends "admin/base_site.html" %}
+
+{% block extrahead %}
+  {{ block.super }}
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
+  <link rel="icon" id="favicon" type="image/svg+xml" sizes="any" href="/favicon-{{ site_theme|default:'shore' }}.svg">
+{% endblock %}

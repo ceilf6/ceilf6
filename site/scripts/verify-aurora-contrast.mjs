@@ -51,12 +51,13 @@ export const PRE_REFACTOR_WEBGL_BASELINE = Object.freeze({
   }),
 });
 
-const MIME_BY_EXT = {
+export const MIME_BY_EXT = Object.freeze({
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -64,7 +65,7 @@ const MIME_BY_EXT = {
   ".m4a": "audio/mp4",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
-};
+});
 
 export function srgbToLinear(c) {
   return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;

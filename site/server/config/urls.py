@@ -53,3 +53,5 @@ urlpatterns = [
         name="api-analytics-collect",
     ),
 ]
+
+handler500 = "config.views.server_error_view"

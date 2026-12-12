@@ -1,0 +1,12 @@
+{% extends "account/base.html" %}
+
+{% block head_title %}请求过于频繁 (429){% endblock %}
+
+{% block content %}
+  <h1>429 · 请求过于频繁</h1>
+  <p class="auth-subtitle">当前操作请求次数已达临时速率上限，请稍后再试。</p>
+
+  <div class="auth-form">
+    <a class="btn-primary" href="/">返回站点首页</a>
+  </div>
+{% endblock %}
