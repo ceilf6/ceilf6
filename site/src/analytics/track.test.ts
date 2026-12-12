@@ -742,6 +742,31 @@ describe("analytics/track", () => {
     // Tab A resumes reporting on next navigation!
     await tabA.trackPageView("/awards");
     expect(beaconSpy).toHaveBeenCalledTimes(2);
+
+    // Refreshing an older tab that originally booted via `/?foo=1&wjh_optout=0#top` MUST NOT
+    // undo a subsequent `/?wjh_optout=1` opt-out because `wjh_optout` was stripped via replaceState!
+    window.history.replaceState(
+      { preservedState: 42 },
+      "",
+      "/?foo=1&wjh_optout=0&bar=2#top",
+    );
+    tabA.applyOptoutQuery(window.location.search);
+    expect(window.location.search).toBe("?foo=1&bar=2");
+    expect(window.location.hash).toBe("#top");
+    expect(window.history.state).toEqual({ preservedState: 42 });
+
+    // User subsequently opts out in Tab B
+    tabB.applyOptoutQuery("?wjh_optout=1");
+    expect(window.localStorage.getItem(OPTOUT_STORAGE_KEY)).toBe("1");
+
+    // Simulating a reload of Tab A using its current cleaned `window.location.search` keeps opt-out intact!
+    vi.resetModules();
+    const tabAReloaded = await import("./track");
+    tabAReloaded.applyOptoutQuery(window.location.search);
+    expect(window.localStorage.getItem(OPTOUT_STORAGE_KEY)).toBe("1");
+    expect(tabAReloaded.isTrackingDisabled()).toBe(true);
+    await tabAReloaded.trackPageView("/");
+    expect(beaconSpy).toHaveBeenCalledTimes(2);
   });
 
   it("honors GPC, DNT, stored optout, and in-memory optoutOverride when storage throws", async () => {

@@ -1,0 +1,13 @@
+# /etc/systemd/system/wangjinghong-analytics-rollup.timer
+# Triggers wangjinghong-analytics-rollup.service daily at 03:30 Asia/Shanghai.
+
+[Unit]
+Description=Daily timer for wangjinghong.com Page Analytics Rollup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 Asia/Shanghai
+Persistent=true
+Unit=wangjinghong-analytics-rollup.service
+
+[Install]
+WantedBy=timers.target

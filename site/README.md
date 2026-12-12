@@ -253,3 +253,16 @@ node scripts/verify-theme-decor.mjs --headless --url=https://www.wangjinghong.co
 2. **账号设置、8 色调色板与无损迁移核验**：经 `publish-server.sh deploy` 在线备份 SQLite 并执行 `0004_user_avatar_color` 迁移后，线上既有账号与历史评论记录完整保留；多独立会话在 `/accounts/settings/` 分别修改公开昵称与预设底色后，`/api/me/` 响应维持 `private, no-store` 零 CDN 串号，顶栏首字母头像、底色及历史评论署名即时同步，验收后测试账号均已恢复原状态。
 3. **顶栏改为单行与三主题切换演进（2026-11-26 至 2026-11-29 UTC）**：全视口统一为单行 `56px` 顶栏，移除独立站名并将「首页」并入左侧四栏目统一导航（`≤ 560px` 压缩导航与操作区尺寸、`≤ 400px` 隐藏顶栏 GitHub 图标、`≤ 359px` 进一步收窄间距）；随后按 6 步拆分完成全站色彩令牌收拢、运行时 XML 清洗内联统计卡片以及「午夜蓝（默认）/ 森林 / 沙滩海洋」三套前后端同步主题与全站 WCAG AA 对比度验收。
 4. **账号页纯文字 toast、首屏去滚动提示与常驻滚动条打磨（2026-11-26 UTC）**：账号页操作反馈收敛为纯文字 toast（删去淡出关键帧中的 `pointer-events: none` 避免提前穿透导致悬停暂停失效，并将桌面与 `≤ 480px` 两档顶部留白统一设为 `4.25rem` 防遮挡页眉 `.auth-brand`），移除首页首屏底部「滚动认识我」提示，并在 `html` 根节点设置 `overflow-y: scroll` 与 `overflow-x: hidden` 消除长短页路由切换时的横向跳动（本地预览与公网部署产物生效后在 Chromium 实测开屏结束态下 `/`、`/blog`、`/vlog`、`/awards` 切页 `clientWidth` 保持一致，首页 `sticky` 窗帘无回归）。
+
+---
+
+## 八、访问统计说明（隐私边界与退出方式）
+
+本站提供自建、零第三方的轻量级页面访问人数（UV）与浏览次数（PV）统计（架构决策详见 [`docs/adr/0007-page-analytics-privacy-and-collection-boundaries.md`](../docs/adr/0007-page-analytics-privacy-and-collection-boundaries.md)；首页底部 `IcpFooter` 提供可展开的简版说明，退出开关对全站所有前端路由生效）：
+
+- **统计内容**：规范化站内页面路径（静态页面与已收录札记/作品/公开会话，未收录动态路径受每日基数上限保护）、浏览器本地随机生成的 UUID 经服务端 `HMAC-SHA256(ANALYTICS_VISITOR_SALT, vid)` 单向散列截断后的 32 位十六进制访客键（用于同浏览器存储上下文内的跨日 UV 去重），以及外部引荐来源裸域名（`hostname`，仅保留同一访客同日同页首次非空外部来源）。
+- **不采集内容**：访问统计子系统不持久化原始客户端 IP（源站 Nginx 精确匹配块与 Gunicorn 自定义 Logger 对 `/api/analytics/collect` 双重关闭访问日志，采集限流仅在独立缓存中保存带盐 HMAC 摘要；不影响站点常规 Web 页面/其他接口与阿里云 CDN 边缘节点的基础运行日志）、不保存原始访客 UUID、不保存 User-Agent、不保存完整来源 URL（不含协议、路径与查询参数）、不关联任何登录账号 ID、不引入第三方统计脚本或追踪 Cookie。已登录的站点管理员（`is_staff`）访问及常见爬虫/无头探测请求由服务端直接静默忽略。
+- **数据保留周期与灾备快照说明**：在线业务数据库中的按「日 × 页面 × 访客散列键」原始访问明细保留最近 **180 个自然日**；每日 `03:30`（`OnCalendar=*-*-* 03:30:00 Asia/Shanghai` 显式锁定 `Asia/Shanghai` 时区）由 `wangjinghong-analytics-rollup.timer` 自动将已结束自然日汇总为永久保留、不含访客散列键的每日页面 UV/PV 计数（未收录动态路径合并为 `/blog/*unlisted` 一行），并在逐行核验汇总完整性后按连续前缀清理在线库中超过 180 天的原始明细与来源域名记录。此外，后端发布（含无迁移常规发布）与数据库回退恢复前生成的源站本地全库灾备快照（`db-*.sqlite3` 与 `pre-rollback-*.sqlite3`）默认合计滚动保留最近 10 份，按发布或回退操作触发清理，不适用在线库的 180 天期限且不对外提供查询。
+- **如何关闭统计**：
+  1. 在浏览器开启 **Global Privacy Control（GPC）** 或 **Do Not Track（DNT）**，前端检测到信号后跨所有页面自动零上报（即使浏览器禁用本地存储亦始终生效）；
+  2. 访问前端主站路由附加查询参数 `/?wjh_optout=1`（例如点击首页页脚直达链接 `https://www.wangjinghong.com/?wjh_optout=1`；注意 `/accounts/*` 与后台等服务端渲染模板页不执行前端退出参数处理），前端将在当前浏览器写入 `localStorage` 退出标记、通过 `history.replaceState` 清理地址栏中的 `wjh_optout` 参数并立即停止上报（访问 `/?wjh_optout=0` 可恢复；跨次访问持久生效依赖浏览器允许本站使用 `localStorage`，若浏览器禁用 `localStorage` 则参数仅在当前文档生命周期内生效，建议改用 GPC / DNT）；站主亦可在后台统计看板一键切换「排除本浏览器」。

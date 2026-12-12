@@ -320,3 +320,35 @@ read -rs WJH_VID && printf '%s\n' "$WJH_VID" | /opt/wangjinghong/shared/analytic
 - 包装器内部先获取 `/var/lock/wangjinghong-server-deploy.lock` 排他锁（与发布、回退、恢复互斥），在锁内检查 `/opt/wangjinghong/shared/.maintenance` 维护屏障，再通过 `systemd-run --wait --pipe --collect` 以与 `wangjinghong-api.service` 完全一致的 `User=www-data`、`Environment=` 及 `EnvironmentFile=/etc/wangjinghong/server.env` 属性运行当前激活版本的 `manage.py`。
 - **严禁**以 `root` 身份直接执行 `manage.py` 打开生产 SQLite 数据库（会生成 `root` 属主的 `-wal`/`-shm` 文件，导致 `www-data` API 进程失去写权限）；也**严禁**在未加载 `/etc/wangjinghong/server.env` 的情况下直接执行 `manage.py`（会落入开发默认库与开发默认盐）。
 
+### 6.1 每日汇总与超期清理定时任务（`systemd` timer）一次性安装
+
+在源站以 `root` 身份一次性安装并启用 `site/deploy/wangjinghong-analytics-rollup.service` 与 `site/deploy/wangjinghong-analytics-rollup.timer`（通过 `OnCalendar=*-*-* 03:30:00 Asia/Shanghai` 显式锁定 `Asia/Shanghai` 时区每日 `03:30:00` 执行，`Persistent=true` 补跑停机错过的触发；unit 内不设置任何 `ANALYTICS_MANAGE_*` 覆盖变量）：
+
+```bash
+scp site/deploy/wangjinghong-analytics-rollup.service \
+    site/deploy/wangjinghong-analytics-rollup.timer \
+    root@<ECS_HOST>:/etc/systemd/system/
+
+ssh root@<ECS_HOST> '
+  chown root:root /etc/systemd/system/wangjinghong-analytics-rollup.service \
+                  /etc/systemd/system/wangjinghong-analytics-rollup.timer &&
+  chmod 0644 /etc/systemd/system/wangjinghong-analytics-rollup.service \
+             /etc/systemd/system/wangjinghong-analytics-rollup.timer &&
+  systemctl daemon-reload &&
+  systemctl enable --now wangjinghong-analytics-rollup.timer &&
+  systemctl list-timers wangjinghong-analytics-rollup.timer --no-pager
+'
+
+# 手动立即触发一次汇总并对账验证
+ssh root@<ECS_HOST> '
+  systemctl start wangjinghong-analytics-rollup.service &&
+  /opt/wangjinghong/shared/analytics-manage analytics_inspect --rollup
+'
+
+# 日常巡检定时汇总最近退出状态与水位推进（确认 Result=success、ExecMainStatus=0、pending_recompute=0、corrupt_markers=0）
+ssh root@<ECS_HOST> '
+  systemctl show wangjinghong-analytics-rollup.service -p Result -p ExecMainStatus -p ExecMainExitTimestamp &&
+  /opt/wangjinghong/shared/analytics-manage analytics_inspect --rollup
+'
+```
+

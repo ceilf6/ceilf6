@@ -1,0 +1,13 @@
+# /etc/systemd/system/wangjinghong-analytics-rollup.service
+# Daily privacy-preserving page analytics rollup & 180-day raw retention cleanup.
+# Must run as root (default) without ANALYTICS_MANAGE_* overrides so the installed
+# /opt/wangjinghong/shared/analytics-manage wrapper can acquire the root-owned
+# /var/lock/wangjinghong-server-deploy.lock and invoke `systemd-run` as `www-data`.
+
+[Unit]
+Description=wangjinghong.com Daily Page Analytics Rollup and Retention Cleanup
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/wangjinghong/shared/analytics-manage analytics_rollup
