@@ -2,9 +2,12 @@ import { readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  OPAQUE_RAW_ACCENT_RE,
   buildLineStarts,
   collectFiles,
   parseCssRules,
+  parseSubjectCompounds,
+  splitSelectorBranches,
   stripCssCommentsPreservingLines,
 } from "../../scripts/css-rules.mjs";
 import { contrast, loadThemeVars, rgbOf } from "../../scripts/decor-contrast.mjs";
@@ -227,35 +230,13 @@ export function evaluatePrimaryButtonTransitionContract(
   return violations;
 }
 
-/** 按顶层逗号切分选择器分支（忽略 :not(...) 等括号内的逗号） */
-function splitSelectorBranches(selector: string): string[] {
-  const out: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < selector.length; i++) {
-    const ch = selector[i];
-    if (ch === "(" || ch === "[") depth++;
-    else if ((ch === ")" || ch === "]") && depth > 0) depth--;
-    else if (ch === "," && depth === 0) {
-      const s = selector.slice(start, i).trim();
-      if (s) out.push(s);
-      start = i + 1;
-    }
-  }
-  const tail = selector.slice(start).trim();
-  if (tail) out.push(tail);
-  return out;
-}
-
-const SPA_ACTION_CONTROL_BRANCH_RE =
-  /(?:-(?:btn(?:-[a-z0-9]+)*|submit(?:-[a-z0-9]+)*|back|back-link|repo-link|netease-link|refresh)|\.original-link|\.site-header-login|\.tokensig-var-pill|(?:^|[\s>+~])button(?:\.[a-z0-9_-]+)*)$/i;
-
-const OPAQUE_RAW_ACCENT_RE =
-  /(?:var\(\s*--accent-(?:gold|dawn)(?:-(?!rgb\b)[a-z0-9-]+)?\s*\)|rgb\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*\)|rgba\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*,\s*1(?:\.0+)?\s*\))/i;
+const SPA_ACTION_CLASS_TOKEN_RE =
+  /^\.(?:[a-z0-9_-]*-(?:btn(?:-[a-z0-9]+)*|submit(?:-[a-z0-9]+)*|back|back-link|repo-link|netease-link|refresh)|original-link|site-header-login|tokensig-var-pill)$/i;
 
 /**
- * 扫描全站前端 CSS 操作按钮与导航动作控件选择器（对齐 color-tokens.test.ts 操作控件集合并覆盖 `*-submit*`、`button`），
- * 禁止绕过 `--btn-primary-*` / `--action-btn-*` 直接手写 `gradient(...)` 或将背景设为不透明 `--accent-gold*` / `--accent-dawn*`（含 alpha=1 的 rgba）。
+ * 扫描全站前端 CSS 操作按钮与导航动作控件选择器（对齐 color-tokens.test.ts 操作控件集合并覆盖 `*-submit*`、`button`
+ * 以及 `.is-playing` / `.is-active` / `.is-copied` 等复合状态类修饰），禁止绕过 `--btn-primary-*` / `--action-btn-*`
+ * 直接手写 `gradient(...)` 或将背景设为不透明 `--accent-gold*` / `--accent-dawn*`（含 alpha=1 的 rgba）。
  */
 export function findSpaAdhocPrimaryButtonViolations(
   rulesByFile: ReadonlyMap<string, ReturnType<typeof parseCssRules>>,
@@ -266,15 +247,14 @@ export function findSpaAdhocPrimaryButtonViolations(
     if (rel === "src/styles/tokens.css") continue;
     for (const rule of rules) {
       const branches = splitSelectorBranches(rule.selector);
-      const hitsActionControl = branches.some((b) => {
-        if (/::(?:before|after)\b/i.test(b)) return false;
-        const base = b
-          .replace(/:not\([^)]*\)/g, "")
-          .replace(/:[a-z-]+(?:\([^)]*\))?/gi, "")
-          .replace(/\[[^\]]*\]/g, "")
-          .trim();
-        return SPA_ACTION_CONTROL_BRANCH_RE.test(base);
-      });
+      const hitsActionControl = branches.some((b) =>
+        parseSubjectCompounds(b).some(
+          (subj) =>
+            !subj.hasPseudoElement &&
+            (subj.tag === "button" ||
+              subj.classes.some((cls) => SPA_ACTION_CLASS_TOKEN_RE.test(cls))),
+        ),
+      );
       if (!hitsActionControl) continue;
 
       for (const decl of rule.declarations) {
@@ -412,6 +392,10 @@ describe("主操作按钮金属渐变与纯色令牌对比度及过渡契约门�
       ".fake-cta-submit { background: var(--accent-gold); }",
       ".creation-online-refresh { background: linear-gradient(135deg, var(--accent-gold), var(--accent-dawn)); }",
       ".creation-stage-play-btn:hover { background: rgba(var(--accent-gold-rgb), 1); }",
+      ".creation-card-play-btn.is-playing { background: var(--accent-gold); }",
+      ".tokensig-btn-secondary.is-copied { background: linear-gradient(180deg, var(--accent-gold), var(--accent-dawn)); }",
+      ":is(.creation-card-play-btn, .other):hover { background: var(--accent-gold); }",
+      ":is(.creation-card-play-btn > svg):hover { background: var(--accent-gold); }",
       ".creation-stage-play-btn { background: rgba(var(--accent-gold-rgb), 0.12); }",
     ].join(" ");
     const badRules = new Map([
@@ -420,6 +404,6 @@ describe("主操作按钮金属渐变与纯色令牌对比度及过渡契约门�
         parseCssRules(fakeCss, 0, "src/pages/Fake.css", null, buildLineStarts(fakeCss)),
       ],
     ]);
-    expect(findSpaAdhocPrimaryButtonViolations(badRules)).toHaveLength(4);
+    expect(findSpaAdhocPrimaryButtonViolations(badRules)).toHaveLength(7);
   });
 });

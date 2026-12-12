@@ -39,3 +39,13 @@ export declare function extractFunctionCalls(value: string, fnRegex: RegExp): st
 export declare function findColorLiteralsInValue(rawValue: string): string[];
 export declare function isNeutralWhiteLiteral(literal: string): boolean;
 export declare function isNeutralWhiteOrBlackLiteral(literal: string): boolean;
+export interface SubjectCompound {
+  tag: string;
+  classes: string[];
+  pseudos: string[];
+  hasPseudoElement: boolean;
+}
+
+export declare const OPAQUE_RAW_ACCENT_RE: RegExp;
+export declare function splitSelectorBranches(selector: string): string[];
+export declare function parseSubjectCompounds(branch: string): SubjectCompound[];

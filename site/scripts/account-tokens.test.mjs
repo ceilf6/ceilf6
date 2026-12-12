@@ -4,12 +4,15 @@ import { readFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  OPAQUE_RAW_ACCENT_RE,
   buildLineStarts,
   collectFiles,
   extractFunctionCalls,
   findColorLiteralsInValue,
   isNeutralWhiteLiteral,
   parseCssRules,
+  parseSubjectCompounds,
+  splitSelectorBranches,
   stripCssCommentsPreservingLines,
   stripQuotedStrings,
 } from "./css-rules.mjs";
@@ -468,9 +471,6 @@ test("6) 门禁反向自检：移出 :root 到嵌套选择器、非规范主题�
   assert.ok(findUnresolvedVarRefs(fallbackRules).some((m) => m.includes("禁止在账号模板 var() 中提供回退值")));
 });
 
-const OPAQUE_RAW_ACCENT_RE =
-  /(?:var\(\s*--accent-(?:gold|dawn)(?:-(?!rgb\b)[a-z0-9-]+)?\s*\)|rgb\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*\)|rgba\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*,\s*1(?:\.0+)?\s*\))/i;
-
 export function findTemplateButtonTokenViolations(rulesByTemplate) {
   const violations = [];
   let hasPrimaryBaseBg = false;
@@ -483,9 +483,14 @@ export function findTemplateButtonTokenViolations(rulesByTemplate) {
     for (const rule of rules) {
       if (isCanonicalThemeRule(rule)) continue;
       const sel = rule.selector;
-      const selWithoutNot = sel.replace(/:not\([^)]*\)/g, "");
-      const touchesButton =
-        /\.(?:btn-primary|btn-secondary)\b/.test(selWithoutNot) || /\bbutton\b/.test(selWithoutNot);
+      const branches = splitSelectorBranches(sel);
+      const parsedBranches = branches.flatMap((b) => parseSubjectCompounds(b));
+      const touchesButton = parsedBranches.some(
+        (pb) =>
+          pb.tag === "button" ||
+          pb.classes.includes(".btn-primary") ||
+          pb.classes.includes(".btn-secondary"),
+      );
       if (!touchesButton) continue;
 
       for (const decl of rule.declarations) {
@@ -501,24 +506,40 @@ export function findTemplateButtonTokenViolations(rulesByTemplate) {
         }
       }
 
-      const branches = sel
-        .split(",")
-        .map((b) => b.trim())
-        .filter(Boolean);
       const bg = rule.declarations.find((d) => d.prop === "background")?.value.trim();
       const shadow = rule.declarations.find((d) => d.prop === "box-shadow")?.value.trim();
 
-      if (branches.includes(".btn-primary")) {
+      if (
+        parsedBranches.some(
+          (pb) => !pb.hasPseudoElement && pb.classes.includes(".btn-primary") && pb.pseudos.length === 0,
+        )
+      ) {
         if (bg === "var(--btn-primary-bg)") hasPrimaryBaseBg = true;
         if (shadow === "var(--btn-primary-shadow)") hasPrimaryBaseShadow = true;
       }
-      if (branches.includes(".btn-primary:hover") && bg === "var(--btn-primary-hover-bg)") {
+      if (
+        parsedBranches.some(
+          (pb) => !pb.hasPseudoElement && pb.classes.includes(".btn-primary") && pb.pseudos.includes("hover"),
+        ) &&
+        bg === "var(--btn-primary-hover-bg)"
+      ) {
         hasPrimaryHoverBg = true;
       }
-      if (branches.includes(".btn-primary:focus-visible") && bg === "var(--btn-primary-hover-bg)") {
+      if (
+        parsedBranches.some(
+          (pb) =>
+            !pb.hasPseudoElement && pb.classes.includes(".btn-primary") && pb.pseudos.includes("focus-visible"),
+        ) &&
+        bg === "var(--btn-primary-hover-bg)"
+      ) {
         hasPrimaryFocusBg = true;
       }
-      if (branches.includes(".btn-secondary") && bg === "var(--action-btn-bg)") {
+      if (
+        parsedBranches.some(
+          (pb) => !pb.hasPseudoElement && pb.classes.includes(".btn-secondary") && pb.pseudos.length === 0,
+        ) &&
+        bg === "var(--action-btn-bg)"
+      ) {
         hasSecondaryBaseBg = true;
       }
     }

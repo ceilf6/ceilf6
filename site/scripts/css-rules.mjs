@@ -482,3 +482,197 @@ export function isNeutralWhiteOrBlackLiteral(literal) {
   if (norm === "rgb(0,0,0)") return true;
   return /^rgba\(0,0,0,(?:0|1|0?\.\d+|1\.0+)\)$/.test(norm);
 }
+
+/** 匹配直接引用的不透明金色/朝霞色强调令牌（含 var(--accent-gold*)、rgb(var(--*-rgb)) 与 alpha=1 的 rgba） */
+export const OPAQUE_RAW_ACCENT_RE =
+  /(?:var\(\s*--accent-(?:gold|dawn)(?:-(?!rgb\b)[a-z0-9-]+)?\s*\)|rgb\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*\)|rgba\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*,\s*1(?:\.0+)?\s*\))/i;
+
+/** 按顶层逗号切分选择器分支（忽略 :not(...)、[attr] 与引号内部的逗号） */
+export function splitSelectorBranches(selector) {
+  const out = [];
+  let depth = 0;
+  let inQuote = null;
+  let start = 0;
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i];
+    if (inQuote) {
+      if (ch === "\\" && i + 1 < selector.length) {
+        i++;
+        continue;
+      }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") inQuote = ch;
+    else if (ch === "(" || ch === "[") depth++;
+    else if ((ch === ")" || ch === "]") && depth > 0) depth--;
+    else if (ch === "," && depth === 0) {
+      const s = selector.slice(start, i).trim();
+      if (s) out.push(s);
+      start = i + 1;
+    }
+  }
+  const tail = selector.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+/** 取单个选择器分支在顶层组合器（空格 / > / + / ~，忽略括号与引号内部）之后的末端主语片段 */
+function sliceLastTopLevelCompound(branch) {
+  const trimmed = branch.trim();
+  let depth = 0;
+  let inQuote = null;
+  let lastCombinatorEnd = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (inQuote) {
+      if (ch === "\\" && i + 1 < trimmed.length) {
+        i++;
+        continue;
+      }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") inQuote = ch;
+    else if (ch === "(" || ch === "[") depth++;
+    else if ((ch === ")" || ch === "]") && depth > 0) depth--;
+    else if (
+      depth === 0 &&
+      (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === ">" || ch === "+" || ch === "~")
+    ) {
+      lastCombinatorEnd = i + 1;
+    }
+  }
+  return trimmed.slice(lastCombinatorEnd).trim();
+}
+
+function findMatchingParen(str, openIdx) {
+  let depth = 0;
+  let inQuote = null;
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (inQuote) {
+      if (ch === "\\" && i + 1 < str.length) {
+        i++;
+        continue;
+      }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") inQuote = ch;
+    else if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return str.length - 1;
+}
+
+function stripBracketAttributes(str) {
+  let out = "";
+  let depth = 0;
+  let inQuote = null;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (inQuote) {
+      if (depth === 0) out += ch;
+      if (ch === "\\" && i + 1 < str.length) {
+        i++;
+        if (depth === 0) out += str[i];
+        continue;
+      }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      if (depth === 0) out += ch;
+    } else if (ch === "[") {
+      depth++;
+    } else if (ch === "]" && depth > 0) {
+      depth--;
+    } else if (depth === 0) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+const LEGACY_PSEUDO_ELEMENTS = new Set(["before", "after", "first-line", "first-letter"]);
+
+/**
+ * 解析单个选择器分支末端主语复合选择器（支持平衡括号 `:not(...)` 剔除、属性选择器剔除及 `:is(...)` / `:where(...)` 展开），
+ * 返回每个候选主语的标签名、完整 class 列表、自身伪类列表与是否带伪元素。
+ */
+export function parseSubjectCompounds(branch) {
+  const raw = stripBracketAttributes(sliceLastTopLevelCompound(branch));
+  if (!raw) return [];
+
+  let base = "";
+  const ownPseudos = [];
+  let hasPseudoElement = false;
+  const nestedGroups = [];
+
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === ":") {
+      const m = /^(::?)([a-z-]+)/i.exec(raw.slice(i));
+      if (m) {
+        const colons = m[1];
+        const name = m[2].toLowerCase();
+        const afterName = i + m[0].length;
+        if (colons === "::" || LEGACY_PSEUDO_ELEMENTS.has(name)) {
+          hasPseudoElement = true;
+        }
+        if (raw[afterName] === "(") {
+          const closeIdx = findMatchingParen(raw, afterName);
+          if (name === "is" || name === "where") {
+            const inner = raw.slice(afterName + 1, closeIdx);
+            const expanded = splitSelectorBranches(inner).flatMap((b) => parseSubjectCompounds(b));
+            if (expanded.length > 0) nestedGroups.push(expanded);
+          } else if (name !== "not" && colons === ":" && !LEGACY_PSEUDO_ELEMENTS.has(name)) {
+            ownPseudos.push(name);
+          }
+          i = closeIdx;
+          continue;
+        }
+        if (colons === ":" && !LEGACY_PSEUDO_ELEMENTS.has(name)) {
+          ownPseudos.push(name);
+        }
+        i = afterName - 1;
+        continue;
+      }
+    }
+    base += raw[i];
+  }
+
+  const trimmedBase = base.trim();
+  const ownTag = /^[a-z][a-z0-9_-]*/i.exec(trimmedBase)?.[0]?.toLowerCase() ?? "";
+  const ownClasses = (trimmedBase.match(/\.[a-z0-9_-]+/gi) ?? []).map((c) => c.toLowerCase());
+  const seed = {
+    tag: ownTag,
+    classes: ownClasses,
+    pseudos: ownPseudos,
+    hasPseudoElement,
+  };
+
+  if (nestedGroups.length === 0) {
+    if (!seed.tag && seed.classes.length === 0 && seed.pseudos.length === 0 && !seed.hasPseudoElement && trimmedBase !== "*") {
+      return [];
+    }
+    return [seed];
+  }
+
+  return nestedGroups.reduce(
+    (acc, group) =>
+      acc.flatMap((a) =>
+        group.map((b) => ({
+          tag: a.tag || b.tag,
+          classes: [...a.classes, ...b.classes],
+          pseudos: [...a.pseudos, ...b.pseudos],
+          hasPseudoElement: a.hasPseudoElement || b.hasPseudoElement,
+        })),
+      ),
+    [seed],
+  );
+}
