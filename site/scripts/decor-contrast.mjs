@@ -298,6 +298,39 @@ export function evaluate({ backgrounds, fg, layerRgbs, groupOpacity }) {
   return { baseline: worstBaseline, after: worstAfter, pass };
 }
 
+/**
+ * 校验星夜右上圆月（midnight-moon）避开月海区域的裸月面采样点实测像素：
+ * - dRGB >= 150：区分实体象牙白月面（dRGB ≈ 240+）与仅剩柔光晕/透明退化（dRGB <= 80）；
+ * - ΔR >= 100：保证暖象牙白主调，独立报错文案避免与 dRGB 混用。
+ */
+export function assertMidnightMoonDiskPixels(renderedRgb, bgRgb, where = "midnight-moon") {
+  if (
+    !Array.isArray(renderedRgb) ||
+    renderedRgb.length !== 3 ||
+    !Array.isArray(bgRgb) ||
+    bgRgb.length !== 3
+  ) {
+    throw new Error(`${where} 实测像素门禁缺少 midnight-moon 裸月面渲染像素或同点底色采样`);
+  }
+  const dRgb = Math.hypot(
+    renderedRgb[0] - bgRgb[0],
+    renderedRgb[1] - bgRgb[1],
+    renderedRgb[2] - bgRgb[2],
+  );
+  if (!(dRgb >= 150)) {
+    throw new Error(
+      `${where} midnight-moon 裸月面实测渲染像素 rgb(${renderedRgb.join(",")}) 相对同点底色 rgb(${bgRgb.join(",")}) 色差不足 dRGB=${dRgb.toFixed(2)} < 150`,
+    );
+  }
+  const deltaR = renderedRgb[0] - bgRgb[0];
+  if (!(deltaR >= 100)) {
+    throw new Error(
+      `${where} midnight-moon 裸月面实测渲染像素 rgb(${renderedRgb.join(",")}) 相对同点底色 rgb(${bgRgb.join(",")}) 暖亮红通道增量不足 ΔR=${deltaR.toFixed(2)} < 100`,
+    );
+  }
+  return { dRgb: Number(dRgb.toFixed(2)), deltaR: Number(deltaR.toFixed(2)) };
+}
+
 /** 生成整份报告：[{ theme, region, fg, baseline, after, pass }] */
 export function buildReport({ tokensCss, decorCss } = {}) {
   const themes = loadThemeVars(tokensCss);

@@ -123,11 +123,13 @@ test("公网与本地统一截图底色门禁契约：CLI 校验、双阶段核�
     seamThemeOverride = null,
     bgPixelRgb = [48, 52, 101],
     bgPixelAt = null,
+    moonPixelRgb = [217, 211, 196],
     scrollbarWidth = 0,
   } = {}) => {
     let curUrl = `${hrefHost}/`;
     let curTheme = "midnight";
     let curVp = { width: 1440, height: 900, mobile: false };
+    let isMoonOnlyProbe = false;
     const switchedThemes = [];
     let activeErrors = [];
     return {
@@ -144,6 +146,9 @@ test("公网与本地统一截图底色门禁契约：CLI 校验、双阶段核�
             return { identifier: "mock-script" };
           }
           if (method === "Page.captureScreenshot") {
+            if (isMoonOnlyProbe) {
+              return { data: makePngBase64(100, 100, () => moonPixelRgb) };
+            }
             if (typeof bgPixelAt === "function") {
               return { data: makePngBase64(100, 100, (x, y) => bgPixelAt(x, y, curVp)) };
             }
@@ -166,6 +171,14 @@ test("公网与本地统一截图底色门禁契约：CLI 校验、双阶段核�
           }
           if (method === "Runtime.evaluate") {
             const expr = String(params.expression || "");
+            if (expr.includes('s.id = "__wjh-moon-only-probe"')) {
+              isMoonOnlyProbe = true;
+              return { result: { value: true } };
+            }
+            if (expr.includes('document.getElementById("__wjh-moon-only-probe")?.remove()')) {
+              isMoonOnlyProbe = false;
+              return { result: { value: true } };
+            }
             if (expr.includes('localStorage.setItem("wjh-theme"')) {
               const m = expr.match(/wjh_theme=([a-z]+)/);
               if (m) curTheme = m[1];
@@ -551,6 +564,43 @@ test("公网与本地统一截图底色门禁契约：CLI 校验、双阶段核�
   assert.deepEqual(seenLocal1024RegionBgs[0]["底边中点"], [48, 52, 101]);
   assert.deepEqual(seenLocal1024RegionBgs[0]["左下"], [48, 52, 101]);
   assert.deepEqual(seenLocal1024RegionBgs[0]["右下"], [48, 52, 101]);
+
+  // 8) 公网模式宽屏圆月透明或仅剩柔光晕回归反例：midnight-moon 虽挂载且尺寸合规，但裸月面实测像素与底色相同或仅剩光晕亮度时，门禁必须拒绝
+  for (const degradedMoonRgb of [
+    [48, 52, 101], // 整月完全透明（opacity: 0）
+    [99, 101, 133], // 仅月面圆盘透明、残余柔光晕
+  ]) {
+    const mockTransparentMoon = createMockRemoteCdp({ moonPixelRgb: degradedMoonRgb });
+    await assert.rejects(
+      () =>
+        runThemeDecorVerification({
+          distDir: "/no",
+          targetUrl: "https://www.wangjinghong.com",
+          deliveredThemes: ["midnight"],
+          _deps: {
+            launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
+            connectCdp: async () => mockTransparentMoon.cdp,
+            evaluateViewportSample,
+          },
+        }),
+      /1440x900 \/ midnight \/ \/blog(?:#top)? midnight-moon 裸月面实测渲染像素.*色差不足 dRGB=.*< 150/,
+    );
+  }
+  const mockColdMoon = createMockRemoteCdp({ moonPixelRgb: [60, 210, 250] });
+  await assert.rejects(
+    () =>
+      runThemeDecorVerification({
+        distDir: "/no",
+        targetUrl: "https://www.wangjinghong.com",
+        deliveredThemes: ["midnight"],
+        _deps: {
+          launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
+          connectCdp: async () => mockColdMoon.cdp,
+          evaluateViewportSample,
+        },
+      }),
+    /1440x900 \/ midnight \/ \/blog(?:#top)? midnight-moon 裸月面实测渲染像素.*暖亮红通道增量不足 ΔR=.*< 100/,
+  );
 
   // 9) 公网 _cw 视口（含 10px 占布局宽度滚动条）：主矩阵与窗帘交界专项均补偿并断言实测 clientWidth === 1328
   const cwSeenWidths = [];

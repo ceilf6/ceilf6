@@ -617,14 +617,31 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
   assert.throws(() => evaluateViewportSample(zeroHorizonSample), /midnight-horizon.*decor-2.*dRGB=0\.00 < 24/);
 
   // 宽屏 gutter >= 62px 时若仅渲染星点而缺失可见 midnight-moon，门禁必须拒绝
+  const validHorizonPart = {
+    ...zeroHorizonSample.parts[0],
+    channelAlphas: { 1: { alpha: 0.55, rgb: [2, 5, 14] }, 2: { alpha: 0.7, rgb: [1, 3, 10] } },
+  };
   const missingWideMoonSample = {
     ...zeroHorizonSample,
-    parts: [
-      { ...zeroHorizonSample.parts[0], channelAlphas: { 1: { alpha: 0.55, rgb: [2, 5, 14] }, 2: { alpha: 0.7, rgb: [1, 3, 10] } } },
-      zeroHorizonSample.parts[2],
-    ],
+    parts: [validHorizonPart, zeroHorizonSample.parts[2]],
   };
   assert.throws(() => evaluateViewportSample(missingWideMoonSample), /必须挂载可见圆月 midnight-moon/);
+
+  // 右侧星点侵入圆月包围盒时，同层避让断言必须拦截
+  const collidingStarSample = {
+    ...zeroHorizonSample,
+    parts: [
+      validHorizonPart,
+      moonAccentPart,
+      {
+        ...zeroHorizonSample.parts[2],
+        name: "midnight-star-6",
+        baseRect: makeRect(1395, 110, 10, 10),
+        phaseRects: [makeRect(1395, 110, 10, 10)],
+      },
+    ],
+  };
+  assert.throws(() => evaluateViewportSample(collidingStarSample), /星夜圆月与 midnight-star-6 包围盒相交/);
 
   // 保留 0.7 透明度与完整几何，但真实计算填充色退化为底边中点页面底色时同样必败
   const camouflageRgb = pageBackgroundsAt(loadThemeVars().midnight, 50, 100)[2].map((v) => Math.round(v));

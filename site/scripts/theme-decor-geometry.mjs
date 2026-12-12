@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import {
   DECOR_REGIONS,
+  assertMidnightMoonDiskPixels,
   compositeGroup,
   loadThemeVars,
   numberOf,
@@ -43,20 +44,9 @@ const FULL_VIEWPORT_SURFACE_PARTS = Object.freeze({
 
 /** <= 400px 窄屏降级表（主方案 §4.4）：已交付场景必须保留专属主体并隐藏次要图元 */
 export const XS_DEGRADATION_RULES = Object.freeze({
-  forest: Object.freeze({
-    keep: Object.freeze(["forest-band", "forest-fern"]),
-    hide: Object.freeze(["forest-pines", "forest-vine"]),
-    maxCornerHeightPx: 96,
-  }),
-  shore: Object.freeze({
-    keep: Object.freeze(["shore-waves", "shore-umbrella"]),
-    hide: Object.freeze(["shore-sun", "shore-palm", "shore-gulls"]),
-    maxCornerHeightPx: 96,
-  }),
-  midnight: Object.freeze({
-    keep: Object.freeze(["midnight-horizon"]),
-    hide: Object.freeze([]),
-  }),
+  forest: Object.freeze({ keep: Object.freeze(["forest-band", "forest-fern"]), hide: Object.freeze(["forest-pines", "forest-vine"]), maxCornerHeightPx: 96 }),
+  shore: Object.freeze({ keep: Object.freeze(["shore-waves", "shore-umbrella"]), hide: Object.freeze(["shore-sun", "shore-palm", "shore-gulls"]), maxCornerHeightPx: 96 }),
+  midnight: Object.freeze({ keep: Object.freeze(["midnight-horizon"]), hide: Object.freeze([]) }),
 });
 
 export const VIEWPORT_MATRIX = Object.freeze([
@@ -287,6 +277,14 @@ export function evaluateViewportSample(sample, options = {}) {
             (p) => p.name === "midnight-moon" && p.visibility === "visible" && p.display !== "none" && (p.baseRect?.width ?? 0) > 0 && (p.baseRect?.height ?? 0) > 0,
           );
           assert.ok(moonPart, `${where} 星夜 gutter=${expectedGutter}px >= 62px 时 .theme-decor--${root.placement} 必须挂载可见圆月 midnight-moon`);
+          for (const starPart of rootAccents) {
+            if (starPart !== moonPart && starPart.baseRect && moonPart.baseRect) {
+              assert.equal(rectsOverlap(moonPart.baseRect, starPart.baseRect, eps), false, `${where} 星夜圆月与 ${starPart.name} 包围盒相交`);
+            }
+          }
+          if (options.requireLiveBg === true && sample.route === "/blog" && root.placement === "global") {
+            assertMidnightMoonDiskPixels(moonPart.measuredDiskRgb, moonPart.measuredDiskBgRgb, where);
+          }
         }
       }
     }

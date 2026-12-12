@@ -2,6 +2,15 @@
  * 浏览器页面侧注入的共享几何、CSS 裁剪与真实绘制采样点判定脚本片段（单一定义源）。
  * 注意：片段将被拼入外层模板字符串执行，请勿使用会被外层吃掉的单反斜杠转义。
  */
+import { assertMidnightMoonDiskPixels } from "./decor-contrast.mjs";
+
+/** 圆月 56×56 盒内避开全部月海子路径的裸月面采样相对坐标（距月心 (28,28) 约 12.1px < r=20） */
+export function computeBareMoonDiskSamplePoint(moonRect) {
+  return {
+    x: moonRect.left + moonRect.width * (33 / 56),
+    y: moonRect.top + moonRect.height * (39 / 56),
+  };
+}
 
 export const WAIT_TWO_FRAMES_EXPR = `new Promise((r) => {
   let done = false;
@@ -464,18 +473,56 @@ export async function captureLiveRegionBackgroundRgbs(
       }
     }
   }
+  if (sample?.theme === "midnight" && sample?.route === "/blog") {
+    const moonPart = (sample.parts ?? []).find(
+      (p) =>
+        p.name === "midnight-moon" &&
+        p.placement === "global" &&
+        p.visibility === "visible" &&
+        p.display !== "none" &&
+        (p.baseRect?.width ?? 0) > 0 &&
+        (p.baseRect?.height ?? 0) > 0,
+    );
+    if (moonPart) {
+      const diskPt = computeBareMoonDiskSamplePoint(moonPart.baseRect);
+      moonPart.measuredDiskBgRgb = samplePngAtCssPoint(png, diskPt.x, diskPt.y);
+      await evalInPage(
+        cdp,
+        `(() => {
+          const s = document.createElement("style");
+          s.id = "__wjh-moon-only-probe";
+          s.textContent = "html::after, .site-header, .hero-bg > canvas, .hero-content, .acts-curtain > *:not(.theme-decor), .page-shell > *:not(.long-scroll) { visibility: hidden !important; }";
+          document.head.appendChild(s);
+          return ${WAIT_TWO_FRAMES_EXPR};
+        })()`,
+        { awaitPromise: true },
+      );
+      let moonShot;
+      try {
+        moonShot = await cdp.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true }, 15000);
+      } finally {
+        await evalInPage(cdp, `document.getElementById("__wjh-moon-only-probe")?.remove();`);
+      }
+      const pngMoon = decodePngRgba(Buffer.from(moonShot.data, "base64"));
+      moonPart.measuredDiskRgb = samplePngAtCssPoint(pngMoon, diskPt.x, diskPt.y);
+    }
+  }
   return out;
 }
 
 /**
- * 1440×900 星夜圆月（accent）实测渲染像素与透明退化反例校验：
- * 核验圆月中心实际绘制像素相对同点纯夜空底色具备显著暖亮色差（dRGB >= 80），并验证注入 opacity:0 后门禁必败。
+ * 1440×900 星夜圆月（accent）裸月面实测渲染像素及三类退化反例校验：
+ * 1) 裸月面点相对夜空底色满足 dRGB >= 150 且暖亮红通道增量 ΔR >= 100；
+ * 2) 整月透明（.decor-moon { opacity: 0 }）必因 dRGB < 150 失败；
+ * 3) 仅月面圆盘透明（circle[r="20"] { fill-opacity: 0 }，保留月晕与月海）同样必因 dRGB < 150 失败；
+ * 4) 月面改为冷蓝青色（dRGB >= 150 但 ΔR < 100）必因暖亮红通道增量不足失败。
  */
 export async function runMidnightMoonPixelChecks(
   cdp,
   { evalInPage, moonRect, decodePngRgba, readPngRgbAt },
 ) {
-  const measureMoonCenterVsBg = async () => {
+  const diskPt = computeBareMoonDiskSamplePoint(moonRect);
+  const measureDiskVsBg = async () => {
     const vpInfo = await evalInPage(
       cdp,
       `(() => {
@@ -504,48 +551,62 @@ export async function runMidnightMoonPixelChecks(
     } finally {
       await evalInPage(cdp, `document.getElementById("__wjh-moon-fg-hide")?.remove();`);
     }
-    const readAtCenter = (b64) => {
+    const readAtDisk = (b64) => {
       const img = decodePngRgba(Buffer.from(b64, "base64"));
-      const px = Math.min(img.width - 1, Math.max(0, Math.round(moonRect.cx * (vpInfo.innerWidth > 0 ? img.width / vpInfo.innerWidth : 1))));
-      const py = Math.min(img.height - 1, Math.max(0, Math.round(moonRect.cy * (vpInfo.innerHeight > 0 ? img.height / vpInfo.innerHeight : 1))));
+      const px = Math.min(img.width - 1, Math.max(0, Math.round(diskPt.x * (vpInfo.innerWidth > 0 ? img.width / vpInfo.innerWidth : 1))));
+      const py = Math.min(img.height - 1, Math.max(0, Math.round(diskPt.y * (vpInfo.innerHeight > 0 ? img.height / vpInfo.innerHeight : 1))));
       return readPngRgbAt(img, px, py);
     };
-    const renderedRgb = readAtCenter(withMoonShot.data);
-    const bgRgb = readAtCenter(bgOnlyShot.data);
-    const dRgb = Math.hypot(renderedRgb[0] - bgRgb[0], renderedRgb[1] - bgRgb[1], renderedRgb[2] - bgRgb[2]);
-    if (!(dRgb >= 80 && renderedRgb[0] > bgRgb[0] + 40)) {
-      throw new Error(
-        `midnight-moon 中心实测渲染像素 rgb(${renderedRgb.join(",")}) 相对同点底色 rgb(${bgRgb.join(",")}) 色差不足 dRGB=${dRgb.toFixed(2)} < 80`,
-      );
-    }
-    return { renderedRgb, bgRgb, dRgb: Number(dRgb.toFixed(2)) };
+    const renderedRgb = readAtDisk(withMoonShot.data);
+    const bgRgb = readAtDisk(bgOnlyShot.data);
+    const metrics = assertMidnightMoonDiskPixels(renderedRgb, bgRgb, "1440x900 / midnight / /blog");
+    return { renderedRgb, bgRgb, ...metrics };
   };
 
-  const positive = await measureMoonCenterVsBg();
+  const positive = await measureDiskVsBg();
 
-  await evalInPage(
-    cdp,
-    `(() => {
-      const s = document.createElement("style");
-      s.id = "__wjh-neg-zero-moon";
-      s.textContent = ".decor-moon { opacity: 0 !important; }";
-      document.head.appendChild(s);
-      return ${WAIT_TWO_FRAMES_EXPR};
-    })()`,
-    { awaitPromise: true },
-  );
-  let caught = null;
-  try {
-    await measureMoonCenterVsBg();
-  } catch (err) {
-    caught = err;
-  } finally {
-    await evalInPage(cdp, `document.getElementById("__wjh-neg-zero-moon")?.remove();`);
+  for (const [negId, cssText, expectedRe] of [
+    ["__wjh-neg-zero-moon", ".decor-moon { opacity: 0 !important; }", /midnight-moon 裸月面实测渲染像素.*色差不足 dRGB=.*< 150/],
+    [
+      "__wjh-neg-zero-disk",
+      '[data-decor-part="midnight-moon"] circle[r="20"] { fill-opacity: 0 !important; }',
+      /midnight-moon 裸月面实测渲染像素.*色差不足 dRGB=.*< 150/,
+    ],
+    [
+      "__wjh-neg-cold-disk",
+      ".decor-glow--moon-disk, .decor-glow--moon-limb { stop-color: rgb(30, 210, 255) !important; }",
+      /midnight-moon 裸月面实测渲染像素.*暖亮红通道增量不足 ΔR=.*< 100/,
+    ],
+  ]) {
+    await evalInPage(
+      cdp,
+      `(() => {
+        const s = document.createElement("style");
+        s.id = ${JSON.stringify(negId)};
+        s.textContent = ${JSON.stringify(cssText)};
+        document.head.appendChild(s);
+        return ${WAIT_TWO_FRAMES_EXPR};
+      })()`,
+      { awaitPromise: true },
+    );
+    let caught = null;
+    try {
+      await measureDiskVsBg();
+    } catch (err) {
+      caught = err;
+    } finally {
+      await evalInPage(cdp, `document.getElementById(${JSON.stringify(negId)})?.remove();`);
+    }
+    if (!caught || !expectedRe.test(String(caught.message))) {
+      throw new Error(`圆月像素反例 (${negId}) 未按预期拦截: ${caught?.message ?? "no error"}`);
+    }
   }
-  if (!caught || !/midnight-moon 中心实测渲染像素.*dRGB=.*< 80/.test(String(caught.message))) {
-    throw new Error(`当 .decor-moon 被设为 opacity:0 时，月面实测像素门禁未报错拦截: ${caught?.message ?? "no error"}`);
-  }
-  return { ...positive, transparentMoonOpacityDetectedAsFailure: true };
+  return {
+    ...positive,
+    transparentMoonOpacityDetectedAsFailure: true,
+    transparentDiskOnlyDetectedAsFailure: true,
+    coldMoonDiskDetectedAsFailure: true,
+  };
 }
 
 /**
