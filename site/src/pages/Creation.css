@@ -288,19 +288,20 @@
   font-weight: 600;
   cursor: pointer;
   transition:
-    background-color 0.18s ease,
     border-color 0.18s ease,
-    color 0.18s ease;
+    box-shadow 0.18s ease;
 }
 
 .creation-card-play-btn:hover {
-  background: var(--accent-gold);
+  background: var(--btn-primary-bg);
+  box-shadow: var(--btn-primary-shadow);
   border-color: var(--accent-gold);
   color: var(--on-accent);
 }
 
 .creation-card-play-btn.is-playing {
-  background: var(--accent-gold);
+  background: var(--btn-primary-bg);
+  box-shadow: var(--btn-primary-shadow);
   border-color: var(--accent-gold);
   color: var(--on-accent);
 }

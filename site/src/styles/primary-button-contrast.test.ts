@@ -1,8 +1,17 @@
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  OPAQUE_RAW_ACCENT_RE,
+  buildLineStarts,
+  collectFiles,
+  parseCssRules,
+  parseSubjectCompounds,
+  splitSelectorBranches,
+  stripCssCommentsPreservingLines,
+} from "../../scripts/css-rules.mjs";
 import { contrast, loadThemeVars, rgbOf } from "../../scripts/decor-contrast.mjs";
-import { PUBLISHED_THEMES } from "../theme/theme";
+import { DEFAULT_THEME, PUBLISHED_THEMES } from "../theme/theme";
 
 const SITE_DIR = resolve(__dirname, "../..");
 const AA_NORMAL_TEXT = 4.5;
@@ -182,7 +191,7 @@ export function evaluatePrimaryButtonTransitionContract(
   themeVarsByTheme: Record<string, Map<string, string>>,
 ): string[] {
   const violations: string[] = [];
-  for (const solidTheme of ["forest", "shore"] as const) {
+  for (const solidTheme of PUBLISHED_THEMES.filter((t) => t !== DEFAULT_THEME)) {
     const vars = themeVarsByTheme[solidTheme];
     const rest = parsePrimaryButtonBackground(vars, vars.get("--btn-primary-bg") ?? "");
     const hover = parsePrimaryButtonBackground(vars, vars.get("--btn-primary-hover-bg") ?? "");
@@ -197,14 +206,74 @@ export function evaluatePrimaryButtonTransitionContract(
     }
   }
 
-  const midnightVars = themeVarsByTheme.midnight;
+  const midnightVars = themeVarsByTheme[DEFAULT_THEME];
+  const parsedByToken = new Map<string, ParsedPrimaryButtonBackground>();
   for (const token of ["--btn-primary-bg", "--btn-primary-hover-bg"] as const) {
     const parsed = parsePrimaryButtonBackground(midnightVars, midnightVars.get(token) ?? "");
+    parsedByToken.set(token, parsed);
     if (!parsed.isGradient || parsed.stopRgbs.length < 3) {
-      violations.push(`midnight ${token} 必须为三段式金属 linear-gradient`);
+      violations.push(`${DEFAULT_THEME} ${token} 必须为三段式金属 linear-gradient`);
     }
     if (!parsed.fallbackColorRgb) {
-      violations.push(`midnight ${token} 必须附带不透明 <'background-color'> 底色兜底以防切主题闪透明`);
+      violations.push(`${DEFAULT_THEME} ${token} 必须附带不透明 <'background-color'> 底色兜底以防切主题闪透明`);
+    }
+  }
+  const midRest = parsedByToken.get("--btn-primary-bg");
+  const midHover = parsedByToken.get("--btn-primary-hover-bg");
+  if (
+    midRest &&
+    midHover &&
+    JSON.stringify(midRest.stopRgbs) === JSON.stringify(midHover.stopRgbs)
+  ) {
+    violations.push(`${DEFAULT_THEME} 的 --btn-primary-bg 与 --btn-primary-hover-bg 渐变色标不得完全相同`);
+  }
+  return violations;
+}
+
+const SPA_ACTION_CLASS_TOKEN_RE =
+  /^\.(?:[a-z0-9_-]*-(?:btn(?:-[a-z0-9]+)*|submit(?:-[a-z0-9]+)*|back|back-link|repo-link|netease-link|refresh)|original-link|site-header-login|tokensig-var-pill)$/i;
+
+/**
+ * 扫描全站前端 CSS 操作按钮与导航动作控件选择器（对齐 color-tokens.test.ts 操作控件集合并覆盖 `*-submit*`、`button`
+ * 以及 `.is-playing` / `.is-active` / `.is-copied` 等复合状态类修饰），禁止绕过 `--btn-primary-*` / `--action-btn-*`
+ * 直接手写 `gradient(...)` 或将背景设为不透明 `--accent-gold*` / `--accent-dawn*`（含 alpha=1 的 rgba）。
+ */
+export function findSpaAdhocPrimaryButtonViolations(
+  rulesByFile: ReadonlyMap<string, ReturnType<typeof parseCssRules>>,
+): string[] {
+  const violations: string[] = [];
+
+  for (const [rel, rules] of rulesByFile.entries()) {
+    if (rel === "src/styles/tokens.css") continue;
+    for (const rule of rules) {
+      const branches = splitSelectorBranches(rule.selector);
+      const hitsActionControl = branches.some((b) =>
+        parseSubjectCompounds(b).some(
+          (subj) =>
+            !subj.hasPseudoElement &&
+            (subj.tag === "button" ||
+              subj.classes.some((cls) => SPA_ACTION_CLASS_TOKEN_RE.test(cls))),
+        ),
+      );
+      if (!hitsActionControl) continue;
+
+      for (const decl of rule.declarations) {
+        if (
+          decl.prop !== "background" &&
+          decl.prop !== "background-color" &&
+          decl.prop !== "background-image"
+        ) {
+          continue;
+        }
+        const val = decl.value.trim();
+        const usesRawGradient = /gradient\s*\(/i.test(val);
+        const usesOpaqueRawAccent = OPAQUE_RAW_ACCENT_RE.test(val);
+        if (usesRawGradient || usesOpaqueRawAccent) {
+          violations.push(
+            `${rel}:${decl.line} (${rule.selector}) 操作按钮背景禁止绕过 --btn-primary-* / --action-btn-* 手写渐变或不透明强调色: ${val}`,
+          );
+        }
+      }
     }
   }
   return violations;
@@ -305,5 +374,36 @@ describe("主操作按钮金属渐变与纯色令牌对比度及过渡契约门�
     expect(creationSessionCss).toMatch(
       /\.creation-lock-submit:hover:not\(:disabled\),\s*\.creation-lock-submit:focus-visible:not\(:disabled\)\s*\{[^}]*background:\s*var\(--btn-primary-hover-bg\);/,
     );
+
+    const cssFiles = collectFiles(resolve(SITE_DIR, "src"), (name) => name.endsWith(".css"));
+    const rulesByFile = new Map<string, ReturnType<typeof parseCssRules>>();
+    for (const file of cssFiles) {
+      const rel = relative(SITE_DIR, file).replace(/\\/g, "/");
+      const raw = readFileSync(file, "utf8");
+      rulesByFile.set(
+        rel,
+        parseCssRules(stripCssCommentsPreservingLines(raw), 0, rel, null, buildLineStarts(raw)),
+      );
+    }
+    expect(findSpaAdhocPrimaryButtonViolations(rulesByFile)).toEqual([]);
+
+    const fakeCss = [
+      ".fake-submit-btn { background: linear-gradient(135deg, var(--accent-gold) 0%, var(--accent-dawn) 100%); }",
+      ".fake-cta-submit { background: var(--accent-gold); }",
+      ".creation-online-refresh { background: linear-gradient(135deg, var(--accent-gold), var(--accent-dawn)); }",
+      ".creation-stage-play-btn:hover { background: rgba(var(--accent-gold-rgb), 1); }",
+      ".creation-card-play-btn.is-playing { background: var(--accent-gold); }",
+      ".tokensig-btn-secondary.is-copied { background: linear-gradient(180deg, var(--accent-gold), var(--accent-dawn)); }",
+      ":is(.creation-card-play-btn, .other):hover { background: var(--accent-gold); }",
+      ":is(.creation-card-play-btn > svg):hover { background: var(--accent-gold); }",
+      ".creation-stage-play-btn { background: rgba(var(--accent-gold-rgb), 0.12); }",
+    ].join(" ");
+    const badRules = new Map([
+      [
+        "src/pages/Fake.css",
+        parseCssRules(fakeCss, 0, "src/pages/Fake.css", null, buildLineStarts(fakeCss)),
+      ],
+    ]);
+    expect(findSpaAdhocPrimaryButtonViolations(badRules)).toHaveLength(7);
   });
 });
