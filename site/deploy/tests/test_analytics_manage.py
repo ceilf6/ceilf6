@@ -303,8 +303,31 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             cfg, staged_server=staged_v0, release_id="v0-pre-analytics"
         )
 
-        # Now deploy current S1 server release v1
+        # Legacy server.env missing ANALYTICS_VISITOR_SALT MUST fail fast before staging/switching current!
         staged_v1 = sbx.clone_staged_server("v1")
+        env_without_salt = "\n".join(
+            line
+            for line in sbx.etc_env.read_text(encoding="utf-8").splitlines()
+            if not line.startswith("ANALYTICS_VISITOR_SALT=")
+        ) + "\n"
+        sbx.etc_env.write_text(env_without_salt, encoding="utf-8")
+        os.chmod(sbx.etc_env, 0o600)
+        with self.assertRaises(remote_server.DeployError) as missing_salt_cm:
+            remote_server.deploy_release(
+                cfg, staged_server=staged_v1, release_id="v1-missing-salt"
+            )
+        self.assertIn("ANALYTICS_VISITOR_SALT", str(missing_salt_cm.exception))
+        self.assertIn("README.md", str(missing_salt_cm.exception))
+        self.assertEqual(
+            (sbx.app_root / "current").resolve(),
+            (sbx.app_root / "releases" / "v0-pre-analytics").resolve(),
+        )
+        self.assertFalse(
+            (sbx.app_root / "releases" / "v1-missing-salt").exists()
+        )
+
+        # After appending ANALYTICS_VISITOR_SALT to existing server.env, deploy succeeds
+        sbx.write_env_file()
         remote_server.deploy_release(
             cfg, staged_server=staged_v1, release_id="v1-analytics"
         )

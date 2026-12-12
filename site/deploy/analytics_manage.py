@@ -145,6 +145,22 @@ def main(
 
     subcommand = args[0]
     subcommand_args = args[1:]
+    source_env = os.environ if env is None else env
+    active_overrides = [
+        key
+        for key in (
+            "ANALYTICS_MANAGE_APP_ROOT",
+            "ANALYTICS_MANAGE_LOCK_FILE",
+            "ANALYTICS_MANAGE_ENV_FILE",
+            "ANALYTICS_MANAGE_SYSTEMD_RUN",
+        )
+        if source_env.get(key, "").strip()
+    ]
+    if active_overrides:
+        print(
+            f"warning: sandbox override variable(s) active: {', '.join(active_overrides)}",
+            file=sys.stderr,
+        )
     app_root, lock_file, _, _ = _resolve_overrides(env)
     maintenance_file = app_root / "shared" / ".maintenance"
 

@@ -8,6 +8,7 @@ import json
 import secrets
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -345,6 +346,111 @@ class CollectEndpointTests(TestCase):
 
     @override_settings(
         ANALYTICS_ALLOWED_ORIGINS=("https://www.wangjinghong.com",),
+        ANALYTICS_UNLISTED_PATHS_PER_DAY=2,
+    )
+    def test_draft_and_unlisted_online_sessions_and_fictional_creation_blog_share_unlisted_cap(
+        self,
+    ) -> None:
+        from creation.models import SyncedSession
+
+        SyncedSession.objects.create(
+            slug="draft-sess",
+            title="Draft",
+            source_tool="agy",
+            source_session_id="s-draft",
+            is_published=False,
+            is_listed=True,
+        )
+        SyncedSession.objects.create(
+            slug="hidden-sess",
+            title="Hidden",
+            source_tool="agy",
+            source_session_id="s-hidden",
+            is_published=True,
+            is_listed=False,
+        )
+        SyncedSession.objects.create(
+            slug="public-sess",
+            title="Public",
+            source_tool="agy",
+            source_session_id="s-public",
+            is_published=True,
+            is_listed=True,
+        )
+
+        vid = str(uuid.uuid4())
+        # Draft session (slot 1/2) and fictional blog/creation-up-to-the-moon (slot 2/2) consume unlisted cap
+        self.assertEqual(
+            self._post_collect(
+                {
+                    "v": 1,
+                    "path": "/creation/online/draft-sess",
+                    "vid": vid,
+                    "ref": None,
+                }
+            ).status_code,
+            204,
+        )
+        self.assertEqual(
+            self._post_collect(
+                {
+                    "v": 1,
+                    "path": "/blog/creation-up-to-the-moon",
+                    "vid": vid,
+                    "ref": None,
+                }
+            ).status_code,
+            204,
+        )
+        # 3rd unlisted path (hidden-sess) is dropped at cap=2
+        self.assertEqual(
+            self._post_collect(
+                {
+                    "v": 1,
+                    "path": "/creation/online/hidden-sess",
+                    "vid": vid,
+                    "ref": None,
+                }
+            ).status_code,
+            204,
+        )
+        # Public listed session and real creation work path are listed, so they bypass unlisted cap!
+        self.assertEqual(
+            self._post_collect(
+                {
+                    "v": 1,
+                    "path": "/creation/online/public-sess",
+                    "vid": vid,
+                    "ref": None,
+                }
+            ).status_code,
+            204,
+        )
+        self.assertEqual(
+            self._post_collect(
+                {
+                    "v": 1,
+                    "path": "/creation/up-to-the-moon",
+                    "vid": vid,
+                    "ref": None,
+                }
+            ).status_code,
+            204,
+        )
+
+        stored_paths = set(PageVisit.objects.values_list("path", flat=True))
+        self.assertEqual(
+            stored_paths,
+            {
+                "/creation/online/draft-sess",
+                "/blog/creation-up-to-the-moon",
+                "/creation/online/public-sess",
+                "/creation/up-to-the-moon",
+            },
+        )
+
+    @override_settings(
+        ANALYTICS_ALLOWED_ORIGINS=("https://www.wangjinghong.com",),
     )
     def test_date_computed_inside_write_lock_and_defensive_rollupday_invalidation(
         self,
@@ -466,6 +572,52 @@ class CollectEndpointTests(TestCase):
                 self.assertNotIn("btree", res_err.content.decode("utf-8"))
                 self.assertTrue(len(err_logs.output) >= 1)
 
+        # DB errors during /creation/online/:slug classification MUST also follow 204/500 degradation contract
+        with (
+            patch(
+                "analytics.views.classify_trackable_path",
+                side_effect=OperationalError("database table is locked"),
+            ),
+            self.assertLogs(
+                "analytics.views", level="WARNING"
+            ) as cls_warn_logs,
+        ):
+            res_cls_lock = self._post_collect(
+                {
+                    "v": 1,
+                    "path": "/creation/online/live-sess",
+                    "vid": vid,
+                    "ref": None,
+                }
+            )
+        self.assertEqual(res_cls_lock.status_code, 204)
+        self.assertTrue(
+            any("locked" in msg.lower() for msg in cls_warn_logs.output)
+        )
+
+        with (
+            patch(
+                "analytics.views.classify_trackable_path",
+                side_effect=OperationalError(
+                    "no such table: creation_syncedsession"
+                ),
+            ),
+            self.assertLogs("analytics.views", level="ERROR") as cls_err_logs,
+        ):
+            res_cls_err = self._post_collect(
+                {
+                    "v": 1,
+                    "path": "/creation/online/live-sess",
+                    "vid": vid,
+                    "ref": None,
+                }
+            )
+        self.assertEqual(res_cls_err.status_code, 500)
+        self.assertNotIn(
+            "creation_syncedsession", res_cls_err.content.decode("utf-8")
+        )
+        self.assertTrue(len(cls_err_logs.output) >= 1)
+
 
 class AnalyticsInspectCommandTests(TestCase):
     def test_inspect_vid_prints_matching_rows_and_is_strictly_read_only(
@@ -541,46 +693,49 @@ class AnalyticsInspectCommandTests(TestCase):
 
 
 class ConcurrentFileSqliteUpsertTests(unittest.TestCase):
-    def test_concurrent_same_vid_same_path_same_day_produces_single_row_views_n(
+    def test_concurrent_production_atomic_upsert_and_unlisted_cap_on_file_wal(
         self,
     ) -> None:
-        from django.db.backends.sqlite3.base import DatabaseWrapper
+        from django.db import transaction
         from django.db.migrations.executor import MigrationExecutor
+        from analytics.views import _record_page_visit
 
         with tempfile.TemporaryDirectory(prefix="ceilf6-analytics-wal-") as tmp:
             db_file = Path(tmp) / "concurrent.sqlite3"
-            alias = "analytics_concurrent_wal"
+            base_alias = "analytics_concurrent_wal"
+            worker_aliases = [f"{base_alias}_w{i}" for i in range(8)]
             db_cfg = {
                 **connections.settings["default"],
                 "NAME": db_file,
             }
-            connections.settings[alias] = db_cfg
+            connections.settings[base_alias] = db_cfg
+            for wa in worker_aliases:
+                connections.settings[wa] = dict(db_cfg)
+
             try:
-                conn = connections[alias]
+                conn = connections[base_alias]
                 executor = MigrationExecutor(conn)
                 executor.migrate(executor.loader.graph.leaf_nodes())
 
-                from analytics.views import _record_page_visit
-
+                # 1. 8 concurrent writers on same vid + path + day via real transaction.atomic(using=...)
                 vkey = compute_visitor_key(str(uuid.uuid4()))
                 barrier = threading.Barrier(8)
                 errors: list[BaseException] = []
 
                 def worker(idx: int) -> None:
-                    wrapper = DatabaseWrapper(db_cfg, alias=f"{alias}_{idx}")
+                    wa = worker_aliases[idx]
                     try:
                         barrier.wait(timeout=5.0)
                         _record_page_visit(
                             normalized_path="/",
-                            path_kind="static",
                             visitor_key=vkey,
                             referrer_host="example.com" if idx == 3 else "",
-                            using_conn=wrapper,
+                            using=wa,
                         )
                     except BaseException as exc:  # noqa: BLE001
                         errors.append(exc)
                     finally:
-                        wrapper.close()
+                        connections[wa].close()
 
                 threads = [
                     threading.Thread(target=worker, args=(i,)) for i in range(8)
@@ -591,10 +746,147 @@ class ConcurrentFileSqliteUpsertTests(unittest.TestCase):
                     t.join(timeout=10.0)
 
                 self.assertEqual(errors, [])
-                rows = list(PageVisit.objects.using(alias).all())
+                rows = list(
+                    PageVisit.objects.using(base_alias).filter(path="/")
+                )
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(rows[0].views, 8)
                 self.assertEqual(rows[0].referrer_host, "example.com")
+
+                # 2. Concurrent unlisted cap check across 8 threads with cap=3
+                cap_barrier = threading.Barrier(8)
+                cap_errors: list[BaseException] = []
+                with override_settings(ANALYTICS_UNLISTED_PATHS_PER_DAY=3):
+
+                    def cap_worker(idx: int) -> None:
+                        wa = worker_aliases[idx]
+                        try:
+                            cap_barrier.wait(timeout=5.0)
+                            _record_page_visit(
+                                normalized_path=f"/blog/race-unlisted-{idx}",
+                                visitor_key=vkey,
+                                referrer_host="",
+                                using=wa,
+                            )
+                        except BaseException as exc:  # noqa: BLE001
+                            cap_errors.append(exc)
+                        finally:
+                            connections[wa].close()
+
+                    cap_threads = [
+                        threading.Thread(target=cap_worker, args=(i,))
+                        for i in range(8)
+                    ]
+                    for t in cap_threads:
+                        t.start()
+                    for t in cap_threads:
+                        t.join(timeout=10.0)
+
+                self.assertEqual(cap_errors, [])
+                unlisted_count = (
+                    PageVisit.objects.using(base_alias)
+                    .filter(path__startswith="/blog/race-unlisted-")
+                    .count()
+                )
+                self.assertEqual(unlisted_count, 3)
+
+                # 3. Cross-midnight write-lock serialization: holding BEGIN IMMEDIATE blocks
+                # _record_page_visit BEFORE timezone.now() is read!
+                holder_alias = worker_aliases[0]
+                writer_alias = worker_aliases[1]
+                pre_midnight = datetime.datetime(
+                    2026, 12, 12, 23, 59, 59, tzinfo=SHANGHAI_TZ
+                )
+                post_midnight = datetime.datetime(
+                    2026, 12, 13, 0, 0, 1, tzinfo=SHANGHAI_TZ
+                )
+                current_clock = [pre_midnight]
+                clock_calls: list[datetime.datetime] = []
+
+                def fake_clock() -> datetime.datetime:
+                    val = current_clock[0]
+                    clock_calls.append(val)
+                    return val
+
+                lock_acquired = threading.Event()
+                release_lock = threading.Event()
+                holder_errors: list[BaseException] = []
+                writer_errors: list[BaseException] = []
+
+                def lock_holder() -> None:
+                    try:
+                        with transaction.atomic(using=holder_alias):
+                            # Force statement execution inside BEGIN IMMEDIATE
+                            RollupDay.objects.using(holder_alias).create(
+                                day=datetime.date(2026, 12, 12),
+                                completed_at=post_midnight,
+                                page_rows=1,
+                                manifest_digest="b" * 64,
+                            )
+                            lock_acquired.set()
+                            release_lock.wait(timeout=5.0)
+                            # Advance clock across midnight right before releasing write lock
+                            current_clock[0] = post_midnight
+                    except BaseException as exc:  # noqa: BLE001
+                        holder_errors.append(exc)
+                    finally:
+                        connections[holder_alias].close()
+
+                midnight_vkey = compute_visitor_key(str(uuid.uuid4()))
+
+                def delayed_writer() -> None:
+                    try:
+                        _record_page_visit(
+                            normalized_path="/blog",
+                            visitor_key=midnight_vkey,
+                            referrer_host="",
+                            using=writer_alias,
+                        )
+                    except BaseException as exc:  # noqa: BLE001
+                        writer_errors.append(exc)
+                    finally:
+                        connections[writer_alias].close()
+
+                with patch(
+                    "analytics.views.timezone.now", side_effect=fake_clock
+                ):
+                    t_holder = threading.Thread(target=lock_holder)
+                    t_holder.start()
+                    self.assertTrue(lock_acquired.wait(timeout=5.0))
+
+                    t_writer = threading.Thread(target=delayed_writer)
+                    t_writer.start()
+                    # Give writer thread 150ms to block on SQLite BEGIN IMMEDIATE;
+                    # clock MUST NOT have been sampled yet!
+                    time.sleep(0.15)
+                    self.assertEqual(clock_calls, [])
+                    self.assertTrue(t_writer.is_alive())
+
+                    release_lock.set()
+                    t_holder.join(timeout=5.0)
+                    t_writer.join(timeout=5.0)
+
+                self.assertEqual(holder_errors, [])
+                self.assertEqual(writer_errors, [])
+                self.assertEqual(clock_calls, [post_midnight])
+                self.assertFalse(
+                    PageVisit.objects.using(base_alias)
+                    .filter(
+                        day=datetime.date(2026, 12, 12),
+                        visitor_key=midnight_vkey,
+                    )
+                    .exists()
+                )
+                self.assertTrue(
+                    PageVisit.objects.using(base_alias)
+                    .filter(
+                        day=datetime.date(2026, 12, 13),
+                        path="/blog",
+                        visitor_key=midnight_vkey,
+                    )
+                    .exists()
+                )
             finally:
-                connections[alias].close()
-                connections.settings.pop(alias, None)
+                for alias_name in [base_alias, *worker_aliases]:
+                    connections[alias_name].close()
+                    connections.settings.pop(alias_name, None)

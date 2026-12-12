@@ -8,8 +8,7 @@ from typing import Any
 
 from django.conf import settings
 from django.core.exceptions import RequestDataTooBig
-from django.db import DatabaseError, OperationalError, connection, transaction
-from django.db.backends.base.base import BaseDatabaseWrapper
+from django.db import DatabaseError, OperationalError, connections, transaction
 from django.http import HttpRequest, HttpResponse, RawPostDataException
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -18,9 +17,9 @@ from analytics.filters import is_filtered_visitor, normalize_referrer_host
 from analytics.identity import compute_visitor_key, parse_visitor_uuid
 from analytics.paths import (
     STATIC_WHITELIST_PATHS,
-    PathKind,
     classify_trackable_path,
     get_listed_dynamic_paths,
+    is_syntactically_trackable_path,
     normalize_path,
 )
 from comments.ratelimit import consume_rate_limit
@@ -111,17 +110,20 @@ def _is_sqlite_lock_or_busy(exc: OperationalError) -> bool:
 def _record_page_visit(
     *,
     normalized_path: str,
-    path_kind: PathKind,
     visitor_key: str,
     referrer_host: str,
-    using_conn: BaseDatabaseWrapper | None = None,
+    using: str = "default",
 ) -> None:
-    db_conn = connection if using_conn is None else using_conn
-    db_alias = db_conn.alias
+    """Acquire SQLite IMMEDIATE write lock via `transaction.atomic`, then read clock, classify, cap, and UPSERT."""
+    db_conn = connections[using]
 
-    with transaction.atomic(using=db_alias) if using_conn is None else _atomic_on_wrapper(db_conn):
+    with transaction.atomic(using=using):
         now = timezone.now()
         day = timezone.localdate(now)
+        path_kind = classify_trackable_path(normalized_path, using=using)
+        if path_kind is None:
+            return
+
         day_param = db_conn.ops.adapt_datefield_value(day)
         now_param = db_conn.ops.adapt_datetimefield_value(now)
 
@@ -138,9 +140,7 @@ def _record_page_visit(
                 )
                 existing_paths = {row[0] for row in cursor.fetchall()}
                 if normalized_path not in existing_paths:
-                    listed_paths = get_listed_dynamic_paths(
-                        using=db_alias if db_alias in settings.DATABASES else "default"
-                    )
+                    listed_paths = get_listed_dynamic_paths(using=using)
                     unlisted_existing = (
                         existing_paths - STATIC_WHITELIST_PATHS - listed_paths
                     )
@@ -178,28 +178,6 @@ def _record_page_visit(
             )
 
 
-class _atomic_on_wrapper:
-    """Minimal IMMEDIATE transaction context manager for standalone DatabaseWrapper instances in concurrency tests."""
-
-    def __init__(self, wrapper: BaseDatabaseWrapper) -> None:
-        self._wrapper = wrapper
-
-    def __enter__(self) -> None:
-        self._wrapper.ensure_connection()
-        self._wrapper.set_autocommit(
-            False, force_begin_transaction_with_broken_autocommit=True
-        )
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        try:
-            if exc_type is None:
-                self._wrapper.commit()
-            else:
-                self._wrapper.rollback()
-        finally:
-            self._wrapper.set_autocommit(True)
-
-
 @csrf_exempt
 def collect_view(request: HttpRequest) -> HttpResponse:
     """Receive client page view beacons with privacy hashing, filtering, and atomic SQLite UPSERT."""
@@ -229,8 +207,7 @@ def collect_view(request: HttpRequest) -> HttpResponse:
         return empty_no_store(status=204)
 
     normalized_path = normalize_path(raw_path)
-    path_kind = classify_trackable_path(normalized_path)
-    if path_kind is None:
+    if not is_syntactically_trackable_path(normalized_path):
         return empty_no_store(status=204)
 
     rate_limits = getattr(settings, "ANALYTICS_RATE_LIMITS", ())
@@ -252,7 +229,6 @@ def collect_view(request: HttpRequest) -> HttpResponse:
     try:
         _record_page_visit(
             normalized_path=normalized_path,
-            path_kind=path_kind,
             visitor_key=visitor_key,
             referrer_host=referrer_host,
         )

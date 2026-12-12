@@ -13,6 +13,10 @@ const defaultManifestFile = new URL(
   "../server/comments/note_slugs.json",
   import.meta.url,
 );
+const defaultAnalyticsManifestFile = new URL(
+  "../server/analytics/content_manifest.json",
+  import.meta.url,
+);
 
 export const CREATION_COMMENT_SLUG_PREFIX = "creation-";
 export const RESERVED_CREATION_SLUGS = new Set(["online"]);
@@ -53,7 +57,7 @@ function isExistingDirectory(dir) {
   }
 }
 
-export function discoverCreationCommentSlugs(
+export function discoverCreationStems(
   creationsDir,
   { required = false } = {},
 ) {
@@ -110,12 +114,24 @@ export function discoverCreationCommentSlugs(
         );
       }
 
-      return `${CREATION_COMMENT_SLUG_PREFIX}${stem}`;
+      return stem;
     })
     .sort();
 }
 
-export function discoverNoteSlugs(notesDir = defaultNotesDir, options = {}) {
+export function discoverCreationCommentSlugs(
+  creationsDir,
+  { required = false } = {},
+) {
+  return discoverCreationStems(creationsDir, { required }).map(
+    (stem) => `${CREATION_COMMENT_SLUG_PREFIX}${stem}`,
+  );
+}
+
+export function discoverContentSlugsBySource(
+  notesDir = defaultNotesDir,
+  options = {},
+) {
   const noteSlugs = readdirSync(notesDir, { withFileTypes: true })
     .filter(
       (entry) =>
@@ -131,7 +147,8 @@ export function discoverNoteSlugs(notesDir = defaultNotesDir, options = {}) {
         );
       }
       return slug;
-    });
+    })
+    .sort();
 
   const hasExplicitCreationsDir =
     options !== null &&
@@ -141,13 +158,15 @@ export function discoverNoteSlugs(notesDir = defaultNotesDir, options = {}) {
     ? options.creationsDir
     : resolveDefaultCreationsDir(notesDir);
 
-  const creationCommentSlugs = discoverCreationCommentSlugs(
-    effectiveCreationsDir,
-    { required: hasExplicitCreationsDir },
+  const creationStems = discoverCreationStems(effectiveCreationsDir, {
+    required: hasExplicitCreationsDir,
+  });
+  const creationCommentSlugs = creationStems.map(
+    (stem) => `${CREATION_COMMENT_SLUG_PREFIX}${stem}`,
   );
 
   const seen = new Set();
-  const merged = [];
+  const commentSlugs = [];
   for (const slug of [...noteSlugs, ...creationCommentSlugs]) {
     if (seen.has(slug)) {
       throw new Error(
@@ -155,14 +174,27 @@ export function discoverNoteSlugs(notesDir = defaultNotesDir, options = {}) {
       );
     }
     seen.add(slug);
-    merged.push(slug);
+    commentSlugs.push(slug);
   }
+  commentSlugs.sort();
 
-  return merged.sort();
+  return {
+    noteSlugs,
+    creationStems,
+    commentSlugs,
+  };
+}
+
+export function discoverNoteSlugs(notesDir = defaultNotesDir, options = {}) {
+  return discoverContentSlugsBySource(notesDir, options).commentSlugs;
 }
 
 export function formatNoteSlugs(slugs) {
   return `${JSON.stringify(slugs, null, 2)}\n`;
+}
+
+export function formatAnalyticsManifest({ noteSlugs, creationStems }) {
+  return `${JSON.stringify({ notes: noteSlugs, creations: creationStems }, null, 2)}\n`;
 }
 
 export function updateNoteSlugs({
@@ -170,12 +202,14 @@ export function updateNoteSlugs({
   notesDir = defaultNotesDir,
   creationsDir,
   manifestFile = defaultManifestFile,
+  analyticsManifestFile,
 } = {}) {
-  const slugs = discoverNoteSlugs(
+  const discovered = discoverContentSlugsBySource(
     notesDir,
     creationsDir !== undefined ? { creationsDir } : {},
   );
-  if (slugs.length === 0) {
+  const slugs = discovered.commentSlugs;
+  if (discovered.noteSlugs.length === 0) {
     throw new Error("No markdown notes found under site/content/notes/");
   }
 
@@ -184,17 +218,42 @@ export function updateNoteSlugs({
     ? readFileSync(manifestFile, "utf8")
     : "";
 
-  if (currentSource === nextSource) {
+  const effectiveAnalyticsFile =
+    analyticsManifestFile !== undefined
+      ? analyticsManifestFile
+      : manifestFile === defaultManifestFile
+        ? defaultAnalyticsManifestFile
+        : null;
+
+  const nextAnalyticsSource = effectiveAnalyticsFile
+    ? formatAnalyticsManifest(discovered)
+    : null;
+  const currentAnalyticsSource =
+    effectiveAnalyticsFile && existsSync(effectiveAnalyticsFile)
+      ? readFileSync(effectiveAnalyticsFile, "utf8")
+      : "";
+
+  const commentsChanged = currentSource !== nextSource;
+  const analyticsChanged =
+    effectiveAnalyticsFile !== null &&
+    currentAnalyticsSource !== nextAnalyticsSource;
+
+  if (!commentsChanged && !analyticsChanged) {
     return false;
   }
 
   if (check) {
     throw new Error(
-      "site/server/comments/note_slugs.json is out of sync with site/content/notes/*.md and site/content/creations/*.json. Run: node site/scripts/update-note-slugs.mjs",
+      "site/server/comments/note_slugs.json or site/server/analytics/content_manifest.json is out of sync with site/content/notes/*.md and site/content/creations/*.json. Run: node site/scripts/update-note-slugs.mjs",
     );
   }
 
-  writeFileSync(manifestFile, nextSource, "utf8");
+  if (commentsChanged) {
+    writeFileSync(manifestFile, nextSource, "utf8");
+  }
+  if (analyticsChanged && effectiveAnalyticsFile && nextAnalyticsSource) {
+    writeFileSync(effectiveAnalyticsFile, nextAnalyticsSource, "utf8");
+  }
   return true;
 }
 

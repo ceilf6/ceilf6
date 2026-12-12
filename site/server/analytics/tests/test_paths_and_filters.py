@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import secrets
+import unittest.mock
 import uuid
 
 from django.contrib.auth.models import AnonymousUser
+from django.core.exceptions import ImproperlyConfigured
 from django.test import RequestFactory, TestCase, override_settings
 
 from accounts.models import User
+from analytics.apps import check_analytics_content_manifest
 from analytics.filters import is_filtered_visitor, normalize_referrer_host
 from analytics.identity import compute_visitor_key, parse_visitor_uuid
 from analytics.paths import (
     STATIC_WHITELIST_PATHS,
     classify_trackable_path,
+    get_listed_dynamic_paths,
+    load_analytics_content_manifest,
     normalize_path,
 )
-from comments.slugs import load_manifest_note_slugs
 from creation.models import SyncedSession
 
 
@@ -79,20 +83,29 @@ class PathNormalizationAndClassificationTests(TestCase):
     def test_note_and_creation_slug_boundaries_and_full_manifest_compatibility(
         self,
     ) -> None:
-        manifest_slugs = load_manifest_note_slugs()
-        self.assertGreater(len(manifest_slugs), 0)
-        for slug in manifest_slugs:
-            with self.subTest(manifest_slug=slug):
+        note_slugs, creation_stems = load_analytics_content_manifest()
+        self.assertGreater(len(note_slugs), 0)
+        self.assertGreater(len(creation_stems), 0)
+        self.assertIn("up-to-the-moon", creation_stems)
+        self.assertNotIn("creation-up-to-the-moon", note_slugs)
+
+        for slug in note_slugs:
+            with self.subTest(note_slug=slug):
                 norm = normalize_path(f"/blog/{slug}")
                 self.assertEqual(norm, f"/blog/{slug}")
                 self.assertEqual(classify_trackable_path(norm), "listed")
 
-                if slug.startswith("creation-") and slug != "creation-online":
-                    stem = slug[len("creation-") :]
-                    creation_path = normalize_path(f"/creation/{stem}")
-                    self.assertEqual(
-                        classify_trackable_path(creation_path), "listed"
-                    )
+        for stem in creation_stems:
+            with self.subTest(creation_stem=stem):
+                creation_path = normalize_path(f"/creation/{stem}")
+                self.assertEqual(
+                    classify_trackable_path(creation_path), "listed"
+                )
+                # Fictional blog path using comment namespace prefix MUST be unlisted, not listed!
+                fictional_blog = normalize_path(f"/blog/creation-{stem}")
+                self.assertEqual(
+                    classify_trackable_path(fictional_blog), "unlisted"
+                )
 
         with override_settings(VALID_NOTE_SLUGS=["Demo_1", "post--2", "a" * 120]):
             self.assertEqual(
@@ -126,23 +139,63 @@ class PathNormalizationAndClassificationTests(TestCase):
                     classify_trackable_path(normalize_path(invalid_note_path))
                 )
 
-        # Online session slug classification against SyncedSession
+        # Online session classification MUST honor both is_published=True and is_listed=True
         SyncedSession.objects.create(
-            slug="live-study-01",
-            title="Live Study",
+            slug="live-study-public",
+            title="Public Listed Study",
             source_tool="agy",
-            source_session_id="sess-1",
+            source_session_id="sess-pub",
+            is_published=True,
+            is_listed=True,
+        )
+        SyncedSession.objects.create(
+            slug="draft-study",
+            title="Draft Study",
+            source_tool="agy",
+            source_session_id="sess-draft",
+            is_published=False,
+            is_listed=True,
+        )
+        SyncedSession.objects.create(
+            slug="hidden-study",
+            title="Unlisted Study",
+            source_tool="agy",
+            source_session_id="sess-hidden",
+            is_published=True,
+            is_listed=False,
         )
         self.assertEqual(
-            classify_trackable_path("/creation/online/live-study-01"), "listed"
+            classify_trackable_path("/creation/online/live-study-public"),
+            "listed",
         )
         self.assertEqual(
-            classify_trackable_path("/creation/online/unlisted-sess"),
+            classify_trackable_path("/creation/online/draft-study"),
             "unlisted",
         )
+        self.assertEqual(
+            classify_trackable_path("/creation/online/hidden-study"),
+            "unlisted",
+        )
+        self.assertEqual(
+            classify_trackable_path("/creation/online/nonexistent-sess"),
+            "unlisted",
+        )
+        listed_dyn = get_listed_dynamic_paths()
+        self.assertIn("/creation/online/live-study-public", listed_dyn)
+        self.assertNotIn("/creation/online/draft-study", listed_dyn)
+        self.assertNotIn("/creation/online/hidden-study", listed_dyn)
         self.assertIsNone(
             classify_trackable_path("/creation/online/Bad_Upper")
         )
+
+        self.assertEqual(check_analytics_content_manifest(None), [])
+        with unittest.mock.patch(
+            "analytics.paths.load_analytics_content_manifest",
+            side_effect=ImproperlyConfigured("corrupt"),
+        ):
+            errs = check_analytics_content_manifest(None)
+            self.assertEqual(len(errs), 1)
+            self.assertEqual(errs[0].id, "analytics.E001")
 
 
 class VisitorIdentityTests(TestCase):

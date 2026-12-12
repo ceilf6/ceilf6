@@ -341,8 +341,14 @@ test("update-note-slugs.mjs 保持 comments/note_slugs.json 与 content/notes/*.
       () => updateNoteSlugs({ check: true, notesDir, manifestFile }),
       /site\/content\/creations\/\*\.json/,
     );
+    const analyticsManifestFile = join(scratch, "content_manifest.json");
     assert.equal(
-      updateNoteSlugs({ check: false, notesDir, manifestFile }),
+      updateNoteSlugs({
+        check: false,
+        notesDir,
+        manifestFile,
+        analyticsManifestFile,
+      }),
       true,
     );
     assert.deepEqual(JSON.parse(readFileSync(manifestFile, "utf8")), [
@@ -350,6 +356,13 @@ test("update-note-slugs.mjs 保持 comments/note_slugs.json 与 content/notes/*.
       "creation-moon-song",
       "zeta-post",
     ]);
+    assert.deepEqual(
+      JSON.parse(readFileSync(analyticsManifestFile, "utf8")),
+      {
+        notes: ["alpha-post", "zeta-post"],
+        creations: ["moon-song"],
+      },
+    );
 
     for (const [badCreationFile, badContent, expectedPattern] of [
       ["UpperCase.json", '{"slug":"UpperCase"}', /Invalid creation slug/],

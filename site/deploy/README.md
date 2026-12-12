@@ -131,6 +131,21 @@
      - **含新迁移或首次建库**：先暂停旧服务关闭写入窗口，生成迁移前快照后执行 `migrate --noinput`，再切换软链、重启并探测健康接口；
   5. 激活成功后写入 `.activated` 与 `.release-history`，并自动清理超配额的旧版本、未引用 `shared/venvs/*` 及历史备份（`db-*.sqlite3` 与 `pre-rollback-*.sqlite3`）。
 
+- **存量源站首次升级补齐访客盐（引入 `analytics` 模块版本的前置步骤，幂等不覆盖既有密钥）**：
+
+  已上线的 `/etc/wangjinghong/server.env` 不含 `ANALYTICS_VISITOR_SALT`，`remote_server.py` 会在建目录与收集静态前做前置预检并拒绝缺盐发布。首次升级前请在源站以 `root` 执行以下幂等追加命令（**若该键已存在则跳过，严禁覆盖既有 `server.env` 或随意轮换盐值**，轮换会导致同日去重与按 `vid` 核查断裂）：
+
+  ```bash
+  if ! grep -q '^ANALYTICS_VISITOR_SALT=' /etc/wangjinghong/server.env; then
+    (
+      umask 077
+      python3 -c 'import secrets; print("ANALYTICS_VISITOR_SALT=" + secrets.token_urlsafe(48))' >> /etc/wangjinghong/server.env
+      chmod 0600 /etc/wangjinghong/server.env
+    )
+  fi
+  grep -q '^ANALYTICS_VISITOR_SALT=.\{32,\}' /etc/wangjinghong/server.env
+  ```
+
 - **手工健康检查命令**：
 
   ```bash
@@ -199,20 +214,6 @@
 
 ---
 
-## 5. 访问统计生产管理命令规范
-
-每次发布或回退都会将 `site/deploy/analytics_manage.py` 原子安装至 `/opt/wangjinghong/shared/analytics-manage`（`root:root 0755`）。源站运维与验收查询必须统一通过该包装器执行：
-
-```bash
-/opt/wangjinghong/shared/analytics-manage analytics_inspect --vid <uuid>
-/opt/wangjinghong/shared/analytics-manage analytics_rollup
-```
-
-- 包装器内部先获取 `/var/lock/wangjinghong-server-deploy.lock` 排他锁（与发布、回退、恢复互斥），在锁内检查 `/opt/wangjinghong/shared/.maintenance` 维护屏障，再通过 `systemd-run --wait --pipe --collect` 以与 `wangjinghong-api.service` 完全一致的 `User=www-data`、`Environment=` 及 `EnvironmentFile=/etc/wangjinghong/server.env` 属性运行当前激活版本的 `manage.py`。
-- **严禁**以 `root` 身份直接执行 `manage.py` 打开生产 SQLite 数据库（会生成 `root` 属主的 `-wal`/`-shm` 文件，导致 `www-data` API 进程失去写权限）；也**严禁**在未加载 `/etc/wangjinghong/server.env` 的情况下直接执行 `manage.py`（会落入开发默认库与开发默认盐）。
-
----
-
 ## 5. 研究创作在线会话（`/creation/online`）日常接入与运维 SOP
 
 架构与安全边界详见 [`docs/adr/0001-creation-multi-session-live-sync-architecture.md`](../../docs/adr/0001-creation-multi-session-live-sync-architecture.md) 与 [`docs/adr/0002-creation-dialogue-first-ux-and-minimal-open-copy.md`](../../docs/adr/0002-creation-dialogue-first-ux-and-minimal-open-copy.md)。
@@ -267,4 +268,20 @@
   ```
 - **停止采集但永久保留线上历史**：在 `~/.config/agy-session-sync/config.json` 中将该会话的 `"enabled"` 设为 `false`（或设 `"archived": true` 推送一次归档态后再设 `"enabled": false`），线上历史记录将永久保留在 `/creation/online/<slug>`。
 - **清除单会话异常暂停态**：`python3 ~/.local/share/agy-session-sync/agy_session_sync.py reset --slug <slug>`（加 `--full` 重置本地全量游标摘要缓存）。
+
+---
+
+## 6. 访问统计生产管理命令规范
+
+每次发布或回退都会将 `site/deploy/analytics_manage.py` 原子安装至 `/opt/wangjinghong/shared/analytics-manage`（`root:root 0755`）。源站运维与验收查询必须统一通过该包装器执行：
+
+```bash
+# 按访客 UUID 只读查询当日或指定日期的访问明细
+/opt/wangjinghong/shared/analytics-manage analytics_inspect --vid <uuid> [--day YYYY-MM-DD]
+```
+
+> 注：包装器白名单同时预留了 `analytics_rollup` 子命令，该管理命令将在后续汇总与后台步骤（S3）落地后启用。
+
+- 包装器内部先获取 `/var/lock/wangjinghong-server-deploy.lock` 排他锁（与发布、回退、恢复互斥），在锁内检查 `/opt/wangjinghong/shared/.maintenance` 维护屏障，再通过 `systemd-run --wait --pipe --collect` 以与 `wangjinghong-api.service` 完全一致的 `User=www-data`、`Environment=` 及 `EnvironmentFile=/etc/wangjinghong/server.env` 属性运行当前激活版本的 `manage.py`。
+- **严禁**以 `root` 身份直接执行 `manage.py` 打开生产 SQLite 数据库（会生成 `root` 属主的 `-wal`/`-shm` 文件，导致 `www-data` API 进程失去写权限）；也**严禁**在未加载 `/etc/wangjinghong/server.env` 的情况下直接执行 `manage.py`（会落入开发默认库与开发默认盐）。
 

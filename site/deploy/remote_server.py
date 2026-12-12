@@ -92,6 +92,41 @@ def _install_analytics_manage_helper(app_root: Path) -> Path:
     return dst
 
 
+_INSECURE_VISITOR_SALTS = frozenset(
+    {
+        "analytics-insecure-local-dev-visitor-salt",
+        "analytics-insecure-example-placeholder",
+        "change-me",
+        "changeme",
+        "secret",
+        "salt",
+    }
+)
+
+
+def _validate_analytics_env_preflight(
+    parsed_env: Mapping[str, str], *, staged_server: Path, etc_env: Path
+) -> None:
+    """Fail fast before staging if releasing analytics without a strong ANALYTICS_VISITOR_SALT in server.env."""
+    if not (staged_server / "analytics").is_dir():
+        return
+    raw_salt = parsed_env.get("ANALYTICS_VISITOR_SALT", "").strip()
+    if (
+        not raw_salt
+        or raw_salt in _INSECURE_VISITOR_SALTS
+        or raw_salt.startswith("analytics-insecure-")
+        or len(raw_salt) < 32
+        or len(set(raw_salt)) < 5
+    ):
+        raise DeployError(
+            f"Missing or weak ANALYTICS_VISITOR_SALT in {etc_env}. "
+            "Before deploying analytics, append a strong 48-byte random salt once (do not overwrite existing keys): "
+            f"grep -q '^ANALYTICS_VISITOR_SALT=' {etc_env} || (umask 077 && python3 -c "
+            f'\'import secrets; print("ANALYTICS_VISITOR_SALT=" + secrets.token_urlsafe(48))\' >> {etc_env} '
+            f"&& chmod 0600 {etc_env}) — see site/deploy/README.md §3."
+        )
+
+
 def _run_sqlite_op(
     action: str, src: Path, dst: Path, *, helper_py: Path, python_bin: str, cwd: Path, as_user: str | None
 ) -> None:
@@ -188,6 +223,9 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
     )
     with exclusive_lock(cfg.lock_file):
         parsed_env = load_and_validate_env_file(cfg.etc_env)
+        _validate_analytics_env_preflight(
+            parsed_env, staged_server=staged_server, etc_env=cfg.etc_env
+        )
         runtime_env, sqlite_path, cache_path, mail_path = build_runtime_env(
             parsed_env, var_dir=cfg.var_dir, app_root=cfg.app_root
         )
@@ -384,6 +422,9 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
         prior_target = _hist.current_release_target(current_link)
         prior_history = _hist.read_release_history(cfg.app_root)
         target_dir, next_history = _hist.select_rollback_target(cfg.app_root, prior_target, to_release)
+        _validate_analytics_env_preflight(
+            parsed_env, staged_server=target_dir / "server", etc_env=cfg.etc_env
+        )
 
         target_venv = ensure_release_venv(cfg.app_root, target_dir / "server" / "requirements.txt")
         py_bin = str(target_venv / "bin" / "python")
