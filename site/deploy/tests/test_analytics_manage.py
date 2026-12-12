@@ -408,7 +408,19 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
                 quoted_include_leak
             )
         )
-        # 4) Exceeding MAX_NGINX_INCLUDE_DEPTH (18 nested levels) MUST fail-closed (`False`)!
+        # 4) Exceeding MAX_NGINX_INCLUDE_DEPTH (18 nested levels) MUST fail-closed (`False`) even when leaf is benign!
+        shallow_chain = [
+            "# configuration file /etc/nginx/nginx.conf:\nhttp {\n"
+            f"  server {{ server_name ok.test;\n{nginx_conf}\n  }}\n"
+            "  include /etc/nginx/s0.conf;\n}\n"
+            "# configuration file /etc/nginx/s0.conf:\ninclude /etc/nginx/s1.conf;\n"
+            "# configuration file /etc/nginx/s1.conf:\n# benign shallow leaf\n"
+        ]
+        self.assertTrue(
+            remote_server._has_active_server_collect_log_redaction(
+                "".join(shallow_chain)
+            )
+        )
         deep_chain = [
             "# configuration file /etc/nginx/nginx.conf:\nhttp {\n"
             f"  server {{ server_name ok.test;\n{nginx_conf}\n  }}\n"
@@ -419,8 +431,7 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
                 f"# configuration file /etc/nginx/d{d_idx}.conf:\ninclude /etc/nginx/d{d_idx + 1}.conf;\n"
             )
         deep_chain.append(
-            "# configuration file /etc/nginx/d18.conf:\n"
-            "server { server_name www.wangjinghong.com; location ^~ /api/ { proxy_pass http://127.0.0.1:8000; } }\n"
+            "# configuration file /etc/nginx/d18.conf:\n# benign leaf — only depth guard can reject this!\n"
         )
         self.assertFalse(
             remote_server._has_active_server_collect_log_redaction(
@@ -506,6 +517,91 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
                 f"http {{ server {{ server_name ok.test;\n{nginx_conf}\n}} include /etc/nginx/other.conf; }}\n"
             )
         )
+        # 11) Orphan `# configuration file` section never referenced by `include` MUST fail-closed via `visited` parity!
+        orphan_section_dump = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            f"http {{ server {{ server_name ok.test;\n{nginx_conf}\n}} }}\n"
+            "# configuration file /etc/nginx/orphan.conf:\n"
+            "# unreferenced benign section proving visited != set(sections.keys()) rejects orphan sections\n"
+        )
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                orphan_section_dump
+            )
+        )
+        # 12) Directory-qualified (`*.conf/`), trailing-space quoted (`"snippets/*.conf "`), or backslash-escaped
+        # (`"snippets/\*.conf"`) glob patterns MUST NOT falsely inject first vhost's redaction snippet into second vhost!
+        for tricky_inc in (
+            "include snippets/*.conf/;",
+            'include "snippets/*.conf ";',
+            r'include "snippets/\*.conf";',
+        ):
+            with self.subTest(tricky_inc=tricky_inc):
+                tricky_glob_leak = (
+                    "# configuration file /etc/nginx/nginx.conf:\n"
+                    "http {\n"
+                    "  server { server_name ok.test; include /etc/nginx/snippets/api.conf; }\n"
+                    f"  server {{ server_name leak.test; {tricky_inc} location ^~ /api/ {{ proxy_pass http://127.0.0.1:8000; }} }}\n"
+                    "}\n"
+                    "# configuration file /etc/nginx/snippets/api.conf:\n"
+                    f"{nginx_conf}\n"
+                )
+                self.assertFalse(
+                    remote_server._has_active_server_collect_log_redaction(
+                        tricky_glob_leak
+                    )
+                )
+        # 13) Unquoted apostrophe inside token (`add_header X-Article don't;`) MUST NOT swallow subsequent unredacted vhost!
+        unquoted_apostrophe_leak = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            "http {\n"
+            f"  server {{ server_name ok.test;\n{nginx_conf}\n  }}\n"
+            "  server { server_name leak.test; add_header X-Article don't; location ^~ /api/ { proxy_pass http://127.0.0.1:8000; } }\n"
+            "}\n"
+        )
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                unquoted_apostrophe_leak
+            )
+        )
+        unquoted_apostrophe_ok = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            "http {\n"
+            f"  server {{ server_name ok.test; add_header X-Article don't;\n{nginx_conf}\n  }}\n"
+            "}\n"
+        )
+        self.assertTrue(
+            remote_server._has_active_server_collect_log_redaction(
+                unquoted_apostrophe_ok
+            )
+        )
+        # 14) Quoted API location (`location ^~ "/api/"`), slashless (`location ^~ /api`), or regex (`location ~ ^/api/`)
+        # on an unredacted vhost MUST all be recognized as API-serving and rejected!
+        for api_loc_variant in (
+            'location ^~ "/api/"',
+            "location ^~ /api",
+            "location ~ ^/api/",
+            'location ~* "^/api/analytics/"',
+            "location / { proxy_pass http://127.0.0.1:8000; }",
+        ):
+            with self.subTest(api_loc_variant=api_loc_variant):
+                variant_body = (
+                    api_loc_variant
+                    if "{" in api_loc_variant
+                    else f"{api_loc_variant} {{ proxy_pass http://127.0.0.1:8000; }}"
+                )
+                api_variant_leak = (
+                    "# configuration file /etc/nginx/nginx.conf:\n"
+                    "http {\n"
+                    f"  server {{ server_name ok.test;\n{nginx_conf}\n  }}\n"
+                    f"  server {{ server_name leak.test; {variant_body} }}\n"
+                    "}\n"
+                )
+                self.assertFalse(
+                    remote_server._has_active_server_collect_log_redaction(
+                        api_variant_leak
+                    )
+                )
         # ExecStart pointing to gunicorn_conf.py.old -> REJECTED!
         self.assertFalse(
             remote_server._exec_start_has_exact_gunicorn_conf(
