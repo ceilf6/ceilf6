@@ -347,6 +347,41 @@ describe("analytics/track", () => {
     const mem2 = await getVisitorId();
     expect(mem1).toMatch(UUID_V4_LIKE_RE);
     expect(mem2).toBe(mem1);
+
+    // Transient getItem failure while setItem remains functional MUST NOT overwrite existing stored VID!
+    const backing = new Map<string, string>([
+      [VID_STORAGE_KEY, "11111111-2222-4333-8444-555555555555"],
+    ]);
+    let failGetVid = true;
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        length: 1,
+        clear: () => backing.clear(),
+        key: () => null,
+        getItem: (key: string) => {
+          if (failGetVid && key === VID_STORAGE_KEY) {
+            throw new DOMException("Transient read error", "SecurityError");
+          }
+          return backing.get(key) ?? null;
+        },
+        setItem: (key: string, val: string) => {
+          backing.set(key, val);
+        },
+        removeItem: (key: string) => {
+          backing.delete(key);
+        },
+      } as unknown as Storage,
+    });
+    __resetTrackingStateForTests();
+    const transientVid = await getVisitorId();
+    expect(transientVid).toMatch(UUID_V4_LIKE_RE);
+    expect(transientVid).not.toBe("11111111-2222-4333-8444-555555555555");
+    failGetVid = false;
+    // Underlying persisted VID was NOT overwritten!
+    expect(backing.get(VID_STORAGE_KEY)).toBe(
+      "11111111-2222-4333-8444-555555555555",
+    );
   });
 
   it("coordinates interleaved first-visit initialization across two module instances via navigator.locks", async () => {
@@ -530,6 +565,60 @@ describe("analytics/track", () => {
     await inFlight;
     expect(beaconSpy).not.toHaveBeenCalled();
     expect(window.localStorage.getItem(VID_STORAGE_KEY)).toBeNull();
+
+    // 1. Initial landing under opt-out MUST consume external referrer so later opt-in navigation sends ref: null!
+    Reflect.deleteProperty(navigator, "locks");
+    __resetTrackingStateForTests();
+    window.localStorage.clear();
+    const capturedPayloads: Array<Record<string, unknown>> = [];
+    beaconSpy.mockImplementation((_url, data) => {
+      void readBeaconJson(data).then((p) => capturedPayloads.push(p));
+      return true;
+    });
+    beaconSpy.mockClear();
+    setDocumentReferrer("https://news.example.org/story");
+    applyOptoutQuery("?wjh_optout=1");
+    schedulePageViewTracking("/");
+    window.localStorage.removeItem(OPTOUT_STORAGE_KEY);
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: OPTOUT_STORAGE_KEY, newValue: null }),
+    );
+    await trackPageView("/blog");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(beaconSpy).toHaveBeenCalledTimes(1);
+    expect(capturedPayloads[0]).toMatchObject({ path: "/blog", ref: null });
+
+    // 2. Timer scheduled for /blog after / was sent, invalidated by opt-out -> opt-in before timer runs,
+    //    MUST NOT report /blog AND MUST reset lastSentPath so revisiting / reports / a second time!
+    __resetTrackingStateForTests();
+    window.localStorage.clear();
+    capturedPayloads.length = 0;
+    beaconSpy.mockClear();
+    setDocumentReferrer("");
+    vi.useFakeTimers();
+    try {
+      await trackPageView("/");
+      expect(beaconSpy).toHaveBeenCalledTimes(1);
+
+      schedulePageViewTracking("/blog");
+      window.localStorage.setItem(OPTOUT_STORAGE_KEY, "1");
+      window.dispatchEvent(
+        new StorageEvent("storage", { key: OPTOUT_STORAGE_KEY, newValue: "1" }),
+      );
+      window.localStorage.removeItem(OPTOUT_STORAGE_KEY);
+      window.dispatchEvent(
+        new StorageEvent("storage", { key: OPTOUT_STORAGE_KEY, newValue: null }),
+      );
+      await vi.runAllTimersAsync();
+      expect(beaconSpy).toHaveBeenCalledTimes(1);
+
+      await trackPageView("/");
+      expect(beaconSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    expect(capturedPayloads.map((p) => p.path)).toEqual(["/", "/"]);
   });
 
   it("clears optoutOverride after successful persistence and syncs optout across dual tabs via storage event", async () => {

@@ -4,7 +4,7 @@ import {
 } from "../data/creationWorks";
 import { notes } from "../data/notes";
 import { decodePathPreservingEncodedSlashes } from "../routePaths";
-import { safeGet, safeRead, safeRemove, safeSet } from "./storage";
+import { safeRead, safeRemove, safeSet } from "./storage";
 
 export const VID_STORAGE_KEY = "wjh.analytics.vid";
 export const OPTOUT_STORAGE_KEY = "wjh.analytics.optout";
@@ -190,9 +190,9 @@ function resolveOrCreateVid(
   if (memoryVid && UUID_RE.test(memoryVid)) {
     return memoryVid;
   }
-  const stored = safeGet(VID_STORAGE_KEY);
-  if (stored && UUID_RE.test(stored.trim())) {
-    memoryVid = stored.trim().toLowerCase();
+  const storedRes = safeRead(VID_STORAGE_KEY);
+  if (storedRes.ok && storedRes.value && UUID_RE.test(storedRes.value.trim())) {
+    memoryVid = storedRes.value.trim().toLowerCase();
     return memoryVid;
   }
   if (
@@ -203,7 +203,9 @@ function resolveOrCreateVid(
   }
   const created = generateUuidV4();
   memoryVid = created;
-  safeSet(VID_STORAGE_KEY, created);
+  if (storedRes.ok) {
+    safeSet(VID_STORAGE_KEY, created);
+  }
   return created;
 }
 
@@ -221,14 +223,21 @@ async function resolveVisitorIdInternal(
     return memoryVid;
   }
   if (pendingVidPromise) {
-    const shared = await pendingVidPromise;
+    const waited = pendingVidPromise;
+    const shared = await waited;
     if (
       respectOptout &&
       (isEpochInvalidated(expectedEpoch) || isTrackingDisabled())
     ) {
       return "";
     }
-    return shared || resolveOrCreateVid(respectOptout, expectedEpoch);
+    if (shared) {
+      return shared;
+    }
+    if (pendingVidPromise === waited) {
+      pendingVidPromise = null;
+    }
+    return resolveVisitorIdInternal(respectOptout, expectedEpoch);
   }
   const task = (async () => {
     let locks: LockManager | undefined;
@@ -444,6 +453,7 @@ export function schedulePageViewTracking(pathname: string): void {
     }
     if (isTrackingDisabled()) {
       optoutEpoch += 1;
+      initialReferrerConsumed = true;
       recordDisabledNavigationTransition(normalized);
       return;
     }
@@ -467,10 +477,13 @@ export async function trackPageView(
     }
     if (isTrackingDisabled()) {
       optoutEpoch += 1;
+      initialReferrerConsumed = true;
       recordDisabledNavigationTransition(normalized);
       return;
     }
     if (isEpochInvalidated(expectedEpoch)) {
+      initialReferrerConsumed = true;
+      recordDisabledNavigationTransition(normalized);
       return;
     }
     if (normalized === lastSentPath) {
@@ -481,16 +494,12 @@ export async function trackPageView(
     const candidateRef = initialReferrerConsumed
       ? null
       : externalReferrerHost();
-    const consumedInitialRefOnThisCall = !initialReferrerConsumed;
     initialReferrerConsumed = true;
 
     const vid = await resolveVisitorIdInternal(true, activeEpoch);
     if (!vid || isEpochInvalidated(activeEpoch) || isTrackingDisabled()) {
       if (lastSentPath === normalized) {
         lastSentPath = null;
-      }
-      if (consumedInitialRefOnThisCall) {
-        initialReferrerConsumed = false;
       }
       return;
     }
