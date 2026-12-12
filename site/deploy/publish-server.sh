@@ -174,6 +174,7 @@ DEPLOY_TOOLS=(
   "$DEPLOY_DIR/history.py"
   "$DEPLOY_DIR/sqlite_ops.py"
   "$DEPLOY_DIR/analytics_manage.py"
+  "$DEPLOY_DIR/gunicorn_conf.py"
 )
 
 if [ "$MODE" = "deploy" ]; then

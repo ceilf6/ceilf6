@@ -274,6 +274,11 @@ def collect_view(request: HttpRequest) -> HttpResponse:
         return empty_no_store(status=204)
 
     rate_limits = getattr(settings, "ANALYTICS_RATE_LIMITS", ())
+    rl_timeout_sec = max(
+        0.01,
+        int(getattr(settings, "ANALYTICS_COLLECT_BUSY_TIMEOUT_MS", 250))
+        / 1000.0,
+    )
     try:
         allowed, retry_after = consume_rate_limit(
             request=request,
@@ -281,6 +286,7 @@ def collect_view(request: HttpRequest) -> HttpResponse:
             key_prefix="analytics_rl",
             cache_alias="analytics_ratelimit",
             lock_name=".analytics_ratelimit.lock",
+            lock_timeout_sec=rl_timeout_sec,
         )
     except OSError as exc:
         logger.warning(

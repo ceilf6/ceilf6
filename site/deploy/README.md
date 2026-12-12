@@ -162,6 +162,8 @@
   )
   ```
 
+  完成 `publish-server.sh deploy`（会自动安装 `/opt/wangjinghong/shared/gunicorn_conf.py`）后，若源站 `/etc/systemd/system/wangjinghong-api.service` 或 `/etc/nginx/snippets/wangjinghong-api.conf` 仍为引入 `analytics` 前的旧版，需同步这两份配置并执行 `systemctl daemon-reload && systemctl restart wangjinghong-api` 与 `nginx -t && systemctl reload nginx`，以启用 `/api/analytics/collect/` 访问日志隐私豁免。
+
 - **手工健康检查命令**：
 
   ```bash
@@ -291,7 +293,7 @@
 
 架构决策与隐私安全边界详见 [`docs/adr/0006-page-analytics-privacy-and-collection-boundaries.md`](../../docs/adr/0006-page-analytics-privacy-and-collection-boundaries.md)。采集接口 `POST /api/analytics/collect/` 仅接受 `<= 1024` 字节的严格 JSON 载荷 `{"v": 1, "path": "<站内路径>", "vid": "<UUID>", "ref": "<外部来源裸主机名>" | null}`（`ref` 严禁传入含协议、路径、端口或查询串的完整 URL，违约值会在限流后记脱敏 `WARNING` 并降级为空串 `""`，访问本身仍以 `204` 入库）。
 
-每次发布或回退都会将 `site/deploy/analytics_manage.py` 绑定当前生效的 `DeployConfig` 路径（`app_root`、`var_dir`、`lock_file`、`etc_env`）后原子安装至 `/opt/wangjinghong/shared/analytics-manage`（`root:root 0755`）。源站运维与验收查询必须统一通过该包装器执行：
+每次发布或回退都会将 `site/deploy/analytics_manage.py` 绑定当前生效的 `DeployConfig` 路径与非 `root` 服务账号/主组后原子安装至 `/opt/wangjinghong/shared/analytics-manage`（`root:root 0755`）。源站运维与验收查询必须统一通过该包装器执行（包装器会自动把 `--vid <uuid>` 转为标准输入 `--vid-stdin` 并固定 `systemd-run --description`，避免原始 UUID 进入 `journald`）：
 
 ```bash
 # 按访客 UUID 只读查询当日或指定日期的访问明细

@@ -76,6 +76,7 @@ def consume_rate_limit(
     key_prefix: str,
     cache_alias: str = "default",
     lock_name: str,
+    lock_timeout_sec: float | None = None,
 ) -> tuple[bool, int]:
     """Consume rate-limit rules or pre-built buckets in an isolated cache alias."""
     raw_items = list(buckets)
@@ -107,6 +108,7 @@ def consume_rate_limit(
         lock_filename=lock_name,
         process_lock=get_process_lock_for_cache(cache_alias),
         cache_alias=cache_alias,
+        lock_timeout_sec=lock_timeout_sec,
         now_fn=time.time,
     )
 

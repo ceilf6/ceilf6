@@ -34,7 +34,8 @@
 2. **访客过滤、同源边界与快速降级**：
    - 依次对已登录 `is_staff` 管理员、空 UA 或命中爬虫/无头/命令行工具特征的 UA、非白名单 `Origin` 以及非 `same-origin` 的 `Sec-Fetch-Site` 返回 `204` 不入库；
    - 同源请求头采取「存在即严检、双缺兼容放行」规则：`Origin` 请求头存在时必须精确命中 `ANALYTICS_ALLOWED_ORIGINS`（包含规范主域名 `https://www.wangjinghong.com` 与裸域 `https://wangjinghong.com`，开发模式追加本地端口，显式拒绝 `"null"`）；`Sec-Fetch-Site` 请求头存在时必须为 `"same-origin"`（拒绝 `"same-site"` 与 `"cross-site"`，阻断任意非授信子域跨子域伪造写入）；当隐私或旧版浏览器在同源请求中同时省略这两个请求头时放行（非浏览器脚本已由前置 UA 过滤及后续按 IP 限流与未收录基数上限兜底）；
-   - 采集链路在进入 SQLite 查询/写入前将连接 `PRAGMA busy_timeout` 临时收紧为 `250ms` 并于 `finally` 恢复默认 `5000ms`；访客过滤（含携带 `sessionid` 触发的 `django_session` 查询）、限流缓存文件锁 `OSError`、路径数据库分类与原子 `UPSERT` 全程纳入故障降级：SQLite 锁竞争或限流缓存文件系统异常返回 `204 + Cache-Control: private, no-store, max-age=0` 并记 `WARNING`，其他数据库错误返回脱敏 `500 JSON + no-store` 并记 `ERROR`。
+   - 采集链路在进入限流缓存文件锁与 SQLite 查询/写入前统一施加 `250ms`（`ANALYTICS_COLLECT_BUSY_TIMEOUT_MS`）短等待预算，SQLite 连接 `PRAGMA busy_timeout` 于 `finally` 恢复默认 `5000ms`；访客过滤（含携带 `sessionid` 触发的 `django_session` 查询）、限流进程锁/文件锁超时或 `OSError`、路径数据库分类与原子 `UPSERT` 全程纳入故障降级：SQLite 锁竞争或限流锁/缓存异常返回 `204` + `NO_STORE_CACHE_CONTROL`（`private, no-store, no-cache, must-revalidate`）并记 `WARNING`，其他数据库错误返回脱敏 `500 JSON` + `NO_STORE_CACHE_CONTROL` 并记 `ERROR`；
+   - 采集请求在反代与应用层双重豁免访问日志：`site/deploy/nginx-wangjinghong.conf` 对 `location ^~ /api/analytics/collect` 开启 `access_log off;`，`site/deploy/wangjinghong-api.service` 通过 `shared/gunicorn_conf.py`（`PrivacySafeGunicornLogger`）抑制 `/api/analytics/collect/` 的 Gunicorn 访问日志，避免客户端 IP、User-Agent 与页面 Referer 持久化到日志链路。
 3. **路径分源清单、每日未收录上限与写锁内取时**：
    - `site/scripts/update-note-slugs.mjs` 同步生成分源清单 `site/server/analytics/content_manifest.json`（`notes` 与 `creations` 分离，避免评论命名空间 `creation-<stem>` 混入 `/blog/<slug>` 清单），并由 `server-verify.test.mjs` 在 CI 校验同步；
    - 写事务在 SQLite `IMMEDIATE` 模式下先获取写锁再读取 `Asia/Shanghai` 自然日 `timezone.now()`，防止跨零点并发写入失真；事务内对 `unlisted` 动态路径执行每日 `50` 个不同路径上限检查，并在跨零点迟到写入命中已汇总日期时同步删除当日 `RollupDay` 触发后续重算。
@@ -42,11 +43,11 @@
    - 生产模式（`DEBUG=False`）下 `config/env.py` 与 `remote_server.py` 发布前置预检强制要求 `ANALYTICS_VISITOR_SALT` 非空、非示例弱值、长度 `>= 32` 且去重字符数 `>= 5`；存量 `server.env` 升级须使用幂等追加逻辑补齐且不得轮换既有盐值。
 5. **无损回滚与绑定配置的 `analytics-manage` 运维入口**：
    - `analytics.0001_initial` 的 5 张表均独立自包含、不向既有业务表添加任何外键，支持不带 `--restore-db` 的纯代码回退；
-   - `deploy_release` 与 `rollback_release` 安装 `shared/analytics-manage` 时将生效的 `DeployConfig` 路径直接绑定至包装器默认常量，确保无论使用默认或自定义 `REMOTE_LOCK_FILE`，运维核查命令始终与发布/回退互斥并以 `www-data` 身份访问 SQLite。
+   - `deploy_release` 与 `rollback_release` 安装 `shared/analytics-manage` 时将生效的 `DeployConfig` 路径（`app_root`、`var_dir`、`lock_file`、`etc_env`）及非 `root` 服务账号/主组直接绑定至包装器默认常量；包装器对 `systemd-run` 固定传入脱敏 `--description` 并将 `--vid <uuid>` 改写为 `--vid-stdin` 经标准输入传递，确保原始访客 UUID 永不进入 `systemd`/`journald` 启动日志。
 
 ## 站主判断
 
-- 统计系统服务于个人站长期内容复盘，坚持隐私最小化（不追踪个人身份、不存原始访客标识或完整来源 URL、尊重 GPC/DNT 与本地退出开关），采集链路对正常浏览零打扰、故障时宁可静默丢弃单次计数也不影响站点可用性。
+- 统计系统服务于个人站长期内容复盘，坚持隐私最小化（不追踪个人身份、不存原始访客标识或完整来源 URL；GPC/DNT 与本地退出开关由 S2 前端在上报前直接拦截生效，服务端不解析 `Sec-GPC` / `DNT` 请求头），采集链路对正常浏览零打扰、故障时宁可静默丢弃单次计数也不影响站点可用性。
 
 ## 外部意见
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.core.cache import caches
 from django.core.management import CommandError, call_command
 from django.db import DatabaseError, OperationalError, connection, connections
@@ -703,6 +704,111 @@ class CollectEndpointTests(TestCase):
             any("rate-limit cache" in msg.lower() for msg in cache_warn_logs.output)
         )
 
+        # Real bounded process-lock contention on analytics_ratelimit MUST time out fast -> 204 + WARNING
+        from config.ratelimit import get_process_lock_for_cache
+
+        proc_lock = get_process_lock_for_cache("analytics_ratelimit")
+        proc_locked = threading.Event()
+        release_proc_lock = threading.Event()
+
+        def hold_proc_lock() -> None:
+            with proc_lock:
+                proc_locked.set()
+                release_proc_lock.wait(timeout=5.0)
+
+        t_proc = threading.Thread(target=hold_proc_lock)
+        t_proc.start()
+        try:
+            self.assertTrue(proc_locked.wait(timeout=2.0))
+            with (
+                override_settings(ANALYTICS_COLLECT_BUSY_TIMEOUT_MS=100),
+                self.assertLogs(
+                    "analytics.views", level="WARNING"
+                ) as proc_timeout_logs,
+            ):
+                t0 = time.monotonic()
+                res_proc_timeout = self._post_collect(
+                    {"v": 1, "path": "/awards", "vid": vid, "ref": None}
+                )
+                proc_elapsed = time.monotonic() - t0
+            self.assertEqual(res_proc_timeout.status_code, 204)
+            self.assertLess(proc_elapsed, 1.0)
+            self.assertFalse(PageVisit.objects.filter(path="/awards").exists())
+            self.assertTrue(
+                any(
+                    "timed out" in m.lower()
+                    for m in proc_timeout_logs.output
+                )
+            )
+        finally:
+            release_proc_lock.set()
+            t_proc.join(timeout=2.0)
+
+        # Real bounded file-lock contention on FileBasedCache `.analytics_ratelimit.lock` MUST time out fast -> 204 + WARNING
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory(prefix="ceilf6-rl-filelock-") as rl_dir:
+            lock_file = Path(rl_dir) / ".analytics_ratelimit.lock"
+            holder = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import fcntl, os, sys, time; "
+                    "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600); "
+                    "fcntl.flock(fd, fcntl.LOCK_EX); "
+                    "sys.stdout.write('LOCKED\\n'); sys.stdout.flush(); "
+                    "time.sleep(10)",
+                    str(lock_file),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert holder.stdout is not None
+                self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+                file_caches = {
+                    **settings.CACHES,
+                    "analytics_ratelimit": {
+                        "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+                        "LOCATION": rl_dir,
+                        "OPTIONS": {"MAX_ENTRIES": 10000},
+                    },
+                }
+                with (
+                    override_settings(
+                        CACHES=file_caches,
+                        ANALYTICS_COLLECT_BUSY_TIMEOUT_MS=100,
+                    ),
+                    self.assertLogs(
+                        "analytics.views", level="WARNING"
+                    ) as file_timeout_logs,
+                ):
+                    t0 = time.monotonic()
+                    res_file_timeout = self._post_collect(
+                        {"v": 1, "path": "/awards", "vid": vid, "ref": None}
+                    )
+                    file_elapsed = time.monotonic() - t0
+                self.assertEqual(res_file_timeout.status_code, 204)
+                self.assertLess(file_elapsed, 1.0)
+                self.assertFalse(
+                    PageVisit.objects.filter(path="/awards").exists()
+                )
+                self.assertTrue(
+                    any(
+                        "timed out" in m.lower()
+                        for m in file_timeout_logs.output
+                    )
+                )
+            finally:
+                holder.terminate()
+                holder.wait(timeout=5)
+                if holder.stdout is not None:
+                    holder.stdout.close()
+                if holder.stderr is not None:
+                    holder.stderr.close()
+
     @override_settings(
         ANALYTICS_ALLOWED_ORIGINS=(
             "https://www.wangjinghong.com",
@@ -792,9 +898,24 @@ class AnalyticsInspectCommandTests(TestCase):
         self.assertIn("referrer_host=example.com", rendered)
         self.assertNotIn("/blog", rendered)
 
-        # Invalid --vid or --day raises CommandError
-        with self.assertRaises(CommandError):
-            call_command("analytics_inspect", "--vid", "not-a-uuid")
+        # Invalid --vid or --day raises CommandError WITHOUT echoing the raw input string
+        with self.assertRaises(CommandError) as bad_vid_cm:
+            call_command("analytics_inspect", "--vid", "not-a-uuid-secret-probe")
+        self.assertNotIn("not-a-uuid-secret-probe", str(bad_vid_cm.exception))
+
+        # --vid-stdin reads UUID from stdin cleanly without passing UUID on argv
+        out_stdin = io.StringIO()
+        with patch("sys.stdin", io.StringIO(f"{vid}\n")):
+            call_command(
+                "analytics_inspect",
+                "--vid-stdin",
+                "--day",
+                "2026-12-12",
+                stdout=out_stdin,
+            )
+        self.assertIn("views=2", out_stdin.getvalue())
+        self.assertIn("referrer_host=example.com", out_stdin.getvalue())
+
         with self.assertRaises(CommandError):
             call_command(
                 "analytics_inspect", "--vid", vid, "--day", "2026-99-99"

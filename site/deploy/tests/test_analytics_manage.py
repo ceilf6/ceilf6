@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import uuid
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -71,9 +72,15 @@ unit_env: dict[str, str] = {{}}
 env_files: list[Path] = []
 workdir: Path | None = None
 umask_val: int | None = None
+description_val: str | None = None
+user_val: str | None = None
+group_val: str | None = None
 
 for token in opts:
     if token in ("--wait", "--pipe", "--collect"):
+        continue
+    if token.startswith("--description="):
+        description_val = token[len("--description="):]
         continue
     if not token.startswith("--property="):
         sys.stderr.write(f"fake-systemd-run: unexpected option {{token}}\n")
@@ -92,11 +99,25 @@ for token in opts:
         workdir = Path(value)
     elif name == "UMask":
         umask_val = int(value, 8)
-    elif name in ("User", "Group", "NoNewPrivileges", "PrivateTmp"):
+    elif name == "User":
+        user_val = value
+    elif name == "Group":
+        group_val = value
+    elif name in ("NoNewPrivileges", "PrivateTmp"):
         pass
     else:
         sys.stderr.write(f"fake-systemd-run: unsupported property {{name}}\n")
         raise SystemExit(2)
+
+if not description_val:
+    sys.stderr.write("fake-systemd-run: missing --description\n")
+    raise SystemExit(2)
+if not user_val or user_val in ("root", "0") or not group_val or group_val in ("root", "0"):
+    sys.stderr.write(f"fake-systemd-run: invalid User/Group ({{user_val}}:{{group_val}})\n")
+    raise SystemExit(2)
+if "--vid" in cmd or any(arg.startswith("--vid=") for arg in cmd):
+    sys.stderr.write("fake-systemd-run: raw --vid leaked into child argv\n")
+    raise SystemExit(2)
 
 # Match systemd.exec semantics: Environment= base defaults, then EnvironmentFile= overrides.
 child_env = {{k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "HOME", "TMPDIR", "USER", "LOGNAME") if k in os.environ}}
@@ -160,16 +181,26 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
         self,
     ) -> None:
         unit_spec = _parse_api_service_properties(API_SERVICE_UNIT)
-        cmd = analytics_manage.build_systemd_run_command(
+        sample_vid = "550e8400-e29b-41d4-a716-446655440000"
+        cmd, stdin_bytes = analytics_manage.prepare_systemd_run(
             "analytics_inspect",
-            ["--vid", "550e8400-e29b-41d4-a716-446655440000"],
+            ["--vid", sample_vid],
             env={},
         )
         self.assertEqual(
-            cmd[:4], ["systemd-run", "--wait", "--pipe", "--collect"]
+            cmd[:5],
+            [
+                "systemd-run",
+                "--wait",
+                "--pipe",
+                "--collect",
+                "--description=wangjinghong analytics management command",
+            ],
         )
+        self.assertEqual(stdin_bytes, f"{sample_vid}\n".encode("utf-8"))
+        self.assertNotIn(sample_vid, " ".join(cmd))
         sep_idx = cmd.index("--")
-        prop_tokens = cmd[4:sep_idx]
+        prop_tokens = cmd[5:sep_idx]
         exec_tokens = cmd[sep_idx + 1 :]
 
         parsed_scalars: dict[str, str] = {}
@@ -197,9 +228,95 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
                 "/opt/wangjinghong/shared/venv/bin/python",
                 "manage.py",
                 "analytics_inspect",
-                "--vid",
-                "550e8400-e29b-41d4-a716-446655440000",
+                "--vid-stdin",
             ],
+        )
+
+        # Also verify `--vid=<uuid>` inline form is stripped from argv and routed via stdin
+        cmd_eq, stdin_eq = analytics_manage.prepare_systemd_run(
+            "analytics_inspect",
+            [f"--vid={sample_vid}", "--day", "2026-12-12"],
+            env={},
+        )
+        self.assertNotIn(sample_vid, " ".join(cmd_eq))
+        self.assertEqual(stdin_eq, f"{sample_vid}\n".encode("utf-8"))
+        self.assertEqual(
+            cmd_eq[cmd_eq.index("--") + 1 :],
+            [
+                "/opt/wangjinghong/shared/venv/bin/python",
+                "manage.py",
+                "analytics_inspect",
+                "--vid-stdin",
+                "--day",
+                "2026-12-12",
+            ],
+        )
+
+    def test_access_log_suppression_in_nginx_and_gunicorn_conf_and_service_identity_binding(
+        self,
+    ) -> None:
+        from deploy import gunicorn_conf
+
+        nginx_conf = (DEPLOY_DIR / "nginx-wangjinghong.conf").read_text(
+            encoding="utf-8"
+        )
+        collect_idx = nginx_conf.find("location ^~ /api/analytics/collect {")
+        api_idx = nginx_conf.find("location ^~ /api/ {")
+        self.assertGreaterEqual(collect_idx, 0)
+        self.assertGreater(api_idx, collect_idx)
+        collect_block = nginx_conf[collect_idx:api_idx]
+        self.assertIn("access_log off;", collect_block)
+        self.assertIn(".maintenance", collect_block)
+
+        service_text = API_SERVICE_UNIT.read_text(encoding="utf-8")
+        self.assertIn(
+            "--config /opt/wangjinghong/shared/gunicorn_conf.py", service_text
+        )
+
+        # Verify PrivacySafeGunicornLogger suppresses /api/analytics/collect(/) ONLY
+        logged_paths: list[str] = []
+        with unittest.mock.patch.object(
+            gunicorn_conf.Logger,
+            "access",
+            autospec=True,
+            side_effect=lambda _self, _resp, _req, env, _rt: logged_paths.append(
+                env.get("PATH_INFO", "")
+            ),
+        ):
+            logger_inst = object.__new__(
+                gunicorn_conf.PrivacySafeGunicornLogger
+            )
+            logger_inst.access(
+                None, None, {"PATH_INFO": "/api/analytics/collect/"}, None
+            )
+            logger_inst.access(
+                None, None, {"PATH_INFO": "/api/analytics/collect"}, None
+            )
+            logger_inst.access(None, None, {"PATH_INFO": "/api/health/"}, None)
+            logger_inst.access(
+                None, None, {"PATH_INFO": "/api/notes/demo/comments/"}, None
+            )
+        self.assertEqual(
+            logged_paths, ["/api/health/", "/api/notes/demo/comments/"]
+        )
+
+        # Custom non-root service_user binding & root refusal
+        with self.assertRaises(analytics_manage.AnalyticsManageError):
+            analytics_manage.resolve_service_identity("root")
+        with self.assertRaises(analytics_manage.AnalyticsManageError):
+            analytics_manage.resolve_service_identity("0")
+        bound_custom = analytics_manage.render_bound_script(
+            app_root=Path("/opt/custom"),
+            var_dir=Path("/var/lib/custom"),
+            lock_file=Path("/run/lock/custom.lock"),
+            env_file=Path("/etc/custom/server.env"),
+            service_user="custom_analytics_svc",
+        )
+        self.assertIn(
+            "DEFAULT_SERVICE_USER = 'custom_analytics_svc'", bound_custom
+        )
+        self.assertIn(
+            "DEFAULT_SERVICE_GROUP = 'custom_analytics_svc'", bound_custom
         )
 
     def test_rejects_unknown_subcommands_and_forbids_non_contract_overrides(
@@ -403,6 +520,7 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             etc_env=sbx.etc_env,
             var_dir=sbx.var_dir,
             lock_file=custom_lock_file,
+            service_user="custom_sbx_svc",
             systemctl_bin=str(sbx.systemctl_bin),
             health_url=sbx.health_url,
             health_retries=15,
@@ -479,7 +597,16 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
         first_line = installed.read_text(encoding="utf-8").splitlines()[0]
         self.assertEqual(first_line, "#!/usr/bin/python3")
+        installed_gunicorn_conf = sbx.app_root / "shared" / "gunicorn_conf.py"
+        self.assertTrue(installed_gunicorn_conf.is_file())
+        self.assertEqual(
+            stat.S_IMODE(installed_gunicorn_conf.stat().st_mode), 0o644
+        )
         installed_source = installed.read_text(encoding="utf-8")
+        self.assertIn(
+            "DEFAULT_SERVICE_USER = 'custom_sbx_svc'",
+            installed_source,
+        )
         self.assertIn(
             f"DEFAULT_LOCK_FILE = Path({str(custom_lock_file.resolve())!r})",
             installed_source,

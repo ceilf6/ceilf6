@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import grp
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -23,9 +25,13 @@ DEFAULT_APP_ROOT = Path("/opt/wangjinghong")
 DEFAULT_VAR_DIR = Path("/var/lib/wangjinghong")
 DEFAULT_LOCK_FILE = Path("/var/lock/wangjinghong-server-deploy.lock")
 DEFAULT_ENV_FILE = Path("/etc/wangjinghong/server.env")
+DEFAULT_SERVICE_USER = "www-data"
+DEFAULT_SERVICE_GROUP = "www-data"
 DEFAULT_SYSTEMD_RUN = "systemd-run"
+SYSTEMD_RUN_DESCRIPTION = "wangjinghong analytics management command"
 DEFAULT_LOCK_TIMEOUT_SEC = 60.0
 LOCK_POLL_INTERVAL_SEC = 0.05
+SAFE_SERVICE_ACCOUNT_RE = re.compile(r"^[a-z_][a-z0-9_-]*[$]?$")
 
 ALLOWED_SUBCOMMANDS = frozenset({"analytics_inspect", "analytics_rollup"})
 
@@ -52,26 +58,76 @@ class AnalyticsManageError(RuntimeError):
     """Raised when lock acquisition, maintenance check, or argument validation fails."""
 
 
+def resolve_service_identity(service_user: str) -> tuple[str, str]:
+    """Validate non-root service account and resolve `(user, primary_group)`."""
+    cleaned = service_user.strip()
+    if (
+        not cleaned
+        or cleaned in {"root", "0"}
+        or not SAFE_SERVICE_ACCOUNT_RE.fullmatch(cleaned)
+    ):
+        raise AnalyticsManageError(
+            f"Invalid or privileged service_user {service_user!r}; must be a non-root system account."
+        )
+    try:
+        pw_entry = pwd.getpwnam(cleaned)
+    except KeyError:
+        return cleaned, cleaned
+    if pw_entry.pw_uid == 0:
+        raise AnalyticsManageError(
+            f"Refusing to run analytics-manage as UID 0 account {cleaned!r}."
+        )
+    try:
+        gr_name = grp.getgrgid(pw_entry.pw_gid).gr_name
+    except KeyError:
+        gr_name = str(pw_entry.pw_gid)
+    if gr_name in {"root", "0"} or pw_entry.pw_gid == 0:
+        raise AnalyticsManageError(
+            f"Refusing to run analytics-manage with GID 0 group for account {cleaned!r}."
+        )
+    return cleaned, gr_name
+
+
 def render_bound_script(
     *,
     app_root: Path,
     var_dir: Path,
     lock_file: Path,
     env_file: Path,
+    service_user: str = DEFAULT_SERVICE_USER,
 ) -> str:
-    """Render an installed copy of this wrapper with `DEFAULT_*` bound to active `DeployConfig` paths."""
+    """Render an installed copy of this wrapper with `DEFAULT_*` bound to active `DeployConfig`."""
+    bound_user, bound_group = resolve_service_identity(service_user)
     source_text = Path(__file__).resolve().read_text(encoding="utf-8")
-    replacements = {
+    path_replacements = {
         "DEFAULT_APP_ROOT": str(app_root.resolve()),
         "DEFAULT_VAR_DIR": str(var_dir.resolve()),
         "DEFAULT_LOCK_FILE": str(lock_file.resolve()),
         "DEFAULT_ENV_FILE": str(env_file.resolve()),
     }
-    for const_name, resolved_path in replacements.items():
+    for const_name, resolved_path in path_replacements.items():
         pattern = rf"^{const_name}\s*=\s*Path\([^\n]+\)$"
         updated, count = re.subn(
             pattern,
             lambda _m, name=const_name, val=resolved_path: f"{name} = Path({val!r})",
+            source_text,
+            flags=re.MULTILINE,
+        )
+        if count != 1:
+            raise AnalyticsManageError(
+                f"Failed to bind {const_name} when installing analytics-manage (matched {count})."
+            )
+        source_text = updated
+
+    str_replacements = {
+        "DEFAULT_SERVICE_USER": bound_user,
+        "DEFAULT_SERVICE_GROUP": bound_group,
+    }
+    for const_name, str_val in str_replacements.items():
+        pattern = rf"^{const_name}\s*=\s*['\"][^\n]*['\"]$"
+        updated, count = re.subn(
+            pattern,
+            lambda _m, name=const_name, val=str_val: f"{name} = {val!r}",
             source_text,
             flags=re.MULTILINE,
         )
@@ -101,17 +157,79 @@ def _resolve_overrides(
     return app_root, var_dir, lock_file, env_file, systemd_run
 
 
-def build_systemd_run_command(
+def _sanitize_subcommand_args(
+    subcommand: str, subcommand_args: Sequence[str]
+) -> tuple[list[str], bytes | None]:
+    """Strip `--vid <uuid>` from child argv (passing via stdin instead) so raw UUIDs never enter journald."""
+    if subcommand != "analytics_inspect":
+        return list(subcommand_args), None
+
+    sanitized: list[str] = []
+    vid_value: str | None = None
+    saw_vid_flag = False
+    idx = 0
+    raw_list = list(subcommand_args)
+    while idx < len(raw_list):
+        token = raw_list[idx]
+        if token == "--vid":
+            if saw_vid_flag:
+                raise AnalyticsManageError(
+                    "Duplicate --vid / --vid-stdin option."
+                )
+            if idx + 1 >= len(raw_list):
+                raise AnalyticsManageError("--vid requires a UUID value.")
+            vid_value = raw_list[idx + 1]
+            saw_vid_flag = True
+            sanitized.append("--vid-stdin")
+            idx += 2
+            continue
+        if token.startswith("--vid="):
+            if saw_vid_flag:
+                raise AnalyticsManageError(
+                    "Duplicate --vid / --vid-stdin option."
+                )
+            vid_value = token.split("=", 1)[1]
+            saw_vid_flag = True
+            sanitized.append("--vid-stdin")
+            idx += 1
+            continue
+        if token == "--vid-stdin":
+            if saw_vid_flag:
+                raise AnalyticsManageError(
+                    "Duplicate --vid / --vid-stdin option."
+                )
+            saw_vid_flag = True
+            sanitized.append(token)
+            idx += 1
+            continue
+        sanitized.append(token)
+        idx += 1
+
+    stdin_bytes = (
+        f"{vid_value}\n".encode("utf-8") if vid_value is not None else None
+    )
+    return sanitized, stdin_bytes
+
+
+def prepare_systemd_run(
     subcommand: str,
     subcommand_args: Sequence[str] = (),
     *,
     env: Mapping[str, str] | None = None,
-) -> list[str]:
-    """Build deterministic `systemd-run` argv matching `wangjinghong-api.service`."""
+) -> tuple[list[str], bytes | None]:
+    """Build deterministic `systemd-run` argv (with redacted description/stdin) matching `wangjinghong-api.service`."""
     if subcommand not in ALLOWED_SUBCOMMANDS:
         raise AnalyticsManageError(
             f"Unsupported subcommand {subcommand!r}; allowed: {', '.join(sorted(ALLOWED_SUBCOMMANDS))}."
         )
+    bound_user, _ = resolve_service_identity(DEFAULT_SERVICE_USER)
+    if DEFAULT_SERVICE_GROUP in {"root", "0"} or not DEFAULT_SERVICE_GROUP.strip():
+        raise AnalyticsManageError(
+            f"Invalid or privileged service group {DEFAULT_SERVICE_GROUP!r}."
+        )
+    sanitized_args, stdin_bytes = _sanitize_subcommand_args(
+        subcommand, subcommand_args
+    )
     app_root, var_dir, _, env_file, systemd_run = _resolve_overrides(env)
     workdir = app_root / "current" / "server"
     python_bin = app_root / "shared" / "venv" / "bin" / "python"
@@ -121,8 +239,9 @@ def build_systemd_run_command(
         "--wait",
         "--pipe",
         "--collect",
-        "--property=User=www-data",
-        "--property=Group=www-data",
+        f"--description={SYSTEMD_RUN_DESCRIPTION}",
+        f"--property=User={bound_user}",
+        f"--property=Group={DEFAULT_SERVICE_GROUP}",
         f"--property=WorkingDirectory={workdir}",
     ]
     for env_entry in _build_unit_environments(app_root, var_dir):
@@ -137,9 +256,20 @@ def build_systemd_run_command(
             str(python_bin),
             "manage.py",
             subcommand,
-            *subcommand_args,
+            *sanitized_args,
         ]
     )
+    return cmd, stdin_bytes
+
+
+def build_systemd_run_command(
+    subcommand: str,
+    subcommand_args: Sequence[str] = (),
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Build deterministic `systemd-run` argv matching `wangjinghong-api.service`."""
+    cmd, _ = prepare_systemd_run(subcommand, subcommand_args, env=env)
     return cmd
 
 
@@ -223,7 +353,7 @@ def main(
             return 2
 
     try:
-        cmd = build_systemd_run_command(
+        cmd, stdin_bytes = prepare_systemd_run(
             subcommand, subcommand_args, env=env
         )
         with acquire_deploy_lock(lock_file, timeout_sec=effective_timeout):
@@ -231,7 +361,7 @@ def main(
                 raise AnalyticsManageError(
                     f"Refusing to run {subcommand} while maintenance barrier exists at {maintenance_file}."
                 )
-            completed = subprocess.run(cmd, check=False)
+            completed = subprocess.run(cmd, input=stdin_bytes, check=False)
             return int(completed.returncode)
     except (AnalyticsManageError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

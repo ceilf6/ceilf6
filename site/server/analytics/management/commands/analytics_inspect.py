@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import sys
 from collections.abc import Iterator
 from typing import Any
 
@@ -48,10 +49,17 @@ class Command(BaseCommand):
     help = "Read-only inspection of analytics rows for a visitor UUID on a given day."
 
     def add_arguments(self, parser: CommandParser) -> None:
-        parser.add_argument(
+        vid_group = parser.add_mutually_exclusive_group(required=True)
+        vid_group.add_argument(
             "--vid",
-            required=True,
+            default=None,
             help="Visitor UUID to inspect (hashed via ANALYTICS_VISITOR_SALT).",
+        )
+        vid_group.add_argument(
+            "--vid-stdin",
+            action="store_true",
+            default=False,
+            help="Read visitor UUID from a single line on standard input (avoids argv/systemd log exposure).",
         )
         parser.add_argument(
             "--day",
@@ -60,11 +68,14 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args: Any, **options: Any) -> None:
-        raw_vid = options.get("vid")
+        if options.get("vid_stdin"):
+            raw_vid = sys.stdin.readline().strip()
+        else:
+            raw_vid = options.get("vid")
         canonical_vid = parse_visitor_uuid(raw_vid)
         if canonical_vid is None:
             raise CommandError(
-                f"Invalid --vid {raw_vid!r}; expected canonical UUID."
+                "Invalid visitor UUID; expected canonical UUID format."
             )
         target_day = _parse_iso_day(options.get("day"))
         visitor_key = compute_visitor_key(canonical_vid)

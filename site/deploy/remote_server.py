@@ -76,24 +76,48 @@ def _install_sqlite_ops_helper(app_root: Path) -> Path:
     return dst
 
 
+def _install_gunicorn_conf_helper(app_root: Path) -> Path:
+    shared_dir = app_root / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(app_root, 0o755)
+    os.chmod(shared_dir, 0o755)
+    src = Path(__file__).resolve().parent / "gunicorn_conf.py"
+    if not src.is_file():
+        raise DeployError(f"Required Gunicorn config helper missing at {src}")
+    dst = shared_dir / "gunicorn_conf.py"
+    if src != dst:
+        tmp = shared_dir / f".gunicorn_conf.py.tmp.{os.getpid()}"
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dst)
+    else:
+        os.chmod(dst, 0o644)
+    return dst
+
+
 def _install_analytics_manage_helper(
     app_root: Path,
     *,
     var_dir: Path = DEFAULT_VAR_DIR,
     lock_file: Path = DEFAULT_LOCK_FILE,
     etc_env: Path = DEFAULT_ETC_ENV,
+    service_user: str = DEFAULT_SERVICE_USER,
 ) -> Path:
     shared_dir = app_root / "shared"
     shared_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(app_root, 0o755)
     os.chmod(shared_dir, 0o755)
     dst = shared_dir / "analytics-manage"
-    bound_script = analytics_manage.render_bound_script(
-        app_root=app_root,
-        var_dir=var_dir,
-        lock_file=lock_file,
-        env_file=etc_env,
-    )
+    try:
+        bound_script = analytics_manage.render_bound_script(
+            app_root=app_root,
+            var_dir=var_dir,
+            lock_file=lock_file,
+            env_file=etc_env,
+            service_user=service_user,
+        )
+    except analytics_manage.AnalyticsManageError as exc:
+        raise DeployError(str(exc)) from exc
     tmp = shared_dir / f".analytics-manage.tmp.{os.getpid()}"
     tmp.write_text(bound_script, encoding="utf-8")
     os.chmod(tmp, 0o755)
@@ -291,11 +315,13 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
             cfg.var_dir, sqlite_path=sqlite_path, cache_path=cache_path, email_file_path=mail_path, service_user=cfg.service_user
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
+        _install_gunicorn_conf_helper(cfg.app_root)
         _install_analytics_manage_helper(
             cfg.app_root,
             var_dir=cfg.var_dir,
             lock_file=cfg.lock_file,
             etc_env=cfg.etc_env,
+            service_user=cfg.service_user,
         )
         current_link = cfg.app_root / "current"
         previous_target = _hist.current_release_target(current_link)
@@ -487,11 +513,13 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
         _validate_analytics_env_preflight(
             parsed_env, staged_server=target_dir / "server", etc_env=cfg.etc_env
         )
+        _install_gunicorn_conf_helper(cfg.app_root)
         _install_analytics_manage_helper(
             cfg.app_root,
             var_dir=cfg.var_dir,
             lock_file=cfg.lock_file,
             etc_env=cfg.etc_env,
+            service_user=cfg.service_user,
         )
 
         target_venv = ensure_release_venv(cfg.app_root, target_dir / "server" / "requirements.txt")
