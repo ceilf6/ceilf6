@@ -31,9 +31,11 @@ from django.test import Client, SimpleTestCase, TestCase, override_settings
 
 from accounts.models import User
 from config.env import (
+    EXAMPLE_ANALYTICS_VISITOR_SALT_PLACEHOLDER,
     EXAMPLE_SECRET_KEY_PLACEHOLDER,
     FILEBASED_CACHE_BACKEND,
     FILEBASED_EMAIL_BACKEND,
+    LOCAL_DEV_ANALYTICS_VISITOR_SALT,
     LOCAL_DEV_SECRET_KEY,
     LOCMEM_CACHE_BACKEND,
     SMTP_EMAIL_BACKEND,
@@ -54,10 +56,18 @@ def _make_prod_key() -> str:
     return f"prod-{secrets.token_urlsafe(48)}"
 
 
+_VISITOR_SALT_ENV = "ANALYTICS_VISITOR_SALT"
+
+
+def _make_prod_salt() -> str:
+    return f"salt-{secrets.token_urlsafe(48)}"
+
+
 def _isolated_env(tmp_path: Path, **overrides: str) -> dict[str, str]:
     stripped_keys = {
         "DJANGO_DEBUG",
         _SECRET_ENV,
+        _VISITOR_SALT_ENV,
         "DJANGO_ALLOWED_HOSTS",
         "SQLITE_PATH",
         "DJANGO_CACHE_PATH",
@@ -400,6 +410,10 @@ class RuntimeSettingsSecurityTests(SimpleTestCase):
         self.assertEqual(
             settings.CACHES["default"]["OPTIONS"]["MAX_ENTRIES"], 10000
         )
+        self.assertEqual(
+            settings.CACHES["analytics_ratelimit"]["OPTIONS"]["MAX_ENTRIES"],
+            10000,
+        )
         self.assertEqual(settings.STATIC_URL, "/django-static/")
         from django.contrib import admin
         from config.admin_site import UnifiedLoginAdminSite
@@ -483,17 +497,21 @@ class RuntimeSettingsSecurityTests(SimpleTestCase):
             self.assertEqual(mem_cfg.trusted_proxy_count, 2)
 
             # Production mode fails closed when DJANGO_TRUSTED_PROXY_COUNT is omitted
-            with self.assertRaises(ImproperlyConfigured):
+            with self.assertRaises(ImproperlyConfigured) as missing_proxy_cm:
                 resolve_runtime_settings(
                     {
                         "DJANGO_DEBUG": "false",
                         _SECRET_ENV: strong_key,
+                        _VISITOR_SALT_ENV: _make_prod_salt(),
                         "DJANGO_ALLOWED_HOSTS": "www.wangjinghong.com",
                         "DJANGO_CACHE_PATH": ":memory:",
                         "DJANGO_EMAIL_BACKEND": FILEBASED_EMAIL_BACKEND,
                     },
                     base_dir=base,
                 )
+            self.assertIn(
+                "DJANGO_TRUSTED_PROXY_COUNT", str(missing_proxy_cm.exception)
+            )
 
             for bad_hops in ("-1", "11", "proxy"):
                 with self.subTest(hops=bad_hops):
@@ -517,6 +535,7 @@ class RuntimeSettingsSecurityTests(SimpleTestCase):
             base_prod_env = {
                 "DJANGO_DEBUG": "false",
                 _SECRET_ENV: strong_key,
+                _VISITOR_SALT_ENV: _make_prod_salt(),
                 "DJANGO_ALLOWED_HOSTS": "www.wangjinghong.com,127.0.0.1",
                 "DJANGO_TRUSTED_PROXY_COUNT": "1",
                 "DJANGO_CACHE_PATH": ":memory:",
@@ -670,6 +689,7 @@ class RuntimeSettingsSecurityTests(SimpleTestCase):
             "x" * 49,
             "a" * 60,
         ]
+        strong_salt = _make_prod_salt()
         with tempfile.TemporaryDirectory(prefix="ceilf6-prod-cfg-") as tmp_dir:
             base = Path(tmp_dir)
             for candidate in insecure_candidates:
@@ -677,24 +697,149 @@ class RuntimeSettingsSecurityTests(SimpleTestCase):
                     env = {
                         "DJANGO_DEBUG": "false",
                         _SECRET_ENV: candidate,
+                        _VISITOR_SALT_ENV: strong_salt,
                         "DJANGO_ALLOWED_HOSTS": "www.wangjinghong.com",
                         "DJANGO_TRUSTED_PROXY_COUNT": "1",
                         "DJANGO_CACHE_PATH": ":memory:",
                         "DJANGO_EMAIL_BACKEND": FILEBASED_EMAIL_BACKEND,
                     }
-                    with self.assertRaises(ImproperlyConfigured):
+                    with self.assertRaises(ImproperlyConfigured) as cm:
                         resolve_runtime_settings(env, base_dir=base)
+                    self.assertIn(_SECRET_ENV, str(cm.exception))
+
+    def test_production_mode_rejects_missing_or_weak_visitor_salt_while_dev_has_default(
+        self,
+    ) -> None:
+        strong_key = _make_prod_key()
+        strong_salt = _make_prod_salt()
+        insecure_salts = [
+            "",
+            LOCAL_DEV_ANALYTICS_VISITOR_SALT,
+            EXAMPLE_ANALYTICS_VISITOR_SALT_PLACEHOLDER,
+            "change-me",
+            "changeme",
+            "secret",
+            "salt",
+            "x" * 31,
+            "a" * 48,
+            "abab" * 12,
+        ]
+        with tempfile.TemporaryDirectory(prefix="ceilf6-salt-cfg-") as tmp_dir:
+            base = Path(tmp_dir)
+            dev_cfg = resolve_runtime_settings(
+                {"DJANGO_DEBUG": "true", "DJANGO_CACHE_PATH": ":memory:"},
+                base_dir=base,
+            )
+            self.assertEqual(
+                dev_cfg.analytics_visitor_salt,
+                LOCAL_DEV_ANALYTICS_VISITOR_SALT,
+            )
+
+            custom_dev_cfg = resolve_runtime_settings(
+                {
+                    "DJANGO_DEBUG": "true",
+                    "DJANGO_CACHE_PATH": ":memory:",
+                    _VISITOR_SALT_ENV: "custom-dev-salt",
+                },
+                base_dir=base,
+            )
+            self.assertEqual(
+                custom_dev_cfg.analytics_visitor_salt, "custom-dev-salt"
+            )
+
+            for bad_salt in insecure_salts:
+                with self.subTest(salt=bad_salt):
+                    env = {
+                        "DJANGO_DEBUG": "false",
+                        _SECRET_ENV: strong_key,
+                        _VISITOR_SALT_ENV: bad_salt,
+                        "DJANGO_ALLOWED_HOSTS": "www.wangjinghong.com",
+                        "DJANGO_TRUSTED_PROXY_COUNT": "1",
+                        "DJANGO_CACHE_PATH": ":memory:",
+                        "DJANGO_EMAIL_BACKEND": FILEBASED_EMAIL_BACKEND,
+                    }
+                    with self.assertRaises(ImproperlyConfigured) as cm:
+                        resolve_runtime_settings(env, base_dir=base)
+                    self.assertIn(_VISITOR_SALT_ENV, str(cm.exception))
+
+            ok_cfg = resolve_runtime_settings(
+                {
+                    "DJANGO_DEBUG": "false",
+                    _SECRET_ENV: strong_key,
+                    _VISITOR_SALT_ENV: strong_salt,
+                    "DJANGO_ALLOWED_HOSTS": "www.wangjinghong.com",
+                    "DJANGO_TRUSTED_PROXY_COUNT": "1",
+                    "DJANGO_CACHE_PATH": ":memory:",
+                    "DJANGO_EMAIL_BACKEND": FILEBASED_EMAIL_BACKEND,
+                },
+                base_dir=base,
+            )
+            self.assertEqual(ok_cfg.analytics_visitor_salt, strong_salt)
+
+            proc_env = _isolated_env(
+                base,
+                DJANGO_DEBUG="false",
+                **{_SECRET_ENV: strong_key},
+                DJANGO_ALLOWED_HOSTS="www.wangjinghong.com",
+                DJANGO_TRUSTED_PROXY_COUNT="1",
+                DJANGO_EMAIL_BACKEND=FILEBASED_EMAIL_BACKEND,
+            )
+            proc = _run_manage("check", env=proc_env)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(_VISITOR_SALT_ENV, proc.stderr)
+
+    def test_analytics_ratelimit_cache_isolated_in_file_and_memory_modes(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="ceilf6-arl-cache-") as tmp_dir:
+            base = Path(tmp_dir)
+            mem_cfg = resolve_runtime_settings(
+                {"DJANGO_DEBUG": "true", "DJANGO_CACHE_PATH": ":memory:"},
+                base_dir=base,
+            )
+            self.assertEqual(
+                mem_cfg.analytics_ratelimit_cache_backend, LOCMEM_CACHE_BACKEND
+            )
+            self.assertEqual(
+                mem_cfg.analytics_ratelimit_cache_location,
+                "site-server-analytics-ratelimit-cache",
+            )
+            self.assertNotEqual(
+                mem_cfg.analytics_ratelimit_cache_location,
+                mem_cfg.cache_location,
+            )
+            self.assertFalse((base / "var" / "cache").exists())
+
+            file_cfg = resolve_runtime_settings(
+                {"DJANGO_DEBUG": "true"}, base_dir=base
+            )
+            expected_dir = (
+                base / "var" / "cache" / "analytics-ratelimit"
+            ).resolve()
+            self.assertEqual(
+                file_cfg.analytics_ratelimit_cache_backend,
+                FILEBASED_CACHE_BACKEND,
+            )
+            self.assertEqual(
+                file_cfg.analytics_ratelimit_cache_location, str(expected_dir)
+            )
+            self.assertTrue(expected_dir.is_dir())
+            self.assertEqual(
+                stat.S_IMODE(expected_dir.stat().st_mode), 0o700
+            )
 
     def test_production_mode_accepts_strong_key_and_rejects_empty_or_wildcard_hosts(
         self,
     ) -> None:
         strong_key = _make_prod_key()
+        strong_salt = _make_prod_salt()
         with tempfile.TemporaryDirectory(prefix="ceilf6-prod-ok-") as tmp_dir:
             base = Path(tmp_dir)
             cfg = resolve_runtime_settings(
                 {
                     "DJANGO_DEBUG": "false",
                     _SECRET_ENV: strong_key,
+                    _VISITOR_SALT_ENV: strong_salt,
                     "DJANGO_ALLOWED_HOSTS": "www.wangjinghong.com, 127.0.0.1, localhost",
                     "DJANGO_TRUSTED_PROXY_COUNT": "1",
                     "DJANGO_CACHE_PATH": ":memory:",
@@ -705,6 +850,7 @@ class RuntimeSettingsSecurityTests(SimpleTestCase):
             )
             self.assertFalse(cfg.debug)
             self.assertEqual(cfg.secret_key, strong_key)
+            self.assertEqual(cfg.analytics_visitor_salt, strong_salt)
             self.assertEqual(
                 cfg.allowed_hosts,
                 ["www.wangjinghong.com", "127.0.0.1", "localhost"],
@@ -719,6 +865,7 @@ class RuntimeSettingsSecurityTests(SimpleTestCase):
                             {
                                 "DJANGO_DEBUG": "false",
                                 _SECRET_ENV: strong_key,
+                                _VISITOR_SALT_ENV: strong_salt,
                                 "DJANGO_ALLOWED_HOSTS": bad_hosts,
                                 "DJANGO_TRUSTED_PROXY_COUNT": "1",
                                 "DJANGO_CACHE_PATH": ":memory:",
@@ -758,7 +905,10 @@ class RuntimeSettingsSecurityTests(SimpleTestCase):
             env = _isolated_env(
                 tmp_path,
                 DJANGO_DEBUG="false",
-                **{_SECRET_ENV: _make_prod_key()},
+                **{
+                    _SECRET_ENV: _make_prod_key(),
+                    _VISITOR_SALT_ENV: _make_prod_salt(),
+                },
                 DJANGO_ALLOWED_HOSTS="www.wangjinghong.com,127.0.0.1",
                 DJANGO_TRUSTED_PROXY_COUNT="1",
                 DJANGO_EMAIL_BACKEND=SMTP_EMAIL_BACKEND,
@@ -965,7 +1115,10 @@ class WsgiEntrypointTests(SimpleTestCase):
             prod_env = _isolated_env(
                 tmp_path,
                 DJANGO_DEBUG="false",
-                **{_SECRET_ENV: _make_prod_key()},
+                **{
+                    _SECRET_ENV: _make_prod_key(),
+                    _VISITOR_SALT_ENV: _make_prod_salt(),
+                },
                 DJANGO_ALLOWED_HOSTS="www.wangjinghong.com,127.0.0.1,localhost",
                 DJANGO_TRUSTED_PROXY_COUNT="1",
                 DJANGO_EMAIL_BACKEND=SMTP_EMAIL_BACKEND,

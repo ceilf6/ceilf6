@@ -25,6 +25,22 @@ INSECURE_SECRET_KEYS = frozenset(
 )
 MIN_PRODUCTION_SECRET_KEY_LENGTH = 50
 MIN_PRODUCTION_SECRET_KEY_UNIQUE_CHARS = 5
+LOCAL_DEV_ANALYTICS_VISITOR_SALT = "analytics-insecure-local-dev-visitor-salt"
+EXAMPLE_ANALYTICS_VISITOR_SALT_PLACEHOLDER = (
+    "analytics-insecure-example-placeholder"
+)
+INSECURE_VISITOR_SALTS = frozenset(
+    {
+        LOCAL_DEV_ANALYTICS_VISITOR_SALT,
+        EXAMPLE_ANALYTICS_VISITOR_SALT_PLACEHOLDER,
+        "change-me",
+        "changeme",
+        "secret",
+        "salt",
+    }
+)
+MIN_PRODUCTION_VISITOR_SALT_LENGTH = 32
+MIN_PRODUCTION_VISITOR_SALT_UNIQUE_CHARS = 5
 FILEBASED_EMAIL_BACKEND = "django.core.mail.backends.filebased.EmailBackend"
 SMTP_EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
 ALLOWED_PRODUCTION_EMAIL_BACKENDS = frozenset(
@@ -47,6 +63,9 @@ class RuntimeSettings:
     sqlite_name: str | Path
     cache_backend: str
     cache_location: str
+    analytics_visitor_salt: str
+    analytics_ratelimit_cache_backend: str
+    analytics_ratelimit_cache_location: str
     trusted_proxy_count: int
     email_backend: str
     email_file_path: Path
@@ -216,6 +235,32 @@ def resolve_runtime_settings(
             )
         secret_key = raw_secret
 
+    raw_visitor_salt = environ.get("ANALYTICS_VISITOR_SALT", "").strip()
+    if debug:
+        if (
+            not raw_visitor_salt
+            or raw_visitor_salt == EXAMPLE_ANALYTICS_VISITOR_SALT_PLACEHOLDER
+        ):
+            analytics_visitor_salt = LOCAL_DEV_ANALYTICS_VISITOR_SALT
+        else:
+            analytics_visitor_salt = raw_visitor_salt
+    else:
+        if (
+            not raw_visitor_salt
+            or raw_visitor_salt in INSECURE_VISITOR_SALTS
+            or raw_visitor_salt.startswith("analytics-insecure-")
+            or len(raw_visitor_salt) < MIN_PRODUCTION_VISITOR_SALT_LENGTH
+            or len(set(raw_visitor_salt))
+            < MIN_PRODUCTION_VISITOR_SALT_UNIQUE_CHARS
+        ):
+            raise ImproperlyConfigured(
+                "ANALYTICS_VISITOR_SALT must be set to a strong non-default salt "
+                f"(>= {MIN_PRODUCTION_VISITOR_SALT_LENGTH} chars with at least "
+                f"{MIN_PRODUCTION_VISITOR_SALT_UNIQUE_CHARS} distinct chars, "
+                "not starting with 'analytics-insecure-') when DJANGO_DEBUG is false."
+            )
+        analytics_visitor_salt = raw_visitor_salt
+
     raw_hosts = environ.get("DJANGO_ALLOWED_HOSTS", "").strip()
     allowed_hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()]
     if not allowed_hosts:
@@ -244,6 +289,10 @@ def resolve_runtime_settings(
     if raw_cache_path == ":memory:":
         cache_backend = LOCMEM_CACHE_BACKEND
         cache_location = "site-server-memory-cache"
+        analytics_ratelimit_cache_backend = LOCMEM_CACHE_BACKEND
+        analytics_ratelimit_cache_location = (
+            "site-server-analytics-ratelimit-cache"
+        )
     else:
         cache_backend = FILEBASED_CACHE_BACKEND
         cache_dir = _resolve_path(
@@ -251,6 +300,10 @@ def resolve_runtime_settings(
         )
         _ensure_private_dir(cache_dir)
         cache_location = str(cache_dir)
+        analytics_ratelimit_dir = cache_dir / "analytics-ratelimit"
+        _ensure_private_dir(analytics_ratelimit_dir)
+        analytics_ratelimit_cache_backend = FILEBASED_CACHE_BACKEND
+        analytics_ratelimit_cache_location = str(analytics_ratelimit_dir)
 
     if not debug and not environ.get("DJANGO_TRUSTED_PROXY_COUNT", "").strip():
         raise ImproperlyConfigured(
@@ -409,6 +462,9 @@ def resolve_runtime_settings(
         sqlite_name=sqlite_name,
         cache_backend=cache_backend,
         cache_location=cache_location,
+        analytics_visitor_salt=analytics_visitor_salt,
+        analytics_ratelimit_cache_backend=analytics_ratelimit_cache_backend,
+        analytics_ratelimit_cache_location=analytics_ratelimit_cache_location,
         trusted_proxy_count=trusted_proxy_count,
         email_backend=email_backend,
         email_file_path=email_file_path,

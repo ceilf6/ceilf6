@@ -16,6 +16,20 @@ from django.core.cache.backends.filebased import FileBasedCache
 from django.core.files import locks
 
 
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def get_process_lock_for_cache(cache_alias: str) -> threading.Lock:
+    """Return a dedicated process-wide threading.Lock per Django cache alias."""
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.get(cache_alias)
+        if lock is None:
+            lock = threading.Lock()
+            _PROCESS_LOCKS[cache_alias] = lock
+        return lock
+
+
 def build_rate_limit_cache_key(
     prefix: str, scope: str, subject: str, window: int
 ) -> str:
@@ -32,22 +46,65 @@ def sorted_rate_limit_rules(
     )
 
 
+class RateLimitLockTimeoutError(TimeoutError):
+    """Raised when acquiring process or file rate-limit lock exceeds bounded `lock_timeout_sec`."""
+
+
 @contextmanager
 def _bucket_lock(
-    backend: BaseCache, *, process_lock: threading.Lock, lock_filename: str
+    backend: BaseCache,
+    *,
+    process_lock: threading.Lock,
+    lock_filename: str,
+    lock_timeout_sec: float | None = None,
 ) -> Iterator[None]:
-    with process_lock:
+    if lock_timeout_sec is None:
+        with process_lock:
+            if isinstance(backend, FileBasedCache):
+                os.makedirs(backend._dir, exist_ok=True)
+                lock_path = os.path.join(backend._dir, lock_filename)
+                with open(lock_path, "a+b") as lock_file:
+                    locks.lock(lock_file, locks.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        locks.unlock(lock_file)
+            else:
+                yield
+        return
+
+    budget = max(0.0, float(lock_timeout_sec))
+    deadline = time.monotonic() + budget
+    acquired_proc = process_lock.acquire(timeout=budget)
+    if not acquired_proc:
+        raise RateLimitLockTimeoutError(
+            f"Timed out after {budget:.3f}s acquiring process rate-limit lock ({lock_filename})."
+        )
+    try:
         if isinstance(backend, FileBasedCache):
             os.makedirs(backend._dir, exist_ok=True)
             lock_path = os.path.join(backend._dir, lock_filename)
             with open(lock_path, "a+b") as lock_file:
-                locks.lock(lock_file, locks.LOCK_EX)
+                acquired_file = False
                 try:
+                    while True:
+                        if locks.lock(lock_file, locks.LOCK_EX | locks.LOCK_NB):
+                            acquired_file = True
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise RateLimitLockTimeoutError(
+                                f"Timed out after {budget:.3f}s acquiring file rate-limit lock ({lock_filename})."
+                            )
+                        time.sleep(min(0.01, max(0.001, remaining)))
                     yield
                 finally:
-                    locks.unlock(lock_file)
+                    if acquired_file:
+                        locks.unlock(lock_file)
         else:
             yield
+    finally:
+        process_lock.release()
 
 
 def _unpack_bucket_entry(
@@ -71,17 +128,27 @@ def consume_rate_limit_buckets(
     *,
     key_prefix: str,
     lock_filename: str,
-    process_lock: threading.Lock,
+    process_lock: threading.Lock | None = None,
+    cache_alias: str = "default",
+    lock_timeout_sec: float | None = None,
     now_fn=None,
 ) -> tuple[bool, int]:
     """Atomically check and consume all buckets (all-or-nothing)."""
     if not buckets:
         return True, 0
 
-    backend = caches["default"]
+    backend = caches[cache_alias]
+    effective_lock = (
+        get_process_lock_for_cache(cache_alias)
+        if process_lock is None
+        else process_lock
+    )
     clock = time.time if now_fn is None else now_fn
     with _bucket_lock(
-        backend, process_lock=process_lock, lock_filename=lock_filename
+        backend,
+        process_lock=effective_lock,
+        lock_filename=lock_filename,
+        lock_timeout_sec=lock_timeout_sec,
     ):
         now = clock()
         staged: dict[str, tuple[int, float]] = {}

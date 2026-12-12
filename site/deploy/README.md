@@ -36,6 +36,7 @@
    (
      umask 077
      python3 -c 'import secrets; print("DJANGO_SECRET_KEY=" + secrets.token_urlsafe(48))' > /etc/wangjinghong/server.env
+     python3 -c 'import secrets; print("ANALYTICS_VISITOR_SALT=" + secrets.token_urlsafe(48))' >> /etc/wangjinghong/server.env
      cat >> /etc/wangjinghong/server.env <<'EOF'
    DJANGO_DEBUG=false
    DJANGO_ALLOWED_HOSTS=www.wangjinghong.com,wangjinghong.com,127.0.0.1,localhost
@@ -79,23 +80,17 @@
 
    > **发信域名、真实验收与备选落盘说明**：因主域名使用 CNAME 指向阿里云 CDN（同名下 CNAME 不能与 SPF 的 TXT、MX 等记录共存），线上单独使用子域名 `mail.wangjinghong.com` 在腾讯云 DNSPod 配置 SPF、DKIM、DMARC 与 MX 记录，通过阿里云邮件推送 `smtpdm.aliyun.com:465`（SSL，触发邮件）外发注册验证链接与密码重置邮件；含空格的 `DJANGO_DEFAULT_FROM_EMAIL` 须用双引号包裹以兼容 `systemd` `EnvironmentFile` 与 `site/deploy/runtime.py` 语法校验。注意发布健康探针（`/api/health/`）不主动连接外部 SMTP，首次配置或轮换密码后须用真实邮箱执行一次注册收信或触发 `send_mail` 验证投递。若在无外部 SMTP 凭据的隔离环境演练，可按 `site/server/.env.example` 方案 A 改设 `DJANGO_EMAIL_BACKEND=django.core.mail.backends.filebased.EmailBackend`（邮件落盘至 `/var/lib/wangjinghong/mail`）。
 
-2. **安装 systemd 服务单元**：
+2. **安装 Gunicorn 日志过滤模块与 systemd 服务单元**：
 
    ```bash
+   install -d -m 0755 /opt/wangjinghong/shared
+   install -m 0644 gunicorn_conf.py /opt/wangjinghong/shared/gunicorn_conf.py
    install -m 0644 wangjinghong-api.service /etc/systemd/system/wangjinghong-api.service
    systemctl daemon-reload
    systemctl enable wangjinghong-api
    ```
 
-3. **执行首次后端发布**（在开发机或 CI 中执行）：
-
-   ```bash
-   DEPLOY_HOST=<ECS_HOST> bash site/deploy/publish-server.sh deploy
-   ```
-
-   若宿主机尚未安装 `python3-venv` / `ensurepip`，`remote_server.py` 会在 root 权限下自动执行 `apt-get install -y python3-venv` 并完成虚拟环境初始化、静态收集、数据库迁移、软链切换、服务启动与本机健康检查。
-
-4. **挂载 Nginx 同域反代片段**：
+3. **挂载 Nginx 同域反代片段并校验重载**（必须在首次后端发布之前完成，`remote_server.py` 发布预检会通过 `systemctl show` 与 `nginx -T` 核对双层日志脱敏已生效）：
 
    将 `site/deploy/nginx-wangjinghong.conf` 复制至 `/etc/nginx/snippets/wangjinghong-api.conf`，确认其中后台路径（默认 `/ops-console/`）与 `/etc/wangjinghong/server.env` 中的 `DJANGO_ADMIN_PATH` 一致，然后在源站 HTTPS `server { ... }` 块中加入：
 
@@ -108,6 +103,14 @@
    ```bash
    nginx -t && systemctl reload nginx
    ```
+
+4. **执行首次后端发布**（在开发机或 CI 中执行）：
+
+   ```bash
+   DEPLOY_HOST=<ECS_HOST> bash site/deploy/publish-server.sh deploy
+   ```
+
+   若宿主机尚未安装 `python3-venv` / `ensurepip`，`remote_server.py` 会在 root 权限下自动执行 `apt-get install -y python3-venv` 并完成虚拟环境初始化、静态收集、数据库迁移、软链切换、服务启动与本机健康检查。
 
 ---
 
@@ -129,6 +132,48 @@
      - **无新迁移**：在线生成常规备份 `db-<ts>-<release_id>.sqlite3` 后直接切换 `shared/venv` 与 `current`、重启并探测健康接口；
      - **含新迁移或首次建库**：先暂停旧服务关闭写入窗口，生成迁移前快照后执行 `migrate --noinput`，再切换软链、重启并探测健康接口；
   5. 激活成功后写入 `.activated` 与 `.release-history`，并自动清理超配额的旧版本、未引用 `shared/venvs/*` 及历史备份（`db-*.sqlite3` 与 `pre-rollback-*.sqlite3`）。
+
+- **存量源站首次升级补齐访客盐（引入 `analytics` 模块版本的前置步骤，幂等不覆盖既有密钥）**：
+
+  已上线的 `/etc/wangjinghong/server.env` 不含 `ANALYTICS_VISITOR_SALT`，`remote_server.py` 会在建目录与收集静态前做前置预检并拒绝缺盐发布。首次升级前请在源站以 `root` 执行以下幂等追加脚本（按与 `runtime.load_and_validate_env_file` 一致的空白/注释规则判断键是否已存在，自动补齐末行缺失的换行符，**若该键已存在则原样保留、严禁覆盖既有 `server.env` 或轮换已有盐值**）：
+
+  ```bash
+  (
+    umask 077
+    python3 - /etc/wangjinghong/server.env <<'PY'
+  import secrets, sys
+  from pathlib import Path
+
+  env_path = Path(sys.argv[1])
+  raw = env_path.read_text(encoding="utf-8")
+  existing = None
+  for line in raw.splitlines():
+      stripped = line.strip()
+      if not stripped or stripped.startswith("#") or "=" not in stripped:
+          continue
+      key, val = stripped.split("=", 1)
+      if key.strip() == "ANALYTICS_VISITOR_SALT":
+          existing = val.strip().strip("'\"")
+  if existing is None:
+      sep = "" if (not raw or raw.endswith("\n")) else "\n"
+      with env_path.open("a", encoding="utf-8") as fh:
+          fh.write(f"{sep}ANALYTICS_VISITOR_SALT={secrets.token_urlsafe(48)}\n")
+  elif len(existing) < 32 or len(set(existing)) < 5 or existing.startswith("analytics-insecure-"):
+      raise SystemExit("ANALYTICS_VISITOR_SALT exists in server.env but is empty or too weak")
+  PY
+  )
+  ```
+
+  同时，**在首次执行 `publish-server.sh deploy` 发布含 `analytics` 的版本之前**，`remote_server.py` 会通过磁盘配置 + `systemctl show`（核对 `NeedDaemonReload=no` 与运行态 `ExecStart`）及 `nginx -T` + `systemctl reload nginx` 强制核对宿主机 `/etc/systemd/system/wangjinghong-api.service`（须含 `--config /opt/wangjinghong/shared/gunicorn_conf.py`）与 `/etc/nginx/snippets/wangjinghong-api.conf`（须在 `location ^~ /api/` 之前对精确路径 `location = /api/analytics/collect/` 与 `location = /api/analytics/collect` 同时开启 `access_log off;` 与 `error_log /dev/null emerg;`），确保新接口开放瞬间即生效双层日志豁免、零未脱敏日志窗口。首次升级前请先在源站安装兼容新旧版本的 `gunicorn_conf.py` 并同步重载上述两份配置（注意保留源站自定义的 `DJANGO_ADMIN_PATH` 片段路径）：
+
+  ```bash
+  install -d -m 0755 /opt/wangjinghong/shared
+  install -m 0644 gunicorn_conf.py /opt/wangjinghong/shared/gunicorn_conf.py
+  install -m 0644 wangjinghong-api.service /etc/systemd/system/wangjinghong-api.service
+  systemctl daemon-reload
+  # 将 nginx-wangjinghong.conf 中 `/api/analytics/collect` 精确 location 块同步至 /etc/nginx/snippets/wangjinghong-api.conf 后校验重载：
+  nginx -t && systemctl reload nginx
+  ```
 
 - **手工健康检查命令**：
 
@@ -252,4 +297,22 @@
   ```
 - **停止采集但永久保留线上历史**：在 `~/.config/agy-session-sync/config.json` 中将该会话的 `"enabled"` 设为 `false`（或设 `"archived": true` 推送一次归档态后再设 `"enabled": false`），线上历史记录将永久保留在 `/creation/online/<slug>`。
 - **清除单会话异常暂停态**：`python3 ~/.local/share/agy-session-sync/agy_session_sync.py reset --slug <slug>`（加 `--full` 重置本地全量游标摘要缓存）。
+
+---
+
+## 6. 访问统计生产管理命令与采集载荷规范
+
+架构决策与隐私安全边界详见 [`docs/adr/0007-page-analytics-privacy-and-collection-boundaries.md`](../../docs/adr/0007-page-analytics-privacy-and-collection-boundaries.md)。采集接口 `POST /api/analytics/collect/` 仅接受 `<= 1024` 字节的严格 JSON 载荷 `{"v": 1, "path": "<站内路径>", "vid": "<UUID>", "ref": "<外部来源裸主机名>" | null}`（`ref` 严禁传入含协议、路径、端口或查询串的完整 URL，违约值会在限流后记脱敏 `WARNING` 并降级为空串 `""`，访问本身仍以 `204` 入库）。
+
+每次发布或回退仅在健康探测通过、版本正式提交时才会将 `site/deploy/analytics_manage.py` 绑定当前生效的 `DeployConfig` 路径与非 `root` 服务账号/主组后原子安装至 `/opt/wangjinghong/shared/analytics-manage`（`root:root 0755`，已安装脚本默认禁止路径覆盖环境变量）。源站交互式运维与验收查询推荐通过隐藏读取与标准输入 `--vid-stdin` 执行，使原始访客 UUID 既不进入交互式 Shell 历史与包装器自身 `ps` 参数，也不进入 `systemd-run`/`journald`：
+
+```bash
+# 推荐：交互隐藏输入访客 UUID 并经 stdin 只读查询当日或指定日期的访问明细
+read -rs WJH_VID && printf '%s\n' "$WJH_VID" | /opt/wangjinghong/shared/analytics-manage analytics_inspect --vid-stdin [--day YYYY-MM-DD]; unset WJH_VID
+```
+
+> 注：非交互自动化验收脚本也可传入 `--vid <uuid>`（包装器会严格校验参数白名单并自动改写为 `--vid-stdin` 经标准输入传给子进程）。包装器白名单同时预留了 `analytics_rollup` 子命令，将在后续汇总与后台步骤（S3）落地后启用。
+
+- 包装器内部先获取 `/var/lock/wangjinghong-server-deploy.lock` 排他锁（与发布、回退、恢复互斥），在锁内检查 `/opt/wangjinghong/shared/.maintenance` 维护屏障，再通过 `systemd-run --wait --pipe --collect` 以与 `wangjinghong-api.service` 完全一致的 `User=www-data`、`Environment=` 及 `EnvironmentFile=/etc/wangjinghong/server.env` 属性运行当前激活版本的 `manage.py`。
+- **严禁**以 `root` 身份直接执行 `manage.py` 打开生产 SQLite 数据库（会生成 `root` 属主的 `-wal`/`-shm` 文件，导致 `www-data` API 进程失去写权限）；也**严禁**在未加载 `/etc/wangjinghong/server.env` 的情况下直接执行 `manage.py`（会落入开发默认库与开发默认盐）。
 

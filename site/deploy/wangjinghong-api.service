@@ -19,6 +19,7 @@ Environment=DJANGO_CACHE_PATH=/var/lib/wangjinghong/cache
 Environment=EMAIL_FILE_PATH=/var/lib/wangjinghong/mail
 EnvironmentFile=/etc/wangjinghong/server.env
 ExecStart=/opt/wangjinghong/shared/venv/bin/gunicorn config.wsgi:application \
+    --config /opt/wangjinghong/shared/gunicorn_conf.py \
     --bind 127.0.0.1:8000 \
     --workers 1 \
     --threads 4 \

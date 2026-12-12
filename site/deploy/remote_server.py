@@ -6,6 +6,9 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import os
+import re
+import shlex
+from shlex import quote as shlex_quote
 import shutil
 import stat
 import subprocess
@@ -18,10 +21,12 @@ if not __package__:
     _SELF_DIR = str(Path(__file__).resolve().parent)
     if _SELF_DIR not in sys.path:
         sys.path.insert(0, _SELF_DIR)
+    import analytics_manage  # type: ignore[import-not-found]
     import history as _hist  # type: ignore[import-not-found]
     import runtime as _rt  # type: ignore[import-not-found]
     import sqlite_ops  # type: ignore[no-redef]
 else:
+    from . import analytics_manage
     from . import history as _hist
     from . import runtime as _rt
     from . import sqlite_ops
@@ -71,6 +76,558 @@ def _install_sqlite_ops_helper(app_root: Path) -> Path:
     else:
         os.chmod(dst, 0o644)
     return dst
+
+
+def _install_gunicorn_conf_helper(app_root: Path) -> Path:
+    shared_dir = app_root / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(app_root, 0o755)
+    os.chmod(shared_dir, 0o755)
+    src = Path(__file__).resolve().parent / "gunicorn_conf.py"
+    if not src.is_file():
+        raise DeployError(f"Required Gunicorn config helper missing at {src}")
+    dst = shared_dir / "gunicorn_conf.py"
+    if src != dst:
+        tmp = shared_dir / f".gunicorn_conf.py.tmp.{os.getpid()}"
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dst)
+    else:
+        os.chmod(dst, 0o644)
+    return dst
+
+
+def _render_analytics_manage_script(cfg: DeployConfig) -> str:
+    try:
+        return analytics_manage.render_bound_script(
+            app_root=cfg.app_root,
+            var_dir=cfg.var_dir,
+            lock_file=cfg.lock_file,
+            env_file=cfg.etc_env,
+            service_user=cfg.service_user,
+        )
+    except analytics_manage.AnalyticsManageError as exc:
+        raise DeployError(str(exc)) from exc
+
+
+def _snapshot_analytics_manage_bytes(app_root: Path) -> bytes | None:
+    dst = app_root / "shared" / "analytics-manage"
+    if dst.is_file() and not dst.is_symlink():
+        return dst.read_bytes()
+    return None
+
+
+def _restore_analytics_manage_bytes(
+    app_root: Path, prior_bytes: bytes | None
+) -> None:
+    dst = app_root / "shared" / "analytics-manage"
+    if prior_bytes is None:
+        dst.unlink(missing_ok=True)
+        return
+    shared_dir = app_root / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    tmp = shared_dir / f".analytics-manage.restore.{os.getpid()}"
+    tmp.write_text(prior_bytes.decode("utf-8"), encoding="utf-8")
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dst)
+
+
+def _write_bound_analytics_manage_helper(
+    app_root: Path, bound_script: str
+) -> Path:
+    shared_dir = app_root / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(app_root, 0o755)
+    os.chmod(shared_dir, 0o755)
+    dst = shared_dir / "analytics-manage"
+    tmp = shared_dir / f".analytics-manage.tmp.{os.getpid()}"
+    tmp.write_text(bound_script, encoding="utf-8")
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dst)
+    return dst
+
+
+_INSECURE_VISITOR_SALTS = frozenset(
+    {
+        "analytics-insecure-local-dev-visitor-salt",
+        "analytics-insecure-example-placeholder",
+        "change-me",
+        "changeme",
+        "secret",
+        "salt",
+    }
+)
+_MIN_PRODUCTION_VISITOR_SALT_LENGTH = 32
+_MIN_PRODUCTION_VISITOR_SALT_UNIQUE_CHARS = 5
+
+
+def is_strong_production_visitor_salt(raw_salt: str) -> bool:
+    cleaned = raw_salt.strip()
+    return not (
+        not cleaned
+        or cleaned in _INSECURE_VISITOR_SALTS
+        or cleaned.startswith("analytics-insecure-")
+        or len(cleaned) < _MIN_PRODUCTION_VISITOR_SALT_LENGTH
+        or len(set(cleaned)) < _MIN_PRODUCTION_VISITOR_SALT_UNIQUE_CHARS
+    )
+
+
+def ensure_visitor_salt_in_env_file(env_path: Path) -> bool:
+    """Idempotently append ANALYTICS_VISITOR_SALT to an existing systemd EnvironmentFile if absent.
+
+    Follows `load_and_validate_env_file` whitespace/comment rules so indented existing keys are
+    never rotated, and inserts a leading newline if the existing file lacks a trailing LF.
+    Returns True if a new salt was appended, False if an existing strong salt was preserved.
+    """
+    import secrets
+
+    parsed = load_and_validate_env_file(env_path)
+    if "ANALYTICS_VISITOR_SALT" in parsed:
+        if not is_strong_production_visitor_salt(
+            parsed["ANALYTICS_VISITOR_SALT"]
+        ):
+            raise DeployError(
+                f"Existing ANALYTICS_VISITOR_SALT in {env_path} is empty or weak; replace it explicitly."
+            )
+        return False
+
+    raw_text = env_path.read_text(encoding="utf-8")
+    separator = "" if (not raw_text or raw_text.endswith("\n")) else "\n"
+    generated = secrets.token_urlsafe(48)
+    with env_path.open("a", encoding="utf-8") as fh:
+        fh.write(f"{separator}ANALYTICS_VISITOR_SALT={generated}\n")
+    load_and_validate_env_file(env_path)
+    return True
+
+
+def _upgrade_salt_command_hint(etc_env: Path) -> str:
+    quoted_path = shlex_quote(str(etc_env))
+    return (
+        "(umask 077 && python3 -c '"
+        "import secrets, sys; from pathlib import Path; "
+        "p = Path(sys.argv[1]); raw = p.read_text(encoding=\"utf-8\"); "
+        "vals = [l.strip().split(\"=\", 1)[1].strip().strip(\"\\x27\\x22\") for l in raw.splitlines() "
+        "if (s := l.strip()) and not s.startswith(\"#\") and \"=\" in s and s.split(\"=\", 1)[0].strip() == \"ANALYTICS_VISITOR_SALT\"]; "
+        "existing = vals[-1] if vals else None; "
+        "sep = \"\" if (not raw or raw.endswith(\"\\n\")) else \"\\n\"; "
+        "p.open(\"a\", encoding=\"utf-8\").write(f\"{sep}ANALYTICS_VISITOR_SALT={secrets.token_urlsafe(48)}\\n\") if existing is None "
+        "else (sys.exit(\"weak ANALYTICS_VISITOR_SALT\") if (len(existing) < 32 or len(set(existing)) < 5 or existing.startswith(\"analytics-insecure-\")) else None)"
+        f"' {quoted_path})"
+    )
+
+
+def _validate_analytics_env_preflight(
+    parsed_env: Mapping[str, str], *, staged_server: Path, etc_env: Path
+) -> None:
+    """Fail fast before staging if releasing analytics without a strong ANALYTICS_VISITOR_SALT in server.env."""
+    if not (staged_server / "analytics").is_dir():
+        return
+    raw_salt = parsed_env.get("ANALYTICS_VISITOR_SALT", "")
+    if not is_strong_production_visitor_salt(raw_salt):
+        hint = _upgrade_salt_command_hint(etc_env)
+        raise DeployError(
+            f"Missing or weak ANALYTICS_VISITOR_SALT in {etc_env}. "
+            f"Before deploying analytics, idempotently append a strong 48-byte random salt once (see site/deploy/README.md §3): {hint}"
+        )
+
+
+def _strip_nginx_comments(nginx_text: str) -> str:
+    """Strip `#` line comments from Nginx config while preserving quoted literals."""
+    out_lines: list[str] = []
+    for raw_line in nginx_text.splitlines():
+        in_single = False
+        in_double = False
+        escaped = False
+        buf: list[str] = []
+        for ch in raw_line:
+            if escaped:
+                buf.append(ch)
+                escaped = False
+                continue
+            if ch == "\\" and (in_single or in_double):
+                buf.append(ch)
+                escaped = True
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                buf.append(ch)
+                continue
+            if ch == '"' and not in_single:
+                in_double = not in_double
+                buf.append(ch)
+                continue
+            if ch == "#" and not in_single and not in_double:
+                break
+            buf.append(ch)
+        out_lines.append("".join(buf))
+    return "\n".join(out_lines)
+
+
+def _extract_nginx_location_blocks(
+    clean_nginx: str,
+) -> list[tuple[str, int, str]]:
+    """Extract `(normalized_header, start_offset, top_level_directives)` for each `location ... { ... }` block."""
+    blocks: list[tuple[str, int, str]] = []
+    loc_re = re.compile(r"(?:^|[;{}])\s*(location\s+[^{;]+?)\s*\{", re.MULTILINE)
+    pos = 0
+    while True:
+        match = loc_re.search(clean_nginx, pos)
+        if match is None:
+            break
+        header = " ".join(match.group(1).split())
+        brace_open = clean_nginx.find("{", match.start(1))
+        depth = 1
+        idx = brace_open + 1
+        top_level_chars: list[str] = []
+        in_single = False
+        in_double = False
+        escaped = False
+        while idx < len(clean_nginx) and depth > 0:
+            ch = clean_nginx[idx]
+            if escaped:
+                if depth == 1:
+                    top_level_chars.append(ch)
+                escaped = False
+                idx += 1
+                continue
+            if ch == "\\" and (in_single or in_double):
+                if depth == 1:
+                    top_level_chars.append(ch)
+                escaped = True
+                idx += 1
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+            elif not in_single and not in_double:
+                if ch == "{":
+                    depth += 1
+                    idx += 1
+                    continue
+                if ch == "}":
+                    depth -= 1
+                    idx += 1
+                    continue
+            if depth == 1:
+                top_level_chars.append(ch)
+            idx += 1
+        if depth == 0:
+            blocks.append((header, match.start(1), "".join(top_level_chars)))
+        pos = brace_open + 1
+    return blocks
+
+
+def _split_nginx_top_statements(top_body: str) -> list[str]:
+    """Split semicolon-terminated statements outside single/double quotes."""
+    statements: list[str] = []
+    cur: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in top_body:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and (in_single or in_double):
+            cur.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            cur.append(ch)
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            cur.append(ch)
+            continue
+        if ch == ";" and not in_single and not in_double:
+            norm = " ".join("".join(cur).split())
+            if norm:
+                statements.append(norm)
+            cur = []
+            continue
+        cur.append(ch)
+    return statements
+
+
+def _has_collect_access_log_off(nginx_text: str) -> bool:
+    """Verify both exact `/api/analytics/collect/` and `/api/analytics/collect` blocks disable access_log and error_log."""
+    cleaned = _strip_nginx_comments(nginx_text)
+    blocks = _extract_nginx_location_blocks(cleaned)
+    api_offsets = [
+        offset
+        for header, offset, _ in blocks
+        if header == "location ^~ /api/"
+    ]
+    required_headers = {
+        "location = /api/analytics/collect/",
+        "location = /api/analytics/collect",
+    }
+    matched_headers: set[str] = set()
+    for header, offset, top_body in blocks:
+        if header not in required_headers:
+            continue
+        if api_offsets and offset >= min(api_offsets):
+            continue
+        statements = _split_nginx_top_statements(top_body)
+        access_stmts = [
+            s for s in statements if s == "access_log" or s.startswith("access_log ")
+        ]
+        error_stmts = [
+            s for s in statements if s == "error_log" or s.startswith("error_log ")
+        ]
+        if (
+            access_stmts
+            and all(s == "access_log off" for s in access_stmts)
+            and error_stmts
+            and all(s == "error_log /dev/null emerg" for s in error_stmts)
+        ):
+            matched_headers.add(header)
+    return matched_headers == required_headers
+
+
+def _extract_nginx_server_blocks(clean_nginx: str) -> list[str]:
+    """Extract raw body of each `server { ... }` block in comment-stripped Nginx config."""
+    servers: list[str] = []
+    srv_re = re.compile(r"(?:^|[;{}])\s*server\s*\{", re.MULTILINE)
+    pos = 0
+    while True:
+        match = srv_re.search(clean_nginx, pos)
+        if match is None:
+            break
+        brace_open = clean_nginx.find("{", match.start())
+        depth = 1
+        idx = brace_open + 1
+        in_single = False
+        in_double = False
+        escaped = False
+        while idx < len(clean_nginx) and depth > 0:
+            ch = clean_nginx[idx]
+            if escaped:
+                escaped = False
+                idx += 1
+                continue
+            if ch == "\\" and (in_single or in_double):
+                escaped = True
+                idx += 1
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+            elif not in_single and not in_double:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+            idx += 1
+        if depth == 0:
+            servers.append(clean_nginx[brace_open + 1 : idx - 1])
+        pos = brace_open + 1
+    return servers
+
+
+def _has_active_server_collect_log_redaction(merged_nginx_text: str) -> bool:
+    """Verify every API-serving `server { ... }` block in `nginx -T` enforces collect log suppression."""
+    cleaned = _strip_nginx_comments(merged_nginx_text)
+    server_bodies = _extract_nginx_server_blocks(cleaned)
+    if not server_bodies:
+        return _has_collect_access_log_off(cleaned)
+    api_servers = [
+        body
+        for body in server_bodies
+        if any(
+            hdr == "location ^~ /api/" or hdr.startswith("location /api")
+            for hdr, _, _ in _extract_nginx_location_blocks(body)
+        )
+    ]
+    if not api_servers:
+        api_servers = [
+            body for body in server_bodies if _has_collect_access_log_off(body)
+        ]
+    return bool(api_servers) and all(
+        _has_collect_access_log_off(body) for body in api_servers
+    )
+
+
+def _extract_unit_exec_start(unit_text: str) -> str:
+    parts: list[str] = []
+    collecting = False
+    for raw_line in unit_text.splitlines():
+        line = raw_line.strip()
+        if not collecting and (not line or line.startswith("#") or line.startswith(";")):
+            continue
+        if line.startswith("ExecStart="):
+            collecting = True
+            chunk = line[len("ExecStart=") :]
+        elif collecting:
+            chunk = line
+        else:
+            continue
+        if chunk.endswith("\\"):
+            parts.append(chunk[:-1].strip())
+        else:
+            parts.append(chunk.strip())
+            collecting = False
+    return " ".join(parts)
+
+
+def _exec_start_has_exact_gunicorn_conf(
+    exec_text: str, allowed_conf_paths: set[str]
+) -> bool:
+    candidate = exec_text.strip()
+    if "argv[]=" in candidate:
+        after_argv = candidate.split("argv[]=", 1)[1]
+        candidate = after_argv.split(" ; ", 1)[0].rstrip("}").strip()
+    try:
+        tokens = shlex.split(candidate, posix=True)
+    except ValueError:
+        tokens = candidate.split()
+    found_configs: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in {"--config", "-c"}:
+            if idx + 1 >= len(tokens):
+                return False
+            found_configs.append(tokens[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("--config="):
+            found_configs.append(tok.split("=", 1)[1])
+        elif tok.startswith("-c="):
+            found_configs.append(tok.split("=", 1)[1])
+        idx += 1
+    return bool(found_configs) and all(
+        cfg_val in allowed_conf_paths for cfg_val in found_configs
+    )
+
+
+def _resolve_host_etc_root(etc_env: Path) -> Path:
+    resolved_env = etc_env.resolve()
+    if (
+        len(resolved_env.parents) >= 2
+        and resolved_env.parent.parent.name == "etc"
+    ):
+        return resolved_env.parent.parent
+    return Path("/etc")
+
+
+def _resolve_effective_nginx_bin(cfg: DeployConfig) -> str:
+    if cfg.nginx_bin != "nginx":
+        return cfg.nginx_bin
+    sys_bin_path = Path(cfg.systemctl_bin)
+    if sys_bin_path.is_absolute():
+        sibling = sys_bin_path.parent / "nginx"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return str(sibling)
+    return cfg.nginx_bin
+
+
+def _validate_analytics_host_logging_preflight(
+    cfg: DeployConfig, *, staged_server: Path
+) -> None:
+    """Fail-closed check of BOTH on-disk and runtime-loaded systemd/Nginx log suppression before opening traffic."""
+    if not (staged_server / "analytics").is_dir():
+        return
+    etc_root = _resolve_host_etc_root(cfg.etc_env)
+    unit_path = (
+        cfg.systemd_unit_path
+        if cfg.systemd_unit_path is not None
+        else (etc_root / "systemd" / "system" / f"{cfg.service_name}.service")
+    )
+    nginx_path = (
+        cfg.nginx_snippet_path
+        if cfg.nginx_snippet_path is not None
+        else (etc_root / "nginx" / "snippets" / "wangjinghong-api.conf")
+    )
+
+    if not unit_path.is_file():
+        raise DeployError(
+            f"Analytics preflight failed: systemd unit {unit_path} not found. "
+            "Sync wangjinghong-api.service and run `systemctl daemon-reload` before deploying analytics (see site/deploy/README.md §2/§3)."
+        )
+    unit_text = unit_path.read_text(encoding="utf-8")
+    expected_a = f"--config {cfg.app_root / 'shared' / 'gunicorn_conf.py'}"
+    conf_path_a = str(cfg.app_root / "shared" / "gunicorn_conf.py")
+    conf_path_b = str(cfg.app_root.resolve() / "shared" / "gunicorn_conf.py")
+    allowed_confs = {conf_path_a, conf_path_b}
+    if not _exec_start_has_exact_gunicorn_conf(
+        _extract_unit_exec_start(unit_text), allowed_confs
+    ):
+        raise DeployError(
+            f"Analytics preflight failed: {unit_path} is missing exact `{expected_a}` in ExecStart for Gunicorn access-log redaction. "
+            "Install shared/gunicorn_conf.py + updated wangjinghong-api.service and run `systemctl daemon-reload` BEFORE deploying analytics (see site/deploy/README.md §2/§3)."
+        )
+
+    # Verify systemd in-memory loaded unit state (`NeedDaemonReload=no` + loaded `ExecStart` exact `--config` match)
+    show_proc = subprocess.run(
+        [
+            cfg.systemctl_bin,
+            "show",
+            "--property=NeedDaemonReload,ExecStart",
+            cfg.service_name,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if show_proc.returncode != 0:
+        raise DeployError(
+            f"Analytics preflight failed: unable to query active systemd unit state for {cfg.service_name}: {show_proc.stderr.strip()}"
+        )
+    show_lines = [ln.strip() for ln in show_proc.stdout.splitlines() if ln.strip()]
+    has_no_reload_needed = "NeedDaemonReload=no" in show_lines
+    loaded_exec_lines = [
+        ln[len("ExecStart=") :] for ln in show_lines if ln.startswith("ExecStart=")
+    ]
+    if (
+        not has_no_reload_needed
+        or not loaded_exec_lines
+        or not _exec_start_has_exact_gunicorn_conf(
+            " ".join(loaded_exec_lines), allowed_confs
+        )
+    ):
+        raise DeployError(
+            f"Analytics preflight failed: systemd runtime state for {cfg.service_name} has not loaded `{conf_path_a}` "
+            "(NeedDaemonReload!=no or stale ExecStart). Run `systemctl daemon-reload` before deploying analytics."
+        )
+
+    if not nginx_path.is_file():
+        raise DeployError(
+            f"Analytics preflight failed: Nginx snippet {nginx_path} not found. "
+            "Sync nginx-wangjinghong.conf and run `nginx -t && systemctl reload nginx` before deploying analytics (see site/deploy/README.md §2/§3)."
+        )
+    nginx_text = nginx_path.read_text(encoding="utf-8")
+    if not _has_collect_access_log_off(nginx_text):
+        raise DeployError(
+            f"Analytics preflight failed: {nginx_path} must define both `location = /api/analytics/collect/` and "
+            "`location = /api/analytics/collect` with active `access_log off;` and `error_log /dev/null emerg;` before `location ^~ /api/`."
+        )
+
+    # Verify merged runtime Nginx config tree (`nginx -T`) actually includes the redacted blocks, then reload Nginx before opening traffic!
+    effective_nginx_bin = _resolve_effective_nginx_bin(cfg)
+    try:
+        nginx_dump = subprocess.run(
+            [effective_nginx_bin, "-T"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        raise DeployError(
+            f"Analytics preflight failed: unable to execute `{effective_nginx_bin} -T` to verify active Nginx config: {exc}"
+        ) from exc
+    merged_nginx_out = f"{nginx_dump.stdout}\n{nginx_dump.stderr}"
+    if (
+        nginx_dump.returncode != 0
+        or not _has_active_server_collect_log_redaction(merged_nginx_out)
+    ):
+        raise DeployError(
+            "Analytics preflight failed: active merged Nginx configuration (`nginx -T`) failed validation or does not include "
+            f"the `/api/analytics/collect` log-suppression blocks on every `/api/` virtual host from {nginx_path}."
+        )
+    run_checked([cfg.systemctl_bin, "reload", "nginx"])
 
 
 def _run_sqlite_op(
@@ -169,6 +726,14 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
     )
     with exclusive_lock(cfg.lock_file):
         parsed_env = load_and_validate_env_file(cfg.etc_env)
+        _validate_analytics_env_preflight(
+            parsed_env, staged_server=staged_server, etc_env=cfg.etc_env
+        )
+        _validate_analytics_host_logging_preflight(
+            cfg, staged_server=staged_server
+        )
+        bound_analytics_manage = _render_analytics_manage_script(cfg)
+        prior_analytics_manage = _snapshot_analytics_manage_bytes(cfg.app_root)
         runtime_env, sqlite_path, cache_path, mail_path = build_runtime_env(
             parsed_env, var_dir=cfg.var_dir, app_root=cfg.app_root
         )
@@ -176,6 +741,7 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
             cfg.var_dir, sqlite_path=sqlite_path, cache_path=cache_path, email_file_path=mail_path, service_user=cfg.service_user
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
+        _install_gunicorn_conf_helper(cfg.app_root)
         current_link = cfg.app_root / "current"
         previous_target = _hist.current_release_target(current_link)
         prior_history = _hist.read_release_history(cfg.app_root)
@@ -247,9 +813,16 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
             atomic_switch_symlink(current_link, release_dir)
             run_checked([cfg.systemctl_bin, "restart", cfg.service_name])
             wait_for_healthy(cfg, runtime_env)
+            _write_bound_analytics_manage_helper(
+                cfg.app_root, bound_analytics_manage
+            )
             _hist.record_activated_release(cfg.app_root, release_dir)
             _hist.exit_maintenance(cfg.app_root)
         except BaseException as deploy_exc:
+            with _rt.contextlib.suppress(OSError):
+                _restore_analytics_manage_bytes(
+                    cfg.app_root, prior_analytics_manage
+                )
             try:
                 (release_dir / ".activated").unlink(missing_ok=True)
             except OSError:
@@ -363,6 +936,15 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
         prior_target = _hist.current_release_target(current_link)
         prior_history = _hist.read_release_history(cfg.app_root)
         target_dir, next_history = _hist.select_rollback_target(cfg.app_root, prior_target, to_release)
+        _validate_analytics_env_preflight(
+            parsed_env, staged_server=target_dir / "server", etc_env=cfg.etc_env
+        )
+        _validate_analytics_host_logging_preflight(
+            cfg, staged_server=target_dir / "server"
+        )
+        bound_analytics_manage = _render_analytics_manage_script(cfg)
+        prior_analytics_manage = _snapshot_analytics_manage_bytes(cfg.app_root)
+        _install_gunicorn_conf_helper(cfg.app_root)
 
         target_venv = ensure_release_venv(cfg.app_root, target_dir / "server" / "requirements.txt")
         py_bin = str(target_venv / "bin" / "python")
@@ -406,9 +988,16 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
             atomic_switch_symlink(current_link, target_dir)
             run_checked([cfg.systemctl_bin, "restart", cfg.service_name])
             wait_for_healthy(cfg, runtime_env)
+            _write_bound_analytics_manage_helper(
+                cfg.app_root, bound_analytics_manage
+            )
             _hist.write_release_history(cfg.app_root, next_history)
             _hist.exit_maintenance(cfg.app_root)
         except BaseException as exc:
+            with _rt.contextlib.suppress(OSError):
+                _restore_analytics_manage_bytes(
+                    cfg.app_root, prior_analytics_manage
+                )
             rb_errors = _restore_release_state(
                 cfg,
                 runtime_env=runtime_env,
@@ -457,6 +1046,9 @@ _COMMON_CLI_SPECS: tuple[tuple[str, type, object], ...] = (
     ("--health-retries", int, DEFAULT_HEALTH_RETRIES),
     ("--health-interval", float, DEFAULT_HEALTH_INTERVAL),
     ("--health-timeout", float, DEFAULT_HEALTH_TIMEOUT),
+    ("--systemd-unit-path", Path, None),
+    ("--nginx-snippet-path", Path, None),
+    ("--nginx-bin", str, "nginx"),
 )
 
 

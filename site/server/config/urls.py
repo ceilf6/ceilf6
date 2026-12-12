@@ -11,6 +11,7 @@ from accounts.views import (
     password_reset_done_redirect_view,
     settings_view,
 )
+from analytics.views import collect_view
 from comments.views import (
     comment_replies_view,
     delete_comment_view,
@@ -46,6 +47,11 @@ urlpatterns = [
     ),
     path("api/tokensig/", include("tokensig.urls")),
     path("api/creation/", include("creation.urls")),
+    path(
+        "api/analytics/collect/",
+        collect_view,
+        name="api-analytics-collect",
+    ),
 ]
 
 handler500 = "config.views.server_error_view"

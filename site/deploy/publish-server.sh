@@ -89,6 +89,9 @@ SERVICE_USER=${SERVICE_USER:-www-data}
 HEALTH_URL=${HEALTH_URL:-http://127.0.0.1:8000/api/health/}
 SSH_BIN=${SSH_BIN:-ssh}
 SCP_BIN=${SCP_BIN:-scp}
+REMOTE_SYSTEMD_UNIT=${REMOTE_SYSTEMD_UNIT:-}
+REMOTE_NGINX_SNIPPET=${REMOTE_NGINX_SNIPPET:-}
+NGINX_BIN=${NGINX_BIN:-nginx}
 DEPLOY_STRICT_HOST_KEY=${DEPLOY_STRICT_HOST_KEY:-accept-new}
 
 DEFAULT_SHA=$(git -C "$SITE_DIR" rev-parse --short=8 HEAD 2>/dev/null || printf 'manual')
@@ -141,7 +144,7 @@ copy() { "$SCP_BIN" "${SSH_OPTIONS[@]}" "$@"; }
 remote_bash() {
   local quoted_args=()
   local arg
-  for arg in "$@"; do
+  for arg in "$@" "$REMOTE_SYSTEMD_UNIT" "$REMOTE_NGINX_SNIPPET" "$NGINX_BIN"; do
     quoted_args+=("$(printf '%q' "$arg")")
   done
   remote "bash -s -- ${quoted_args[*]+"${quoted_args[*]}"}"
@@ -173,6 +176,8 @@ DEPLOY_TOOLS=(
   "$DEPLOY_DIR/fs_safe.py"
   "$DEPLOY_DIR/history.py"
   "$DEPLOY_DIR/sqlite_ops.py"
+  "$DEPLOY_DIR/analytics_manage.py"
+  "$DEPLOY_DIR/gunicorn_conf.py"
 )
 
 if [ "$MODE" = "deploy" ]; then
@@ -201,16 +206,27 @@ work=$1 release_id=$2 app_root=$3 etc_env=$4 var_dir=$5 lock_file=$6 svc=$7 svc_
 trap 'rc=$?; rm -rf -- "$work"; exit "$rc"' EXIT
 mkdir -p "$work/staged-server"
 tar -xzf "$work/server.tar.gz" -C "$work/staged-server"
-python3 "$work/remote_server.py" deploy \
-  --staged-server "$work/staged-server" \
-  --release-id "$release_id" \
-  --app-root "$app_root" \
-  --etc-env "$etc_env" \
-  --var-dir "$var_dir" \
-  --lock-file "$lock_file" \
-  --service-name "$svc" \
-  --service-user "$svc_user" \
+unit_path=${10} nginx_snippet=${11} nginx_bin=${12}
+cmd_args=(
+  deploy
+  --staged-server "$work/staged-server"
+  --release-id "$release_id"
+  --app-root "$app_root"
+  --etc-env "$etc_env"
+  --var-dir "$var_dir"
+  --lock-file "$lock_file"
+  --service-name "$svc"
+  --service-user "$svc_user"
   --health-url "$health"
+  --nginx-bin "$nginx_bin"
+)
+if [ -n "$unit_path" ]; then
+  cmd_args+=(--systemd-unit-path "$unit_path")
+fi
+if [ -n "$nginx_snippet" ]; then
+  cmd_args+=(--nginx-snippet-path "$nginx_snippet")
+fi
+python3 "$work/remote_server.py" "${cmd_args[@]}"
 REMOTE
   REMOTE_WORK=""
 else
@@ -230,7 +246,14 @@ cmd_args=(
   --service-name "$svc"
   --service-user "$svc_user"
   --health-url "$health"
+  --nginx-bin "${13}"
 )
+if [ -n "${11}" ]; then
+  cmd_args+=(--systemd-unit-path "${11}")
+fi
+if [ -n "${12}" ]; then
+  cmd_args+=(--nginx-snippet-path "${12}")
+fi
 if [ -n "$rb_to" ]; then
   cmd_args+=(--to "$rb_to")
 fi

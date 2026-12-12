@@ -78,6 +78,9 @@ class DeployConfig:
     health_retries: int = DEFAULT_HEALTH_RETRIES
     health_interval: float = DEFAULT_HEALTH_INTERVAL
     health_timeout: float = DEFAULT_HEALTH_TIMEOUT
+    systemd_unit_path: Path | None = None
+    nginx_snippet_path: Path | None = None
+    nginx_bin: str = "nginx"
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
