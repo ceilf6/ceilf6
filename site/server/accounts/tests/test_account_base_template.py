@@ -147,31 +147,35 @@ class AccountBaseTemplateGuardrailTests(SimpleTestCase):
 
 
 class AccountThemeCookieRenderingTests(TestCase):
-    """Verify /accounts/* pages honor whitelisted `wjh_theme` cookies and fall back to `midnight`."""
+    """Verify /accounts/* pages honor whitelisted `wjh_theme` cookies and fall back to `shore`."""
 
     def test_20_login_and_signup_render_whitelisted_site_theme_and_reject_invalid_cookies(
         self,
     ) -> None:
         client = Client()
 
-        # 1) No cookie -> explicit data-theme="midnight"
+        # 1) No cookie -> explicit data-theme="shore"
         res_default = client.get("/accounts/login/")
         self.assertEqual(res_default.status_code, 200)
         html_default = res_default.content.decode("utf-8")
-        self.assertIn('<html lang="zh-CN" data-theme="midnight">', html_default)
+        self.assertIn('<html lang="zh-CN" data-theme="shore">', html_default)
         self.assertIn("Cookie", res_default.headers.get("Vary", ""))
 
-        # 2) Valid `forest` and `shore` cookies -> matching data-theme + CSS block
-        for valid_theme in ("forest", "shore"):
+        # 2) Valid `shore`, `forest`, and `midnight` cookies -> matching data-theme + CSS block / :root baseline
+        for valid_theme in ("shore", "forest", "midnight"):
             client.cookies["wjh_theme"] = valid_theme
             for path in ("/accounts/login/", "/accounts/signup/", "/accounts/password/reset/"):
                 res_valid = client.get(path)
                 self.assertEqual(res_valid.status_code, 200)
                 html_valid = res_valid.content.decode("utf-8")
                 self.assertIn(f'<html lang="zh-CN" data-theme="{valid_theme}">', html_valid)
-                self.assertIn(f':root[data-theme="{valid_theme}"]', html_valid)
+                if valid_theme == "midnight":
+                    self.assertIn("--bg-void-rgb: 11, 18, 38;", html_valid)
+                    self.assertNotIn(':root[data-theme="midnight"]', html_valid)
+                else:
+                    self.assertIn(f':root[data-theme="{valid_theme}"]', html_valid)
 
-        # 3) Unknown themes, prototype keys, traversal, XSS, malformed percent-encoding, empty, and overlong values -> `midnight`
+        # 3) Unknown themes, prototype keys, traversal, XSS, malformed percent-encoding, empty, and overlong values -> `shore`
         for bad_val in (
             "solarized",
             "__proto__",
@@ -187,16 +191,16 @@ class AccountThemeCookieRenderingTests(TestCase):
             self.assertEqual(res_bad.status_code, 200)
             html_bad = res_bad.content.decode("utf-8")
             self.assertIn(
-                '<html lang="zh-CN" data-theme="midnight">',
+                '<html lang="zh-CN" data-theme="shore">',
                 html_bad,
-                f"Expected fallback to midnight for cookie={bad_val!r}",
+                f"Expected fallback to shore for cookie={bad_val!r}",
             )
             self.assertNotIn("<script>alert(1)</script>", html_bad)
 
     def test_21_non_accounts_403_template_inherits_whitelisted_site_theme(self) -> None:
         rf = RequestFactory()
 
-        for valid_theme in ("forest", "shore"):
+        for valid_theme in ("shore", "forest", "midnight"):
             req_valid = rf.get("/blog/restricted/")
             req_valid.COOKIES["wjh_theme"] = valid_theme
             res_valid = permission_denied(req_valid, PermissionDenied("forbidden"))
@@ -204,12 +208,17 @@ class AccountThemeCookieRenderingTests(TestCase):
             html_valid = res_valid.content.decode("utf-8")
             self.assertIn(f'<html lang="zh-CN" data-theme="{valid_theme}">', html_valid)
             self.assertIn("403 · 无访问权限", html_valid)
+            if valid_theme == "midnight":
+                self.assertIn("--bg-void-rgb: 11, 18, 38;", html_valid)
+                self.assertNotIn(':root[data-theme="midnight"]', html_valid)
+            else:
+                self.assertIn(f':root[data-theme="{valid_theme}"]', html_valid)
 
         req_bad = rf.get("/blog/restricted/")
         req_bad.COOKIES["wjh_theme"] = "__proto__"
         res_bad = permission_denied(req_bad, PermissionDenied("forbidden"))
         self.assertEqual(res_bad.status_code, 403)
         self.assertIn(
-            '<html lang="zh-CN" data-theme="midnight">',
+            '<html lang="zh-CN" data-theme="shore">',
             res_bad.content.decode("utf-8"),
         )

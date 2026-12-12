@@ -278,10 +278,22 @@ test("2) 两边共有的同名变量在 :root（及各主题块）取值一致�
   const publishedThemes = [...publishedMatch[1].matchAll(/"([a-z0-9-]+)"/g)].map(
     (m) => m[1],
   );
+  // 单一真源为 src/theme/theme.ts 的 DEFAULT_THEME 与 CSS_BASE_THEME（同时受 src/theme/theme.test.ts 双向交叉守卫）
+  assert.equal(defaultTheme, "shore", "context_processors.py DEFAULT_SITE_THEME 须为默认主题 shore");
+  assert.ok(
+    publishedThemes.includes(defaultTheme),
+    `DEFAULT_SITE_THEME (${defaultTheme}) 必须属于 PUBLISHED_SITE_THEMES`,
+  );
+  const baseHtmlRaw = readFileSync(resolve(SITE_DIR, BASE_HTML_REL), "utf8");
+  assert.ok(
+    baseHtmlRaw.includes(`data-theme="{{ site_theme|default:'${defaultTheme}' }}"`),
+    `account/base.html <html> 默认回退必须等于 DEFAULT_SITE_THEME (${defaultTheme})`,
+  );
+  const CSS_BASE_THEME = "midnight";
   const expectedSelectors = [
     ":root",
     ...publishedThemes
-      .filter((t) => t !== defaultTheme)
+      .filter((t) => t !== CSS_BASE_THEME)
       .map((t) => `:root[data-theme="${t}"]`),
   ].sort();
 

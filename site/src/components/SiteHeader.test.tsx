@@ -535,28 +535,19 @@ describe("SiteHeader 全站单行顶栏", () => {
       expect(icon).toHaveAttribute("data-icon", ["shore", "forest", "midnight"][i]);
     });
     expect(themePanel.querySelector(".site-theme-radio-dot")).toBeNull();
-    expect(radios[0]).toHaveAttribute("aria-checked", "false");
+    expect(radios[0]).toHaveAttribute("aria-checked", "true");
     expect(radios[1]).toHaveAttribute("aria-checked", "false");
-    expect(radios[2]).toHaveAttribute("aria-checked", "true");
-    // 选中不只靠颜色：只有 aria-checked="true" 的一项带勾号；触发按钮图标跟随当前主题
+    expect(radios[2]).toHaveAttribute("aria-checked", "false");
+    // 选中不只靠颜色：只有 aria-checked="true" 的一项带勾号；触发按钮图标跟随当前主题（新访客默认「海滩」）
     const checkedIds = () =>
       radios.filter((r) => r.querySelector("[data-check]")).map((r) => r.dataset.themeId);
-    expect(checkedIds()).toEqual(["midnight"]);
-    const triggerIcon = () => themeTrigger.querySelector("svg")?.getAttribute("data-icon");
-    expect(triggerIcon()).toBe("midnight");
-
-    // Tab 进入当前选中的「星夜」，方向键循环切换到「海滩」再到「森林」，localStorage 与 Cookie 同步写入
-    await user.tab();
-    expect(document.activeElement).toBe(radios[2]);
-    await user.keyboard("{ArrowDown}");
-    expect(document.activeElement).toBe(radios[0]);
-    expect(radios[0]).toHaveAttribute("aria-checked", "true");
-    expect(document.documentElement.dataset.theme).toBe("shore");
-    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("shore");
-    expect(readThemeCookie()).toBe("shore");
     expect(checkedIds()).toEqual(["shore"]);
+    const triggerIcon = () => themeTrigger.querySelector("svg")?.getAttribute("data-icon");
     expect(triggerIcon()).toBe("shore");
 
+    // Tab 进入当前选中的「海滩」，方向键依次切换到「森林」再到「星夜」，localStorage 与 Cookie 同步写入
+    await user.tab();
+    expect(document.activeElement).toBe(radios[0]);
     await user.keyboard("{ArrowDown}");
     expect(document.activeElement).toBe(radios[1]);
     expect(radios[1]).toHaveAttribute("aria-checked", "true");
@@ -565,6 +556,25 @@ describe("SiteHeader 全站单行顶栏", () => {
     expect(readThemeCookie()).toBe("forest");
     expect(checkedIds()).toEqual(["forest"]);
     expect(triggerIcon()).toBe("forest");
+
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(radios[2]);
+    expect(radios[2]).toHaveAttribute("aria-checked", "true");
+    expect(document.documentElement.dataset.theme).toBe("midnight");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("midnight");
+    expect(readThemeCookie()).toBe("midnight");
+    expect(checkedIds()).toEqual(["midnight"]);
+    expect(triggerIcon()).toBe("midnight");
+
+    // 末项再按一次 ArrowDown 循环回首项「海滩」
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(radios[0]);
+    expect(radios[0]).toHaveAttribute("aria-checked", "true");
+    expect(document.documentElement.dataset.theme).toBe("shore");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("shore");
+    expect(readThemeCookie()).toBe("shore");
+    expect(checkedIds()).toEqual(["shore"]);
+    expect(triggerIcon()).toBe("shore");
 
     // Esc 关闭主题浮层并归还焦点给切换主题按钮
     await user.keyboard("{Escape}");

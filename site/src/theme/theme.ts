@@ -3,7 +3,8 @@ import { useSyncExternalStore } from "react";
 export const PUBLISHED_THEMES = ["midnight", "forest", "shore"] as const;
 export type ThemeId = (typeof PUBLISHED_THEMES)[number];
 
-export const DEFAULT_THEME: ThemeId = "midnight";
+export const CSS_BASE_THEME: ThemeId = "midnight";
+export const DEFAULT_THEME: ThemeId = "shore";
 export const THEME_STORAGE_KEY = "wjh-theme";
 export const THEME_COOKIE_NAME = "wjh_theme";
 export const THEME_SWITCHING_CLASS = "theme-switching";
@@ -92,7 +93,7 @@ function clearSwitchingTimer(): void {
 /**
  * 同步解析并回写首屏/环境主题状态（与 index.html <head> 内联脚本遵循同一套优先级与回写契约）：
  * 1) Cookie `wjh_theme` 命中已发布白名单时直接采用；
- * 2) 否则读取 `localStorage` `wjh-theme`（再回退已有合法 `data-theme` 或默认 `midnight`），并把合法值补写回 Cookie；
+ * 2) 否则读取 `localStorage` `wjh-theme`（再回退已有合法 `data-theme` 或默认 `shore`），并把合法值补写回 Cookie；
  * 3) 始终显式写入 `document.documentElement.dataset.theme` 并同步 `<meta name="theme-color">`。
  */
 export function initTheme(): ThemeId {
@@ -200,7 +201,14 @@ function subscribeForReact(onStoreChange: () => void): () => void {
   });
 }
 
+// 生产环境为纯客户端 createRoot()；在 jsdom 单测调用 renderToStaticMarkup() 时有意回读已设的 dataset.theme，无 DOM 时回落 DEFAULT_THEME。
 function getServerSnapshot(): ThemeId {
+  if (
+    typeof document !== "undefined" &&
+    isPublishedTheme(document.documentElement.dataset.theme)
+  ) {
+    return document.documentElement.dataset.theme;
+  }
   return DEFAULT_THEME;
 }
 

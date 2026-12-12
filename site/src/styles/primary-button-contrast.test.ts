@@ -11,7 +11,7 @@ import {
   stripCssCommentsPreservingLines,
 } from "../../scripts/css-rules.mjs";
 import { contrast, loadThemeVars, rgbOf } from "../../scripts/decor-contrast.mjs";
-import { DEFAULT_THEME, PUBLISHED_THEMES } from "../theme/theme";
+import { CSS_BASE_THEME, PUBLISHED_THEMES } from "../theme/theme";
 
 const SITE_DIR = resolve(__dirname, "../..");
 const AA_NORMAL_TEXT = 4.5;
@@ -191,7 +191,7 @@ export function evaluatePrimaryButtonTransitionContract(
   themeVarsByTheme: Record<string, Map<string, string>>,
 ): string[] {
   const violations: string[] = [];
-  for (const solidTheme of PUBLISHED_THEMES.filter((t) => t !== DEFAULT_THEME)) {
+  for (const solidTheme of PUBLISHED_THEMES.filter((t) => t !== CSS_BASE_THEME)) {
     const vars = themeVarsByTheme[solidTheme];
     const rest = parsePrimaryButtonBackground(vars, vars.get("--btn-primary-bg") ?? "");
     const hover = parsePrimaryButtonBackground(vars, vars.get("--btn-primary-hover-bg") ?? "");
@@ -206,16 +206,16 @@ export function evaluatePrimaryButtonTransitionContract(
     }
   }
 
-  const midnightVars = themeVarsByTheme[DEFAULT_THEME];
+  const midnightVars = themeVarsByTheme[CSS_BASE_THEME];
   const parsedByToken = new Map<string, ParsedPrimaryButtonBackground>();
   for (const token of ["--btn-primary-bg", "--btn-primary-hover-bg"] as const) {
     const parsed = parsePrimaryButtonBackground(midnightVars, midnightVars.get(token) ?? "");
     parsedByToken.set(token, parsed);
     if (!parsed.isGradient || parsed.stopRgbs.length < 3) {
-      violations.push(`${DEFAULT_THEME} ${token} 必须为三段式金属 linear-gradient`);
+      violations.push(`${CSS_BASE_THEME} ${token} 必须为三段式金属 linear-gradient`);
     }
     if (!parsed.fallbackColorRgb) {
-      violations.push(`${DEFAULT_THEME} ${token} 必须附带不透明 <'background-color'> 底色兜底以防切主题闪透明`);
+      violations.push(`${CSS_BASE_THEME} ${token} 必须附带不透明 <'background-color'> 底色兜底以防切主题闪透明`);
     }
   }
   const midRest = parsedByToken.get("--btn-primary-bg");
@@ -225,7 +225,7 @@ export function evaluatePrimaryButtonTransitionContract(
     midHover &&
     JSON.stringify(midRest.stopRgbs) === JSON.stringify(midHover.stopRgbs)
   ) {
-    violations.push(`${DEFAULT_THEME} 的 --btn-primary-bg 与 --btn-primary-hover-bg 渐变色标不得完全相同`);
+    violations.push(`${CSS_BASE_THEME} 的 --btn-primary-bg 与 --btn-primary-hover-bg 渐变色标不得完全相同`);
   }
   return violations;
 }

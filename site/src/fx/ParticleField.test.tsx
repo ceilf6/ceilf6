@@ -138,7 +138,8 @@ describe("ParticleField", () => {
       kind === "2d" ? ctxStub : null) as typeof HTMLCanvasElement.prototype.getContext);
     vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
 
-    // 1) full 档：切换主题原地缩放现有粒子速度，不重新调用 createField
+    // 1) full 档：锚定 midnight 起始倍率 1，切换主题原地缩放现有粒子速度，不重新调用 createField
+    setTheme("midnight");
     const { unmount } = render(<ParticleField count={3} />);
     expect(createSpy).toHaveBeenCalledTimes(1);
     const createdParticles = createSpy.mock.results[0]!.value as particlesMod.Particle[];

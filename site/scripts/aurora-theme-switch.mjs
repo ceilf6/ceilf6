@@ -53,8 +53,8 @@ export function parseThemesArg(argv) {
 }
 
 /**
- * 在启动静态服务与浏览器之前校验待切换主题：只接受有极光符号期望值的非默认主题。
- * midnight 是基线，每次都会先自动采样，不能再列入切换列表。
+ * 在启动静态服务与浏览器之前校验待切换主题：只接受有极光符号期望值的待切换主题。
+ * midnight 是极光 WebGL 加色回归固定采样基线（由 verify-aurora-contrast.mjs 显式写入 Cookie 采样，与运行期新访客默认主题 shore 解耦），不能再列入切换列表。
  */
 export function validateSwitchThemes(themes) {
   if (!Array.isArray(themes) || themes.length === 0) {

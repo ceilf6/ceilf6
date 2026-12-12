@@ -33,3 +33,4 @@
 | [0002](0002-creation-dialogue-first-ux-and-minimal-open-copy.md) | 会话详情默认纯对话视图、视口侧边常驻双向自动跟随与全站留白去约束文案准则 | 已采纳 | 2026-12-11 |
 | [0003](0003-creation-music-works-and-comment-namespace.md) | 研究创作音乐作品路由、独立媒体前缀与共用评论命名空间契约 | 已采纳 | 2026-12-11 |
 | [0004](0004-semantic-color-and-interactive-affordance-system.md) | 全站直觉化语义色彩体系与操作控件默认可点击性（Affordance）规范 | 已采纳 | 2026-12-11 |
+| [0005](0005-default-shore-theme-and-css-base-decoupling.md) | 新访客默认主题对齐为海滩（`shore`）并与 CSS `:root` 暗色基线解耦 | 已采纳 | 2026-12-12 |

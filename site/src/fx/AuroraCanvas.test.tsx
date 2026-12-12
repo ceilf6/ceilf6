@@ -69,6 +69,7 @@ describe("AuroraCanvas", () => {
   });
 
   it("页内连续切换 midnight -> shore -> forest 时在同一个 WebGL program 上原地重传颜色，且 uSign 依次传入 +1 -> -1 -> +1", () => {
+    setTheme("midnight");
     document.documentElement.style.setProperty("--aurora-base-rgb", "11, 18, 38");
     document.documentElement.style.setProperty("--aurora-1-rgb", "255, 192, 105");
     vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
