@@ -363,6 +363,83 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
                 real_nginx_t_dump
             )
         )
+        # Negative multi-section `nginx -T` regressions:
+        # 1) Back-to-back `include a; include b;` on the same line where `b` has unredacted `/api/` -> False!
+        same_line_dual_include_leak = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            "http { include /etc/nginx/a.conf; include /etc/nginx/b.conf; }\n"
+            "# configuration file /etc/nginx/a.conf:\n"
+            f"server {{ server_name a.test;\n{nginx_conf}\n}}\n"
+            "# configuration file /etc/nginx/b.conf:\n"
+            "server { server_name www.wangjinghong.com; location ^~ /api/ { proxy_pass http://127.0.0.1:8000; } }\n"
+        )
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                same_line_dual_include_leak
+            )
+        )
+        # 2) Cross-directory glob (`snippets/*.conf` MUST NOT match `snippets/sub/api.conf`!) -> False!
+        cross_dir_glob_leak = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            "http {\n"
+            "  server { server_name demo.test; include /etc/nginx/snippets/sub/api.conf; }\n"
+            "  server { server_name www.wangjinghong.com; include /etc/nginx/snippets/*.conf; location ^~ /api/ { proxy_pass http://127.0.0.1:8000; } }\n"
+            "}\n"
+            "# configuration file /etc/nginx/snippets/sub/api.conf:\n"
+            f"{nginx_conf}\n"
+        )
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                cross_dir_glob_leak
+            )
+        )
+        # 3) Quoted fake `include` string inside `add_header` MUST NOT inject snippet into unredacted server -> False!
+        quoted_include_leak = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            "http {\n"
+            "  server { server_name demo.test; include /etc/nginx/snippets/api.conf; }\n"
+            '  server { server_name www.wangjinghong.com; add_header X-Info "v; include /etc/nginx/snippets/api.conf; t"; location ^~ /api/ { proxy_pass http://127.0.0.1:8000; } }\n'
+            "}\n"
+            "# configuration file /etc/nginx/snippets/api.conf:\n"
+            f"{nginx_conf}\n"
+        )
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                quoted_include_leak
+            )
+        )
+        # 4) Exceeding MAX_NGINX_INCLUDE_DEPTH (18 nested levels) MUST fail-closed (`False`)!
+        deep_chain = [
+            "# configuration file /etc/nginx/nginx.conf:\nhttp {\n"
+            f"  server {{ server_name ok.test;\n{nginx_conf}\n  }}\n"
+            "  include /etc/nginx/d0.conf;\n}\n"
+        ]
+        for d_idx in range(18):
+            deep_chain.append(
+                f"# configuration file /etc/nginx/d{d_idx}.conf:\ninclude /etc/nginx/d{d_idx + 1}.conf;\n"
+            )
+        deep_chain.append(
+            "# configuration file /etc/nginx/d18.conf:\n"
+            "server { server_name www.wangjinghong.com; location ^~ /api/ { proxy_pass http://127.0.0.1:8000; } }\n"
+        )
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                "".join(deep_chain)
+            )
+        )
+        # 5) Unresolved non-glob literal `include` missing from sections MUST fail-closed (`False`)!
+        missing_literal_include = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            "http {\n"
+            f"  server {{ server_name ok.test;\n{nginx_conf}\n  }}\n"
+            "  include /etc/nginx/missing-vhost.conf;\n"
+            "}\n"
+        )
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                missing_literal_include
+            )
+        )
         # ExecStart pointing to gunicorn_conf.py.old -> REJECTED!
         self.assertFalse(
             remote_server._exec_start_has_exact_gunicorn_conf(

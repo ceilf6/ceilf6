@@ -16,7 +16,7 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 if not __package__:
     _SELF_DIR = str(Path(__file__).resolve().parent)
@@ -430,6 +430,13 @@ def _extract_nginx_server_blocks(clean_nginx: str) -> list[str]:
     return servers
 
 
+MAX_NGINX_INCLUDE_DEPTH = 16
+
+
+class _NginxIncludeExpandError(RuntimeError):
+    """Raised when an Nginx `include` directive cannot be safely expanded within depth/section bounds."""
+
+
 def _parse_nginx_dump_sections(
     raw_dump: str,
 ) -> tuple[str | None, dict[str, str]]:
@@ -437,18 +444,69 @@ def _parse_nginx_dump_sections(
     sections: dict[str, list[str]] = {}
     first_file: str | None = None
     current_file: str | None = None
+    skip_duplicate = False
     header_re = re.compile(r"^# configuration file (.+):\s*$")
     for line in raw_dump.splitlines():
         match = header_re.match(line)
         if match is not None:
-            current_file = match.group(1).strip()
+            candidate_file = match.group(1).strip()
             if first_file is None:
-                first_file = current_file
-            sections.setdefault(current_file, [])
+                first_file = candidate_file
+            if candidate_file in sections:
+                skip_duplicate = True
+                current_file = None
+            else:
+                skip_duplicate = False
+                current_file = candidate_file
+                sections[current_file] = []
             continue
-        if current_file is not None:
+        if current_file is not None and not skip_duplicate:
             sections[current_file].append(line)
     return first_file, {k: "\n".join(v) for k, v in sections.items()}
+
+
+def _has_glob_magic(pattern: str) -> bool:
+    return any(ch in pattern for ch in ("*", "?", "["))
+
+
+def _normalize_posix_path_parts(raw_path: str) -> tuple[str, ...]:
+    norm = str(PurePosixPath(raw_path))
+    return tuple(part for part in norm.split("/") if part and part != ".")
+
+
+def _nginx_glob_matches(candidate_path: str, full_pattern: str) -> bool:
+    """Match `candidate_path` against `full_pattern` with POSIX `glob(3)` / Nginx `ngx_read_glob` semantics."""
+    cand_parts = _normalize_posix_path_parts(candidate_path)
+    pat_parts = _normalize_posix_path_parts(full_pattern)
+    if len(cand_parts) != len(pat_parts):
+        return False
+    for seg, pat in zip(cand_parts, pat_parts):
+        if seg.startswith(".") and not pat.startswith("."):
+            return False
+        if not fnmatch.fnmatchcase(seg, pat):
+            return False
+    return True
+
+
+def _unquote_nginx_token(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
+        quote = token[0]
+        inner = token[1:-1]
+        out: list[str] = []
+        escaped = False
+        for ch in inner:
+            if escaped:
+                out.append(ch)
+                escaped = False
+                continue
+            if ch == "\\":
+                escaped = True
+                continue
+            if ch == quote:
+                break
+            out.append(ch)
+        return "".join(out)
+    return token
 
 
 def _expand_nginx_section_includes(
@@ -458,52 +516,169 @@ def _expand_nginx_section_includes(
     base_dir: Path,
     depth: int = 0,
 ) -> str:
+    """Quote-aware lexical scanner expanding all `include <pattern>;` directives fail-closed."""
     cleaned = _strip_nginx_comments(raw_text)
-    if depth >= 8 or not sections:
+    if not sections:
         return cleaned
-    include_re = re.compile(
-        r"(^|[;{}])(\s*)include\s+([^;\s]+)\s*;", re.MULTILINE
-    )
 
-    def _replace(match: re.Match[str]) -> str:
-        prefix = match.group(1)
-        ws = match.group(2)
-        raw_pattern = match.group(3).strip().strip("'\"")
-        full_pattern = (
-            raw_pattern
-            if raw_pattern.startswith("/")
-            else str(base_dir / raw_pattern)
-        )
-        matched_paths = [
-            path
-            for path in sections
-            if path == full_pattern or fnmatch.fnmatch(path, full_pattern)
-        ]
-        if not matched_paths:
-            return match.group(0)
-        expanded_parts = [
-            _expand_nginx_section_includes(
-                sections[path],
-                sections,
-                base_dir=base_dir,
-                depth=depth + 1,
-            )
-            for path in matched_paths
-        ]
-        return f"{prefix}{ws}" + "\n".join(expanded_parts)
+    out: list[str] = []
+    n = len(cleaned)
+    idx = 0
+    at_stmt_start = True
+    in_single = False
+    in_double = False
+    escaped = False
 
-    return include_re.sub(_replace, cleaned)
+    while idx < n:
+        ch = cleaned[idx]
+        if escaped:
+            out.append(ch)
+            escaped = False
+            idx += 1
+            continue
+        if ch == "\\" and (in_single or in_double):
+            out.append(ch)
+            escaped = True
+            idx += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            at_stmt_start = False
+            out.append(ch)
+            idx += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            at_stmt_start = False
+            out.append(ch)
+            idx += 1
+            continue
+
+        if not in_single and not in_double:
+            if ch.isspace():
+                out.append(ch)
+                idx += 1
+                continue
+            if ch in {";", "{", "}"}:
+                at_stmt_start = True
+                out.append(ch)
+                idx += 1
+                continue
+
+            if at_stmt_start and cleaned.startswith("include", idx):
+                after_kw = idx + len("include")
+                if after_kw < n and cleaned[after_kw].isspace():
+                    arg_idx = after_kw
+                    while arg_idx < n and cleaned[arg_idx].isspace():
+                        arg_idx += 1
+                    # Parse single argument token (quoted or unquoted) followed by optional whitespace and `;`
+                    tok_start = arg_idx
+                    if arg_idx < n and cleaned[arg_idx] in {"'", '"'}:
+                        q_char = cleaned[arg_idx]
+                        arg_idx += 1
+                        q_esc = False
+                        while arg_idx < n:
+                            c2 = cleaned[arg_idx]
+                            if q_esc:
+                                q_esc = False
+                                arg_idx += 1
+                                continue
+                            if c2 == "\\":
+                                q_esc = True
+                                arg_idx += 1
+                                continue
+                            if c2 == q_char:
+                                arg_idx += 1
+                                break
+                            arg_idx += 1
+                        else:
+                            raise _NginxIncludeExpandError(
+                                "Unterminated quoted path in Nginx include directive."
+                            )
+                        raw_tok = cleaned[tok_start:arg_idx]
+                    else:
+                        while (
+                            arg_idx < n
+                            and not cleaned[arg_idx].isspace()
+                            and cleaned[arg_idx] not in {";", "{", "}"}
+                        ):
+                            arg_idx += 1
+                        raw_tok = cleaned[tok_start:arg_idx]
+
+                    semi_idx = arg_idx
+                    while semi_idx < n and cleaned[semi_idx].isspace():
+                        semi_idx += 1
+                    if not raw_tok or semi_idx >= n or cleaned[semi_idx] != ";":
+                        raise _NginxIncludeExpandError(
+                            "Malformed Nginx include directive."
+                        )
+                    if depth >= MAX_NGINX_INCLUDE_DEPTH:
+                        raise _NginxIncludeExpandError(
+                            f"Nginx include nesting exceeded {MAX_NGINX_INCLUDE_DEPTH} levels."
+                        )
+
+                    raw_pattern = _unquote_nginx_token(raw_tok).strip()
+                    if not raw_pattern:
+                        raise _NginxIncludeExpandError(
+                            "Empty path in Nginx include directive."
+                        )
+                    full_pattern = (
+                        raw_pattern
+                        if raw_pattern.startswith("/")
+                        else str(base_dir / raw_pattern)
+                    )
+                    if _has_glob_magic(full_pattern):
+                        matched_paths = [
+                            path
+                            for path in sections
+                            if _nginx_glob_matches(path, full_pattern)
+                        ]
+                    else:
+                        norm_target = str(PurePosixPath(full_pattern))
+                        matched_paths = [
+                            path
+                            for path in sections
+                            if str(PurePosixPath(path)) == norm_target
+                        ]
+                        if not matched_paths:
+                            raise _NginxIncludeExpandError(
+                                f"Included Nginx file {full_pattern!r} missing from `nginx -T` dump."
+                            )
+
+                    for matched_path in matched_paths:
+                        out.append(
+                            _expand_nginx_section_includes(
+                                sections[matched_path],
+                                sections,
+                                base_dir=base_dir,
+                                depth=depth + 1,
+                            )
+                        )
+                        out.append("\n")
+                    at_stmt_start = True
+                    idx = semi_idx + 1
+                    continue
+
+            at_stmt_start = False
+
+        out.append(ch)
+        idx += 1
+
+    return "".join(out)
 
 
 def _has_active_server_collect_log_redaction(merged_nginx_text: str) -> bool:
     """Verify every API-serving `server { ... }` block in `nginx -T` enforces collect log suppression."""
     first_file, sections = _parse_nginx_dump_sections(merged_nginx_text)
     if first_file is not None and first_file in sections:
-        cleaned = _expand_nginx_section_includes(
-            sections[first_file],
-            sections,
-            base_dir=Path(first_file).parent,
-        )
+        try:
+            cleaned = _expand_nginx_section_includes(
+                sections[first_file],
+                sections,
+                base_dir=Path(first_file).parent,
+            )
+        except _NginxIncludeExpandError:
+            return False
     else:
         cleaned = _strip_nginx_comments(merged_nginx_text)
     server_bodies = _extract_nginx_server_blocks(cleaned)
@@ -692,10 +867,9 @@ def _validate_analytics_host_logging_preflight(
         raise DeployError(
             f"Analytics preflight failed: unable to execute `{effective_nginx_bin} -T` to verify active Nginx config: {exc}"
         ) from exc
-    merged_nginx_out = f"{nginx_dump.stdout}\n{nginx_dump.stderr}"
     if (
         nginx_dump.returncode != 0
-        or not _has_active_server_collect_log_redaction(merged_nginx_out)
+        or not _has_active_server_collect_log_redaction(nginx_dump.stdout)
     ):
         raise DeployError(
             "Analytics preflight failed: active merged Nginx configuration (`nginx -T`) failed validation or does not include "
