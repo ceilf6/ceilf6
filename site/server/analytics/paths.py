@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from functools import lru_cache
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -306,3 +307,52 @@ def classify_trackable_path(
         return "listed" if exists else "unlisted"
 
     return None
+
+
+def serialize_manifest_paths(
+    listed_dynamic_paths: Iterable[str],
+) -> tuple[str, str]:
+    """Return `(sha256_hex_digest, canonical_sorted_json)` for active listed dynamic paths."""
+    ordered = sorted(set(listed_dynamic_paths))
+    payload = json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return digest, payload
+
+
+def parse_manifest_paths(raw_json: str) -> frozenset[str]:
+    """Decode `Manifest.slugs` JSON back into normalized listed dynamic paths."""
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return frozenset()
+    if not isinstance(parsed, list):
+        return frozenset()
+    paths: set[str] = set()
+    for item in parsed:
+        if not isinstance(item, str) or not item:
+            continue
+        paths.add(item if item.startswith("/") else f"/blog/{item}")
+    return frozenset(paths)
+
+
+def verify_manifest_payload(
+    expected_digest: str, raw_json: str
+) -> frozenset[str] | None:
+    """Verify `raw_json` is canonical manifest JSON whose SHA-256 equals `expected_digest`."""
+    if not expected_digest or not isinstance(raw_json, str):
+        return None
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, list):
+        return None
+    paths: set[str] = set()
+    for item in parsed:
+        if not isinstance(item, str) or not item:
+            return None
+        paths.add(item if item.startswith("/") else f"/blog/{item}")
+    computed_digest, canonical_payload = serialize_manifest_paths(paths)
+    if computed_digest != expected_digest or raw_json != canonical_payload:
+        return None
+    return frozenset(paths)

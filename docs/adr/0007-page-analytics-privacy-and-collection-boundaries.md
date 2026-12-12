@@ -1,4 +1,4 @@
-# ADR-0007：页面访客量（UV/PV）统计的隐私最小化派生、采集契约与运维互斥边界
+# ADR-0007：页面访客量（UV/PV）统计的隐私最小化派生、采集契约、只读快照混合口径与连续前缀汇总边界
 
 - **状态**：已采纳
 - **日期**：2026-12-12
@@ -44,6 +44,11 @@
 5. **无损回滚与绑定配置的 `analytics-manage` 运维入口**：
    - `analytics.0001_initial` 的 5 张表均独立自包含、不向既有业务表添加任何外键，支持不带 `--restore-db` 的纯代码回退；
    - `deploy_release` 与 `rollback_release` 安装 `shared/analytics-manage` 时将生效的 `DeployConfig` 路径（`app_root`、`var_dir`、`lock_file`、`etc_env`）及非 `root` 服务账号/主组直接绑定至包装器默认常量；包装器对 `systemd-run` 固定传入脱敏 `--description` 并将 `--vid <uuid>` 改写为 `--vid-stdin` 经标准输入传递，确保原始访客 UUID 永不进入 `systemd`/`journald` 启动日志。
+6. **只读快照连接、精确/混合双口径统计与连续前缀汇总清理不变量**：
+   - **独立只读快照连接（`DATABASES["analytics_ro"]`）**：正常运行的文件型 SQLite 注册只读别名 `analytics_ro`（`transaction_mode="DEFERRED"` + `PRAGMA query_only=ON`），Django Admin 统计看板与 `analytics_inspect`（`--summary` / `--rollup` / `--raw-day` / `--vid-stdin`）统一在单一 `DEFERRED` 事务快照内完成全部查询——首条 `SELECT` 建立一致快照、全程不抢占 `IMMEDIATE` 写锁、不阻塞并发 `/api/analytics/collect/` 写入与 `analytics_rollup`；内存库或常规单元测试在无独立连接时自动降级为在只读守卫内以 `DEFERRED` 模式开启快照；
+   - **测试数据库环境变量隔离**：`DJANGO_TEST_SQLITE_FILE` 仅在 `manage.py test` 测试入口显式执行文件型 WAL 并发快照验证时生效，所有常规运行入口（WSGI/Gunicorn、`migrate`、`check`、`analytics_rollup` 等）一律忽略该变量并严格使用 `SQLITE_PATH`；且当 `DJANGO_TEST_SQLITE_FILE` 解析后与 `SQLITE_PATH`（或默认 `var/db.sqlite3`）重合时启动即 fail-closed 报错，防止测试建库/销毁误触业务数据库文件；
+   - **`exact` 与 `hybrid` 双口径及 PV 守恒不变量**：当 `State(id=1).raw_floor` 为 `NULL` 或查询 `start >= raw_floor` 时走 `exact` 口径，从 `PageVisit` 计算跨日精确去重 UV（`COUNT(DISTINCT visitor_key)`）、PV、人均浏览页数、未收录路径折叠（每页 50 条分页）与近保留期 Top 10 外部引荐域名；当 `start < raw_floor` 时走 `hybrid` 口径——若为**单日归档查询**（`start == end < raw_floor`），不存在跨日去重问题，直接从当日 `DailyPageStat` 精确恢复全站、各页面及未收录折叠的日 UV、日 PV 与 PV/UV（与趋势表及 `--rollup --day` 一致）；若为**多日跨归档区间**（`start < raw_floor` 且 `start < end`），因超保留期原始明细已清理、跨日去重 UV 不可由日 UV 相加恢复，区间 UV 与 PV/UV 明确显示 `—`（`None`），PV 由 `[start, min(end, raw_floor - 1)]` 的 `DailyPageStat` 与 `[raw_floor, end]` 的 `PageVisit` 分段精确相加；曾在归档段入表、后从 `content_manifest.json` 下架的历史文章将其原始保留段访问一并归入该 `historical` 行并从未收录汇总/趋势中剔除，严格保证 `全站 PV == 各页面行 PV 之和 + 未收录折叠 PV` 以及各路径日趋势求和与表格明细一致；单页趋势对归档日依据 `RollupDay.manifest_digest -> Manifest.slugs` 严格区分真实 `0` 访问（当日已在清单内）与不可恢复 `—`（当日尚未纳入清单，SVG 折线在此处断开不伪造零点）；
+   - **清单摘要与正文校验、逐行汇总完整性校验及单调连续前缀清理**：`analytics_rollup` 仅处理已结束的 `Asia/Shanghai` 自然日（`day < today` 且 `day >= raw_floor`）；当保留期内清单摘要变化、`Manifest.slugs` 规范化 JSON 与 `digest` 不匹配或 `DailyPageStat` 逐行 `(path, uv, pv)` 完整性校验未通过时自动修复当前 `Manifest` 并按原始明细重算汇总；`analytics_inspect --rollup` 总览同步统计已结束但缺失 `RollupDay` 标记的原始保留日（`missing_markers` 计入 `pending_recompute`）；过期原始明细清理（`> ANALYTICS_RETAIN_DAYS = 180`）在写事务内仅扫描 `day <= cutoff` 的过期候选日（无过期数据时零全表聚合即刻返回，绝不长持写锁超过采集预算），并在校验 `Manifest.slugs` SHA-256 一致且使用独立 SQL 聚合逐日逐行核验汇总 `(path, uv, pv)` 完全相等后，仅删除首个未就绪日之前的**连续前缀**（`day <= cutoff` 且 `day < first_unready`），单调推进 `State(id=1).raw_floor = max(existing_floor, max_deleted_day + 1)`；`analytics_inspect --raw-day` 采用同一套独立于汇总器的 SQL `COUNT(DISTINCT)` / `SUM()` 聚合路径，供线上验收与巡检做双实现交叉核对。
 
 ## 站主判断
 

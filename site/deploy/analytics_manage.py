@@ -300,57 +300,94 @@ def _sanitize_subcommand_args(
 
     sanitized: list[str] = []
     vid_value: str | None = None
-    saw_vid_flag = False
-    saw_day_flag = False
+    inspect_mode: str | None = None
+    day_clean: str | None = None
+    raw_day_clean: str | None = None
     idx = 0
     while idx < len(raw_list):
         token = raw_list[idx]
         if token == "--vid":
-            if saw_vid_flag:
+            if inspect_mode is not None:
                 raise AnalyticsManageError(
-                    "Duplicate --vid / --vid-stdin option."
+                    "Conflicting or duplicate inspection mode options."
                 )
             if idx + 1 >= len(raw_list):
                 raise AnalyticsManageError("--vid requires a UUID value.")
             vid_value = _validate_canonical_uuid_silent(raw_list[idx + 1])
-            saw_vid_flag = True
+            inspect_mode = "vid"
             sanitized.append("--vid-stdin")
             idx += 2
             continue
         if token.startswith("--vid="):
-            if saw_vid_flag:
+            if inspect_mode is not None:
                 raise AnalyticsManageError(
-                    "Duplicate --vid / --vid-stdin option."
+                    "Conflicting or duplicate inspection mode options."
                 )
             vid_value = _validate_canonical_uuid_silent(token.split("=", 1)[1])
-            saw_vid_flag = True
+            inspect_mode = "vid"
             sanitized.append("--vid-stdin")
             idx += 1
             continue
         if token == "--vid-stdin":
-            if saw_vid_flag:
+            if inspect_mode is not None:
                 raise AnalyticsManageError(
-                    "Duplicate --vid / --vid-stdin option."
+                    "Conflicting or duplicate inspection mode options."
                 )
-            saw_vid_flag = True
+            inspect_mode = "vid"
             sanitized.append("--vid-stdin")
             idx += 1
             continue
+        if token == "--summary":
+            if inspect_mode is not None:
+                raise AnalyticsManageError(
+                    "Conflicting or duplicate inspection mode options."
+                )
+            inspect_mode = "summary"
+            sanitized.append("--summary")
+            idx += 1
+            continue
+        if token == "--rollup":
+            if inspect_mode is not None:
+                raise AnalyticsManageError(
+                    "Conflicting or duplicate inspection mode options."
+                )
+            inspect_mode = "rollup"
+            sanitized.append("--rollup")
+            idx += 1
+            continue
+        if token == "--raw-day":
+            if inspect_mode is not None or idx + 1 >= len(raw_list):
+                raise AnalyticsManageError(
+                    "Invalid, conflicting, or duplicate --raw-day option."
+                )
+            raw_day_clean = _validate_iso_day_silent(raw_list[idx + 1])
+            inspect_mode = "raw_day"
+            sanitized.extend(["--raw-day", raw_day_clean])
+            idx += 2
+            continue
+        if token.startswith("--raw-day="):
+            if inspect_mode is not None:
+                raise AnalyticsManageError(
+                    "Conflicting or duplicate --raw-day option."
+                )
+            raw_day_clean = _validate_iso_day_silent(token.split("=", 1)[1])
+            inspect_mode = "raw_day"
+            sanitized.extend(["--raw-day", raw_day_clean])
+            idx += 1
+            continue
         if token == "--day":
-            if saw_day_flag or idx + 1 >= len(raw_list):
+            if day_clean is not None or idx + 1 >= len(raw_list):
                 raise AnalyticsManageError(
                     "Missing or duplicate --day option."
                 )
             day_clean = _validate_iso_day_silent(raw_list[idx + 1])
-            saw_day_flag = True
             sanitized.extend(["--day", day_clean])
             idx += 2
             continue
         if token.startswith("--day="):
-            if saw_day_flag:
+            if day_clean is not None:
                 raise AnalyticsManageError("Duplicate --day option.")
             day_clean = _validate_iso_day_silent(token.split("=", 1)[1])
-            saw_day_flag = True
             sanitized.extend(["--day", day_clean])
             idx += 1
             continue
@@ -359,9 +396,17 @@ def _sanitize_subcommand_args(
             "Unsupported or malformed option for analytics_inspect."
         )
 
-    if not saw_vid_flag:
+    if inspect_mode is None:
         raise AnalyticsManageError(
-            "analytics_inspect requires either --vid-stdin or --vid <uuid>."
+            "analytics_inspect requires one of --vid, --vid-stdin, --summary, --rollup, or --raw-day."
+        )
+    if inspect_mode == "summary" and day_clean is None:
+        raise AnalyticsManageError(
+            "analytics_inspect --summary requires --day YYYY-MM-DD."
+        )
+    if inspect_mode == "raw_day" and day_clean is not None:
+        raise AnalyticsManageError(
+            "analytics_inspect --raw-day cannot be combined with --day."
         )
 
     stdin_bytes = (

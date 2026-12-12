@@ -35,4 +35,4 @@
 | [0004](0004-semantic-color-and-interactive-affordance-system.md) | 全站直觉化语义色彩体系与操作控件默认可点击性（Affordance）规范 | 已采纳 | 2026-12-11 |
 | [0005](0005-default-shore-theme-and-css-base-decoupling.md) | 新访客默认主题对齐为海滩（`shore`）并与 CSS `:root` 暗色基线解耦 | 已采纳 | 2026-12-12 |
 | [0006](0006-unified-theme-linked-vector-favicons.md) | 全站所有页面统一三主题联动自然意象矢量图标与 `/favicon.ico` 兜底 | 已采纳 | 2026-12-12 |
-| [0007](0007-page-analytics-privacy-and-collection-boundaries.md) | 页面访客量（UV/PV）统计的隐私最小化派生、采集契约与运维互斥边界 | 已采纳 | 2026-12-12 |
+| [0007](0007-page-analytics-privacy-and-collection-boundaries.md) | 页面访客量（UV/PV）统计的隐私最小化派生、采集契约、只读快照混合口径与连续前缀汇总边界 | 已采纳 | 2026-12-12 |

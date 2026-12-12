@@ -57,6 +57,9 @@ jobs:
       - name: Django server tests
         working-directory: site/server
         run: python manage.py test
+      - name: SQLite WAL read-snapshot concurrency tests
+        working-directory: site/server
+        run: DJANGO_TEST_SQLITE_FILE="$RUNNER_TEMP/analytics-snapshot.sqlite3" python manage.py test analytics.tests.test_snapshot
       - name: Server deployment sandbox regressions
         working-directory: site
         run: python -m unittest discover -s deploy/tests -t .

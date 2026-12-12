@@ -70,6 +70,8 @@ def _isolated_env(tmp_path: Path, **overrides: str) -> dict[str, str]:
         _VISITOR_SALT_ENV,
         "DJANGO_ALLOWED_HOSTS",
         "SQLITE_PATH",
+        "DJANGO_TEST_SQLITE_FILE",
+        "_WJH_RUNNING_TESTS",
         "DJANGO_CACHE_PATH",
         "DJANGO_TRUSTED_PROXY_COUNT",
         "DJANGO_EMAIL_BACKEND",
@@ -826,6 +828,150 @@ class RuntimeSettingsSecurityTests(SimpleTestCase):
             self.assertTrue(expected_dir.is_dir())
             self.assertEqual(
                 stat.S_IMODE(expected_dir.stat().st_mode), 0o700
+            )
+
+    def test_analytics_ro_alias_and_test_sqlite_file_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ceilf6-aro-iso-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            runtime_db = (tmp_path / "runtime-prod.sqlite3").resolve()
+            stray_test_db = (tmp_path / "stray-test.sqlite3").resolve()
+
+            # 1. resolve_runtime_settings and non-test entrypoints completely ignore DJANGO_TEST_SQLITE_FILE
+            cfg = resolve_runtime_settings(
+                {
+                    "DJANGO_DEBUG": "true",
+                    "SQLITE_PATH": str(runtime_db),
+                    "DJANGO_TEST_SQLITE_FILE": str(stray_test_db),
+                    "DJANGO_CACHE_PATH": ":memory:",
+                },
+                base_dir=tmp_path,
+            )
+            self.assertEqual(cfg.sqlite_name, runtime_db)
+            self.assertFalse(stray_test_db.exists())
+
+            env_runtime = _isolated_env(
+                tmp_path,
+                DJANGO_DEBUG="true",
+                SQLITE_PATH=str(runtime_db),
+                DJANGO_TEST_SQLITE_FILE=str(stray_test_db),
+            )
+            probe_runtime = _run_python_code(
+                "import django, os; "
+                "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings'); "
+                "django.setup(); "
+                "from django.conf import settings; "
+                "from pathlib import Path; "
+                f"assert Path(settings.DATABASES['default']['NAME']).resolve() == Path({str(runtime_db)!r}).resolve(); "
+                "assert settings.ANALYTICS_READ_DB_ALIAS == 'analytics_ro'; "
+                "assert settings.DATABASES['analytics_ro']['OPTIONS']['transaction_mode'] == 'DEFERRED'; "
+                "assert 'PRAGMA query_only=ON' in settings.DATABASES['analytics_ro']['OPTIONS']['init_command']",
+                env=env_runtime,
+            )
+            self.assertEqual(
+                probe_runtime.returncode,
+                0,
+                msg=f"Runtime analytics_ro probe failed:\n{probe_runtime.stdout}\n{probe_runtime.stderr}",
+            )
+
+            # Even `manage.py check` ignores DJANGO_TEST_SQLITE_FILE even if DJANGO_TEST_SQLITE_FILE == SQLITE_PATH
+            env_check_same = _isolated_env(
+                tmp_path,
+                DJANGO_DEBUG="true",
+                SQLITE_PATH=str(runtime_db),
+                DJANGO_TEST_SQLITE_FILE=str(runtime_db),
+            )
+            check_proc = _run_manage("check", env=env_check_same)
+            self.assertEqual(
+                check_proc.returncode,
+                0,
+                msg=f"manage.py check failed:\n{check_proc.stdout}\n{check_proc.stderr}",
+            )
+
+            # 2. `manage.py test` with DJANGO_TEST_SQLITE_FILE colliding with SQLITE_PATH fails closed without deleting runtime_db
+            runtime_db.write_bytes(b"sentinel-runtime-sqlite-payload")
+            colliding_test = _run_manage(
+                "test",
+                "analytics.tests.test_snapshot",
+                env=env_check_same,
+            )
+            self.assertNotEqual(colliding_test.returncode, 0)
+            self.assertIn("DJANGO_TEST_SQLITE_FILE", colliding_test.stderr)
+            self.assertEqual(
+                runtime_db.read_bytes(), b"sentinel-runtime-sqlite-payload"
+            )
+
+            # 3. Collision via `.env` (neither SQLITE_PATH nor DJANGO_TEST_SQLITE_FILE in process env) ALSO fails closed (`r03-seat02-R1`)
+            colliding_dotenv = tmp_path / ".env.colliding"
+            colliding_dotenv.write_text(
+                "DJANGO_DEBUG=true\n"
+                f"SQLITE_PATH={runtime_db}\n"
+                f"DJANGO_TEST_SQLITE_FILE={runtime_db}\n",
+                encoding="utf-8",
+            )
+            env_from_dotenv_only = _isolated_env(
+                tmp_path,
+                DJANGO_DOTENV_PATH=str(colliding_dotenv),
+            )
+            env_from_dotenv_only.pop("SQLITE_PATH", None)
+            env_from_dotenv_only.pop("DJANGO_TEST_SQLITE_FILE", None)
+            dotenv_colliding_test = _run_manage(
+                "test",
+                "--noinput",
+                "analytics.tests.test_snapshot",
+                env=env_from_dotenv_only,
+            )
+            self.assertNotEqual(dotenv_colliding_test.returncode, 0)
+            self.assertIn(
+                "DJANGO_TEST_SQLITE_FILE", dotenv_colliding_test.stderr
+            )
+            self.assertEqual(
+                runtime_db.read_bytes(), b"sentinel-runtime-sqlite-payload"
+            )
+
+            # 3b. `samefile()` collision protection (hardlink on Linux/macOS + case-variant alias on case-insensitive FS, `r04-seat02-R1`)
+            hardlink_alias = tmp_path / "hardlink-runtime-alias.sqlite3"
+            os.link(runtime_db, hardlink_alias)
+            samefile_candidates = [hardlink_alias]
+            case_alias = tmp_path / "RUNTIME-PROD.sqlite3"
+            if case_alias.exists() and os.path.samefile(case_alias, runtime_db):
+                samefile_candidates.append(case_alias)
+            for alias_candidate in samefile_candidates:
+                env_samefile = _isolated_env(
+                    tmp_path,
+                    DJANGO_DEBUG="true",
+                    SQLITE_PATH=str(runtime_db),
+                    DJANGO_TEST_SQLITE_FILE=str(alias_candidate),
+                )
+                samefile_proc = _run_manage(
+                    "test",
+                    "--noinput",
+                    "analytics.tests.test_snapshot",
+                    env=env_samefile,
+                )
+                self.assertNotEqual(samefile_proc.returncode, 0)
+                self.assertIn("DJANGO_TEST_SQLITE_FILE", samefile_proc.stderr)
+                self.assertEqual(
+                    runtime_db.read_bytes(), b"sentinel-runtime-sqlite-payload"
+                )
+
+            # 4. `manage.py test` WITHOUT DJANGO_TEST_SQLITE_FILE uses `default` read alias even when SQLITE_PATH is a file
+            env_file_sqlite_test = _isolated_env(
+                tmp_path,
+                DJANGO_DEBUG="true",
+                SQLITE_PATH=str(runtime_db),
+            )
+            normal_test = _run_manage(
+                "test",
+                "analytics.tests.test_stats_rollup_admin",
+                env=env_file_sqlite_test,
+            )
+            self.assertEqual(
+                normal_test.returncode,
+                0,
+                msg=f"File SQLITE_PATH normal test run failed:\n{normal_test.stdout}\n{normal_test.stderr}",
+            )
+            self.assertEqual(
+                runtime_db.read_bytes(), b"sentinel-runtime-sqlite-payload"
             )
 
     def test_production_mode_accepts_strong_key_and_rejects_empty_or_wildcard_hosts(

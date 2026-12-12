@@ -1,0 +1,323 @@
+{% extends "admin/base_site.html" %}
+{% load static %}
+
+{% block extrahead %}
+  {{ block.super }}
+  <script src="{% static 'analytics/admin_optout.js' %}" defer></script>
+  <style>
+    .wjh-analytics-wrap { display: grid; gap: 20px; max-width: 1120px; }
+    .wjh-analytics-toolbar {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+      justify-content: space-between; padding: 12px 14px;
+      border: 1px solid var(--hairline-color, #d8dee4); border-radius: 6px;
+      background: var(--darkened-bg, #f8f9fa);
+    }
+    .wjh-analytics-presets { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .wjh-preset-link {
+      display: inline-block; padding: 5px 11px; border-radius: 4px;
+      border: 1px solid var(--border-color, #ccc); text-decoration: none;
+    }
+    .wjh-preset-link.is-active {
+      background: var(--primary, #417690); color: var(--primary-fg, #fff);
+      border-color: var(--primary, #417690); font-weight: 600;
+    }
+    .wjh-analytics-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .wjh-analytics-cards {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px;
+    }
+    .wjh-stat-card {
+      padding: 14px 16px; border: 1px solid var(--hairline-color, #d8dee4);
+      border-radius: 6px; background: var(--body-bg, #fff);
+    }
+    .wjh-stat-label { font-size: 12px; color: var(--body-quiet-color, #666); margin-bottom: 6px; }
+    .wjh-stat-value { font-size: 26px; font-weight: 700; line-height: 1.2; }
+    .wjh-analytics-note {
+      font-size: 13px; color: var(--body-quiet-color, #555);
+      padding: 10px 14px; border-left: 3px solid var(--primary, #417690);
+      background: var(--darkened-bg, #f8f9fa);
+    }
+    .wjh-analytics-section {
+      border: 1px solid var(--hairline-color, #d8dee4); border-radius: 6px;
+      padding: 14px 16px; background: var(--body-bg, #fff);
+    }
+    .wjh-analytics-section h2 { margin-top: 0; margin-bottom: 10px; font-size: 16px; }
+    .wjh-analytics-table { width: 100%; border-collapse: collapse; }
+    .wjh-analytics-table th, .wjh-analytics-table td {
+      padding: 8px 10px; text-align: left;
+      border-bottom: 1px solid var(--hairline-color, #e5e7eb);
+    }
+    .wjh-analytics-table th.num, .wjh-analytics-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .wjh-badge {
+      display: inline-block; font-size: 11px; padding: 2px 6px; border-radius: 3px;
+      background: var(--darkened-bg, #eef2f6); color: var(--body-quiet-color, #555);
+      margin-left: 6px;
+    }
+    .wjh-svg-box { width: 100%; overflow-x: auto; margin-bottom: 12px; }
+    .wjh-optout-bar {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      justify-content: space-between;
+    }
+  </style>
+{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">首页</a> &rsaquo; 页面访问统计（UV / PV）
+</div>
+{% endblock %}
+
+{% block content %}
+<div class="wjh-analytics-wrap" data-testid="analytics-dashboard">
+  <div class="wjh-analytics-toolbar">
+    <div class="wjh-analytics-presets">
+      {% for key, label, href in preset_links %}
+        <a href="{{ href }}" class="wjh-preset-link {% if report.range_key == key %}is-active{% endif %}">{{ label }}</a>
+      {% endfor %}
+    </div>
+
+    <form method="get" class="wjh-analytics-form">
+      <input type="hidden" name="range" value="custom">
+      <label>起始 <input type="date" name="start" value="{{ start_iso }}" required></label>
+      <label>结束 <input type="date" name="end" value="{{ end_iso }}" required></label>
+      <label>趋势页面
+        <select name="path">
+          {% for p in report.selectable_paths %}
+            <option value="{{ p }}" {% if p == report.selected_path %}selected{% endif %}>
+              {% if p == sitewide_path_const %}全站（*）{% elif p == unlisted_path_const %}未收录路径合并（/blog/*unlisted）{% else %}{{ p }}{% endif %}
+            </option>
+          {% endfor %}
+        </select>
+      </label>
+      <button type="submit" class="button">查询自定义区间</button>
+    </form>
+  </div>
+
+  <div class="wjh-analytics-note">
+    <strong>区间：</strong>{{ start_iso }} 至 {{ end_iso }}（共 {{ span_days }} 个自然日） ·
+    <strong>数据模式：</strong>{% if report.mode == "exact" %}精确模式（原始明细表跨日去重）{% elif report.overview.uv != None %}归档单日模式（历史日汇总表精确单日 UV / PV）{% else %}混合模式（含历史日汇总表 + 原始明细表，跨日区间 UV 不可合并去重显示为「—」）{% endif %} ·
+    <strong>原始保留水位（raw_floor）：</strong>{% if report.raw_floor %}{{ report.raw_floor|date:"Y-m-d" }}{% else %}NULL（全部原始明细完整保留）{% endif %}<br>
+    <span>口径说明：同一浏览器存储上下文（未清除站点数据）在区间内多次访问同一页面计 1 人（UV）；清缓存、多设备或不同浏览器 profile 会重复计数。不采集原始 IP、原始访客 UUID 或完整来源 URL。</span>
+  </div>
+
+  <div class="wjh-analytics-cards">
+    <div class="wjh-stat-card">
+      <div class="wjh-stat-label">区间全站去重访客数（UV）</div>
+      <div class="wjh-stat-value" data-testid="overview-uv">
+        {% if report.overview.uv is None %}—{% else %}{{ report.overview.uv }}{% endif %}
+      </div>
+    </div>
+    <div class="wjh-stat-card">
+      <div class="wjh-stat-label">区间全站浏览次数（PV）</div>
+      <div class="wjh-stat-value" data-testid="overview-pv">{{ report.overview.pv }}</div>
+    </div>
+    <div class="wjh-stat-card">
+      <div class="wjh-stat-label">人均浏览页数（PV / UV）</div>
+      <div class="wjh-stat-value" data-testid="overview-ratio">
+        {{ report.overview.pv_per_uv_display }}
+      </div>
+    </div>
+  </div>
+
+  <section class="wjh-analytics-section">
+    <h2>
+      每日趋势：
+      {% if report.selected_path == sitewide_path_const %}
+        全站（<code>*</code>）
+      {% elif report.selected_path == unlisted_path_const %}
+        未收录文章路径（<code>{{ unlisted_path_const }}</code>）
+      {% else %}
+        <code>{{ report.selected_path }}</code>
+        （<a href="{{ sitewide_trend_href }}">切回全站趋势</a>）
+      {% endif %}
+    </h2>
+
+    <div class="wjh-svg-box">
+      <svg viewBox="0 0 {{ report.trend_svg.width }} {{ report.trend_svg.height }}" width="100%" height="180" role="img" aria-label="每日 UV 与 PV 趋势折线图">
+        <line x1="42" y1="16" x2="702" y2="16" stroke="#e5e7eb" stroke-width="1" />
+        <line x1="42" y1="154" x2="702" y2="154" stroke="#9ca3af" stroke-width="1" />
+        <text x="36" y="20" text-anchor="end" font-size="11" fill="#6b7280">{{ report.trend_svg.max_y }}</text>
+        <text x="36" y="158" text-anchor="end" font-size="11" fill="#6b7280">0</text>
+        <text x="42" y="174" text-anchor="start" font-size="11" fill="#6b7280">{{ start_iso }}</text>
+        <text x="702" y="174" text-anchor="end" font-size="11" fill="#6b7280">{{ end_iso }}</text>
+
+        {% for poly in report.trend_svg.pv_polylines %}
+          <polyline fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 3" points="{{ poly }}" />
+        {% endfor %}
+        {% for pt in report.trend_svg.pv_points %}
+          <circle cx="{{ pt.x }}" cy="{{ pt.y }}" r="3" fill="#94a3b8">
+            <title>{{ pt.day|date:"Y-m-d" }} PV: {{ pt.value }}</title>
+          </circle>
+        {% endfor %}
+
+        {% for poly in report.trend_svg.uv_polylines %}
+          <polyline fill="none" stroke="#2563eb" stroke-width="2.2" points="{{ poly }}" />
+        {% endfor %}
+        {% for pt in report.trend_svg.uv_points %}
+          <circle cx="{{ pt.x }}" cy="{{ pt.y }}" r="3.2" fill="#2563eb">
+            <title>{{ pt.day|date:"Y-m-d" }} UV: {{ pt.value }}</title>
+          </circle>
+        {% endfor %}
+      </svg>
+    </div>
+
+    <table class="wjh-analytics-table" data-testid="daily-trend-table">
+      <thead>
+        <tr>
+          <th>日期</th>
+          <th class="num">当日 UV</th>
+          <th class="num">当日 PV</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for pt in report.daily_trend %}
+          <tr>
+            <td>{{ pt.day|date:"Y-m-d" }}</td>
+            <td class="num">{% if pt.uv is None %}—{% else %}{{ pt.uv }}{% endif %}</td>
+            <td class="num">{% if pt.pv is None %}—{% else %}{{ pt.pv }}{% endif %}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="wjh-analytics-section">
+    <h2>各页面访问明细</h2>
+    <table class="wjh-analytics-table" data-testid="page-breakdown-table">
+      <thead>
+        <tr>
+          <th>页面路径</th>
+          <th>分类</th>
+          <th class="num">区间 UV</th>
+          <th class="num">区间 PV</th>
+          <th>趋势</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in page_rows_display %}
+          <tr>
+            <td>
+              {% if item.row.link_href %}
+                <a href="{{ item.row.link_href }}" target="_blank" rel="noopener">{{ item.row.path }}</a>
+              {% else %}
+                <code>{{ item.row.path }}</code>
+              {% endif %}
+            </td>
+            <td>
+              {% if item.row.kind == "static" %}
+                静态页面
+              {% elif item.row.kind == "listed" %}
+                已收录内容
+              {% else %}
+                历史文章（已不在清单）
+              {% endif %}
+            </td>
+            <td class="num">{% if item.row.uv is None %}—{% else %}{{ item.row.uv }}{% endif %}</td>
+            <td class="num">{{ item.row.pv }}</td>
+            <td><a href="{{ item.trend_href }}">单页趋势</a></td>
+          </tr>
+        {% empty %}
+          {% if not report.unlisted.has_data %}
+            <tr>
+              <td colspan="5">该区间暂无页面访问数据。</td>
+            </tr>
+          {% endif %}
+        {% endfor %}
+
+        {% if report.unlisted.has_data %}
+          <tr data-testid="unlisted-folded-row">
+            <td>
+              <code>{{ unlisted_path_const }}</code>
+              <span class="wjh-badge">原始段 {{ report.unlisted.raw_path_count }} 条路径</span>
+              {% if report.unlisted.rollup_merged_days > 0 %}
+                <span class="wjh-badge">含 {{ report.unlisted.rollup_merged_days }} 天汇总合并数据（无路径明细）</span>
+              {% endif %}
+            </td>
+            <td>未收录文章路径（折叠）</td>
+            <td class="num">{% if report.unlisted.uv is None %}—{% else %}{{ report.unlisted.uv }}{% endif %}</td>
+            <td class="num">{{ report.unlisted.pv }}</td>
+            <td><a href="{{ unlisted_trend_href }}">合并趋势</a></td>
+          </tr>
+        {% endif %}
+      </tbody>
+    </table>
+
+    {% if report.unlisted.raw_path_count > 0 %}
+      <details style="margin-top: 12px;" {% if unlisted_default_open %}open{% endif %}>
+        <summary style="cursor: pointer; font-weight: 600;">
+          展开未收录路径明细（共 {{ report.unlisted.raw_path_count }} 条，明细覆盖 {{ report.unlisted.raw_coverage_start|date:"Y-m-d" }} 起，第 {{ report.unlisted.page }} / {{ report.unlisted.total_pages }} 页）
+        </summary>
+        <table class="wjh-analytics-table" style="margin-top: 8px;" data-testid="unlisted-detail-table">
+          <thead>
+            <tr>
+              <th>未收录路径</th>
+              <th class="num">原始段 UV</th>
+              <th class="num">原始段 PV</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for urow in report.unlisted.detail_items %}
+              <tr>
+                <td><code>{{ urow.path }}</code></td>
+                <td class="num">{% if urow.uv is None %}—{% else %}{{ urow.uv }}{% endif %}</td>
+                <td class="num">{{ urow.pv }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+        {% if report.unlisted.total_pages > 1 %}
+          <div style="margin-top: 8px; display: flex; gap: 10px; align-items: center;">
+            {% if unlisted_prev_href %}<a href="{{ unlisted_prev_href }}">&laquo; 上一页</a>{% endif %}
+            <span>第 {{ report.unlisted.page }} / {{ report.unlisted.total_pages }} 页</span>
+            {% if unlisted_next_href %}<a href="{{ unlisted_next_href }}">下一页 &raquo;</a>{% endif %}
+          </div>
+        {% endif %}
+      </details>
+    {% endif %}
+  </section>
+
+  <section class="wjh-analytics-section">
+    <h2>
+      外部来源域名 Top 10
+      {% if report.mode == "hybrid" and not report.referrer_empty_rollup_only and report.raw_segment_start %}
+        <span class="wjh-badge">仅统计原始明细覆盖区间：{{ report.raw_segment_start|date:"Y-m-d" }} 至 {{ end_iso }}</span>
+      {% endif %}
+    </h2>
+    {% if report.referrer_empty_rollup_only %}
+      <p data-testid="referrers-rollup-only-empty">该区间仅有每日汇总，无来源数据。</p>
+    {% elif report.top_referrers %}
+      <table class="wjh-analytics-table" data-testid="top-referrers-table">
+        <thead>
+          <tr>
+            <th>外部来源域名</th>
+            <th class="num">来源 UV</th>
+            <th class="num">来源 PV</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for ref in report.top_referrers %}
+            <tr>
+              <td><code>{{ ref.referrer_host }}</code></td>
+              <td class="num">{{ ref.uv }}</td>
+              <td class="num">{{ ref.pv }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p>该区间暂无外部来源域名记录。</p>
+    {% endif %}
+  </section>
+
+  <section class="wjh-analytics-section">
+    <div class="wjh-optout-bar">
+      <div>
+        <strong>站长本地浏览器排除开关</strong>
+        <div id="wjh-admin-optout-status" style="font-size: 13px; color: var(--body-quiet-color, #555); margin-top: 4px;">
+          正在读取浏览器 localStorage 状态…
+        </div>
+      </div>
+      <button type="button" id="wjh-admin-optout-btn" class="button">排除本浏览器</button>
+    </div>
+  </section>
+</div>
+{% endblock %}

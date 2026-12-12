@@ -311,7 +311,11 @@
 read -rs WJH_VID && printf '%s\n' "$WJH_VID" | /opt/wangjinghong/shared/analytics-manage analytics_inspect --vid-stdin [--day YYYY-MM-DD]; unset WJH_VID
 ```
 
-> 注：非交互自动化验收脚本也可传入 `--vid <uuid>`（包装器会严格校验参数白名单并自动改写为 `--vid-stdin` 经标准输入传给子进程）。包装器白名单同时预留了 `analytics_rollup` 子命令，将在后续汇总与后台步骤（S3）落地后启用。
+> 注：非交互自动化验收脚本也可传入 `--vid <uuid>`（包装器会严格校验参数白名单并自动改写为 `--vid-stdin` 经标准输入传给子进程）。包装器白名单同时支持以下只读核查与每日汇总命令：
+> - `/opt/wangjinghong/shared/analytics-manage analytics_inspect --summary --day YYYY-MM-DD`（与 Django Admin 统计看板共用同一 `stats.py` 只读快照引擎输出单日摘要）
+> - `/opt/wangjinghong/shared/analytics-manage analytics_inspect --rollup [--day YYYY-MM-DD]`（独立于 `stats.py` 校验 `RollupDay` 标记、汇总行完整性、`pending_recompute` / `corrupt` 状态与 `raw_floor` 水位）
+> - `/opt/wangjinghong/shared/analytics-manage analytics_inspect --raw-day YYYY-MM-DD`（以独立 SQL `COUNT(DISTINCT)` / `SUM()` 直接聚合原始 `PageVisit` 表，供与 `--rollup --day` 逐行交叉核对）
+> - `/opt/wangjinghong/shared/analytics-manage analytics_rollup [--retain-days 180]`（在发布排他锁下汇总已结束自然日、重算保留期内清单变更或损坏日，并在逐日核验汇总完整性后按连续前缀清理超期原始行、单调推进 `raw_floor`）
 
 - 包装器内部先获取 `/var/lock/wangjinghong-server-deploy.lock` 排他锁（与发布、回退、恢复互斥），在锁内检查 `/opt/wangjinghong/shared/.maintenance` 维护屏障，再通过 `systemd-run --wait --pipe --collect` 以与 `wangjinghong-api.service` 完全一致的 `User=www-data`、`Environment=` 及 `EnvironmentFile=/etc/wangjinghong/server.env` 属性运行当前激活版本的 `manage.py`。
 - **严禁**以 `root` 身份直接执行 `manage.py` 打开生产 SQLite 数据库（会生成 `root` 属主的 `-wal`/`-shm` 文件，导致 `www-data` API 进程失去写权限）；也**严禁**在未加载 `/etc/wangjinghong/server.env` 的情况下直接执行 `manage.py`（会落入开发默认库与开发默认盐）。

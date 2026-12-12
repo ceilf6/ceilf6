@@ -742,7 +742,10 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
             [leak_uuid],
             ["--vid", "not-a-valid-uuid-probe"],
             ["--vid", leak_uuid, "--unknown-flag"],
-            ["--day", "2026-12-12"],  # missing --vid / --vid-stdin
+            ["--day", "2026-12-12"],  # missing mode flag
+            ["--summary"],  # --summary requires --day
+            ["--raw-day", "2026-12-12", "--day", "2026-12-12"],  # conflicting --day
+            ["--rollup", "--summary", "--day", "2026-12-12"],  # conflicting modes
         ):
             with self.subTest(bad_inspect_args=bad_inspect_args):
                 with self.assertRaises(
@@ -753,6 +756,19 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
                     )
                 self.assertNotIn(leak_uuid, str(arg_err.exception))
                 self.assertNotIn("not-a-valid-uuid-probe", str(arg_err.exception))
+
+        # Valid S3 analytics_inspect modes (`--summary --day`, `--rollup`, `--rollup --day`, `--raw-day`)
+        for ok_inspect_args in (
+            ["--summary", "--day", "2026-12-12"],
+            ["--rollup"],
+            ["--rollup", "--day=2026-12-12"],
+            ["--raw-day", "2026-12-12"],
+        ):
+            cmd_ok, stdin_ok = analytics_manage.prepare_systemd_run(
+                "analytics_inspect", ok_inspect_args, env={}
+            )
+            self.assertIsNone(stdin_ok)
+            self.assertIn("analytics_inspect", cmd_ok)
 
     def test_rejects_unknown_subcommands_and_forbids_non_contract_overrides(
         self,
@@ -1315,6 +1331,21 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
                 msg=f"analytics-manage failed:\nstdout={ok_proc.stdout}\nstderr={ok_proc.stderr}",
             )
             self.assertIn("count=0", ok_proc.stdout)
+
+            rollup_inspect_proc = subprocess.run(
+                [str(installed), "analytics_inspect", "--rollup"],
+                env=minimal_exec_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                rollup_inspect_proc.returncode,
+                0,
+                msg=f"analytics-manage --rollup failed:\nstdout={rollup_inspect_proc.stdout}\nstderr={rollup_inspect_proc.stderr}",
+            )
+            self.assertIn("total_markers=0", rollup_inspect_proc.stdout)
+            self.assertIn("pending_recompute=0", rollup_inspect_proc.stdout)
+            self.assertIn("raw_floor=NULL", rollup_inspect_proc.stdout)
         finally:
             os.chmod(active_server_dir, 0o755)
 
