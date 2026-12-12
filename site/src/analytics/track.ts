@@ -356,12 +356,34 @@ export function isTrackingDisabled(): boolean {
   return disabled;
 }
 
+function stripConsumedOptoutFromLocation(expectedFlag: string): void {
+  if (typeof window === "undefined" || !window.location || !window.history) {
+    return;
+  }
+  const currentSearch = window.location.search;
+  if (!currentSearch) {
+    return;
+  }
+  const liveParams = new URLSearchParams(
+    currentSearch.startsWith("?") ? currentSearch.slice(1) : currentSearch,
+  );
+  if (liveParams.get(OPTOUT_QUERY_PARAM) !== expectedFlag) {
+    return;
+  }
+  liveParams.delete(OPTOUT_QUERY_PARAM);
+  const nextQuery = liveParams.toString();
+  const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ""}${window.location.hash || ""}`;
+  if (typeof window.history.replaceState === "function") {
+    window.history.replaceState(window.history.state, "", nextUrl);
+  }
+}
+
 /**
  * Synchronously apply `?wjh_optout=1|0` before React renders.
  * Sets in-memory `optoutOverride` first, then persists to `localStorage`; once persistence
  * succeeds, clears `optoutOverride` back to `null` so cross-tab `localStorage` remains
- * the single source of truth (retaining `lastKnownOptout` as fail-closed fallback if a later
- * storage read throws, and keeping `optoutOverride` when persistence itself failed).
+ * the single source of truth and strips `wjh_optout` from the current URL via
+ * `history.replaceState` so refreshing an older tab cannot undo a subsequent opt-out choice.
  */
 export function applyOptoutQuery(search: string): void {
   try {
@@ -377,12 +399,14 @@ export function applyOptoutQuery(search: string): void {
       optoutOverride = true;
       if (safeSet(OPTOUT_STORAGE_KEY, "1")) {
         optoutOverride = null;
+        stripConsumedOptoutFromLocation("1");
       }
     } else if (flag === "0") {
       lastKnownOptout = false;
       optoutOverride = false;
       if (safeRemove(OPTOUT_STORAGE_KEY)) {
         optoutOverride = null;
+        stripConsumedOptoutFromLocation("0");
       }
     }
   } catch {

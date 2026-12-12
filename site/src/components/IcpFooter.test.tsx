@@ -132,7 +132,7 @@ describe("IcpFooter & 访问统计说明", () => {
     expect(notice?.textContent).toContain("去重访客数（UV）");
     expect(notice?.textContent).toContain("统计采集接口关闭访问日志");
     expect(notice?.textContent).toContain("在线统计库中的原始访问明细保留最近 180 个自然日");
-    expect(notice?.textContent).toContain("灾备快照最多滚动保留最近 10 份");
+    expect(notice?.textContent).toContain("后端发布与数据库恢复前生成的源站本地全库灾备快照默认合计滚动保留最近 10 份");
     expect(notice?.textContent).toContain("localStorage");
     expect(notice?.textContent).toContain("GPC / DNT");
   });
