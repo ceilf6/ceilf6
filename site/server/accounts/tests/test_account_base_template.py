@@ -9,11 +9,19 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import BadRequest, PermissionDenied
 from django.template import Context, engines
-from django.test import Client, RequestFactory, SimpleTestCase, TestCase
-from django.urls import reverse
+from django.test import (
+    Client,
+    RequestFactory,
+    SimpleTestCase,
+    TestCase,
+    override_settings,
+)
+from django.urls import clear_url_caches, path, reverse
 from django.views.defaults import bad_request, permission_denied
 
+import config.urls as root_urlconf
 from accounts.tests.helpers import gen_test_credential
+from config.middleware import NO_STORE_CACHE_CONTROL
 from config.views import server_error_view
 
 STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.DOTALL)
@@ -292,9 +300,46 @@ class AccountThemeCookieRenderingTests(TestCase):
             self.assertEqual(res_403.status_code, 403)
             self._assert_head_has_theme_favicons(res_403.content.decode("utf-8"), expected_theme)
 
-            res_500 = server_error_view(req)
+            with self.assertNumQueries(0):
+                res_500 = server_error_view(req)
             self.assertEqual(res_500.status_code, 500)
+            self.assertEqual(res_500["Cache-Control"], NO_STORE_CACHE_CONTROL)
+            self.assertIn("cookie", {v.strip().lower() for v in res_500.get("Vary", "").split(",")})
             self._assert_head_has_theme_favicons(res_500.content.decode("utf-8"), expected_theme)
+
+        # 1b) Real URLconf handler500 end-to-end dispatch under DEBUG=False with zero DB queries
+        def _controlled_crash(_request):
+            raise RuntimeError("controlled exception to exercise config.urls.handler500")
+
+        orig_urlpatterns = list(root_urlconf.urlpatterns)
+        root_urlconf.urlpatterns = orig_urlpatterns + [
+            path("__probe_handler500__/", _controlled_crash),
+        ]
+        clear_url_caches()
+        try:
+            with override_settings(DEBUG=False):
+                crash_client = Client(raise_request_exception=False)
+                for cookie_val, expected_theme in cases:
+                    if cookie_val is None:
+                        crash_client.cookies.pop("wjh_theme", None)
+                    else:
+                        crash_client.cookies["wjh_theme"] = cookie_val
+                    with self.assertNumQueries(0):
+                        res_crash = crash_client.get("/__probe_handler500__/")
+                    self.assertEqual(res_crash.status_code, 500)
+                    self.assertEqual(res_crash["Cache-Control"], NO_STORE_CACHE_CONTROL)
+                    vary_set = {
+                        v.strip().lower()
+                        for v in res_crash.get("Vary", "").split(",")
+                        if v.strip()
+                    }
+                    self.assertIn("cookie", vary_set)
+                    crash_html = res_crash.content.decode("utf-8")
+                    self.assertIn(f'<html lang="zh-CN" data-theme="{expected_theme}">', crash_html)
+                    self._assert_head_has_theme_favicons(crash_html, expected_theme)
+        finally:
+            root_urlconf.urlpatterns = orig_urlpatterns
+            clear_url_caches()
 
         # 2) Bare 500.html rendered with completely empty Context() safely falls back to shore
         tpl_500 = engines["django"].engine.get_template("500.html")

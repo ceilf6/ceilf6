@@ -6,6 +6,12 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 import { collectFiles } from "./css-rules.mjs";
+import {
+  SOURCE_HASH_TEXT_KEYWORD,
+  computeSvgSourceSha256,
+  readPngTextChunks,
+  verifyFaviconIcoSourceSync,
+} from "./build-favicon-ico.mjs";
 import { contrast } from "./decor-contrast.mjs";
 import { MIME_BY_EXT, startStaticDistServer } from "./verify-aurora-contrast.mjs";
 
@@ -218,6 +224,10 @@ test("2) site/public/favicon.ico 包含 16x16 与 32x32 RGBA PNG 帧、像素圆
   assert.equal(count, 2, "favicon.ico 须包含 16x16 与 32x32 两帧");
 
   const seenSizes = new Set();
+  const expectedShoreSvgHash = computeSvgSourceSha256(
+    readFileSync(resolve(PUBLIC_DIR, "favicon-shore.svg"), "utf8"),
+  );
+  verifyFaviconIcoSourceSync();
   for (let i = 0; i < count; i++) {
     const entryOff = 6 + i * 16;
     const entryW = buf[entryOff] || 256;
@@ -226,7 +236,13 @@ test("2) site/public/favicon.ico 包含 16x16 与 32x32 RGBA PNG 帧、像素圆
     const imageOff = buf.readUInt32LE(entryOff + 12);
     assert.ok(imageOff >= 6 + count * 16 && imageOff + bytesInRes <= buf.length, `ICO 帧 #${i} 字节范围越界`);
 
-    const decoded = decodePngRgba(buf.subarray(imageOff, imageOff + bytesInRes));
+    const frameSlice = buf.subarray(imageOff, imageOff + bytesInRes);
+    assert.equal(
+      readPngTextChunks(frameSlice)[SOURCE_HASH_TEXT_KEYWORD],
+      expectedShoreSvgHash,
+      `ICO 帧 #${i} 源 SVG 哈希与当前 favicon-shore.svg 失配`,
+    );
+    const decoded = decodePngRgba(frameSlice);
     assert.equal(decoded.width, entryW, `ICO 目录宽 ${entryW} 与 PNG IHDR 宽 ${decoded.width} 不一致`);
     assert.equal(decoded.height, entryH, `ICO 目录高 ${entryH} 与 PNG IHDR 高 ${decoded.height} 不一致`);
     seenSizes.add(`${decoded.width}x${decoded.height}`);

@@ -2,13 +2,13 @@
 /**
  * 从默认海滩矢量图标 `site/public/favicon-shore.svg` 可复现生成多尺寸 `site/public/favicon.ico`（16x16 + 32x32 8-bit RGBA PNG 帧）。
  *
- * 栅格化优先级：
- * 1) 优先复用仓库浏览器门禁既有的 `launchChromeWithCdp({ headless: true })`，以透明默认背景 + 精确 1x 视口截图；
- * 2) 无 Chrome 环境时依次探测 `rsvg-convert` / `magick` / `convert`；全部缺失立即报错退出。
+ * 每一帧内嵌标准 PNG `tEXt` 元数据块（`favicon-source-sha256\0<hex>`），使 `favicon-assets.test.mjs` 与
+ * `node site/scripts/build-favicon-ico.mjs --check` 无需外部渲染二进制即可在 CI 上确定性拦截源 SVG 与 `.ico` 失配。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +20,100 @@ const PUBLIC_DIR = resolve(SITE_DIR, "public");
 const DEFAULT_SRC_SVG = resolve(PUBLIC_DIR, "favicon-shore.svg");
 const DEFAULT_OUT_ICO = resolve(PUBLIC_DIR, "favicon.ico");
 const ICO_SIZES = [16, 32];
+export const SOURCE_HASH_TEXT_KEYWORD = "favicon-source-sha256";
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+export function computeSvgSourceSha256(svgContent) {
+  const normalized = String(svgContent).replace(/\r\n/g, "\n").trim();
+  return createHash("sha256").update(normalized, "utf8").digest("hex");
+}
+
+export function injectPngTextChunk(pngBuf, keyword, textValue) {
+  assert.ok(pngBuf.length > 33 && pngBuf.subarray(0, 8).equals(PNG_SIG), "无效 PNG 签名");
+  const payload = Buffer.concat([
+    Buffer.from(keyword, "latin1"),
+    Buffer.from([0]),
+    Buffer.from(textValue, "latin1"),
+  ]);
+  const typeBuf = Buffer.from("tEXt", "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(payload.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, payload])), 0);
+  const textChunk = Buffer.concat([lenBuf, typeBuf, payload, crcBuf]);
+
+  let offset = 8;
+  const beforeIend = [pngBuf.subarray(0, 8)];
+  let iendChunk = null;
+  while (offset < pngBuf.length) {
+    const len = pngBuf.readUInt32BE(offset);
+    const type = pngBuf.subarray(offset + 4, offset + 8).toString("ascii");
+    const chunkEnd = offset + 12 + len;
+    const rawChunk = pngBuf.subarray(offset, chunkEnd);
+    if (type === "IEND") {
+      iendChunk = rawChunk;
+      break;
+    }
+    if (type === "tEXt") {
+      const data = pngBuf.subarray(offset + 8, offset + 8 + len);
+      const nul = data.indexOf(0);
+      const existingKey = nul >= 0 ? data.subarray(0, nul).toString("latin1") : "";
+      if (existingKey === keyword) {
+        offset = chunkEnd;
+        continue;
+      }
+    }
+    beforeIend.push(rawChunk);
+    offset = chunkEnd;
+  }
+  assert.ok(iendChunk, "PNG 缺少 IEND chunk");
+  return Buffer.concat([...beforeIend, textChunk, iendChunk]);
+}
+
+export function readPngTextChunks(pngBuf) {
+  assert.ok(pngBuf.length > 33 && pngBuf.subarray(0, 8).equals(PNG_SIG), "无效 PNG 签名");
+  const out = {};
+  let offset = 8;
+  while (offset + 8 <= pngBuf.length) {
+    const len = pngBuf.readUInt32BE(offset);
+    const type = pngBuf.subarray(offset + 4, offset + 8).toString("ascii");
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > pngBuf.length) break;
+    if (type === "tEXt") {
+      const data = pngBuf.subarray(dataStart, dataEnd);
+      const nul = data.indexOf(0);
+      if (nul > 0) {
+        out[data.subarray(0, nul).toString("latin1")] = data.subarray(nul + 1).toString("latin1");
+      }
+    } else if (type === "IEND") {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+  return out;
+}
 
 export function packPngFramesIntoIco(frames) {
   assert.ok(Array.isArray(frames) && frames.length > 0, "ICO 至少需要 1 个 PNG 帧");
@@ -93,9 +187,11 @@ function rasterizeSvgWithCliFallback(svgPath, sizes) {
     if (hasCmd("rsvg-convert")) {
       return sizes.map((size) => {
         const outPng = join(tmpDir, `${size}.png`);
-        const res = spawnSync("rsvg-convert", ["-w", String(size), "-h", String(size), "-f", "png", "-o", outPng, svgPath], {
-          encoding: "utf8",
-        });
+        const res = spawnSync(
+          "rsvg-convert",
+          ["-w", String(size), "-h", String(size), "-f", "png", "-o", outPng, svgPath],
+          { encoding: "utf8" },
+        );
         if (res.status !== 0) throw new Error(`rsvg-convert 失败: ${res.stderr}`);
         return { size, png: readFileSync(outPng) };
       });
@@ -119,12 +215,37 @@ function rasterizeSvgWithCliFallback(svgPath, sizes) {
   }
 }
 
+export function verifyFaviconIcoSourceSync({
+  srcSvgPath = DEFAULT_SRC_SVG,
+  outIcoPath = DEFAULT_OUT_ICO,
+} = {}) {
+  assert.ok(existsSync(srcSvgPath), `缺少源 SVG: ${srcSvgPath}`);
+  assert.ok(existsSync(outIcoPath), `缺少 favicon.ico: ${outIcoPath}`);
+  const expectedHash = computeSvgSourceSha256(readFileSync(srcSvgPath, "utf8"));
+  const buf = readFileSync(outIcoPath);
+  const count = buf.readUInt16LE(4);
+  assert.ok(count >= 1, "favicon.ico 无有效图像帧");
+  for (let i = 0; i < count; i++) {
+    const entryOff = 6 + i * 16;
+    const bytesInRes = buf.readUInt32LE(entryOff + 8);
+    const imageOff = buf.readUInt32LE(entryOff + 12);
+    const chunks = readPngTextChunks(buf.subarray(imageOff, imageOff + bytesInRes));
+    assert.equal(
+      chunks[SOURCE_HASH_TEXT_KEYWORD],
+      expectedHash,
+      `favicon.ico 第 #${i} 帧源哈希 (${chunks[SOURCE_HASH_TEXT_KEYWORD] ?? "missing"}) 与当前 favicon-shore.svg (${expectedHash}) 不一致，请运行 node site/scripts/build-favicon-ico.mjs`,
+    );
+  }
+  return { expectedHash, count };
+}
+
 export async function buildFaviconIco({
   srcSvgPath = DEFAULT_SRC_SVG,
   outIcoPath = DEFAULT_OUT_ICO,
   sizes = ICO_SIZES,
 } = {}) {
   const svgMarkup = readFileSync(srcSvgPath, "utf8");
+  const sourceHash = computeSvgSourceSha256(svgMarkup);
   let hasChrome = false;
   try {
     findChromeBinary();
@@ -132,17 +253,28 @@ export async function buildFaviconIco({
   } catch {
     hasChrome = false;
   }
-  const frames = hasChrome
+  const rawFrames = hasChrome
     ? await rasterizeSvgWithChrome(svgMarkup, sizes)
     : rasterizeSvgWithCliFallback(srcSvgPath, sizes);
+  const frames = rawFrames.map(({ size, png }) => ({
+    size,
+    png: injectPngTextChunk(png, SOURCE_HASH_TEXT_KEYWORD, sourceHash),
+  }));
   const icoBuf = packPngFramesIntoIco(frames);
   writeFileSync(outIcoPath, icoBuf);
-  return { outIcoPath, bytes: icoBuf.length, sizes: frames.map((f) => f.size) };
+  return { outIcoPath, bytes: icoBuf.length, sizes: frames.map((f) => f.size), sourceHash };
 }
 
 if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
-  const result = await buildFaviconIco();
-  process.stdout.write(
-    `Generated ${result.outIcoPath} (${result.bytes} bytes, sizes=${result.sizes.join(",")})\n`,
-  );
+  if (process.argv.includes("--check")) {
+    const checked = verifyFaviconIcoSourceSync();
+    process.stdout.write(
+      `[build-favicon-ico --check] OK (${checked.count} frames match favicon-shore.svg sha256=${checked.expectedHash})\n`,
+    );
+  } else {
+    const result = await buildFaviconIco();
+    process.stdout.write(
+      `Generated ${result.outIcoPath} (${result.bytes} bytes, sizes=${result.sizes.join(",")}, sha256=${result.sourceHash})\n`,
+    );
+  }
 }
