@@ -26,6 +26,19 @@ function splitTopLevelArgs(input: string): string[] {
   return out;
 }
 
+/** 找到起始开括号 `(` 匹配的闭括号下标 */
+function findMatchingCloseParen(input: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < input.length; i++) {
+    if (input[i] === "(") depth++;
+    else if (input[i] === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 /** 将不透明令牌表达式（var(--accent-gold*) 或 rgb(var(--*-rgb))）递归解析为 [R, G, B] */
 function resolveOpaqueStopRgb(vars: Map<string, string>, rawExpr: string): number[] {
   const trimmed = rawExpr.trim();
@@ -44,19 +57,46 @@ function resolveOpaqueStopRgb(vars: Map<string, string>, rawExpr: string): numbe
   throw new Error(`主按钮背景只允许不透明令牌或 rgb(var(--*-rgb)) 色标，无法解析: ${rawExpr}`);
 }
 
+export interface ParsedPrimaryButtonBackground {
+  isGradient: boolean;
+  /** 渐变色标（纯色时为单元素数组） */
+  stopRgbs: number[][];
+  /** 渐变层后的 <'background-color'> 不透明底色兜底（纯色或未声明时为 null） */
+  fallbackColorRgb: number[] | null;
+}
+
 /**
- * 提取主按钮背景令牌中的全部色标 RGB：
- * - 纯色（如 forest / shore 的 `var(--accent-gold)`）返回单元素数组；
- * - 线性渐变（如 midnight 的 `linear-gradient(180deg, ... 0%, ... 52%, ... 100%)`）解析每一个色标并返回全部 RGB。
+ * 解析主按钮背景令牌：
+ * - 纯色（如 forest / shore 的 `var(--accent-gold)`）：`isGradient = false`；
+ * - 线性渐变（如 midnight 的 `linear-gradient(180deg, ...) var(--accent-gold)`）：
+ *   用括号平衡提取 `linear-gradient(...)` 内全部色标，同时解析末尾可选的 `<'background-color'>` 兜底色。
  */
-export function extractPrimaryButtonStopRgbs(vars: Map<string, string>, rawBg: string): number[][] {
+export function parsePrimaryButtonBackground(
+  vars: Map<string, string>,
+  rawBg: string,
+): ParsedPrimaryButtonBackground {
   const trimmed = rawBg.replace(/\s+/g, " ").trim();
-  const gradMatch = /^linear-gradient\(\s*([\s\S]+)\s*\)$/i.exec(trimmed);
-  if (!gradMatch) {
-    return [resolveOpaqueStopRgb(vars, trimmed)];
+  const prefixMatch = /^linear-gradient\(/i.exec(trimmed);
+  if (!prefixMatch) {
+    if (/gradient\s*\(/i.test(trimmed)) {
+      throw new Error(`不支持的渐变函数（仅允许 linear-gradient）: ${rawBg}`);
+    }
+    return {
+      isGradient: false,
+      stopRgbs: [resolveOpaqueStopRgb(vars, trimmed)],
+      fallbackColorRgb: null,
+    };
   }
 
-  const args = splitTopLevelArgs(gradMatch[1]);
+  const openIdx = prefixMatch[0].length - 1;
+  const closeIdx = findMatchingCloseParen(trimmed, openIdx);
+  if (closeIdx < 0) {
+    throw new Error(`linear-gradient 括号未闭合: ${rawBg}`);
+  }
+
+  const inner = trimmed.slice(openIdx + 1, closeIdx).trim();
+  const tail = trimmed.slice(closeIdx + 1).trim();
+  const args = splitTopLevelArgs(inner);
   if (args.length < 2) {
     throw new Error(`linear-gradient 参数不足: ${rawBg}`);
   }
@@ -67,8 +107,7 @@ export function extractPrimaryButtonStopRgbs(vars: Map<string, string>, rawBg: s
     throw new Error(`linear-gradient 至少需要 2 个色标: ${rawBg}`);
   }
 
-  return stopTokens.map((token) => {
-    // 剥离尾部位置百分比或长度（如 `0%`, `52%`, `100%`, `12px`）
+  const stopRgbs = stopTokens.map((token) => {
     const colorExpr = token
       .replace(/(?:\s+-?\d+(?:\.\d+)?(?:%|px|rem|em)){1,2}\s*$/i, "")
       .trim();
@@ -77,11 +116,23 @@ export function extractPrimaryButtonStopRgbs(vars: Map<string, string>, rawBg: s
     }
     return resolveOpaqueStopRgb(vars, colorExpr);
   });
+
+  const fallbackColorRgb = tail ? resolveOpaqueStopRgb(vars, tail) : null;
+  return {
+    isGradient: true,
+    stopRgbs,
+    fallbackColorRgb,
+  };
+}
+
+export function extractPrimaryButtonStopRgbs(vars: Map<string, string>, rawBg: string): number[][] {
+  const parsed = parsePrimaryButtonBackground(vars, rawBg);
+  return parsed.fallbackColorRgb ? [...parsed.stopRgbs, parsed.fallbackColorRgb] : parsed.stopRgbs;
 }
 
 /**
  * 校验三套主题主按钮在静止态（`--btn-primary-bg`）与悬停/键盘聚焦共用态（`--btn-primary-hover-bg`）
- * 下每一个背景色标与 `--on-accent` 文字的 WCAG 2.1 AA 对比度（>= 4.5:1）。
+ * 下每一个背景色标（含渐变后的不透明底色兜底）与 `--on-accent` 文字的 WCAG 2.1 AA 对比度（>= 4.5:1）。
  */
 export function evaluatePrimaryButtonContrast(
   themeVarsByTheme: Record<string, Map<string, string>>,
@@ -120,18 +171,65 @@ export function evaluatePrimaryButtonContrast(
   return violations;
 }
 
-describe("主操作按钮金属渐变与纯色令牌对比度门禁（--btn-primary-*）", () => {
-  it("midnight / forest / shore 三主题的静止态与悬停（含键盘聚焦共用态）所有背景色标对比 --on-accent 均 >= 4.5:1", () => {
+/**
+ * 校验各主题主按钮背景过渡契约：
+ * - forest / shore 必须使用纯色令牌（无 gradient）且静止/悬停两态 RGB 不同，保证 `background:` 简写落入
+ *   `background-color`，使 `.creation-lock-submit` 与 `.tokensig-btn` 的 `background-color 0.18s ease` 悬停插值过渡真实生效；
+ * - midnight 使用 `linear-gradient(...)` 金属渐变（悬停时 `background-image` 直接切换色标），并必须附带不透明
+ *   `<'background-color'>` 底色兜底，避免从星夜切往纯色主题时 `background-color` 从透明闪断。
+ */
+export function evaluatePrimaryButtonTransitionContract(
+  themeVarsByTheme: Record<string, Map<string, string>>,
+): string[] {
+  const violations: string[] = [];
+  for (const solidTheme of ["forest", "shore"] as const) {
+    const vars = themeVarsByTheme[solidTheme];
+    const rest = parsePrimaryButtonBackground(vars, vars.get("--btn-primary-bg") ?? "");
+    const hover = parsePrimaryButtonBackground(vars, vars.get("--btn-primary-hover-bg") ?? "");
+    if (rest.isGradient || hover.isGradient) {
+      violations.push(
+        `${solidTheme} 的 --btn-primary-bg / --btn-primary-hover-bg 必须保持纯色以使 background-color 0.18s 悬停过渡生效`,
+      );
+      continue;
+    }
+    if (rest.stopRgbs[0].join(",") === hover.stopRgbs[0].join(",")) {
+      violations.push(`${solidTheme} 的 --btn-primary-bg 与 --btn-primary-hover-bg 纯色相同，悬停无颜色过渡`);
+    }
+  }
+
+  const midnightVars = themeVarsByTheme.midnight;
+  for (const token of ["--btn-primary-bg", "--btn-primary-hover-bg"] as const) {
+    const parsed = parsePrimaryButtonBackground(midnightVars, midnightVars.get(token) ?? "");
+    if (!parsed.isGradient || parsed.stopRgbs.length < 3) {
+      violations.push(`midnight ${token} 必须为三段式金属 linear-gradient`);
+    }
+    if (!parsed.fallbackColorRgb) {
+      violations.push(`midnight ${token} 必须附带不透明 <'background-color'> 底色兜底以防切主题闪透明`);
+    }
+  }
+  return violations;
+}
+
+describe("主操作按钮金属渐变与纯色令牌对比度及过渡契约门禁（--btn-primary-*）", () => {
+  it("midnight / forest / shore 三主题的静止态与悬停（含键盘聚焦共用态）所有背景色标及底色兜底对比 --on-accent 均 >= 4.5:1", () => {
     const themeVars = loadThemeVars();
-    expect(extractPrimaryButtonStopRgbs(themeVars.midnight, themeVars.midnight.get("--btn-primary-bg")!)).toHaveLength(3);
-    expect(extractPrimaryButtonStopRgbs(themeVars.midnight, themeVars.midnight.get("--btn-primary-hover-bg")!)).toHaveLength(3);
+    const midRest = parsePrimaryButtonBackground(themeVars.midnight, themeVars.midnight.get("--btn-primary-bg")!);
+    const midHover = parsePrimaryButtonBackground(
+      themeVars.midnight,
+      themeVars.midnight.get("--btn-primary-hover-bg")!,
+    );
+    expect(midRest.stopRgbs).toHaveLength(3);
+    expect(midRest.fallbackColorRgb).toEqual([236, 200, 120]);
+    expect(midHover.stopRgbs).toHaveLength(3);
+    expect(midHover.fallbackColorRgb).toEqual([244, 214, 146]);
     expect(extractPrimaryButtonStopRgbs(themeVars.forest, themeVars.forest.get("--btn-primary-bg")!)).toHaveLength(1);
     expect(extractPrimaryButtonStopRgbs(themeVars.shore, themeVars.shore.get("--btn-primary-bg")!)).toHaveLength(1);
 
     expect(evaluatePrimaryButtonContrast(themeVars)).toEqual([]);
+    expect(evaluatePrimaryButtonTransitionContract(themeVars)).toEqual([]);
   });
 
-  it("反例：将星夜金属渐变暗面 --accent-gold-deep-rgb 调暗至跌破 4.5:1（或混入半透明色标）时门禁必须报错", () => {
+  it("反例：星夜暗面跌破 4.5:1、混入半透明色标、缺失切主题不透明底色兜底，或纯色主题被误改为渐变导致 0.18s 过渡失效时均报错", () => {
     const themeVars = loadThemeVars();
     const mutatedMidnight = new Map(themeVars.midnight);
     // rgb(92, 74, 36) 与星夜 --on-accent rgb(11, 18, 38) 的对比度约为 2.21:1 < 4.5:1
@@ -147,7 +245,7 @@ describe("主操作按钮金属渐变与纯色令牌对比度门禁（--btn-prim
     const semiTransparent = new Map(themeVars.midnight);
     semiTransparent.set(
       "--btn-primary-hover-bg",
-      "linear-gradient(180deg, rgba(var(--accent-gold-rgb), 0.4) 0%, var(--accent-gold) 100%)",
+      "linear-gradient(180deg, rgba(var(--accent-gold-rgb), 0.4) 0%, var(--accent-gold) 100%) var(--accent-gold-light)",
     );
     expect(() =>
       evaluatePrimaryButtonContrast({
@@ -155,13 +253,38 @@ describe("主操作按钮金属渐变与纯色令牌对比度门禁（--btn-prim
         midnight: semiTransparent,
       }),
     ).toThrow(/主按钮背景只允许不透明令牌/);
+
+    const noFallbackMidnight = new Map(themeVars.midnight);
+    noFallbackMidnight.set(
+      "--btn-primary-bg",
+      "linear-gradient(180deg, var(--accent-gold-light) 0%, var(--accent-gold) 52%, rgb(var(--accent-gold-deep-rgb)) 100%)",
+    );
+    expect(
+      evaluatePrimaryButtonTransitionContract({
+        ...themeVars,
+        midnight: noFallbackMidnight,
+      }),
+    ).toEqual([expect.stringMatching(/midnight --btn-primary-bg 必须附带不透明/)]);
+
+    const brokenForest = new Map(themeVars.forest);
+    brokenForest.set(
+      "--btn-primary-bg",
+      "linear-gradient(180deg, var(--accent-gold-light) 0%, var(--accent-gold) 100%)",
+    );
+    expect(
+      evaluatePrimaryButtonTransitionContract({
+        ...themeVars,
+        forest: brokenForest,
+      }),
+    ).toEqual([expect.stringMatching(/forest.*必须保持纯色以使 background-color 0\.18s 悬停过渡生效/)]);
   });
 
-  it("三个实心主行动按钮（.tokensig-btn-primary / .creation-primary-play-btn / .creation-lock-submit）均接入 --btn-primary-* 且保留解锁按钮颜色过渡", () => {
+  it("三个实心主行动按钮接入 --btn-primary-*，且 .creation-lock-submit / .tokensig-btn 保留供 forest 与 shore 纯色主题生效的 background-color 0.18s 过渡声明", () => {
     const tokenSigCss = readFileSync(resolve(SITE_DIR, "src/pages/TokenSig.css"), "utf8");
     const creationWorkCss = readFileSync(resolve(SITE_DIR, "src/pages/CreationWork.css"), "utf8");
     const creationSessionCss = readFileSync(resolve(SITE_DIR, "src/pages/CreationSession.css"), "utf8");
 
+    expect(tokenSigCss).toMatch(/\.tokensig-btn\s*\{[^}]*background-color\s+0\.18s\s+ease/);
     expect(tokenSigCss).toMatch(
       /\.tokensig-btn-primary\s*\{[^}]*background:\s*var\(--btn-primary-bg\);[^}]*box-shadow:\s*var\(--btn-primary-shadow\);/,
     );
