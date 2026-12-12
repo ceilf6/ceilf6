@@ -225,6 +225,35 @@ describe("analytics/usePageTracking & App integration", () => {
     expect(payload.ref).toBe("news.ycombinator.com");
   });
 
+  it("reports canonical paths when landing on percent-encoded static routes or mixed-case creation work URLs", async () => {
+    let navFn!: ReturnType<typeof useNavigate>;
+    function NavProbe() {
+      navFn = useNavigate();
+      return null;
+    }
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={["/awards/v%69ewer"]}>
+          <NavProbe />
+          <App />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    await waitFor(() => expect(sentBeacons).toHaveLength(1));
+    expect((await parseBeaconBody(sentBeacons[0].data)).path).toBe(
+      "/awards/viewer",
+    );
+
+    const mixedCaseWork = `/Creation/${CREATION_WORKS[0].slug.toUpperCase()}`;
+    act(() => navFn(mixedCaseWork));
+    await waitFor(() => expect(sentBeacons).toHaveLength(2));
+    expect((await parseBeaconBody(sentBeacons[1].data)).path).toBe(
+      `/creation/${CREATION_WORKS[0].slug}`,
+    );
+  });
+
   it("keeps AppRoutes non-redirect routes 100% trackable and redirect routes 100% untrackable", () => {
     const tree = AppRoutes({}) as ReactElement<{ children: ReactElement[] }>;
     const routeElements = Children.toArray(tree.props.children).filter(

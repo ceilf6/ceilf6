@@ -1,5 +1,9 @@
-import { CREATION_WORK_SLUGS } from "../data/creationWorks";
+import {
+  CREATION_WORK_SLUGS,
+  getCreationWorkBySlug,
+} from "../data/creationWorks";
 import { notes } from "../data/notes";
+import { decodePathPreservingEncodedSlashes } from "../routePaths";
 import { safeGet, safeRemove, safeSet } from "./storage";
 
 export const VID_STORAGE_KEY = "wjh.analytics.vid";
@@ -59,9 +63,10 @@ function ensureStorageSyncListener(): void {
 ensureStorageSyncListener();
 
 /**
- * Normalize pathname identically to `site/server/analytics/paths.py:normalize_path`:
- * strip hash & query, require leading `/`, strip trailing `/` (preserving `"/"`),
- * lowercase static segments, and preserve dynamic slug case.
+ * Normalize pathname identically to React Router route matching & `site/server/analytics/paths.py`:
+ * strip hash & query, require leading `/`, decode percent-encoded segments while preserving `%2F`,
+ * strip trailing `/` (preserving `"/"`), lowercase static segments, map creation work slugs to
+ * their canonical lowercase stem via `getCreationWorkBySlug`, and preserve blog note slug case.
  */
 export function normalizePath(rawPath: string): string {
   if (typeof rawPath !== "string") {
@@ -71,7 +76,8 @@ export function normalizePath(rawPath: string): string {
   if (!stripped.startsWith("/")) {
     return "";
   }
-  const cleaned = stripped.replace(/\/+$/, "") || "/";
+  const decoded = decodePathPreservingEncodedSlashes(stripped);
+  const cleaned = decoded.replace(/\/+$/, "") || "/";
   if (cleaned === "/") {
     return "/";
   }
@@ -90,7 +96,8 @@ export function normalizePath(rawPath: string): string {
       if (second.toLowerCase() === "online") {
         return "/creation/online";
       }
-      return `/creation/${second}`;
+      const canonicalWork = getCreationWorkBySlug(second);
+      return `/creation/${canonicalWork ? canonicalWork.slug : second}`;
     }
     return `/${first}/${second.toLowerCase()}`;
   }
@@ -153,7 +160,10 @@ function generateUuidV4(): string {
   return `${hex[0]}${hex[1]}${hex[2]}${hex[3]}-${hex[4]}${hex[5]}-${hex[6]}${hex[7]}-${hex[8]}${hex[9]}-${hex[10]}${hex[11]}${hex[12]}${hex[13]}${hex[14]}${hex[15]}`;
 }
 
-function resolveOrCreateVid(): string {
+function resolveOrCreateVid(respectOptout = false): string {
+  if (respectOptout && isTrackingDisabled()) {
+    return "";
+  }
   if (memoryVid && UUID_RE.test(memoryVid)) {
     return memoryVid;
   }
@@ -162,10 +172,57 @@ function resolveOrCreateVid(): string {
     memoryVid = stored.trim().toLowerCase();
     return memoryVid;
   }
+  if (respectOptout && isTrackingDisabled()) {
+    return "";
+  }
   const created = generateUuidV4();
   memoryVid = created;
   safeSet(VID_STORAGE_KEY, created);
   return created;
+}
+
+async function resolveVisitorIdInternal(
+  respectOptout: boolean,
+): Promise<string> {
+  if (respectOptout && isTrackingDisabled()) {
+    return "";
+  }
+  if (memoryVid && UUID_RE.test(memoryVid)) {
+    return memoryVid;
+  }
+  if (pendingVidPromise) {
+    const shared = await pendingVidPromise;
+    if (respectOptout && isTrackingDisabled()) {
+      return "";
+    }
+    return shared || resolveOrCreateVid(respectOptout);
+  }
+  const task = (async () => {
+    let locks: LockManager | undefined;
+    try {
+      locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+    } catch {
+      locks = undefined;
+    }
+    if (locks && typeof locks.request === "function") {
+      try {
+        return await locks.request(VID_STORAGE_KEY, async () =>
+          resolveOrCreateVid(respectOptout),
+        );
+      } catch {
+        return resolveOrCreateVid(respectOptout);
+      }
+    }
+    return resolveOrCreateVid(respectOptout);
+  })();
+  pendingVidPromise = task;
+  try {
+    return await task;
+  } finally {
+    if (pendingVidPromise === task) {
+      pendingVidPromise = null;
+    }
+  }
 }
 
 /**
@@ -174,68 +231,62 @@ function resolveOrCreateVid(): string {
  * and falls back cleanly to an in-memory document-lifetime UUID if storage or locks fail.
  */
 export async function getVisitorId(): Promise<string> {
-  if (memoryVid && UUID_RE.test(memoryVid)) {
-    return memoryVid;
-  }
-  if (pendingVidPromise) {
-    return pendingVidPromise;
-  }
-  pendingVidPromise = (async () => {
-    try {
-      const locks =
-        typeof navigator !== "undefined" ? navigator.locks : undefined;
-      if (locks && typeof locks.request === "function") {
-        try {
-          return await locks.request(VID_STORAGE_KEY, async () =>
-            resolveOrCreateVid(),
-          );
-        } catch {
-          return resolveOrCreateVid();
-        }
-      }
-      return resolveOrCreateVid();
-    } finally {
-      pendingVidPromise = null;
-    }
-  })();
-  return pendingVidPromise;
+  return resolveVisitorIdInternal(false);
 }
 
-export function isTrackingDisabled(): boolean {
-  try {
-    ensureStorageSyncListener();
-    if (typeof navigator !== "undefined") {
-      const nav = navigator as Navigator & {
-        globalPrivacyControl?: boolean | string;
-        msDoNotTrack?: string;
-      };
+function hasBrowserPrivacyOptOutSignal(): boolean {
+  if (typeof navigator !== "undefined") {
+    const nav = navigator as Navigator & {
+      globalPrivacyControl?: boolean | string;
+      msDoNotTrack?: string;
+    };
+    try {
       if (
         nav.globalPrivacyControl === true ||
         nav.globalPrivacyControl === "1"
       ) {
         return true;
       }
-      if (
-        nav.doNotTrack === "1" ||
-        nav.doNotTrack === "yes" ||
-        nav.msDoNotTrack === "1"
-      ) {
+    } catch {
+      // Ignore restricted getter
+    }
+    try {
+      if (nav.doNotTrack === "1" || nav.doNotTrack === "yes") {
         return true;
       }
+    } catch {
+      // Ignore restricted getter
     }
-    if (typeof window !== "undefined") {
+    try {
+      if (nav.msDoNotTrack === "1") {
+        return true;
+      }
+    } catch {
+      // Ignore restricted getter
+    }
+  }
+  if (typeof window !== "undefined") {
+    try {
       const win = window as Window & { doNotTrack?: string };
       if (win.doNotTrack === "1") {
         return true;
       }
+    } catch {
+      // Ignore restricted getter
     }
-    if (optoutOverride !== null) {
-      return optoutOverride;
-    }
-    return safeGet(OPTOUT_STORAGE_KEY) === "1";
-  } catch {
-    return false;
   }
+  return false;
+}
+
+export function isTrackingDisabled(): boolean {
+  ensureStorageSyncListener();
+  if (hasBrowserPrivacyOptOutSignal()) {
+    return true;
+  }
+  if (optoutOverride !== null) {
+    return optoutOverride;
+  }
+  return safeGet(OPTOUT_STORAGE_KEY) === "1";
 }
 
 /**
@@ -333,21 +384,40 @@ function sendCollectPayload(payload: {
 export async function trackPageView(pathname: string): Promise<void> {
   try {
     const normalized = normalizePath(pathname);
-    if (!normalized || !isTrackablePath(normalized) || isTrackingDisabled()) {
+    if (!normalized || !isTrackablePath(normalized)) {
+      return;
+    }
+    if (isTrackingDisabled()) {
+      if (lastSentPath !== null && normalized !== lastSentPath) {
+        lastSentPath = null;
+      }
       return;
     }
     if (normalized === lastSentPath) {
       return;
     }
     lastSentPath = normalized;
-    const ref = initialReferrerConsumed ? null : externalReferrerHost();
+    const candidateRef = initialReferrerConsumed
+      ? null
+      : externalReferrerHost();
+    const consumedInitialRefOnThisCall = !initialReferrerConsumed;
     initialReferrerConsumed = true;
-    const vid = await getVisitorId();
+
+    const vid = await resolveVisitorIdInternal(true);
+    if (!vid || isTrackingDisabled()) {
+      if (lastSentPath === normalized) {
+        lastSentPath = null;
+      }
+      if (consumedInitialRefOnThisCall) {
+        initialReferrerConsumed = false;
+      }
+      return;
+    }
     sendCollectPayload({
       v: 1,
       path: normalized,
       vid,
-      ref,
+      ref: candidateRef,
     });
   } catch {
     // Silent failure: analytics must never disrupt page rendering or navigation

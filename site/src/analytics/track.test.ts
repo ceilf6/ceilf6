@@ -1,3 +1,6 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CREATION_WORKS } from "../data/creationWorks";
 import { notes } from "../data/notes";
@@ -11,6 +14,7 @@ import {
   isTrackingDisabled,
   normalizePath,
   OPTOUT_STORAGE_KEY,
+  STATIC_WHITELIST_PATHS,
   trackPageView,
   VID_STORAGE_KEY,
 } from "./track";
@@ -110,22 +114,79 @@ describe("analytics/track", () => {
     vi.restoreAllMocks();
   });
 
-  it("normalizes paths isomorphically with server/analytics/paths.py", () => {
+  it("normalizes paths, decodes percent-encoded segments, canonicalizes creation slugs, and enforces cross-language parity with server/analytics/paths.py", () => {
     expect(normalizePath("/")).toBe("/");
     expect(normalizePath("///")).toBe("/");
     expect(normalizePath("/?wjh_optout=0#top")).toBe("/");
     expect(normalizePath("/Blog/?page=2#sec")).toBe("/blog");
     expect(normalizePath("/Awards/Viewer/?img=foo.png")).toBe("/awards/viewer");
+    expect(normalizePath("/awards/v%69ewer")).toBe("/awards/viewer");
+    expect(normalizePath("/viewer%2F")).toBe("/viewer%2f");
     expect(normalizePath("/Workshop/TokenSig/")).toBe("/workshop/tokensig");
     expect(normalizePath("/Creation/Online/")).toBe("/creation/online");
     expect(normalizePath("/Blog/Demo_Post-1/")).toBe("/blog/Demo_Post-1");
     expect(normalizePath("/Creation/up-to-the-moon/")).toBe(
       "/creation/up-to-the-moon",
     );
+    expect(normalizePath("/Creation/Up-To-The-Moon/")).toBe(
+      "/creation/up-to-the-moon",
+    );
     expect(normalizePath("/Creation/Online/harness-study/")).toBe(
       "/creation/online/harness-study",
     );
     expect(normalizePath("relative/path")).toBe("");
+
+    // Cross-language parity guard against site/server/analytics/paths.py, comments/models.py, and comments/slugs.py
+    const serverDir = resolve(import.meta.dirname, "../../server");
+    const pathsPyPath = resolve(serverDir, "analytics/paths.py");
+    const commentsModelsPath = resolve(serverDir, "comments/models.py");
+    const commentsSlugsPath = resolve(serverDir, "comments/slugs.py");
+    expect(readFileSync(commentsModelsPath, "utf-8")).toContain(
+      "MAX_NOTE_SLUG_LENGTH = 120",
+    );
+    expect(readFileSync(commentsSlugsPath, "utf-8")).toContain(
+      'r"^[a-z0-9]+(?:-[a-z0-9]+)*$"',
+    );
+
+    const sharedVectors = [
+      "/",
+      "///",
+      "/?a=1#h",
+      "/Blog/",
+      "/Awards/Viewer/",
+      "/Workshop/TokenSig/",
+      "/Creation/Online/",
+      "/Blog/Demo_Post-1/",
+      "/creation/up-to-the-moon/",
+      "/Creation/Online/harness-study/",
+      "/blog.html",
+      "relative/path",
+    ];
+    const pyCheckScript = [
+      "import ast, json, re, sys",
+      "src = open(sys.argv[1], encoding='utf-8').read()",
+      "mod = ast.parse(src)",
+      "ns = {'re': re}",
+      "for node in mod.body:",
+      "    if isinstance(node, ast.AnnAssign) and getattr(node.target, 'id', '') == 'STATIC_WHITELIST_PATHS':",
+      "        ns['STATIC_WHITELIST_PATHS'] = eval(compile(ast.Expression(node.value), '<paths>', 'eval'), ns)",
+      "    elif isinstance(node, ast.FunctionDef) and node.name == 'normalize_path':",
+      "        exec(compile(ast.Module([node], []), '<paths>', 'exec'), ns)",
+      "vecs = json.loads(sys.argv[2])",
+      "print(json.dumps({'static': sorted(ns['STATIC_WHITELIST_PATHS']), 'norm': {v: ns['normalize_path'](v) for v in vecs}}))",
+    ].join("\n");
+    const pyOut = JSON.parse(
+      execFileSync(
+        "python3",
+        ["-c", pyCheckScript, pathsPyPath, JSON.stringify(sharedVectors)],
+        { encoding: "utf-8" },
+      ),
+    ) as { static: string[]; norm: Record<string, string> };
+
+    expect([...STATIC_WHITELIST_PATHS].sort()).toEqual(pyOut.static);
+    for (const vec of sharedVectors) {
+      expect(normalizePath(vec), `vector ${vec}`).toBe(pyOut.norm[vec]);
+    }
   });
 
   it("validates every note slug against server regex and matches trackable dynamic & static routes", () => {
@@ -142,6 +203,8 @@ describe("analytics/track", () => {
     ]) {
       expect(isTrackablePath(p)).toBe(true);
     }
+    expect(isTrackablePath(normalizePath("/awards/v%69ewer"))).toBe(true);
+    expect(isTrackablePath(normalizePath("/viewer%2F"))).toBe(false);
 
     expect(notes.length).toBeGreaterThan(0);
     const backendNotePathRe = /^\/blog\/[-a-zA-Z0-9_]{1,120}$/;
@@ -159,8 +222,12 @@ describe("analytics/track", () => {
     expect(CREATION_WORKS.length).toBeGreaterThan(0);
     for (const work of CREATION_WORKS) {
       expect(isTrackablePath(`/creation/${work.slug}`)).toBe(true);
-      expect(isTrackablePath(`/creation/${work.slug.toUpperCase()}`)).toBe(
-        false,
+      // Mixed-case creation URLs resolve to canonical lowercase stem via normalizePath
+      expect(
+        isTrackablePath(normalizePath(`/Creation/${work.slug.toUpperCase()}`)),
+      ).toBe(true);
+      expect(normalizePath(`/Creation/${work.slug.toUpperCase()}`)).toBe(
+        `/creation/${work.slug}`,
       );
     }
 
@@ -245,10 +312,108 @@ describe("analytics/track", () => {
     expect(lockCalls).toEqual([VID_STORAGE_KEY, VID_STORAGE_KEY]);
   });
 
-  it("degrades cleanly when navigator.locks is absent", async () => {
+  it("degrades cleanly when navigator.locks is absent, its getter throws SecurityError, or request throws/rejects", async () => {
+    const beaconSpy = vi
+      .spyOn(navigator, "sendBeacon")
+      .mockImplementation(() => true);
+
     Reflect.deleteProperty(navigator, "locks");
     const vid = await getVisitorId();
     expect(vid).toMatch(UUID_V4_LIKE_RE);
+
+    // 1. navigator.locks getter throws synchronously -> must NOT poison pendingVidPromise!
+    __resetTrackingStateForTests();
+    window.localStorage.clear();
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      get() {
+        throw new DOMException("Locks blocked", "SecurityError");
+      },
+    });
+    await trackPageView("/");
+    expect(beaconSpy).toHaveBeenCalledTimes(1);
+
+    // Restore normal locks and navigate to /blog -> continues reporting!
+    Reflect.deleteProperty(navigator, "locks");
+    await trackPageView("/blog");
+    expect(beaconSpy).toHaveBeenCalledTimes(2);
+
+    // 2. locks.request throws synchronously
+    __resetTrackingStateForTests();
+    window.localStorage.clear();
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: {
+        request() {
+          throw new DOMException("Sync error", "SecurityError");
+        },
+      },
+    });
+    await trackPageView("/awards");
+    expect(beaconSpy).toHaveBeenCalledTimes(3);
+
+    // 3. locks.request rejects asynchronously
+    __resetTrackingStateForTests();
+    window.localStorage.clear();
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: {
+        request() {
+          return Promise.reject(new DOMException("Async error", "SecurityError"));
+        },
+      },
+    });
+    await trackPageView("/vlog");
+    expect(beaconSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it("aborts VID persistence and beacon send if opt-out occurs while awaiting navigator.locks, and does not suppress revisit after optout navigation", async () => {
+    const beaconSpy = vi
+      .spyOn(navigator, "sendBeacon")
+      .mockImplementation(() => true);
+
+    let releaseLock!: () => void;
+    const lockGate = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: {
+        async request<T>(_name: string, cb: () => Promise<T> | T): Promise<T> {
+          await lockGate;
+          return cb();
+        },
+      },
+    });
+
+    const pendingTrack = trackPageView("/");
+    // Another tab opts out BEFORE the Web Lock is granted!
+    window.localStorage.setItem(OPTOUT_STORAGE_KEY, "1");
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: OPTOUT_STORAGE_KEY,
+        newValue: "1",
+      }),
+    );
+    releaseLock();
+    await pendingTrack;
+
+    expect(beaconSpy).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(VID_STORAGE_KEY)).toBeNull();
+
+    // Now clear lock stub, opt back in, visit / (1), opt out, visit /blog (suppressed), opt back in, revisit / (2)!
+    Reflect.deleteProperty(navigator, "locks");
+    applyOptoutQuery("?wjh_optout=0");
+    await trackPageView("/");
+    expect(beaconSpy).toHaveBeenCalledTimes(1);
+
+    applyOptoutQuery("?wjh_optout=1");
+    await trackPageView("/blog");
+    expect(beaconSpy).toHaveBeenCalledTimes(1);
+
+    applyOptoutQuery("?wjh_optout=0");
+    await trackPageView("/");
+    expect(beaconSpy).toHaveBeenCalledTimes(2);
   });
 
   it("clears optoutOverride after successful persistence and syncs optout across dual tabs via storage event", async () => {
@@ -317,6 +482,27 @@ describe("analytics/track", () => {
     await trackPageView("/blog");
     expect(beaconSpy).not.toHaveBeenCalled();
     Reflect.deleteProperty(navigator, "doNotTrack");
+
+    // Restricted getter on navigator.doNotTrack / globalPrivacyControl MUST NOT bypass active optout!
+    applyOptoutQuery("?wjh_optout=1");
+    Object.defineProperty(navigator, "doNotTrack", {
+      configurable: true,
+      get() {
+        throw new DOMException("Restricted", "SecurityError");
+      },
+    });
+    Object.defineProperty(navigator, "globalPrivacyControl", {
+      configurable: true,
+      get() {
+        throw new DOMException("Restricted", "SecurityError");
+      },
+    });
+    expect(isTrackingDisabled()).toBe(true);
+    await trackPageView("/");
+    expect(beaconSpy).not.toHaveBeenCalled();
+    Reflect.deleteProperty(navigator, "doNotTrack");
+    Reflect.deleteProperty(navigator, "globalPrivacyControl");
+    applyOptoutQuery("?wjh_optout=0");
 
     // Storage throws SecurityError + ?wjh_optout=1 -> consecutive navigations never report; ?wjh_optout=0 restores
     Object.defineProperty(window, "localStorage", {
