@@ -537,7 +537,8 @@
 
 .creation-stage-play-btn:hover,
 .creation-stage-play-btn.is-playing {
-  background: var(--accent-gold);
+  background: var(--btn-primary-bg);
+  box-shadow: var(--btn-primary-shadow);
   border-color: var(--accent-gold);
   color: var(--on-accent);
 }

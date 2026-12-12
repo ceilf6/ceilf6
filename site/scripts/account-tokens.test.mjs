@@ -33,7 +33,7 @@ export const ACCOUNT_OVERRIDES = Object.freeze({
 });
 
 /**
- * 允许在 `account/base.html` 规范主题块（`:root` 与 `:root[data-theme="<id>"]`）中声明裸 RGB 三元组的 19 个通道变量完整清单。
+ * 允许在 `account/base.html` 规范主题块（`:root` 与 `:root[data-theme="<id>"]`）中声明裸 RGB 三元组的 20 个通道变量完整清单。
  */
 export const ALLOWED_ACCOUNT_RGB_CHANNELS = new Set([
   "--bg-void-rgb",
@@ -48,6 +48,7 @@ export const ALLOWED_ACCOUNT_RGB_CHANNELS = new Set([
   "--accent-gold-light-rgb",
   "--accent-gold-pale-rgb",
   "--accent-gold-mist-rgb",
+  "--accent-gold-deep-rgb",
   "--accent-dawn-rgb",
   "--accent-violet-rgb",
   "--sheen-rgb",
@@ -55,6 +56,21 @@ export const ALLOWED_ACCOUNT_RGB_CHANNELS = new Set([
   "--danger-bg-rgb",
   "--danger-border-rgb",
   "--danger-text-rgb",
+]);
+
+/**
+ * 账户中心必须与前端 `tokens.css` 在每个规范主题块 1:1 同步声明并取值的跨栈共享按钮语义令牌（防主/次按钮视觉漂移）。
+ */
+export const REQUIRED_SHARED_BUTTON_TOKENS = Object.freeze([
+  "--btn-primary-bg",
+  "--btn-primary-hover-bg",
+  "--btn-primary-shadow",
+  "--action-btn-bg",
+  "--action-btn-border",
+  "--action-btn-fg",
+  "--action-btn-hover-bg",
+  "--action-btn-hover-border",
+  "--action-btn-hover-fg",
 ]);
 
 /** D 类豁免：仅允许 `account/settings.html` 的 `.settings-avatar-preview` 在 `color`/`border`/`border-color` 上保留纯白字面量 */
@@ -282,12 +298,22 @@ test("2) 两边共有的同名变量在 :root（及各主题块）取值一致�
     assert.deepEqual(
       bRgbKeys,
       [...ALLOWED_ACCOUNT_RGB_CHANNELS].sort(),
-      `${bRule.selector} 必须完整声明全部 19 个账号页通道变量`,
+      `${bRule.selector} 必须完整声明全部 ${ALLOWED_ACCOUNT_RGB_CHANNELS.size} 个账号页通道变量`,
     );
     const tMap = buildSelectorVarMap(tokensRules, bRule.selector);
     if (!tMap) {
       mismatches.push(`base.html 声明了主题块 ${bRule.selector}，但 tokens.css 中不存在同名块`);
       continue;
+    }
+    const bMap = buildSelectorVarMap(baseRules, bRule.selector);
+    for (const sharedBtnToken of REQUIRED_SHARED_BUTTON_TOKENS) {
+      const inTokens = tMap.has(sharedBtnToken);
+      const inBase = bMap.has(sharedBtnToken);
+      if (inTokens && !inBase) {
+        mismatches.push(`${bRule.selector} 缺少与 tokens.css 跨栈同步的按钮令牌 ${sharedBtnToken}`);
+      } else if (!inTokens && inBase) {
+        mismatches.push(`${bRule.selector} 多出 tokens.css 未在该主题块覆盖的按钮令牌 ${sharedBtnToken}`);
+      }
     }
     for (const decl of bRule.declarations) {
       if (!decl.prop.startsWith("--")) continue;
@@ -440,4 +466,89 @@ test("6) 门禁反向自检：移出 :root 到嵌套选择器、非规范主题�
     BASE_HTML_REL,
   );
   assert.ok(findUnresolvedVarRefs(fallbackRules).some((m) => m.includes("禁止在账号模板 var() 中提供回退值")));
+});
+
+export function findTemplateButtonTokenViolations(rulesByTemplate) {
+  const violations = [];
+  let hasPrimaryBaseBg = false;
+  let hasPrimaryBaseShadow = false;
+  let hasPrimaryHoverBg = false;
+  let hasPrimaryFocusBg = false;
+  let hasSecondaryBaseBg = false;
+
+  for (const [rel, rules] of rulesByTemplate.entries()) {
+    for (const rule of rules) {
+      if (isCanonicalThemeRule(rule)) continue;
+      const sel = rule.selector;
+      const selWithoutNot = sel.replace(/:not\([^)]*\)/g, "");
+      const touchesButton =
+        /\.(?:btn-primary|btn-secondary)\b/.test(selWithoutNot) || /\bbutton\b/.test(selWithoutNot);
+      if (!touchesButton) continue;
+
+      for (const decl of rule.declarations) {
+        if (
+          (decl.prop === "background" ||
+            decl.prop === "background-color" ||
+            decl.prop === "background-image") &&
+          (/gradient\s*\(/i.test(decl.value) ||
+            /var\(\s*--accent-(?:gold|dawn)/i.test(decl.value))
+        ) {
+          violations.push(
+            `${rel}:${decl.line} (${sel}) 按钮背景禁止手写渐变或直接绑定 --accent-gold/--accent-dawn，必须复用 --btn-primary-* 或 --action-btn-*: ${decl.value}`,
+          );
+        }
+      }
+
+      const branches = sel
+        .split(",")
+        .map((b) => b.trim())
+        .filter(Boolean);
+      const bg = rule.declarations.find((d) => d.prop === "background")?.value.trim();
+      const shadow = rule.declarations.find((d) => d.prop === "box-shadow")?.value.trim();
+
+      if (branches.includes(".btn-primary")) {
+        if (bg === "var(--btn-primary-bg)") hasPrimaryBaseBg = true;
+        if (shadow === "var(--btn-primary-shadow)") hasPrimaryBaseShadow = true;
+      }
+      if (branches.includes(".btn-primary:hover") && bg === "var(--btn-primary-hover-bg)") {
+        hasPrimaryHoverBg = true;
+      }
+      if (branches.includes(".btn-primary:focus-visible") && bg === "var(--btn-primary-hover-bg)") {
+        hasPrimaryFocusBg = true;
+      }
+      if (branches.includes(".btn-secondary") && bg === "var(--action-btn-bg)") {
+        hasSecondaryBaseBg = true;
+      }
+    }
+  }
+
+  if (!hasPrimaryBaseBg) violations.push("账号模板 .btn-primary 缺少 background: var(--btn-primary-bg)");
+  if (!hasPrimaryBaseShadow) violations.push("账号模板 .btn-primary 缺少 box-shadow: var(--btn-primary-shadow)");
+  if (!hasPrimaryHoverBg || !hasPrimaryFocusBg) {
+    violations.push("账号模板 .btn-primary:hover/:focus-visible 缺少 background: var(--btn-primary-hover-bg)");
+  }
+  if (!hasSecondaryBaseBg) violations.push("账号模板 .btn-secondary 缺少 background: var(--action-btn-bg)");
+  return violations;
+}
+
+test("7) 账号模板主/次按钮统一接入 --btn-primary-* 与 --action-btn-* 跨栈语义令牌，拦截手写按钮渐变反例", () => {
+  const { rulesByTemplate } = loadTokensAndTemplates();
+  assert.deepEqual(findTemplateButtonTokenViolations(rulesByTemplate), []);
+
+  const driftedMap = new Map(rulesByTemplate);
+  driftedMap.set(
+    BASE_HTML_REL,
+    extractHtmlStyleRules(
+      `<style>
+        .btn-primary { background: linear-gradient(135deg, var(--accent-gold) 0%, var(--accent-dawn) 100%); }
+        .btn-primary:hover { filter: brightness(1.06); }
+        .btn-secondary { background: var(--action-btn-bg); }
+      </style>`,
+      BASE_HTML_REL,
+    ),
+  );
+  const violations = findTemplateButtonTokenViolations(driftedMap);
+  assert.ok(violations.some((v) => v.includes("禁止手写渐变")));
+  assert.ok(violations.some((v) => v.includes("var(--btn-primary-bg)")));
+  assert.ok(violations.some((v) => v.includes("var(--btn-primary-shadow)")));
 });

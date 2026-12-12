@@ -1,8 +1,14 @@
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  buildLineStarts,
+  collectFiles,
+  parseCssRules,
+  stripCssCommentsPreservingLines,
+} from "../../scripts/css-rules.mjs";
 import { contrast, loadThemeVars, rgbOf } from "../../scripts/decor-contrast.mjs";
-import { PUBLISHED_THEMES } from "../theme/theme";
+import { DEFAULT_THEME, PUBLISHED_THEMES } from "../theme/theme";
 
 const SITE_DIR = resolve(__dirname, "../..");
 const AA_NORMAL_TEXT = 4.5;
@@ -182,7 +188,7 @@ export function evaluatePrimaryButtonTransitionContract(
   themeVarsByTheme: Record<string, Map<string, string>>,
 ): string[] {
   const violations: string[] = [];
-  for (const solidTheme of ["forest", "shore"] as const) {
+  for (const solidTheme of PUBLISHED_THEMES.filter((t) => t !== DEFAULT_THEME)) {
     const vars = themeVarsByTheme[solidTheme];
     const rest = parsePrimaryButtonBackground(vars, vars.get("--btn-primary-bg") ?? "");
     const hover = parsePrimaryButtonBackground(vars, vars.get("--btn-primary-hover-bg") ?? "");
@@ -197,14 +203,66 @@ export function evaluatePrimaryButtonTransitionContract(
     }
   }
 
-  const midnightVars = themeVarsByTheme.midnight;
+  const midnightVars = themeVarsByTheme[DEFAULT_THEME];
+  const parsedByToken = new Map<string, ParsedPrimaryButtonBackground>();
   for (const token of ["--btn-primary-bg", "--btn-primary-hover-bg"] as const) {
     const parsed = parsePrimaryButtonBackground(midnightVars, midnightVars.get(token) ?? "");
+    parsedByToken.set(token, parsed);
     if (!parsed.isGradient || parsed.stopRgbs.length < 3) {
-      violations.push(`midnight ${token} 必须为三段式金属 linear-gradient`);
+      violations.push(`${DEFAULT_THEME} ${token} 必须为三段式金属 linear-gradient`);
     }
     if (!parsed.fallbackColorRgb) {
-      violations.push(`midnight ${token} 必须附带不透明 <'background-color'> 底色兜底以防切主题闪透明`);
+      violations.push(`${DEFAULT_THEME} ${token} 必须附带不透明 <'background-color'> 底色兜底以防切主题闪透明`);
+    }
+  }
+  const midRest = parsedByToken.get("--btn-primary-bg");
+  const midHover = parsedByToken.get("--btn-primary-hover-bg");
+  if (
+    midRest &&
+    midHover &&
+    JSON.stringify(midRest.stopRgbs) === JSON.stringify(midHover.stopRgbs)
+  ) {
+    violations.push(`${DEFAULT_THEME} 的 --btn-primary-bg 与 --btn-primary-hover-bg 渐变色标不得完全相同`);
+  }
+  return violations;
+}
+
+/**
+ * 扫描全站前端 CSS 按钮选择器（`*-btn*`、`*-submit*`、`button`），禁止绕过 `--btn-primary-*` / `--action-btn-*`
+ * 直接手写 `gradient(...)` 或将背景设为不透明 `--accent-gold*` / `--accent-dawn*`。
+ */
+export function findSpaAdhocPrimaryButtonViolations(
+  rulesByFile: ReadonlyMap<string, ReturnType<typeof parseCssRules>>,
+): string[] {
+  const violations: string[] = [];
+  const btnSelectorRe = /(?:^|[.#\s>+~])(?:button\b|[a-z0-9_-]*-(?:btn|submit)(?:-[a-z0-9_-]+)*)(?=$|[:.[\s>+~])/i;
+
+  for (const [rel, rules] of rulesByFile.entries()) {
+    if (rel === "src/styles/tokens.css") continue;
+    for (const rule of rules) {
+      if (/::(?:before|after)\b/i.test(rule.selector)) continue;
+      if (!btnSelectorRe.test(rule.selector)) continue;
+
+      for (const decl of rule.declarations) {
+        if (
+          decl.prop !== "background" &&
+          decl.prop !== "background-color" &&
+          decl.prop !== "background-image"
+        ) {
+          continue;
+        }
+        const val = decl.value.trim();
+        const usesRawGradient = /gradient\s*\(/i.test(val);
+        const usesOpaqueRawAccent =
+          /(?:^|\s)(?:var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?\s*\)|rgb\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*\))/i.test(
+            val,
+          );
+        if (usesRawGradient || usesOpaqueRawAccent) {
+          violations.push(
+            `${rel}:${decl.line} (${rule.selector}) 按钮背景禁止绕过 --btn-primary-* / --action-btn-* 手写渐变或不透明强调色: ${val}`,
+          );
+        }
+      }
     }
   }
   return violations;
@@ -305,5 +363,27 @@ describe("主操作按钮金属渐变与纯色令牌对比度及过渡契约门�
     expect(creationSessionCss).toMatch(
       /\.creation-lock-submit:hover:not\(:disabled\),\s*\.creation-lock-submit:focus-visible:not\(:disabled\)\s*\{[^}]*background:\s*var\(--btn-primary-hover-bg\);/,
     );
+
+    const cssFiles = collectFiles(resolve(SITE_DIR, "src"), (name) => name.endsWith(".css"));
+    const rulesByFile = new Map<string, ReturnType<typeof parseCssRules>>();
+    for (const file of cssFiles) {
+      const rel = relative(SITE_DIR, file).replace(/\\/g, "/");
+      const raw = readFileSync(file, "utf8");
+      rulesByFile.set(
+        rel,
+        parseCssRules(stripCssCommentsPreservingLines(raw), 0, rel, null, buildLineStarts(raw)),
+      );
+    }
+    expect(findSpaAdhocPrimaryButtonViolations(rulesByFile)).toEqual([]);
+
+    const fakeCss =
+      ".fake-submit-btn { background: linear-gradient(135deg, var(--accent-gold) 0%, var(--accent-dawn) 100%); } .fake-cta-submit { background: var(--accent-gold); }";
+    const badRules = new Map([
+      [
+        "src/pages/Fake.css",
+        parseCssRules(fakeCss, 0, "src/pages/Fake.css", null, buildLineStarts(fakeCss)),
+      ],
+    ]);
+    expect(findSpaAdhocPrimaryButtonViolations(badRules)).toHaveLength(2);
   });
 });
