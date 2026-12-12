@@ -21,6 +21,10 @@ from django.db.models import Exists, OuterRef
 from django.http import HttpRequest
 from django.utils import timezone
 
+from accounts.context_processors import (
+    DEFAULT_SITE_THEME,
+    PUBLISHED_SITE_THEMES,
+)
 from tokensig.models import (
     DEFAULT_REDIRECT_URL,
     DEFAULT_TEMPLATE,
@@ -977,16 +981,23 @@ def build_lark_crawler_description(totals: dict[str, Any], unit: str = UNIT_EN) 
     return desc
 
 
-def render_lark_crawler_html(title: str, description: str) -> str:
+def render_lark_crawler_html(
+    title: str, description: str, *, site_theme: str = DEFAULT_SITE_THEME
+) -> str:
     """Render minimal, strictly escaped HTML5 metadata page for `LarkUrl` crawlers."""
     safe_title = html.escape(title or FALLBACK_PREVIEW_TITLE, quote=True)
     safe_desc = html.escape(description or FALLBACK_CRAWLER_DESCRIPTION, quote=True)
+    resolved_theme = (
+        site_theme if site_theme in PUBLISHED_SITE_THEMES else DEFAULT_SITE_THEME
+    )
     return (
         "<!doctype html>\n"
         '<html lang="zh-CN">\n'
         "<head>\n"
         '<meta charset="utf-8">\n'
         '<meta name="robots" content="noindex, nofollow">\n'
+        '<link rel="icon" href="/favicon.ico" sizes="32x32">\n'
+        f'<link rel="icon" id="favicon" type="image/svg+xml" sizes="any" href="/favicon-{resolved_theme}.svg">\n'
         f"<title>{safe_title}</title>\n"
         '<meta property="og:type" content="website">\n'
         f'<meta property="og:title" content="{safe_title}">\n'

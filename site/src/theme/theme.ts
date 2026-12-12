@@ -22,6 +22,12 @@ export const THEME_META_COLOR: Readonly<Record<ThemeId, string>> = {
   shore: "#f7f0e1",
 };
 
+export const THEME_FAVICON_HREF: Readonly<Record<ThemeId, string>> = {
+  shore: "/favicon-shore.svg",
+  forest: "/favicon-forest.svg",
+  midnight: "/favicon-midnight.svg",
+};
+
 export const THEME_OPTIONS: readonly ThemeOption[] = [
   { id: "shore", label: "海滩", metaColor: THEME_META_COLOR.shore },
   { id: "forest", label: "森林", metaColor: THEME_META_COLOR.forest },
@@ -66,6 +72,36 @@ export function syncMetaThemeColor(theme: ThemeId): void {
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
     meta.setAttribute("content", THEME_META_COLOR[theme]);
+  }
+}
+
+export function getThemeFaviconHref(theme: ThemeId): string {
+  return THEME_FAVICON_HREF[theme];
+}
+
+export function syncFavicon(theme: ThemeId): void {
+  if (typeof document === "undefined") return;
+  const nextHref = getThemeFaviconHref(theme);
+  const existing = document.getElementById("favicon");
+  if (
+    existing &&
+    existing.tagName.toLowerCase() === "link" &&
+    existing.getAttribute("href") === nextHref &&
+    existing.getAttribute("sizes") === "any" &&
+    existing.getAttribute("type") === "image/svg+xml"
+  ) {
+    return;
+  }
+  const replacement = document.createElement("link");
+  replacement.rel = "icon";
+  replacement.id = "favicon";
+  replacement.type = "image/svg+xml";
+  replacement.setAttribute("sizes", "any");
+  replacement.setAttribute("href", nextHref);
+  if (existing) {
+    existing.replaceWith(replacement);
+  } else if (document.head) {
+    document.head.appendChild(replacement);
   }
 }
 
@@ -134,6 +170,7 @@ export function initTheme(): ThemeId {
 
   document.documentElement.dataset.theme = resolved;
   syncMetaThemeColor(resolved);
+  syncFavicon(resolved);
   currentTheme = resolved;
   return resolved;
 }
@@ -168,6 +205,7 @@ export function setTheme(next: unknown): ThemeId {
     }
     root.dataset.theme = resolved;
     syncMetaThemeColor(resolved);
+    syncFavicon(resolved);
   }
 
   try {

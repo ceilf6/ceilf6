@@ -90,6 +90,33 @@ describe("Viewer", () => {
     expect(document.title).toBe("王景宏 · 证书画廊");
   });
 
+  it("证书查看页全站图标统一防回归：进入、翻页与退出均不篡改或替换 #favicon 节点", () => {
+    document.getElementById("favicon")?.remove();
+    const fav = document.createElement("link");
+    fav.rel = "icon";
+    fav.id = "favicon";
+    fav.type = "image/svg+xml";
+    fav.setAttribute("sizes", "any");
+    fav.setAttribute("href", "/favicon-shore.svg");
+    document.head.appendChild(fav);
+
+    try {
+      const { unmount } = at("?img=1");
+      expect(document.getElementById("favicon")).toBe(fav);
+      expect(fav.getAttribute("href")).toBe("/favicon-shore.svg");
+
+      fireEvent.click(screen.getByTitle("下一张 (→)"));
+      expect(document.getElementById("favicon")).toBe(fav);
+      expect(fav.getAttribute("href")).toBe("/favicon-shore.svg");
+
+      unmount();
+      expect(document.getElementById("favicon")).toBe(fav);
+      expect(fav.getAttribute("href")).toBe("/favicon-shore.svg");
+    } finally {
+      fav.remove();
+    }
+  });
+
   it("从 /awards 点击卡片进入后，翻页再关闭回到 /awards，且 history.state 保留 from", () => {
     function StateProbe() {
       const location = useLocation();

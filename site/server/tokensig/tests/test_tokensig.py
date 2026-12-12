@@ -1649,8 +1649,32 @@ class TokenSigChatCardAndCrawlerTests(TestCase):
             self.assertIn(f"<title>{escaped_title}</title>", body)
             self.assertIn(f'<meta property="og:title" content="{escaped_title}">', body)
             self.assertIn(f'<meta property="og:description" content="{escaped_desc}">', body)
+            self.assertIn('<link rel="icon" href="/favicon.ico" sizes="32x32">', body)
+            self.assertIn(
+                '<link rel="icon" id="favicon" type="image/svg+xml" sizes="any" href="/favicon-shore.svg">',
+                body,
+            )
             self.assertNotIn("<script>", body)
             self.assertNotIn('<img src="x">', body)
+
+            # Theme cookie forwarding on both active profile and nonexistent fallback crawler HTML
+            for cookie_val, expected_theme in (
+                ("shore", "shore"),
+                ("forest", "forest"),
+                ("midnight", "midnight"),
+                ("__proto__", "shore"),
+            ):
+                self.client.cookies["wjh_theme"] = cookie_val
+                for probe_path in (path, "/api/tokensig/u/nonexistent_probe_id/"):
+                    themed_res = self.client.get(probe_path, HTTP_USER_AGENT=self.REAL_LARK_CRAWLER_UA)
+                    self.assertEqual(themed_res.status_code, 200)
+                    themed_body = themed_res.content.decode("utf-8")
+                    self.assertIn('<link rel="icon" href="/favicon.ico" sizes="32x32">', themed_body)
+                    self.assertIn(
+                        f'<link rel="icon" id="favicon" type="image/svg+xml" sizes="any" href="/favicon-{expected_theme}.svg">',
+                        themed_body,
+                    )
+            self.client.cookies.pop("wjh_theme", None)
 
             # HEAD with real LarkUrl crawler UA -> 200 text/html, headers intact, empty body
             res_head = self.client.head(path, HTTP_USER_AGENT=self.REAL_LARK_CRAWLER_UA)

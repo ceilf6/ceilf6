@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
 import { awards } from "../data/awards";
-import { useDynamicFavicon } from "../hooks/useDynamicFavicon";
 import { PageTransition } from "../components/PageTransition";
 import { resumeFxProbe, suspendFxProbe } from "../fx/quality";
 import "./Viewer.css";
@@ -40,8 +39,6 @@ export default function Viewer() {
   const prev = () => show(index <= 0 ? awards.length - 1 : index - 1);
   const next = () => show(index >= awards.length - 1 ? 0 : index + 1);
   const close = () => navigate(fromRef.current);
-
-  useDynamicFavicon(award);
 
   // 查看器解码大图会拖慢帧率：停留期间暂停全站动效帧率采样，离开后重新采样
   useEffect(() => {

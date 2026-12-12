@@ -47,3 +47,5 @@ urlpatterns = [
     path("api/tokensig/", include("tokensig.urls")),
     path("api/creation/", include("creation.urls")),
 ]
+
+handler500 = "config.views.server_error_view"
