@@ -15,7 +15,11 @@ def main() -> None:
         sys.path.insert(0, server_dir)
 
     if len(sys.argv) > 1 and sys.argv[1] == "test":
-        os.environ.setdefault("SQLITE_PATH", ":memory:")
+        test_sqlite_file = os.environ.get("DJANGO_TEST_SQLITE_FILE", "").strip()
+        if test_sqlite_file:
+            os.environ.setdefault("SQLITE_PATH", test_sqlite_file)
+        else:
+            os.environ.setdefault("SQLITE_PATH", ":memory:")
         os.environ.setdefault("DJANGO_CACHE_PATH", ":memory:")
         os.environ.setdefault(
             "DJANGO_EMAIL_BACKEND",

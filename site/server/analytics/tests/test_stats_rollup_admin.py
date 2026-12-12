@@ -1,0 +1,514 @@
+"""Tests for S3 `stats.py`, `analytics_rollup`, `analytics_inspect`, and Admin dashboard."""
+
+from __future__ import annotations
+
+import datetime
+import io
+from unittest.mock import patch
+import uuid
+
+from django.contrib.auth import get_user_model
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.test import TestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
+
+from analytics.identity import compute_visitor_key
+from analytics.models import DailyPageStat, Manifest, PageVisit, RollupDay, State
+from analytics.paths import SITEWIDE_ROLLUP_PATH, UNLISTED_ROLLUP_PATH
+from analytics.stats import build_analytics_report
+
+User = get_user_model()
+
+
+def _mk_visit(
+    *,
+    day: datetime.date,
+    path: str,
+    vid_seed: int,
+    views: int = 1,
+    ref: str = "",
+) -> PageVisit:
+    vid = str(uuid.UUID(int=vid_seed))
+    vkey = compute_visitor_key(vid)
+    ts = datetime.datetime.combine(
+        day, datetime.time(12, 0), tzinfo=datetime.timezone.utc
+    )
+    return PageVisit.objects.create(
+        day=day,
+        path=path,
+        visitor_key=vkey,
+        views=views,
+        first_seen=ts,
+        last_seen=ts,
+        referrer_host=ref,
+    )
+
+
+@override_settings(
+    VALID_NOTE_SLUGS=frozenset({"listed-a", "listed-b"}),
+    VALID_CREATION_SLUGS=frozenset({"up-to-the-moon"}),
+)
+class StatsAndRollupEngineTests(TestCase):
+    def test_exact_mode_cross_day_uv_dedup_unlisted_pagination_and_zero_fill_trend(
+        self,
+    ) -> None:
+        d1 = datetime.date(2026, 12, 1)
+        d2 = datetime.date(2026, 12, 2)
+        d3 = datetime.date(2026, 12, 3)
+
+        # Visitor 1 visits `/` and `/blog/listed-a` on d1, and `/` again on d3 -> sitewide UV=1 for visitor 1!
+        _mk_visit(day=d1, path="/", vid_seed=1, views=2, ref="github.com")
+        _mk_visit(day=d1, path="/blog/listed-a", vid_seed=1, views=1, ref="github.com")
+        _mk_visit(day=d3, path="/", vid_seed=1, views=3)
+        # Visitor 2 visits `/blog/listed-a` on d3
+        _mk_visit(day=d3, path="/blog/listed-a", vid_seed=2, views=1, ref="news.ycombinator.com")
+
+        # 55 distinct unlisted blog paths across d1 & d2 (all by visitor 2 & 3) -> tests folding & 50/page pagination
+        for idx in range(55):
+            _mk_visit(
+                day=d1 if idx < 30 else d2,
+                path=f"/blog/unlisted-{idx:03d}",
+                vid_seed=2 if idx % 2 == 0 else 3,
+                views=1 + (idx % 3),
+            )
+
+        rep_p1 = build_analytics_report(
+            start=d1,
+            end=d3,
+            selected_path="/blog/listed-a",
+            unlisted_page=1,
+        )
+        self.assertEqual(rep_p1.mode, "exact")
+        # Sitewide distinct visitors = {1, 2, 3} -> 3 (strictly less than sum of per-page UVs!)
+        self.assertEqual(rep_p1.overview.uv, 3)
+        per_page_uv_sum = sum(r.uv or 0 for r in rep_p1.page_rows) + (
+            rep_p1.unlisted.uv or 0
+        )
+        self.assertGreater(per_page_uv_sum, rep_p1.overview.uv or 0)
+
+        # Sitewide PV == sum(page_rows.pv) + unlisted.pv
+        self.assertEqual(
+            rep_p1.overview.pv,
+            sum(r.pv for r in rep_p1.page_rows) + rep_p1.unlisted.pv,
+        )
+
+        # Unlisted folding & pagination: 55 raw paths -> 2 pages (50 + 5), folded UV deduplicated across {2, 3} = 2
+        self.assertEqual(rep_p1.unlisted.raw_path_count, 55)
+        self.assertEqual(rep_p1.unlisted.uv, 2)
+        self.assertEqual(rep_p1.unlisted.total_pages, 2)
+        self.assertEqual(len(rep_p1.unlisted.detail_items), 50)
+
+        rep_p2 = build_analytics_report(
+            start=d1,
+            end=d3,
+            selected_path="/blog/listed-a",
+            unlisted_page=2,
+        )
+        self.assertEqual(len(rep_p2.unlisted.detail_items), 5)
+
+        # Single-page trend for /blog/listed-a fills missing d2 with 0
+        self.assertEqual(
+            [(pt.day, pt.uv, pt.pv) for pt in rep_p1.daily_trend],
+            [
+                (d1, 1, 1),
+                (d2, 0, 0),
+                (d3, 1, 1),
+            ],
+        )
+        self.assertEqual(
+            [(r.referrer_host, r.uv) for r in rep_p1.top_referrers],
+            [("github.com", 1), ("news.ycombinator.com", 1)],
+        )
+
+    def test_rollup_manifest_recompute_cleanup_archived_trend_dash_and_historical_removed_slug(
+        self,
+    ) -> None:
+        today = timezone.localdate()
+        d_old1 = today - datetime.timedelta(days=10)
+        d_old2 = today - datetime.timedelta(days=9)
+        d_recent = today - datetime.timedelta(days=2)
+
+        # Initially `new-post` is NOT in VALID_NOTE_SLUGS (falls into /blog/*unlisted), while `listed-a` IS listed
+        _mk_visit(day=d_old1, path="/", vid_seed=10, views=2, ref="old-ref.example")
+        _mk_visit(day=d_old1, path="/blog/listed-a", vid_seed=10, views=3)
+        _mk_visit(day=d_old1, path="/blog/new-post", vid_seed=11, views=4)
+        _mk_visit(day=d_old2, path="/blog/new-post", vid_seed=11, views=2)
+        _mk_visit(day=d_recent, path="/blog/new-post", vid_seed=12, views=5, ref="recent.example")
+        # Today visit must NEVER be rolled up!
+        _mk_visit(day=today, path="/", vid_seed=13, views=1)
+
+        # 1. First rollup without cleanup (retain 180 days)
+        out1 = io.StringIO()
+        call_command("analytics_rollup", "--retain-days", "180", stdout=out1)
+        self.assertFalse(RollupDay.objects.filter(day=today).exists())
+        self.assertEqual(RollupDay.objects.count(), 3)
+        self.assertIsNone(State.objects.filter(pk=1).first())
+        self.assertEqual(
+            DailyPageStat.objects.get(
+                day=d_old1, path=UNLISTED_ROLLUP_PATH
+            ).pv,
+            4,
+        )
+        self.assertFalse(
+            DailyPageStat.objects.filter(
+                day=d_old1, path="/blog/new-post"
+            ).exists()
+        )
+
+        # Idempotent rerun when manifest has not changed -> rolled_days=0, Manifest deduplicated (count=1)
+        out_idem = io.StringIO()
+        call_command("analytics_rollup", "--retain-days", "180", stdout=out_idem)
+        self.assertIn("rolled_days=0", out_idem.getvalue())
+        self.assertEqual(Manifest.objects.count(), 1)
+
+        # 2. Add `new-post` to manifest while raw rows are still retained -> inspect reports 3 pending_recompute
+        with override_settings(
+            VALID_NOTE_SLUGS=frozenset({"listed-a", "listed-b", "new-post"})
+        ):
+            insp_pending = io.StringIO()
+            call_command("analytics_inspect", "--rollup", stdout=insp_pending)
+            self.assertIn("pending_recompute=3", insp_pending.getvalue())
+            self.assertIn(
+                "archived_different_digest=0", insp_pending.getvalue()
+            )
+
+            # Rerun rollup with retain_days=5 -> recomputes all 3 raw-retained days, then purges d_old1 & d_old2!
+            call_command("analytics_rollup", "--retain-days", "5", stdout=io.StringIO())
+            self.assertEqual(Manifest.objects.count(), 2)
+            state = State.objects.get(pk=1)
+            self.assertEqual(
+                state.raw_floor, d_old2 + datetime.timedelta(days=1)
+            )
+            self.assertFalse(
+                PageVisit.objects.filter(day__in=[d_old1, d_old2]).exists()
+            )
+            self.assertTrue(PageVisit.objects.filter(day=d_recent).exists())
+            self.assertEqual(
+                DailyPageStat.objects.get(
+                    day=d_old1, path="/blog/new-post"
+                ).pv,
+                4,
+            )
+            self.assertFalse(
+                DailyPageStat.objects.filter(
+                    day=d_old1, path=UNLISTED_ROLLUP_PATH
+                ).exists()
+            )
+
+            # Monotonic raw_floor: running again with larger --retain-days=180 MUST NOT decrease raw_floor!
+            call_command("analytics_rollup", "--retain-days", "180", stdout=io.StringIO())
+            self.assertEqual(
+                State.objects.get(pk=1).raw_floor,
+                d_old2 + datetime.timedelta(days=1),
+            )
+
+        # 3. Now simulate:
+        #    (a) `listed-a` is REMOVED from manifest (becomes "historical" in archived d_old1; later restored),
+        #    (b) `late-added` is ADDED to manifest AFTER d_old1 & d_old2 were already purged!
+        _mk_visit(day=d_recent, path="/blog/late-added", vid_seed=15, views=2)
+        with override_settings(
+            VALID_NOTE_SLUGS=frozenset({"listed-b", "new-post", "late-added"})
+        ):
+            # Inspect before recomputing d_recent: d_old1 & d_old2 are archived_different_digest=2, d_recent is pending_recompute=1
+            insp_split = io.StringIO()
+            call_command("analytics_inspect", "--rollup", stdout=insp_split)
+            self.assertIn("pending_recompute=1", insp_split.getvalue())
+            self.assertIn("archived_different_digest=2", insp_split.getvalue())
+
+            # Rollup recomputes ONLY d_recent (archived d_old1 & d_old2 are NOT touched!)
+            out_re = io.StringIO()
+            call_command("analytics_rollup", "--retain-days", "5", stdout=out_re)
+            self.assertIn("rolled_days=1", out_re.getvalue())
+
+            # Hybrid report spanning [d_old1, d_recent]:
+            # - `overview.uv` is None ("—")
+            # - `listed-a` appears as `kind="historical"` so overview.pv == sum(page_rows.pv) + unlisted.pv!
+            # - `late-added` single-page trend shows None ("—", broken SVG polyline) on d_old1 & d_old2,
+            #   0 on intermediate raw days, and 2 on d_recent!
+            # - `listed-b` (which WAS in d_old1's manifest with 0 visits!) shows real `0` on d_old1 & d_old2!
+            hybrid_late = build_analytics_report(
+                start=d_old1,
+                end=d_recent,
+                selected_path="/blog/late-added",
+            )
+            self.assertEqual(hybrid_late.mode, "hybrid")
+            self.assertIsNone(hybrid_late.overview.uv)
+            self.assertEqual(
+                hybrid_late.overview.pv,
+                sum(r.pv for r in hybrid_late.page_rows)
+                + hybrid_late.unlisted.pv,
+            )
+            hist_rows = [
+                r for r in hybrid_late.page_rows if r.path == "/blog/listed-a"
+            ]
+            self.assertEqual(len(hist_rows), 1)
+            self.assertEqual(hist_rows[0].kind, "historical")
+            self.assertEqual(hist_rows[0].pv, 3)
+
+            trend_map = {
+                pt.day: (pt.uv, pt.pv, pt.is_unrecoverable)
+                for pt in hybrid_late.daily_trend
+            }
+            self.assertEqual(trend_map[d_old1], (None, None, True))
+            self.assertEqual(trend_map[d_old2], (None, None, True))
+            self.assertEqual(trend_map[d_recent], (1, 2, False))
+            # Referrers only cover raw segment (>= raw_floor), excluding d_old1's `old-ref.example`
+            self.assertEqual(
+                [r.referrer_host for r in hybrid_late.top_referrers],
+                ["recent.example"],
+            )
+
+            # Compare `listed-b` (was in d_old1's manifest with 0 visits) -> shows real 0, NOT None!
+            hybrid_listed_b = build_analytics_report(
+                start=d_old1,
+                end=d_old2,
+                selected_path="/blog/listed-b",
+            )
+            self.assertTrue(hybrid_listed_b.referrer_empty_rollup_only)
+            self.assertEqual(
+                [(pt.day, pt.uv, pt.pv) for pt in hybrid_listed_b.daily_trend],
+                [(d_old1, 0, 0), (d_old2, 0, 0)],
+            )
+
+        # Restoring `listed-a` back into manifest switches its row back to `kind="listed"`!
+        with override_settings(
+            VALID_NOTE_SLUGS=frozenset({"listed-a", "listed-b", "new-post", "late-added"})
+        ):
+            restored_rep = build_analytics_report(start=d_old1, end=d_recent)
+            restored_row = next(
+                r for r in restored_rep.page_rows if r.path == "/blog/listed-a"
+            )
+            self.assertEqual(restored_row.kind, "listed")
+
+    def test_rollup_failure_aborts_without_cleanup_and_continuous_prefix_never_skips_unready_day(
+        self,
+    ) -> None:
+        today = timezone.localdate()
+        d1 = today - datetime.timedelta(days=8)
+        d2 = today - datetime.timedelta(days=7)
+        _mk_visit(day=d1, path="/", vid_seed=21, views=1)
+        _mk_visit(day=d2, path="/blog", vid_seed=22, views=2)
+
+        # 1. Inject failure on d2 during rollup -> non-zero CommandError and ZERO cleanup of d1!
+        from analytics.management.commands.analytics_rollup import (
+            Command as RollupCommand,
+        )
+
+        orig_single = RollupCommand._rollup_single_day
+
+        def fail_on_d2(
+            cmd_self: RollupCommand, target_day: datetime.date, **kw: object
+        ) -> bool:
+            if target_day == d2:
+                raise RuntimeError("simulated disk error on d2")
+            return orig_single(cmd_self, target_day, **kw)  # type: ignore[arg-type]
+
+        with patch.object(RollupCommand, "_rollup_single_day", fail_on_d2):
+            with self.assertRaises(CommandError):
+                call_command("analytics_rollup", "--retain-days", "3")
+
+        # d1 was rolled up, d2 failed, NEITHER d1 NOR d2 was purged, raw_floor is still None!
+        self.assertTrue(RollupDay.objects.filter(day=d1).exists())
+        self.assertFalse(RollupDay.objects.filter(day=d2).exists())
+        self.assertTrue(PageVisit.objects.filter(day=d1).exists())
+        self.assertTrue(PageVisit.objects.filter(day=d2).exists())
+        self.assertIsNone(State.objects.filter(pk=1).first())
+
+        # Rerun normally without cleanup first, then delete d1's marker to prove continuous-prefix guard:
+        # d1 < d2 <= cutoff with d1 missing marker -> NEITHER d1 NOR d2 may be deleted during cleanup!
+        call_command("analytics_rollup", "--retain-days", "180", stdout=io.StringIO())
+        RollupDay.objects.filter(day=d1).delete()
+
+        err_buf = io.StringIO()
+        with patch.object(
+            RollupCommand, "_rollup_single_day", lambda *_a, **_k: False
+        ):
+            call_command(
+                "analytics_rollup",
+                "--retain-days",
+                "3",
+                stdout=io.StringIO(),
+                stderr=err_buf,
+            )
+        self.assertIn("warning:", err_buf.getvalue())
+        self.assertTrue(PageVisit.objects.filter(day=d1).exists())
+        self.assertTrue(PageVisit.objects.filter(day=d2).exists())
+        self.assertIsNone(State.objects.filter(pk=1).first())
+        rep = build_analytics_report(start=d1, end=d2)
+        self.assertEqual(rep.overview.pv, 3)
+
+    def test_inspect_raw_day_matches_rollup_day_and_detects_tampering(self) -> None:
+        today = timezone.localdate()
+        d = today - datetime.timedelta(days=1)
+        _mk_visit(day=d, path="/", vid_seed=31, views=2)
+        _mk_visit(day=d, path="/blog/listed-a", vid_seed=31, views=1)
+        _mk_visit(day=d, path="/blog/draft-x", vid_seed=32, views=3)
+
+        call_command("analytics_rollup", "--retain-days", "180", stdout=io.StringIO())
+
+        rollup_out = io.StringIO()
+        raw_out = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--rollup",
+            "--day",
+            d.isoformat(),
+            stdout=rollup_out,
+        )
+        call_command(
+            "analytics_inspect",
+            "--raw-day",
+            d.isoformat(),
+            stdout=raw_out,
+        )
+        rollup_rows = [
+            line
+            for line in rollup_out.getvalue().splitlines()
+            if line.startswith("path=")
+        ]
+        raw_rows = [
+            line
+            for line in raw_out.getvalue().splitlines()
+            if line.startswith("path=")
+        ]
+        self.assertEqual(len(rollup_rows), 4)  # *, /, /blog/*unlisted, /blog/listed-a
+        self.assertEqual(rollup_rows, raw_rows)
+
+        # Tamper with one DailyPageStat row -> comparison detects divergence!
+        DailyPageStat.objects.filter(day=d, path="/").update(pv=999)
+        tampered_out = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--rollup",
+            "--day",
+            d.isoformat(),
+            stdout=tampered_out,
+        )
+        tampered_rows = [
+            line
+            for line in tampered_out.getvalue().splitlines()
+            if line.startswith("path=")
+        ]
+        self.assertNotEqual(tampered_rows, raw_rows)
+
+
+@override_settings(
+    VALID_NOTE_SLUGS=frozenset({"listed-a"}),
+    VALID_CREATION_SLUGS=frozenset({"up-to-the-moon"}),
+)
+class AdminAnalyticsDashboardTests(TestCase):
+    def setUp(self) -> None:
+        self.staff_user = User(username="staff_ops", is_staff=True)
+        self.staff_user.set_unusable_password()
+        self.staff_user.save()
+        self.member_user = User(username="normal_member", is_staff=False)
+        self.member_user.set_unusable_password()
+        self.member_user.save()
+        self.dashboard_url = reverse("admin:analytics_dashboard")
+
+    def test_permissions_anonymous_302_non_staff_403_no_redirect_loop_and_staff_200(
+        self,
+    ) -> None:
+        # 1. Anonymous -> 302 to /accounts/login/?next=...
+        anon_resp = self.client.get(self.dashboard_url)
+        self.assertEqual(anon_resp.status_code, 302)
+        self.assertIn("/accounts/login/", anon_resp["Location"])
+
+        # 2. Authenticated non-staff -> explicit 403 (MUST NOT redirect to admin:index or login!)
+        self.client.force_login(self.member_user)
+        non_staff_resp = self.client.get(self.dashboard_url)
+        self.assertEqual(non_staff_resp.status_code, 403)
+
+        # 3. Staff -> 200 on dashboard AND Admin index has entry link to dashboard
+        self.client.force_login(self.staff_user)
+        index_resp = self.client.get(reverse("admin:index"))
+        self.assertEqual(index_resp.status_code, 200)
+        self.assertContains(index_resp, self.dashboard_url)
+
+        dash_resp = self.client.get(self.dashboard_url)
+        self.assertEqual(dash_resp.status_code, 200)
+        self.assertContains(dash_resp, "页面访问统计（UV / PV）")
+        self.assertContains(dash_resp, "wjh-admin-optout-btn")
+        self.assertContains(dash_resp, "analytics/admin_optout.js")
+
+    def test_query_validation_boundaries_and_summary_parity(self) -> None:
+        self.client.force_login(self.staff_user)
+        today = timezone.localdate()
+        yesterday = today - datetime.timedelta(days=1)
+
+        _mk_visit(
+            day=yesterday, path="/", vid_seed=51, views=2, ref="search.example"
+        )
+        _mk_visit(day=yesterday, path="/blog/listed-a", vid_seed=52, views=1)
+        _mk_visit(day=yesterday, path="/blog/unlisted-z", vid_seed=52, views=3)
+
+        # 1 day (same day) and 180 days -> 200
+        r_1d = self.client.get(
+            self.dashboard_url,
+            {
+                "range": "custom",
+                "start": yesterday.isoformat(),
+                "end": yesterday.isoformat(),
+            },
+        )
+        self.assertEqual(r_1d.status_code, 200)
+
+        start_180 = today - datetime.timedelta(days=179)
+        r_180d = self.client.get(
+            self.dashboard_url,
+            {
+                "range": "custom",
+                "start": start_180.isoformat(),
+                "end": today.isoformat(),
+                "path": "/blog/*unlisted",
+            },
+        )
+        self.assertEqual(r_180d.status_code, 200)
+
+        # 181 days, start > end, future end, invalid range, invalid path -> all 400!
+        start_181 = today - datetime.timedelta(days=180)
+        for bad_params in (
+            {
+                "range": "custom",
+                "start": start_181.isoformat(),
+                "end": today.isoformat(),
+            },
+            {
+                "range": "custom",
+                "start": today.isoformat(),
+                "end": yesterday.isoformat(),
+            },
+            {
+                "range": "custom",
+                "start": today.isoformat(),
+                "end": (today + datetime.timedelta(days=1)).isoformat(),
+            },
+            {"range": "999d"},
+            {"range": "7d", "path": "/blog.html"},
+            {"range": "7d", "path": "/blog/bad..slug"},
+            {"range": "7d", "unlisted_page": "0"},
+        ):
+            with self.subTest(bad_params=bad_params):
+                resp = self.client.get(self.dashboard_url, bad_params)
+                self.assertEqual(resp.status_code, 400)
+
+        # Parity between Admin dashboard context report and `analytics_inspect --summary --day`
+        summary_out = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--summary",
+            "--day",
+            yesterday.isoformat(),
+            stdout=summary_out,
+        )
+        text = summary_out.getvalue()
+        self.assertIn("site_uv=2 site_pv=6", text)
+        self.assertIn("path=/\tkind=static\tuv=1\tpv=2", text)
+        self.assertIn("path=/blog/listed-a\tkind=listed\tuv=1\tpv=1", text)
+        self.assertIn(
+            f"path={UNLISTED_ROLLUP_PATH}\tkind=unlisted_folded\tuv=1\tpv=3",
+            text,
+        )
+        self.assertIn("referrer_host=search.example\tuv=1\tpv=2", text)

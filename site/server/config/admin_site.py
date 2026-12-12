@@ -10,9 +10,10 @@ from urllib.parse import urlencode, urlsplit
 from django.conf import settings
 from django.contrib import admin
 from django.contrib.admin.apps import AdminConfig
+from django.core.exceptions import PermissionDenied
 from django.http import HttpRequest, HttpResponse, HttpResponseBase, HttpResponseRedirect
 from django.shortcuts import resolve_url
-from django.urls import reverse
+from django.urls import URLPattern, URLResolver, path, reverse
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import never_cache
 
@@ -72,6 +73,31 @@ class UnifiedLoginAdminSite(admin.AdminSite):
         if not cacheable:
             inner = never_cache(inner)
         return inner
+
+    def get_urls(self) -> list[URLPattern | URLResolver]:
+        from django.apps import apps
+
+        if not apps.is_installed("analytics"):
+            return super().get_urls()
+        from analytics.admin_views import analytics_dashboard_view
+
+        def _staff_or_403_dashboard(request: HttpRequest) -> HttpResponseBase:
+            if request.user.is_authenticated and not self.has_permission(
+                request
+            ):
+                raise PermissionDenied
+            return self.admin_view(
+                lambda req: analytics_dashboard_view(req, admin_site=self)
+            )(request)
+
+        custom_urls: list[URLPattern | URLResolver] = [
+            path(
+                "analytics/dashboard/",
+                _staff_or_403_dashboard,
+                name="analytics_dashboard",
+            ),
+        ]
+        return custom_urls + super().get_urls()
 
 
 class UnifiedAdminConfig(AdminConfig):

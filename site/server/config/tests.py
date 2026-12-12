@@ -70,6 +70,7 @@ def _isolated_env(tmp_path: Path, **overrides: str) -> dict[str, str]:
         _VISITOR_SALT_ENV,
         "DJANGO_ALLOWED_HOSTS",
         "SQLITE_PATH",
+        "DJANGO_TEST_SQLITE_FILE",
         "DJANGO_CACHE_PATH",
         "DJANGO_TRUSTED_PROXY_COUNT",
         "DJANGO_EMAIL_BACKEND",

@@ -134,17 +134,34 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "config.wsgi.application"
 
-DATABASES = {
-    "default": {
+_TEST_SQLITE_FILE = os.environ.get("DJANGO_TEST_SQLITE_FILE", "").strip()
+_DEFAULT_DATABASE: dict[str, object] = {
+    "ENGINE": "django.db.backends.sqlite3",
+    "NAME": _RUNTIME.sqlite_name,
+    "OPTIONS": {
+        "timeout": 5,
+        "transaction_mode": "IMMEDIATE",
+        "init_command": SQLITE_INIT_COMMAND,
+    },
+}
+if _TEST_SQLITE_FILE:
+    _DEFAULT_DATABASE["TEST"] = {"NAME": str(_RUNTIME.sqlite_name)}
+
+DATABASES: dict[str, dict[str, object]] = {"default": _DEFAULT_DATABASE}
+if _RUNTIME.sqlite_name != ":memory:":
+    DATABASES["analytics_ro"] = {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": _RUNTIME.sqlite_name,
         "OPTIONS": {
             "timeout": 5,
-            "transaction_mode": "IMMEDIATE",
-            "init_command": SQLITE_INIT_COMMAND,
+            "transaction_mode": "DEFERRED",
+            "init_command": SQLITE_INIT_COMMAND + " PRAGMA query_only=ON;",
         },
+        "TEST": {"MIRROR": "default"},
     }
-}
+    ANALYTICS_READ_DB_ALIAS = "analytics_ro"
+else:
+    ANALYTICS_READ_DB_ALIAS = "default"
 
 CACHES = {
     "default": {

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from functools import lru_cache
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -306,3 +307,29 @@ def classify_trackable_path(
         return "listed" if exists else "unlisted"
 
     return None
+
+
+def serialize_manifest_paths(
+    listed_dynamic_paths: Iterable[str],
+) -> tuple[str, str]:
+    """Return `(sha256_hex_digest, canonical_sorted_json)` for active listed dynamic paths."""
+    ordered = sorted(set(listed_dynamic_paths))
+    payload = json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return digest, payload
+
+
+def parse_manifest_paths(raw_json: str) -> frozenset[str]:
+    """Decode `Manifest.slugs` JSON back into normalized listed dynamic paths."""
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return frozenset()
+    if not isinstance(parsed, list):
+        return frozenset()
+    paths: set[str] = set()
+    for item in parsed:
+        if not isinstance(item, str) or not item:
+            continue
+        paths.add(item if item.startswith("/") else f"/blog/{item}")
+    return frozenset(paths)

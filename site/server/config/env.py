@@ -275,9 +275,16 @@ def resolve_runtime_settings(
             "Wildcard '*' is not permitted in DJANGO_ALLOWED_HOSTS when DJANGO_DEBUG is false."
         )
 
+    raw_test_sqlite_file = environ.get("DJANGO_TEST_SQLITE_FILE", "").strip()
     raw_sqlite = environ.get("SQLITE_PATH", "").strip()
-    if raw_sqlite == ":memory:":
-        sqlite_name: str | Path = ":memory:"
+    if raw_test_sqlite_file:
+        sqlite_path = _resolve_path(
+            base_dir, raw_test_sqlite_file, Path("var") / "test-db.sqlite3"
+        )
+        sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        sqlite_name: str | Path = sqlite_path
+    elif raw_sqlite == ":memory:":
+        sqlite_name = ":memory:"
     else:
         sqlite_path = _resolve_path(
             base_dir, raw_sqlite, Path("var") / "db.sqlite3"

@@ -1,0 +1,23 @@
+{% extends "admin/index.html" %}
+
+{% block content %}
+  {% url 'admin:analytics_dashboard' as analytics_dashboard_url %}
+  {% if analytics_dashboard_url %}
+    <div class="module" style="margin-bottom: 20px;">
+      <table>
+        <caption>
+          <a href="{{ analytics_dashboard_url }}" class="section" title="查看全站与各页面去重访客数（UV）与浏览次数（PV）">站点访问统计</a>
+        </caption>
+        <tbody>
+          <tr>
+            <th scope="row">
+              <a href="{{ analytics_dashboard_url }}">页面访问统计（UV / PV 看板）</a>
+            </th>
+            <td></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}
