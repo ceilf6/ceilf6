@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import json
 import logging
 import pickle
@@ -26,7 +28,7 @@ from analytics.paths import (
     is_syntactically_trackable_path,
     normalize_path,
 )
-from comments.ratelimit import consume_rate_limit
+from comments.ratelimit import consume_rate_limit, get_client_ip
 from config.http import empty_no_store, json_no_store
 
 logger = logging.getLogger(__name__)
@@ -106,6 +108,36 @@ def _parse_collect_payload(
 def _is_sqlite_lock_or_busy(exc: OperationalError) -> bool:
     message = str(exc).lower()
     return "locked" in message or "busy" in message
+
+
+def _contains_raw_vid(candidate: str, canonical_vid: str) -> bool:
+    """Return True if `candidate` embeds the visitor UUID in canonical or hyphenless form."""
+    vid_low = canonical_vid.lower()
+    vid_compact = vid_low.replace("-", "")
+    lowered = candidate.lower()
+    return vid_low in lowered or vid_compact in lowered.replace("-", "")
+
+
+def _build_keyed_ip_rate_limit_buckets(
+    request: HttpRequest,
+    raw_rules: Any,
+) -> list[tuple[str, str, int, int]]:
+    rules = list(raw_rules or ())
+    if not rules:
+        return []
+    salt_bytes = str(getattr(settings, "ANALYTICS_VISITOR_SALT", "")).encode(
+        "utf-8"
+    )
+    client_ip = get_client_ip(request)
+    keyed_subject = hmac.new(
+        salt_bytes,
+        f"ratelimit-ip:{client_ip}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return [
+        ("ip_hmac", keyed_subject, int(limit), int(window))
+        for limit, window in rules
+    ]
 
 
 @contextlib.contextmanager
@@ -274,8 +306,12 @@ def collect_view(request: HttpRequest) -> HttpResponse:
     normalized_path = normalize_path(raw_path)
     if not is_syntactically_trackable_path(normalized_path):
         return empty_no_store(status=204)
+    if _contains_raw_vid(normalized_path, canonical_vid):
+        return empty_no_store(status=204)
 
-    rate_limits = getattr(settings, "ANALYTICS_RATE_LIMITS", ())
+    rate_limits = _build_keyed_ip_rate_limit_buckets(
+        request, getattr(settings, "ANALYTICS_RATE_LIMITS", ())
+    )
     rl_timeout_sec = max(
         0.01,
         int(getattr(settings, "ANALYTICS_COLLECT_BUSY_TIMEOUT_MS", 250))
@@ -310,6 +346,8 @@ def collect_view(request: HttpRequest) -> HttpResponse:
 
     visitor_key = compute_visitor_key(canonical_vid)
     referrer_host = normalize_referrer_host(raw_ref)
+    if referrer_host and _contains_raw_vid(referrer_host, canonical_vid):
+        referrer_host = ""
 
     try:
         with _sqlite_collect_busy_timeout("default"):

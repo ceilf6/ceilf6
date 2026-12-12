@@ -55,6 +55,7 @@
 
 ## 后果与运维入口
 
-- 在 `ANALYTICS_RETAIN_DAYS = 180` 天的原始明细保留期内，`analytics_pagevisit` 中同一浏览器存储上下文的 `visitor_key` 跨天保持一致以支持最长 180 天区间精确去重 UV；超过保留期后原始明细由 `analytics_rollup` 删除，永久保留的 `analytics_dailypagestat` 不含任何 `visitor_key`；
+- 在 `ANALYTICS_RETAIN_DAYS = 180` 天的原始明细保留期内，`analytics_pagevisit` 中同一浏览器存储上下文的 `visitor_key` 跨天保持一致以支持最长 180 天区间精确去重 UV；超过保留期后原始明细由 `analytics_rollup` 删除，永久保留的 `analytics_dailypagestat` 不含任何 `visitor_key`；限流缓存仅按 `HMAC-SHA256(ANALYTICS_VISITOR_SALT, client_ip)` 保存窗口内带密钥摘要，且路径或引荐域名若内嵌本次 `vid` 会被自动丢弃或清空来源；
+- 源站 Nginx 与 Gunicorn 双层日志豁免仅约束源站 ECS 落盘行为，不覆盖阿里云 CDN 边缘节点访问日志（如需调整 CDN 边缘日志留存策略，由站主在阿里云 CDN 控制台单独配置）；
 - 新增前端静态页面路由或内容分类时，须保持前端上报白名单与 `site/server/analytics/paths.py` 同构，并通过 `node site/scripts/update-note-slugs.mjs` 同步 `content_manifest.json`；
 - 首次将包含 `analytics` 的后端版本发布至存量源站前，须按 [`site/deploy/README.md`](../../site/deploy/README.md) §3 先完成幂等补盐与 `gunicorn_conf.py` / systemd unit / Nginx 片段访问日志豁免同步（`remote_server.py` 发布前置预检强制拦截未就绪环境）；日常线上交互核查推荐通过隐藏输入与标准输入执行 `read -rs WJH_VID && printf '%s\n' "$WJH_VID" | /opt/wangjinghong/shared/analytics-manage analytics_inspect --vid-stdin && unset WJH_VID`（详见 `site/deploy/README.md` §6）。

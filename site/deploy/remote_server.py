@@ -7,6 +7,7 @@ import argparse
 import dataclasses
 import os
 import re
+import shlex
 from shlex import quote as shlex_quote
 import shutil
 import stat
@@ -317,6 +318,40 @@ def _extract_nginx_location_blocks(
     return blocks
 
 
+def _split_nginx_top_statements(top_body: str) -> list[str]:
+    """Split semicolon-terminated statements outside single/double quotes."""
+    statements: list[str] = []
+    cur: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in top_body:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and (in_single or in_double):
+            cur.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            cur.append(ch)
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            cur.append(ch)
+            continue
+        if ch == ";" and not in_single and not in_double:
+            norm = " ".join("".join(cur).split())
+            if norm:
+                statements.append(norm)
+            cur = []
+            continue
+        cur.append(ch)
+    return statements
+
+
 def _has_collect_access_log_off(nginx_text: str) -> bool:
     """Verify both exact `/api/analytics/collect/` and `/api/analytics/collect` blocks disable access_log and error_log."""
     cleaned = _strip_nginx_comments(nginx_text)
@@ -336,18 +371,138 @@ def _has_collect_access_log_off(nginx_text: str) -> bool:
             continue
         if api_offsets and offset >= min(api_offsets):
             continue
-        statements = {
-            " ".join(stmt.split())
-            for stmt in top_body.split(";")
-            if stmt.strip()
-        }
-        has_access_off = "access_log off" in statements
-        has_error_null = any(
-            stmt.startswith("error_log /dev/null") for stmt in statements
-        )
-        if has_access_off and has_error_null:
+        statements = _split_nginx_top_statements(top_body)
+        access_stmts = [
+            s for s in statements if s == "access_log" or s.startswith("access_log ")
+        ]
+        error_stmts = [
+            s for s in statements if s == "error_log" or s.startswith("error_log ")
+        ]
+        if (
+            access_stmts
+            and all(s == "access_log off" for s in access_stmts)
+            and error_stmts
+            and all(s == "error_log /dev/null emerg" for s in error_stmts)
+        ):
             matched_headers.add(header)
     return matched_headers == required_headers
+
+
+def _extract_nginx_server_blocks(clean_nginx: str) -> list[str]:
+    """Extract raw body of each `server { ... }` block in comment-stripped Nginx config."""
+    servers: list[str] = []
+    srv_re = re.compile(r"(?:^|[;{}])\s*server\s*\{", re.MULTILINE)
+    pos = 0
+    while True:
+        match = srv_re.search(clean_nginx, pos)
+        if match is None:
+            break
+        brace_open = clean_nginx.find("{", match.start())
+        depth = 1
+        idx = brace_open + 1
+        in_single = False
+        in_double = False
+        escaped = False
+        while idx < len(clean_nginx) and depth > 0:
+            ch = clean_nginx[idx]
+            if escaped:
+                escaped = False
+                idx += 1
+                continue
+            if ch == "\\" and (in_single or in_double):
+                escaped = True
+                idx += 1
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+            elif not in_single and not in_double:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+            idx += 1
+        if depth == 0:
+            servers.append(clean_nginx[brace_open + 1 : idx - 1])
+        pos = brace_open + 1
+    return servers
+
+
+def _has_active_server_collect_log_redaction(merged_nginx_text: str) -> bool:
+    """Verify every API-serving `server { ... }` block in `nginx -T` enforces collect log suppression."""
+    cleaned = _strip_nginx_comments(merged_nginx_text)
+    server_bodies = _extract_nginx_server_blocks(cleaned)
+    if not server_bodies:
+        return _has_collect_access_log_off(cleaned)
+    api_servers = [
+        body
+        for body in server_bodies
+        if any(
+            hdr == "location ^~ /api/" or hdr.startswith("location /api")
+            for hdr, _, _ in _extract_nginx_location_blocks(body)
+        )
+    ]
+    if not api_servers:
+        api_servers = [
+            body for body in server_bodies if _has_collect_access_log_off(body)
+        ]
+    return bool(api_servers) and all(
+        _has_collect_access_log_off(body) for body in api_servers
+    )
+
+
+def _extract_unit_exec_start(unit_text: str) -> str:
+    parts: list[str] = []
+    collecting = False
+    for raw_line in unit_text.splitlines():
+        line = raw_line.strip()
+        if not collecting and (not line or line.startswith("#") or line.startswith(";")):
+            continue
+        if line.startswith("ExecStart="):
+            collecting = True
+            chunk = line[len("ExecStart=") :]
+        elif collecting:
+            chunk = line
+        else:
+            continue
+        if chunk.endswith("\\"):
+            parts.append(chunk[:-1].strip())
+        else:
+            parts.append(chunk.strip())
+            collecting = False
+    return " ".join(parts)
+
+
+def _exec_start_has_exact_gunicorn_conf(
+    exec_text: str, allowed_conf_paths: set[str]
+) -> bool:
+    candidate = exec_text.strip()
+    if "argv[]=" in candidate:
+        after_argv = candidate.split("argv[]=", 1)[1]
+        candidate = after_argv.split(" ; ", 1)[0].rstrip("}").strip()
+    try:
+        tokens = shlex.split(candidate, posix=True)
+    except ValueError:
+        tokens = candidate.split()
+    found_configs: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in {"--config", "-c"}:
+            if idx + 1 >= len(tokens):
+                return False
+            found_configs.append(tokens[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("--config="):
+            found_configs.append(tok.split("=", 1)[1])
+        elif tok.startswith("-c="):
+            found_configs.append(tok.split("=", 1)[1])
+        idx += 1
+    return bool(found_configs) and all(
+        cfg_val in allowed_conf_paths for cfg_val in found_configs
+    )
 
 
 def _resolve_host_etc_root(etc_env: Path) -> Path:
@@ -396,18 +551,18 @@ def _validate_analytics_host_logging_preflight(
         )
     unit_text = unit_path.read_text(encoding="utf-8")
     expected_a = f"--config {cfg.app_root / 'shared' / 'gunicorn_conf.py'}"
-    expected_b = (
-        f"--config {cfg.app_root.resolve() / 'shared' / 'gunicorn_conf.py'}"
-    )
     conf_path_a = str(cfg.app_root / "shared" / "gunicorn_conf.py")
     conf_path_b = str(cfg.app_root.resolve() / "shared" / "gunicorn_conf.py")
-    if expected_a not in unit_text and expected_b not in unit_text:
+    allowed_confs = {conf_path_a, conf_path_b}
+    if not _exec_start_has_exact_gunicorn_conf(
+        _extract_unit_exec_start(unit_text), allowed_confs
+    ):
         raise DeployError(
-            f"Analytics preflight failed: {unit_path} is missing `{expected_a}` for Gunicorn access-log redaction. "
+            f"Analytics preflight failed: {unit_path} is missing exact `{expected_a}` in ExecStart for Gunicorn access-log redaction. "
             "Install shared/gunicorn_conf.py + updated wangjinghong-api.service and run `systemctl daemon-reload` BEFORE deploying analytics (see site/deploy/README.md §2/§3)."
         )
 
-    # Verify systemd in-memory loaded unit state (`NeedDaemonReload=no` + loaded `ExecStart` contains gunicorn_conf.py)
+    # Verify systemd in-memory loaded unit state (`NeedDaemonReload=no` + loaded `ExecStart` exact `--config` match)
     show_proc = subprocess.run(
         [
             cfg.systemctl_bin,
@@ -422,13 +577,21 @@ def _validate_analytics_host_logging_preflight(
         raise DeployError(
             f"Analytics preflight failed: unable to query active systemd unit state for {cfg.service_name}: {show_proc.stderr.strip()}"
         )
-    show_out = show_proc.stdout
-    if "NeedDaemonReload=yes" in show_out or (
-        conf_path_a not in show_out and conf_path_b not in show_out
+    show_lines = [ln.strip() for ln in show_proc.stdout.splitlines() if ln.strip()]
+    has_no_reload_needed = "NeedDaemonReload=no" in show_lines
+    loaded_exec_lines = [
+        ln[len("ExecStart=") :] for ln in show_lines if ln.startswith("ExecStart=")
+    ]
+    if (
+        not has_no_reload_needed
+        or not loaded_exec_lines
+        or not _exec_start_has_exact_gunicorn_conf(
+            " ".join(loaded_exec_lines), allowed_confs
+        )
     ):
         raise DeployError(
             f"Analytics preflight failed: systemd runtime state for {cfg.service_name} has not loaded `{conf_path_a}` "
-            "(NeedDaemonReload=yes or stale ExecStart). Run `systemctl daemon-reload` before deploying analytics."
+            "(NeedDaemonReload!=no or stale ExecStart). Run `systemctl daemon-reload` before deploying analytics."
         )
 
     if not nginx_path.is_file():
@@ -456,12 +619,13 @@ def _validate_analytics_host_logging_preflight(
             f"Analytics preflight failed: unable to execute `{effective_nginx_bin} -T` to verify active Nginx config: {exc}"
         ) from exc
     merged_nginx_out = f"{nginx_dump.stdout}\n{nginx_dump.stderr}"
-    if nginx_dump.returncode != 0 or not _has_collect_access_log_off(
-        merged_nginx_out
+    if (
+        nginx_dump.returncode != 0
+        or not _has_active_server_collect_log_redaction(merged_nginx_out)
     ):
         raise DeployError(
             "Analytics preflight failed: active merged Nginx configuration (`nginx -T`) failed validation or does not include "
-            f"the `/api/analytics/collect` log-suppression blocks from {nginx_path}."
+            f"the `/api/analytics/collect` log-suppression blocks on every `/api/` virtual host from {nginx_path}."
         )
     run_checked([cfg.systemctl_bin, "reload", "nginx"])
 

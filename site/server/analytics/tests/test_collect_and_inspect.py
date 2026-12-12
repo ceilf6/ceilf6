@@ -919,6 +919,32 @@ class CollectEndpointTests(TestCase):
         self.assertEqual(res_sfs_only.status_code, 204)
         self.assertEqual(PageVisit.objects.get(path="/vlog").views, 1)
 
+        # Self-identifying vid embedded in path slug or referrer subdomain MUST NEVER enter SQLite!
+        compact_vid = vid.replace("-", "")
+        for self_id_path in (f"/blog/{vid}", f"/blog/{compact_vid}"):
+            res_self_path = self._post_collect(
+                {"v": 1, "path": self_id_path, "vid": vid, "ref": None}
+            )
+            self.assertEqual(res_self_path.status_code, 204)
+            self.assertFalse(
+                PageVisit.objects.filter(path=self_id_path).exists()
+            )
+
+        res_self_ref = self._post_collect(
+            {
+                "v": 1,
+                "path": "/awards",
+                "vid": vid,
+                "ref": f"{vid}.example.com",
+            }
+        )
+        self.assertEqual(res_self_ref.status_code, 204)
+        awards_row = PageVisit.objects.get(path="/awards")
+        self.assertEqual(awards_row.referrer_host, "")
+        for stored in PageVisit.objects.values_list("path", "referrer_host"):
+            self.assertNotIn(vid, " ".join(stored).lower())
+            self.assertNotIn(compact_vid, " ".join(stored).lower().replace("-", ""))
+
 
 class AnalyticsInspectCommandTests(TestCase):
     def test_inspect_vid_prints_matching_rows_and_is_strictly_read_only(

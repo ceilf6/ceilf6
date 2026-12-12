@@ -308,6 +308,44 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
         self.assertFalse(
             remote_server._has_collect_access_log_off(missing_error_log)
         )
+        wrong_error_target = nginx_conf.replace(
+            "    error_log /dev/null emerg;",
+            "    error_log /dev/null-old error;",
+        )
+        self.assertFalse(
+            remote_server._has_collect_access_log_off(wrong_error_target)
+        )
+        duplicate_disk_error = nginx_conf.replace(
+            "    error_log /dev/null emerg;",
+            "    error_log /dev/null emerg;\n    error_log /var/log/nginx/collect.log error;",
+        )
+        self.assertFalse(
+            remote_server._has_collect_access_log_off(duplicate_disk_error)
+        )
+        quoted_fake_directives = (
+            'location = /api/analytics/collect/ { add_header X-Fake "a; access_log off; error_log /dev/null emerg"; }\n'
+            'location = /api/analytics/collect { add_header X-Fake "a; access_log off; error_log /dev/null emerg"; }\n'
+        )
+        self.assertFalse(
+            remote_server._has_collect_access_log_off(quoted_fake_directives)
+        )
+        # Multi-vhost nginx -T where demo.test has redaction but www.wangjinghong.com has plain /api/ -> REJECTED!
+        multi_vhost_leak = (
+            f"http {{\n  server {{ server_name demo.test;\n{nginx_conf}\n  }}\n"
+            "  server { server_name www.wangjinghong.com;\n    location ^~ /api/ { proxy_pass http://127.0.0.1:8000; }\n  }\n}\n"
+        )
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                multi_vhost_leak
+            )
+        )
+        # ExecStart pointing to gunicorn_conf.py.old -> REJECTED!
+        self.assertFalse(
+            remote_server._exec_start_has_exact_gunicorn_conf(
+                "/opt/wangjinghong/shared/venv/bin/gunicorn --config /opt/wangjinghong/shared/gunicorn_conf.py.old config.wsgi:application",
+                {"/opt/wangjinghong/shared/gunicorn_conf.py"},
+            )
+        )
 
         # Custom non-default app_root MUST NOT silently skip host logging preflight!
         with tempfile.TemporaryDirectory(prefix="ceilf6-custom-root-") as ctmp:
