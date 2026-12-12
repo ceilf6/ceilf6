@@ -14,10 +14,9 @@ def main() -> None:
     if server_dir not in sys.path:
         sys.path.insert(0, server_dir)
 
-    if len(sys.argv) > 1 and sys.argv[1] == "test":
+    is_test_cmd = len(sys.argv) > 1 and sys.argv[1] == "test"
+    if is_test_cmd:
         os.environ["_WJH_RUNNING_TESTS"] = "1"
-        if not os.environ.get("DJANGO_TEST_SQLITE_FILE", "").strip():
-            os.environ.setdefault("SQLITE_PATH", ":memory:")
         os.environ.setdefault("DJANGO_CACHE_PATH", ":memory:")
         os.environ.setdefault(
             "DJANGO_EMAIL_BACKEND",
@@ -29,6 +28,8 @@ def main() -> None:
     from config.env import bootstrap_env
 
     bootstrap_env(default_debug="true")
+    if is_test_cmd and not os.environ.get("DJANGO_TEST_SQLITE_FILE", "").strip():
+        os.environ.setdefault("SQLITE_PATH", ":memory:")
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
 
     from django.core.management import execute_from_command_line

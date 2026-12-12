@@ -113,7 +113,7 @@
     <div class="wjh-stat-card">
       <div class="wjh-stat-label">人均浏览页数（PV / UV）</div>
       <div class="wjh-stat-value" data-testid="overview-ratio">
-        {% if report.overview.pv_per_uv is None %}—{% else %}{{ report.overview.pv_per_uv|floatformat:2 }}{% endif %}
+        {{ report.overview.pv_per_uv_display }}
       </div>
     </div>
   </div>

@@ -900,7 +900,35 @@ class RuntimeSettingsSecurityTests(SimpleTestCase):
                 runtime_db.read_bytes(), b"sentinel-runtime-sqlite-payload"
             )
 
-            # 3. `manage.py test` WITHOUT DJANGO_TEST_SQLITE_FILE uses `default` read alias even when SQLITE_PATH is a file
+            # 3. Collision via `.env` (neither SQLITE_PATH nor DJANGO_TEST_SQLITE_FILE in process env) ALSO fails closed (`r03-seat02-R1`)
+            colliding_dotenv = tmp_path / ".env.colliding"
+            colliding_dotenv.write_text(
+                "DJANGO_DEBUG=true\n"
+                f"SQLITE_PATH={runtime_db}\n"
+                f"DJANGO_TEST_SQLITE_FILE={runtime_db}\n",
+                encoding="utf-8",
+            )
+            env_from_dotenv_only = _isolated_env(
+                tmp_path,
+                DJANGO_DOTENV_PATH=str(colliding_dotenv),
+            )
+            env_from_dotenv_only.pop("SQLITE_PATH", None)
+            env_from_dotenv_only.pop("DJANGO_TEST_SQLITE_FILE", None)
+            dotenv_colliding_test = _run_manage(
+                "test",
+                "--noinput",
+                "analytics.tests.test_snapshot",
+                env=env_from_dotenv_only,
+            )
+            self.assertNotEqual(dotenv_colliding_test.returncode, 0)
+            self.assertIn(
+                "DJANGO_TEST_SQLITE_FILE", dotenv_colliding_test.stderr
+            )
+            self.assertEqual(
+                runtime_db.read_bytes(), b"sentinel-runtime-sqlite-payload"
+            )
+
+            # 4. `manage.py test` WITHOUT DJANGO_TEST_SQLITE_FILE uses `default` read alias even when SQLITE_PATH is a file
             env_file_sqlite_test = _isolated_env(
                 tmp_path,
                 DJANGO_DEBUG="true",

@@ -255,8 +255,8 @@ class StatsAndRollupEngineTests(TestCase):
             self.assertEqual(hist_rows[0].pv, 8)
             self.assertEqual(hybrid_late.unlisted.pv, 7)
             self.assertEqual(
-                [item.path for item in hybrid_late.unlisted.detail_items],
-                ["/blog/truly-unlisted"],
+                [(item.path, item.uv, item.pv) for item in hybrid_late.unlisted.detail_items],
+                [("/blog/truly-unlisted", 1, 7)],
             )
 
             hybrid_hist_trend = build_analytics_report(
@@ -557,6 +557,108 @@ class StatsAndRollupEngineTests(TestCase):
         )
         self.assertFalse(PageVisit.objects.filter(day=d_exp).exists())
 
+    def test_manifest_slugs_corruption_and_missing_marker_detected_repaired_and_zero_visit_preserved(
+        self,
+    ) -> None:
+        today = timezone.localdate()
+        d_exp = today - datetime.timedelta(days=10)
+        # Only `/` is visited on `d_exp`; `listed-b` is in VALID_NOTE_SLUGS with 0 visits!
+        _mk_visit(day=d_exp, path="/", vid_seed=61, views=2)
+
+        # Before any rollup runs, overview MUST detect the finished raw day missing its marker (`r03-seat02-R3`)!
+        pre_overview = io.StringIO()
+        call_command("analytics_inspect", "--rollup", stdout=pre_overview)
+        self.assertIn("pending_recompute=1", pre_overview.getvalue())
+        self.assertIn("missing_markers=1", pre_overview.getvalue())
+
+        call_command("analytics_rollup", "--retain-days", "180", stdout=io.StringIO())
+        marker = RollupDay.objects.get(day=d_exp)
+
+        # Deleting `RollupDay` while `DailyPageStat` & `PageVisit` remain MUST show up in `--rollup` overview!
+        RollupDay.objects.filter(day=d_exp).delete()
+        deleted_marker_overview = io.StringIO()
+        call_command(
+            "analytics_inspect", "--rollup", stdout=deleted_marker_overview
+        )
+        self.assertIn("pending_recompute=1", deleted_marker_overview.getvalue())
+        self.assertIn("missing_markers=1", deleted_marker_overview.getvalue())
+
+        # Recreate marker via rollup, then corrupt `Manifest.slugs` to `"[]"` while keeping `digest` (`r03-seat02-R2`)!
+        call_command("analytics_rollup", "--retain-days", "180", stdout=io.StringIO())
+        marker = RollupDay.objects.get(day=d_exp)
+        Manifest.objects.filter(digest=marker.manifest_digest).update(slugs="[]")
+
+        corrupt_mf_day = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--rollup",
+            "--day",
+            d_exp.isoformat(),
+            stdout=corrupt_mf_day,
+        )
+        self.assertIn("status=corrupt", corrupt_mf_day.getvalue())
+
+        corrupt_mf_overview = io.StringIO()
+        call_command("analytics_inspect", "--rollup", stdout=corrupt_mf_overview)
+        self.assertIn("corrupt_markers=1", corrupt_mf_overview.getvalue())
+        self.assertIn("pending_recompute=1", corrupt_mf_overview.getvalue())
+
+        # Cleanup transaction directly called with corrupted Manifest MUST refuse to purge `d_exp`!
+        from analytics.management.commands.analytics_rollup import (
+            Command as RollupCommand,
+        )
+
+        cmd = RollupCommand()
+        purged_bad, _, blocked_bad = cmd._cleanup_expired_prefix(
+            retain_days=3,
+            current_digest=marker.manifest_digest,
+        )
+        self.assertEqual(purged_bad, 0)
+        self.assertEqual(blocked_bad, d_exp)
+        self.assertTrue(PageVisit.objects.filter(day=d_exp).exists())
+
+        # Full `analytics_rollup --retain-days 3` repairs current `Manifest.slugs`, purges `d_exp`,
+        # and preserves genuine `0` (NOT None/"—") for 0-visit `listed-b` on archived `d_exp`!
+        call_command("analytics_rollup", "--retain-days", "3", stdout=io.StringIO())
+        self.assertFalse(PageVisit.objects.filter(day=d_exp).exists())
+        rep_zero = build_analytics_report(
+            start=d_exp,
+            end=today,
+            selected_path="/blog/listed-b",
+        )
+        d_exp_pt = next(pt for pt in rep_zero.daily_trend if pt.day == d_exp)
+        self.assertEqual((d_exp_pt.uv, d_exp_pt.pv, d_exp_pt.is_unrecoverable), (0, 0, False))
+
+        # Corrupting an ARCHIVED historical Manifest (`< raw_floor`) that cannot be repaired from a new current manifest
+        # MUST report `status=corrupt` in `inspect` AND safely degrade single-page trend to `None` (`is_unrecoverable=True`)!
+        Manifest.objects.filter(digest=marker.manifest_digest).update(slugs="[]")
+        with override_settings(VALID_NOTE_SLUGS=frozenset({"listed-a"})):
+            arch_corrupt_day = io.StringIO()
+            call_command(
+                "analytics_inspect",
+                "--rollup",
+                "--day",
+                d_exp.isoformat(),
+                stdout=arch_corrupt_day,
+            )
+            self.assertIn("status=corrupt", arch_corrupt_day.getvalue())
+            rep_corrupt_arch = build_analytics_report(
+                start=d_exp,
+                end=today,
+                selected_path="/blog/listed-b",
+            )
+            d_exp_corrupt_pt = next(
+                pt for pt in rep_corrupt_arch.daily_trend if pt.day == d_exp
+            )
+            self.assertEqual(
+                (
+                    d_exp_corrupt_pt.uv,
+                    d_exp_corrupt_pt.pv,
+                    d_exp_corrupt_pt.is_unrecoverable,
+                ),
+                (None, None, True),
+            )
+
     def test_inspect_raw_day_matches_rollup_day_with_independent_expected_counts_and_detects_tampering(
         self,
     ) -> None:
@@ -744,6 +846,35 @@ class AdminAnalyticsDashboardTests(TestCase):
             text,
         )
         self.assertIn("referrer_host=search.example\tuv=1\tpv=2", text)
+
+        # Verify exact half-up `9 / 8 -> 1.13` rounding parity between dashboard HTML and `--summary` (`r03-seat02-R5`)!
+        ratio_day = today - datetime.timedelta(days=2)
+        for seed in range(8):
+            _mk_visit(
+                day=ratio_day,
+                path="/",
+                vid_seed=200 + seed,
+                views=2 if seed == 0 else 1,
+            )
+        ratio_dash = self.client.get(
+            self.dashboard_url,
+            {
+                "range": "custom",
+                "start": ratio_day.isoformat(),
+                "end": ratio_day.isoformat(),
+            },
+        )
+        self.assertEqual(ratio_dash.status_code, 200)
+        self.assertContains(ratio_dash, "1.13")
+        ratio_cli = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--summary",
+            "--day",
+            ratio_day.isoformat(),
+            stdout=ratio_cli,
+        )
+        self.assertIn("site_uv=8 site_pv=9 pv_per_uv=1.13", ratio_cli.getvalue())
 
 
 @override_settings(

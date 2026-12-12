@@ -13,6 +13,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from analytics.models import DailyPageStat, Manifest, PageVisit, RollupDay, State
+from analytics.paths import verify_manifest_payload
 from analytics.rollup import (
     compute_expected_rollup_rows_by_day,
     compute_raw_day_rollup_rows,
@@ -54,13 +55,18 @@ class Command(BaseCommand):
         listed_paths, current_digest, manifest_json = current_manifest_snapshot(
             using="default"
         )
-        Manifest.objects.using("default").get_or_create(
+        mf_obj, mf_created = Manifest.objects.using("default").get_or_create(
             digest=current_digest,
             defaults={
                 "slugs": manifest_json,
                 "first_seen": timezone.now(),
             },
         )
+        if not mf_created and (
+            verify_manifest_payload(mf_obj.digest, mf_obj.slugs) is None
+        ):
+            mf_obj.slugs = manifest_json
+            mf_obj.save(update_fields=["slugs"])
 
         # Step 1: Identify candidate days (< today, >= raw_floor) needing initial rollup, manifest recomputation, or per-row integrity repair
         initial_today = timezone.localdate()
@@ -94,10 +100,15 @@ class Command(BaseCommand):
             ):
                 stat_rows_by_day[stat.day].append(stat)
 
-        current_manifest_exists = (
+        current_mf = (
             Manifest.objects.using("default")
             .filter(digest=current_digest)
-            .exists()
+            .first()
+        )
+        current_manifest_exists = (
+            current_mf is not None
+            and verify_manifest_payload(current_mf.digest, current_mf.slugs)
+            is not None
         )
 
         candidate_set: set[datetime.date] = set()
@@ -238,10 +249,15 @@ class Command(BaseCommand):
             if not expired_raw_days:
                 return 0, existing_floor, None
 
-            manifest_ok = (
+            tx_mf = (
                 Manifest.objects.using("default")
                 .filter(digest=current_digest)
-                .exists()
+                .first()
+            )
+            manifest_ok = (
+                tx_mf is not None
+                and verify_manifest_payload(tx_mf.digest, tx_mf.slugs)
+                is not None
             )
             expected_by_day = compute_expected_rollup_rows_by_day(
                 expired_raw_days,

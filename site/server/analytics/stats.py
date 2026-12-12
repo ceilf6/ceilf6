@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 import contextlib
 from dataclasses import dataclass
 import datetime
+from decimal import Decimal, ROUND_HALF_UP
 import re
 from typing import Literal
 
@@ -23,7 +24,7 @@ from analytics.paths import (
     get_listed_dynamic_paths,
     is_syntactically_trackable_path,
     normalize_path,
-    parse_manifest_paths,
+    verify_manifest_payload,
 )
 
 ReportMode = Literal["exact", "hybrid"]
@@ -47,6 +48,17 @@ class OverviewStats:
     uv: int | None
     pv: int
     pv_per_uv: float | None
+
+    @property
+    def pv_per_uv_display(self) -> str:
+        if self.uv is None or self.pv_per_uv is None:
+            return "—"
+        if self.uv <= 0:
+            return "0.00"
+        quantized = (Decimal(self.pv) / Decimal(self.uv)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        return f"{quantized:.2f}"
 
 
 @dataclass(frozen=True)
@@ -517,10 +529,14 @@ def build_analytics_report(
                     PageVisit.objects.using(read_alias)
                     .filter(day__gte=raw_segment_start, day__lte=end)
                     .values("path")
-                    .annotate(pv=Sum("views"))
+                    .annotate(
+                        uv=Count("visitor_key", distinct=True),
+                        pv=Sum("views"),
+                    )
                 )
                 for row in raw_grouped:
                     p = str(row["path"])
+                    uv_val = int(row["uv"] or 0)
                     pv_val = int(row["pv"] or 0)
                     if p in known_paths:
                         known_pv_acc[p] = known_pv_acc.get(p, 0) + pv_val
@@ -530,7 +546,7 @@ def build_analytics_report(
                         )
                     else:
                         raw_unlisted_rows.append(
-                            UnlistedDetailRow(path=p, uv=None, pv=pv_val)
+                            UnlistedDetailRow(path=p, uv=uv_val, pv=pv_val)
                         )
 
             for p, total_pv in known_pv_acc.items():
@@ -546,7 +562,9 @@ def build_analytics_report(
                 )
 
             page_rows_list.sort(key=lambda r: (-r.pv, r.path))
-            raw_unlisted_rows.sort(key=lambda r: (-r.pv, r.path))
+            raw_unlisted_rows.sort(
+                key=lambda r: (-(r.uv or 0), -r.pv, r.path)
+            )
             unlisted_pv = rollup_unlisted_pv + sum(
                 r.pv for r in raw_unlisted_rows
             )
@@ -621,9 +639,11 @@ def build_analytics_report(
                     for mf in Manifest.objects.using(read_alias).filter(
                         digest__in=set(rollup_markers_by_day.values())
                     ):
-                        manifests_by_digest[mf.digest] = parse_manifest_paths(
-                            mf.slugs
+                        verified = verify_manifest_payload(
+                            mf.digest, mf.slugs
                         )
+                        if verified is not None:
+                            manifests_by_digest[mf.digest] = verified
 
         trend_points: list[DailyTrendPoint] = []
         total_span_days = (end - start).days + 1
@@ -651,7 +671,15 @@ def build_analytics_report(
                 )
             else:
                 marker_digest = rollup_markers_by_day.get(cur_day)
-                if marker_digest is None:
+                day_manifest = (
+                    manifests_by_digest.get(marker_digest)
+                    if marker_digest is not None
+                    else None
+                )
+                if (
+                    day_manifest is not None
+                    and selected_path in day_manifest
+                ):
                     d_uv, d_pv = rollup_trend_by_day.get(cur_day, (0, 0))
                     trend_points.append(
                         DailyTrendPoint(
@@ -661,40 +689,25 @@ def build_analytics_report(
                             is_unrecoverable=False,
                         )
                     )
+                elif cur_day in rollup_trend_by_day:
+                    d_uv, d_pv = rollup_trend_by_day[cur_day]
+                    trend_points.append(
+                        DailyTrendPoint(
+                            day=cur_day,
+                            uv=d_uv,
+                            pv=d_pv,
+                            is_unrecoverable=False,
+                        )
+                    )
                 else:
-                    day_manifest = manifests_by_digest.get(marker_digest)
-                    if (
-                        day_manifest is not None
-                        and selected_path in day_manifest
-                    ):
-                        d_uv, d_pv = rollup_trend_by_day.get(cur_day, (0, 0))
-                        trend_points.append(
-                            DailyTrendPoint(
-                                day=cur_day,
-                                uv=d_uv,
-                                pv=d_pv,
-                                is_unrecoverable=False,
-                            )
+                    trend_points.append(
+                        DailyTrendPoint(
+                            day=cur_day,
+                            uv=None,
+                            pv=None,
+                            is_unrecoverable=True,
                         )
-                    elif cur_day in rollup_trend_by_day:
-                        d_uv, d_pv = rollup_trend_by_day[cur_day]
-                        trend_points.append(
-                            DailyTrendPoint(
-                                day=cur_day,
-                                uv=d_uv,
-                                pv=d_pv,
-                                is_unrecoverable=False,
-                            )
-                        )
-                    else:
-                        trend_points.append(
-                            DailyTrendPoint(
-                                day=cur_day,
-                                uv=None,
-                                pv=None,
-                                is_unrecoverable=True,
-                            )
-                        )
+                    )
 
         daily_trend_tuple = tuple(trend_points)
         trend_svg = build_trend_svg(daily_trend_tuple)

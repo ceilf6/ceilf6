@@ -333,3 +333,26 @@ def parse_manifest_paths(raw_json: str) -> frozenset[str]:
             continue
         paths.add(item if item.startswith("/") else f"/blog/{item}")
     return frozenset(paths)
+
+
+def verify_manifest_payload(
+    expected_digest: str, raw_json: str
+) -> frozenset[str] | None:
+    """Verify `raw_json` is canonical manifest JSON whose SHA-256 equals `expected_digest`."""
+    if not expected_digest or not isinstance(raw_json, str):
+        return None
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, list):
+        return None
+    paths: set[str] = set()
+    for item in parsed:
+        if not isinstance(item, str) or not item:
+            return None
+        paths.add(item if item.startswith("/") else f"/blog/{item}")
+    computed_digest, canonical_payload = serialize_manifest_paths(paths)
+    if computed_digest != expected_digest or raw_json != canonical_payload:
+        return None
+    return frozenset(paths)

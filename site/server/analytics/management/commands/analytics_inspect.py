@@ -179,11 +179,7 @@ class Command(BaseCommand):
             range_key="custom",
             using=using,
         )
-        ratio_str = (
-            "—"
-            if report.overview.pv_per_uv is None
-            else f"{report.overview.pv_per_uv:.2f}"
-        )
+        ratio_str = report.overview.pv_per_uv_display
         self.stdout.write(
             f"day={target_day.isoformat()} mode={report.mode} "
             f"raw_floor={_fmt_opt_date(report.raw_floor)} "
@@ -217,6 +213,7 @@ class Command(BaseCommand):
             self.stdout.write(
                 f"total_markers={info['total_markers']} "
                 f"pending_recompute={info['pending_recompute']} "
+                f"missing_markers={info['missing_markers']} "
                 f"archived_different_digest={info['archived_different_digest']} "
                 f"corrupt_markers={info['corrupt_markers']} "
                 f"raw_floor={_fmt_opt_date(info['raw_floor'])} "  # type: ignore[arg-type]

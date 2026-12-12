@@ -8,6 +8,7 @@ import datetime
 
 from django.db.models import Count, Sum
 from django.db.models.functions import Coalesce
+from django.utils import timezone
 
 from analytics.models import DailyPageStat, Manifest, PageVisit, RollupDay, State
 from analytics.paths import (
@@ -15,8 +16,8 @@ from analytics.paths import (
     STATIC_WHITELIST_PATHS,
     UNLISTED_ROLLUP_PATH,
     get_listed_dynamic_paths,
-    parse_manifest_paths,
     serialize_manifest_paths,
+    verify_manifest_payload,
 )
 
 
@@ -242,21 +243,24 @@ def inspect_rollup_overview(*, using: str = "default") -> dict[str, object]:
         for mf in Manifest.objects.using(using).filter(
             digest__in={m.manifest_digest for m in markers}
         ):
-            manifests_by_digest[mf.digest] = parse_manifest_paths(mf.slugs)
+            verified = verify_manifest_payload(mf.digest, mf.slugs)
+            if verified is not None:
+                manifests_by_digest[mf.digest] = verified
 
     retained_days_by_digest: dict[str, list[datetime.date]] = defaultdict(list)
     for marker in markers:
-        if raw_floor is None or marker.day >= raw_floor:
+        if (raw_floor is None or marker.day >= raw_floor) and (
+            marker.manifest_digest in manifests_by_digest
+        ):
             retained_days_by_digest[marker.manifest_digest].append(marker.day)
 
     expected_rows_by_day: dict[datetime.date, list[tuple[str, int, int]]] = {}
     for digest, digest_days in retained_days_by_digest.items():
-        if digest == current_digest:
-            manifest_paths = listed_paths
-        elif digest in manifests_by_digest:
-            manifest_paths = manifests_by_digest[digest]
-        else:
-            continue
+        manifest_paths = (
+            listed_paths
+            if digest == current_digest
+            else manifests_by_digest[digest]
+        )
         computed = compute_expected_rollup_rows_by_day(
             digest_days,
             listed_dynamic_paths=manifest_paths,
@@ -265,7 +269,16 @@ def inspect_rollup_overview(*, using: str = "default") -> dict[str, object]:
         for d in digest_days:
             expected_rows_by_day[d] = computed.get(d, [])
 
-    pending_recompute = 0
+    today = timezone.localdate()
+    finished_raw_qs = PageVisit.objects.using(using).filter(day__lt=today)
+    if raw_floor is not None:
+        finished_raw_qs = finished_raw_qs.filter(day__gte=raw_floor)
+    finished_raw_days = set(
+        finished_raw_qs.values_list("day", flat=True).distinct()
+    )
+    missing_markers = len(finished_raw_days - set(marker_days))
+
+    pending_recompute = missing_markers
     archived_different_digest = 0
     corrupt_markers = 0
 
@@ -299,6 +312,7 @@ def inspect_rollup_overview(*, using: str = "default") -> dict[str, object]:
     return {
         "total_markers": len(markers),
         "pending_recompute": pending_recompute,
+        "missing_markers": missing_markers,
         "archived_different_digest": archived_different_digest,
         "corrupt_markers": corrupt_markers,
         "raw_floor": raw_floor,
@@ -326,15 +340,24 @@ def inspect_rollup_day(
         if marker is not None
         else None
     )
-    manifest_exists = manifest_obj is not None
+    verified_manifest_paths = (
+        verify_manifest_payload(manifest_obj.digest, manifest_obj.slugs)
+        if manifest_obj is not None
+        else None
+    )
+    manifest_exists = verified_manifest_paths is not None
 
     is_archived = raw_floor is not None and target_day < raw_floor
     expected_rows: list[tuple[str, int, int]] | None = None
-    if marker is not None and not is_archived and manifest_obj is not None:
+    if (
+        marker is not None
+        and not is_archived
+        and verified_manifest_paths is not None
+    ):
         manifest_paths = (
             listed_paths
             if marker.manifest_digest == current_digest
-            else parse_manifest_paths(manifest_obj.slugs)
+            else verified_manifest_paths
         )
         expected_rows = compute_expected_rollup_rows_by_day(
             [target_day],
