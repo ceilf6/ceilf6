@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import sys
+
+from django.core.exceptions import ImproperlyConfigured
 
 from config.env import SERVER_DIR, bootstrap_env, resolve_runtime_settings
 
@@ -134,7 +138,18 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "config.wsgi.application"
 
-_TEST_SQLITE_FILE = os.environ.get("DJANGO_TEST_SQLITE_FILE", "").strip()
+_IS_TEST_COMMAND = (
+    os.environ.get("_WJH_RUNNING_TESTS") == "1"
+    and len(sys.argv) > 1
+    and Path(sys.argv[0]).name == "manage.py"
+    and sys.argv[1] == "test"
+)
+_RAW_TEST_SQLITE_FILE = (
+    os.environ.get("DJANGO_TEST_SQLITE_FILE", "").strip()
+    if _IS_TEST_COMMAND
+    else ""
+)
+
 _DEFAULT_DATABASE: dict[str, object] = {
     "ENGINE": "django.db.backends.sqlite3",
     "NAME": _RUNTIME.sqlite_name,
@@ -144,11 +159,42 @@ _DEFAULT_DATABASE: dict[str, object] = {
         "init_command": SQLITE_INIT_COMMAND,
     },
 }
-if _TEST_SQLITE_FILE:
-    _DEFAULT_DATABASE["TEST"] = {"NAME": str(_RUNTIME.sqlite_name)}
 
 DATABASES: dict[str, dict[str, object]] = {"default": _DEFAULT_DATABASE}
-if _RUNTIME.sqlite_name != ":memory:":
+if _IS_TEST_COMMAND and not _RAW_TEST_SQLITE_FILE:
+    ANALYTICS_READ_DB_ALIAS = "default"
+elif _IS_TEST_COMMAND and _RAW_TEST_SQLITE_FILE:
+    if _RAW_TEST_SQLITE_FILE == ":memory:":
+        raise ImproperlyConfigured(
+            "DJANGO_TEST_SQLITE_FILE must be a filesystem path, not ':memory:'."
+        )
+    _candidate_test_path = Path(_RAW_TEST_SQLITE_FILE).expanduser()
+    _resolved_test_sqlite = (
+        _candidate_test_path
+        if _candidate_test_path.is_absolute()
+        else (BASE_DIR / _candidate_test_path)
+    ).resolve()
+    _protected_runtime_paths = {(BASE_DIR / "var" / "db.sqlite3").resolve()}
+    if _RUNTIME.sqlite_name != ":memory:":
+        _protected_runtime_paths.add(Path(_RUNTIME.sqlite_name).resolve())
+    if _resolved_test_sqlite in _protected_runtime_paths:
+        raise ImproperlyConfigured(
+            "DJANGO_TEST_SQLITE_FILE must not resolve to the runtime SQLITE_PATH."
+        )
+    _resolved_test_sqlite.parent.mkdir(parents=True, exist_ok=True)
+    _DEFAULT_DATABASE["TEST"] = {"NAME": str(_resolved_test_sqlite)}
+    DATABASES["analytics_ro"] = {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": _resolved_test_sqlite,
+        "OPTIONS": {
+            "timeout": 5,
+            "transaction_mode": "DEFERRED",
+            "init_command": SQLITE_INIT_COMMAND + " PRAGMA query_only=ON;",
+        },
+        "TEST": {"MIRROR": "default"},
+    }
+    ANALYTICS_READ_DB_ALIAS = "analytics_ro"
+elif _RUNTIME.sqlite_name != ":memory:":
     DATABASES["analytics_ro"] = {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": _RUNTIME.sqlite_name,

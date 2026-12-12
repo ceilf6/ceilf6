@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 import datetime
 import logging
 from typing import Any
@@ -9,16 +10,21 @@ from typing import Any
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 from django.db import transaction
+from django.db.models import Count, Sum
 from django.utils import timezone
 
 from analytics.models import DailyPageStat, Manifest, PageVisit, RollupDay, State
-from analytics.rollup import compute_raw_day_rollup_rows, current_manifest_snapshot
+from analytics.rollup import (
+    compute_raw_day_rollup_rows,
+    current_manifest_snapshot,
+    validate_rollup_day_integrity,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class Command(BaseCommand):
-    help = "Roll up finished days into DailyPageStat (recomputing stale raw-retained days) and purge expired continuous prefix."
+    help = "Roll up finished days into DailyPageStat (recomputing stale/corrupt raw-retained days) and purge expired continuous prefix."
 
     def create_parser(
         self, prog_name: str, subcommand: str, **kwargs: Any
@@ -56,33 +62,67 @@ class Command(BaseCommand):
             },
         )
 
-        # Step 1: Identify candidate days (< today) needing initial rollup or manifest recomputation
+        # Step 1: Identify candidate days (< today, >= raw_floor) needing initial rollup, manifest recomputation, or integrity repair
         initial_today = timezone.localdate()
         state = State.objects.using("default").filter(pk=1).first()
         initial_floor = state.raw_floor if state is not None else None
 
-        raw_days_before_today = set(
-            PageVisit.objects.using("default")
-            .filter(day__lt=initial_today)
-            .values_list("day", flat=True)
-            .distinct()
-        )
-        markers_by_day = {
-            m.day: m.manifest_digest
-            for m in RollupDay.objects.using("default").filter(
-                day__lt=initial_today
+        raw_qs = PageVisit.objects.using("default").filter(day__lt=initial_today)
+        if initial_floor is not None:
+            raw_qs = raw_qs.filter(day__gte=initial_floor)
+
+        raw_totals_by_day: dict[datetime.date, tuple[int, int]] = {
+            row["day"]: (int(row["uv"] or 0), int(row["pv"] or 0))
+            for row in raw_qs.values("day").annotate(
+                uv=Count("visitor_key", distinct=True),
+                pv=Sum("views"),
             )
         }
 
-        candidate_days = sorted(
-            day
-            for day in raw_days_before_today
-            if (day not in markers_by_day)
-            or (
-                (initial_floor is None or day >= initial_floor)
-                and markers_by_day[day] != current_digest
-            )
+        markers_by_day: dict[datetime.date, RollupDay] = (
+            {
+                m.day: m
+                for m in RollupDay.objects.using("default").filter(
+                    day__in=raw_totals_by_day.keys()
+                )
+            }
+            if raw_totals_by_day
+            else {}
         )
+        stat_rows_by_day: dict[datetime.date, list[DailyPageStat]] = defaultdict(
+            list
+        )
+        if markers_by_day:
+            for stat in DailyPageStat.objects.using("default").filter(
+                day__in=markers_by_day.keys()
+            ):
+                stat_rows_by_day[stat.day].append(stat)
+
+        existing_digests = (
+            set(
+                Manifest.objects.using("default")
+                .filter(
+                    digest__in={m.manifest_digest for m in markers_by_day.values()}
+                )
+                .values_list("digest", flat=True)
+            )
+            if markers_by_day
+            else set()
+        )
+
+        candidate_days: list[datetime.date] = []
+        for day in sorted(raw_totals_by_day):
+            marker = markers_by_day.get(day)
+            if marker is None or marker.manifest_digest != current_digest:
+                candidate_days.append(day)
+                continue
+            if not validate_rollup_day_integrity(
+                marker,
+                stat_rows_by_day[day],
+                manifest_exists=(marker.manifest_digest in existing_digests),
+                expected_raw_totals=raw_totals_by_day[day],
+            ):
+                candidate_days.append(day)
 
         rolled_count = 0
         for target_day in candidate_days:
@@ -168,26 +208,54 @@ class Command(BaseCommand):
             tx_today = timezone.localdate(timezone.now())
             cutoff = tx_today - datetime.timedelta(days=retain_days)
 
-            distinct_raw_days = sorted(
-                PageVisit.objects.using("default")
-                .values_list("day", flat=True)
-                .distinct()
-            )
+            raw_totals_by_day: dict[datetime.date, tuple[int, int]] = {
+                row["day"]: (int(row["uv"] or 0), int(row["pv"] or 0))
+                for row in PageVisit.objects.using("default")
+                .values("day")
+                .annotate(
+                    uv=Count("visitor_key", distinct=True),
+                    pv=Sum("views"),
+                )
+            }
+            distinct_raw_days = sorted(raw_totals_by_day.keys())
             state = State.objects.using("default").filter(pk=1).first()
             existing_floor = state.raw_floor if state is not None else None
 
             if not distinct_raw_days:
                 return 0, existing_floor, None
 
-            ready_days = set(
-                RollupDay.objects.using("default")
-                .filter(
+            manifest_ok = (
+                Manifest.objects.using("default")
+                .filter(digest=current_digest)
+                .exists()
+            )
+            markers_by_day = {
+                m.day: m
+                for m in RollupDay.objects.using("default").filter(
                     day__in=distinct_raw_days,
                     day__lt=tx_today,
                     manifest_digest=current_digest,
                 )
-                .values_list("day", flat=True)
+            }
+            stat_rows_by_day: dict[datetime.date, list[DailyPageStat]] = (
+                defaultdict(list)
             )
+            if markers_by_day:
+                for stat in DailyPageStat.objects.using("default").filter(
+                    day__in=markers_by_day.keys()
+                ):
+                    stat_rows_by_day[stat.day].append(stat)
+
+            ready_days = {
+                d
+                for d, marker in markers_by_day.items()
+                if validate_rollup_day_integrity(
+                    marker,
+                    stat_rows_by_day[d],
+                    manifest_exists=manifest_ok,
+                    expected_raw_totals=raw_totals_by_day[d],
+                )
+            }
 
             first_unready: datetime.date | None = None
             for d in distinct_raw_days:

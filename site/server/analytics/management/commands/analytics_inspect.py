@@ -18,12 +18,12 @@ from analytics.identity import compute_visitor_key, parse_visitor_uuid
 from analytics.models import PageVisit
 from analytics.paths import UNLISTED_ROLLUP_PATH
 from analytics.rollup import (
-    compute_raw_day_rollup_rows,
+    compute_raw_day_sql_rows,
     current_manifest_snapshot,
     inspect_rollup_day,
     inspect_rollup_overview,
 )
-from analytics.stats import build_analytics_report
+from analytics.stats import build_analytics_report, read_snapshot_atomic
 
 _STRICT_ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -155,11 +155,12 @@ class Command(BaseCommand):
         target_day = _parse_iso_day(options.get("day"), required=False)
         visitor_key = compute_visitor_key(canonical_vid)
 
-        rows = list(
-            PageVisit.objects.using(using)
-            .filter(day=target_day, visitor_key=visitor_key)
-            .order_by("path")
-        )
+        with read_snapshot_atomic(using):
+            rows = list(
+                PageVisit.objects.using(using)
+                .filter(day=target_day, visitor_key=visitor_key)
+                .order_by("path")
+            )
 
         self.stdout.write(
             f"day={target_day.isoformat()} visitor_key={visitor_key} count={len(rows)}"
@@ -211,18 +212,21 @@ class Command(BaseCommand):
 
     def _handle_rollup(self, raw_day: str | None, *, using: str) -> None:
         if raw_day is None:
-            info = inspect_rollup_overview(using=using)
+            with read_snapshot_atomic(using):
+                info = inspect_rollup_overview(using=using)
             self.stdout.write(
                 f"total_markers={info['total_markers']} "
                 f"pending_recompute={info['pending_recompute']} "
                 f"archived_different_digest={info['archived_different_digest']} "
+                f"corrupt_markers={info['corrupt_markers']} "
                 f"raw_floor={_fmt_opt_date(info['raw_floor'])} "  # type: ignore[arg-type]
                 f"current_digest={info['current_digest']}"
             )
             return
 
         target_day = _parse_iso_day(raw_day, required=True)
-        detail = inspect_rollup_day(target_day, using=using)
+        with read_snapshot_atomic(using):
+            detail = inspect_rollup_day(target_day, using=using)
         marker = detail["marker"]
         stat_rows = detail["stat_rows"]
         exists_str = "true" if marker is not None else "false"
@@ -245,12 +249,13 @@ class Command(BaseCommand):
 
     def _handle_raw_day(self, raw_day: str, *, using: str) -> None:
         target_day = _parse_iso_day(raw_day, required=True)
-        listed_paths, _, _ = current_manifest_snapshot(using=using)
-        raw_count, rows = compute_raw_day_rollup_rows(
-            target_day,
-            listed_dynamic_paths=listed_paths,
-            using=using,
-        )
+        with read_snapshot_atomic(using):
+            listed_paths, _, _ = current_manifest_snapshot(using=using)
+            raw_count, rows = compute_raw_day_sql_rows(
+                target_day,
+                listed_dynamic_paths=listed_paths,
+                using=using,
+            )
         self.stdout.write(
             f"day={target_day.isoformat()} raw_rows={raw_count} stat_rows={len(rows)}"
         )

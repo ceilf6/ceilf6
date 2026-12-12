@@ -11,9 +11,11 @@ import unittest
 import uuid
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.db import connections
 from django.test import TransactionTestCase
+from django.urls import reverse
 from django.utils import timezone
 
 from analytics.identity import compute_visitor_key
@@ -135,3 +137,49 @@ class SqliteWalReadSnapshotConcurrencyTests(TransactionTestCase):
             + report_after.unlisted.pv,
             16,
         )
+
+        # Verify Admin dashboard HTTP view and `analytics_inspect` modes over `analytics_ro` (`r01-seat01-R2`)
+        user_model = get_user_model()
+        staff = user_model(username="snapshot_staff", is_staff=True)
+        staff.set_unusable_password()
+        staff.save()
+        self.client.force_login(staff)
+
+        dash_resp = self.client.get(
+            reverse("admin:analytics_dashboard"),
+            {
+                "range": "custom",
+                "start": d_old.isoformat(),
+                "end": d_yesterday.isoformat(),
+            },
+        )
+        self.assertEqual(dash_resp.status_code, 200)
+        self.assertContains(dash_resp, "混合模式（含历史日汇总表 + 原始明细表")
+
+        summary_out = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--summary",
+            "--day",
+            d_yesterday.isoformat(),
+            stdout=summary_out,
+        )
+        self.assertIn("site_uv=2 site_pv=13", summary_out.getvalue())
+
+        rollup_overview_out = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--rollup",
+            stdout=rollup_overview_out,
+        )
+        self.assertIn("pending_recompute=0", rollup_overview_out.getvalue())
+        self.assertIn("corrupt_markers=0", rollup_overview_out.getvalue())
+
+        raw_day_out = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--raw-day",
+            d_yesterday.isoformat(),
+            stdout=raw_day_out,
+        )
+        self.assertIn("path=*\tuv=2\tpv=13", raw_day_out.getvalue())

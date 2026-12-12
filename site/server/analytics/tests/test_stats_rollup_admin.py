@@ -10,7 +10,8 @@ import uuid
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import TestCase, override_settings
+from django.db import connections
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -205,8 +206,11 @@ class StatsAndRollupEngineTests(TestCase):
             )
 
         # 3. Now simulate:
-        #    (a) `listed-a` is REMOVED from manifest (becomes "historical" in archived d_old1; later restored),
+        #    (a) `listed-a` ALSO receives raw visits on `d_recent` (PV=5) AND an actual unlisted path `truly-unlisted` receives raw visits on `d_recent` (PV=7),
+        #        then `listed-a` is REMOVED from manifest (becomes "historical" in archived d_old1 -> must merge archived PV=3 + raw PV=5 = 8, and NOT leak into unlisted!),
         #    (b) `late-added` is ADDED to manifest AFTER d_old1 & d_old2 were already purged!
+        _mk_visit(day=d_recent, path="/blog/listed-a", vid_seed=14, views=5)
+        _mk_visit(day=d_recent, path="/blog/truly-unlisted", vid_seed=16, views=7)
         _mk_visit(day=d_recent, path="/blog/late-added", vid_seed=15, views=2)
         with override_settings(
             VALID_NOTE_SLUGS=frozenset({"listed-b", "new-post", "late-added"})
@@ -224,7 +228,9 @@ class StatsAndRollupEngineTests(TestCase):
 
             # Hybrid report spanning [d_old1, d_recent]:
             # - `overview.uv` is None ("—")
-            # - `listed-a` appears as `kind="historical"` so overview.pv == sum(page_rows.pv) + unlisted.pv!
+            # - `listed-a` appears as `kind="historical"` with merged PV = 3 (archived) + 5 (raw) = 8,
+            #   excluded from unlisted (`unlisted.pv == 7`, only `/blog/truly-unlisted`),
+            #   and single-page trend for `/blog/listed-a` sums to 8 while `/blog/*unlisted` trend sums to 7!
             # - `late-added` single-page trend shows None ("—", broken SVG polyline) on d_old1 & d_old2,
             #   0 on intermediate raw days, and 2 on d_recent!
             # - `listed-b` (which WAS in d_old1's manifest with 0 visits!) shows real `0` on d_old1 & d_old2!
@@ -245,7 +251,32 @@ class StatsAndRollupEngineTests(TestCase):
             ]
             self.assertEqual(len(hist_rows), 1)
             self.assertEqual(hist_rows[0].kind, "historical")
-            self.assertEqual(hist_rows[0].pv, 3)
+            self.assertEqual(hist_rows[0].pv, 8)
+            self.assertEqual(hybrid_late.unlisted.pv, 7)
+            self.assertEqual(
+                [item.path for item in hybrid_late.unlisted.detail_items],
+                ["/blog/truly-unlisted"],
+            )
+
+            hybrid_hist_trend = build_analytics_report(
+                start=d_old1,
+                end=d_recent,
+                selected_path="/blog/listed-a",
+            )
+            self.assertEqual(
+                sum(pt.pv or 0 for pt in hybrid_hist_trend.daily_trend),
+                8,
+            )
+
+            hybrid_unlisted_trend = build_analytics_report(
+                start=d_old1,
+                end=d_recent,
+                selected_path=UNLISTED_ROLLUP_PATH,
+            )
+            self.assertEqual(
+                sum(pt.pv or 0 for pt in hybrid_unlisted_trend.daily_trend),
+                hybrid_late.unlisted.pv,
+            )
 
             trend_map = {
                 pt.day: (pt.uv, pt.pv, pt.is_unrecoverable)
@@ -339,12 +370,95 @@ class StatsAndRollupEngineTests(TestCase):
         rep = build_analytics_report(start=d1, end=d2)
         self.assertEqual(rep.overview.pv, 3)
 
-    def test_inspect_raw_day_matches_rollup_day_and_detects_tampering(self) -> None:
+        # 3. Restore d1 via normal rollup without cleanup, then delete d1's `*` DailyPageStat row
+        #    while keeping d1's RollupDay marker (`page_rows=2, actual_rows=1`):
+        #    - `analytics_inspect --rollup --day d1` MUST report `status=corrupt` (NEVER `status=ready`!)
+        #    - cleanup MUST refuse to purge d1 or d2 when rollup step is bypassed!
+        #    - normal `analytics_rollup` MUST detect and repair d1 before purging expired continuous prefix!
+        call_command("analytics_rollup", "--retain-days", "180", stdout=io.StringIO())
+        DailyPageStat.objects.filter(day=d1, path=SITEWIDE_ROLLUP_PATH).delete()
+
+        corrupt_day_out = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--rollup",
+            "--day",
+            d1.isoformat(),
+            stdout=corrupt_day_out,
+        )
+        self.assertIn("status=corrupt", corrupt_day_out.getvalue())
+        self.assertIn("page_rows=2 actual_rows=1", corrupt_day_out.getvalue())
+
+        corrupt_overview_out = io.StringIO()
+        call_command(
+            "analytics_inspect", "--rollup", stdout=corrupt_overview_out
+        )
+        self.assertIn("pending_recompute=1", corrupt_overview_out.getvalue())
+        self.assertIn("corrupt_markers=1", corrupt_overview_out.getvalue())
+
+        corrupt_err = io.StringIO()
+        with patch.object(
+            RollupCommand, "_rollup_single_day", lambda *_a, **_k: False
+        ):
+            call_command(
+                "analytics_rollup",
+                "--retain-days",
+                "3",
+                stdout=io.StringIO(),
+                stderr=corrupt_err,
+            )
+        self.assertIn("warning:", corrupt_err.getvalue())
+        self.assertTrue(PageVisit.objects.filter(day=d1).exists())
+        self.assertTrue(PageVisit.objects.filter(day=d2).exists())
+        self.assertIsNone(State.objects.filter(pk=1).first())
+
+        # Also test PV mismatch corruption (`*.pv != sum(non_sitewide.pv)`): still blocked!
+        call_command("analytics_rollup", "--retain-days", "180", stdout=io.StringIO())
+        DailyPageStat.objects.filter(day=d1, path=SITEWIDE_ROLLUP_PATH).update(
+            pv=999
+        )
+        pv_corrupt_err = io.StringIO()
+        with patch.object(
+            RollupCommand, "_rollup_single_day", lambda *_a, **_k: False
+        ):
+            call_command(
+                "analytics_rollup",
+                "--retain-days",
+                "3",
+                stdout=io.StringIO(),
+                stderr=pv_corrupt_err,
+            )
+        self.assertIn("warning:", pv_corrupt_err.getvalue())
+        self.assertTrue(PageVisit.objects.filter(day=d1).exists())
+        self.assertIsNone(State.objects.filter(pk=1).first())
+
+        # Full `analytics_rollup --retain-days 3` repairs d1 from raw PageVisit and then cleanly purges d1 & d2!
+        heal_out = io.StringIO()
+        call_command("analytics_rollup", "--retain-days", "3", stdout=heal_out)
+        self.assertIn("rolled_days=1 purged_days=2", heal_out.getvalue())
+        self.assertFalse(PageVisit.objects.filter(day__in=[d1, d2]).exists())
+        rep_archived = build_analytics_report(start=d1, end=d2)
+        self.assertEqual(rep_archived.mode, "hybrid")
+        self.assertEqual(rep_archived.overview.pv, 3)
+        self.assertEqual(
+            sum(r.pv for r in rep_archived.page_rows)
+            + rep_archived.unlisted.pv,
+            3,
+        )
+
+    def test_inspect_raw_day_matches_rollup_day_with_independent_expected_counts_and_detects_tampering(
+        self,
+    ) -> None:
         today = timezone.localdate()
         d = today - datetime.timedelta(days=1)
+        # Visitor 31 hits `/`, `/blog/listed-a`, and TWO unlisted paths (`/blog/draft-x`, `/blog/draft-y`)
         _mk_visit(day=d, path="/", vid_seed=31, views=2)
-        _mk_visit(day=d, path="/blog/listed-a", vid_seed=31, views=1)
-        _mk_visit(day=d, path="/blog/draft-x", vid_seed=32, views=3)
+        _mk_visit(day=d, path="/blog/listed-a", vid_seed=31, views=3)
+        _mk_visit(day=d, path="/blog/draft-x", vid_seed=31, views=4)
+        _mk_visit(day=d, path="/blog/draft-y", vid_seed=31, views=5)
+        # Visitor 32 hits `/blog/listed-a` and `/blog/draft-x`
+        _mk_visit(day=d, path="/blog/listed-a", vid_seed=32, views=1)
+        _mk_visit(day=d, path="/blog/draft-x", vid_seed=32, views=2)
 
         call_command("analytics_rollup", "--retain-days", "180", stdout=io.StringIO())
 
@@ -373,10 +487,16 @@ class StatsAndRollupEngineTests(TestCase):
             for line in raw_out.getvalue().splitlines()
             if line.startswith("path=")
         ]
-        self.assertEqual(len(rollup_rows), 4)  # *, /, /blog/*unlisted, /blog/listed-a
-        self.assertEqual(rollup_rows, raw_rows)
+        expected_rows = [
+            "path=*\tuv=2\tpv=17",
+            "path=/\tuv=1\tpv=2",
+            "path=/blog/*unlisted\tuv=2\tpv=11",
+            "path=/blog/listed-a\tuv=2\tpv=4",
+        ]
+        self.assertEqual(rollup_rows, expected_rows)
+        self.assertEqual(raw_rows, expected_rows)
 
-        # Tamper with one DailyPageStat row -> comparison detects divergence!
+        # Tamper with one DailyPageStat row -> comparison detects divergence AND status becomes corrupt!
         DailyPageStat.objects.filter(day=d, path="/").update(pv=999)
         tampered_out = io.StringIO()
         call_command(
@@ -386,6 +506,7 @@ class StatsAndRollupEngineTests(TestCase):
             d.isoformat(),
             stdout=tampered_out,
         )
+        self.assertIn("status=corrupt", tampered_out.getvalue())
         tampered_rows = [
             line
             for line in tampered_out.getvalue().splitlines()
@@ -512,3 +633,70 @@ class AdminAnalyticsDashboardTests(TestCase):
             text,
         )
         self.assertIn("referrer_host=search.example\tuv=1\tpv=2", text)
+
+
+@override_settings(
+    VALID_NOTE_SLUGS=frozenset({"listed-a"}),
+    VALID_CREATION_SLUGS=frozenset({"up-to-the-moon"}),
+)
+class AutocommitInMemoryInspectReadOnlyGuardTests(TransactionTestCase):
+    """Verify `analytics_inspect` works in autocommit mode without an outer TestCase transaction (`r01-seat02-R5`)."""
+
+    def test_inspect_modes_succeed_under_autocommit_and_restore_query_only_and_immediate_mode(
+        self,
+    ) -> None:
+        conn = connections["default"]
+        conn.ensure_connection()
+        self.assertFalse(conn.in_atomic_block)
+        self.assertEqual(getattr(conn, "transaction_mode", None), "IMMEDIATE")
+
+        target_day = datetime.date(2026, 12, 1)
+        _mk_visit(
+            day=target_day,
+            path="/",
+            vid_seed=91,
+            views=3,
+            ref="autocommit.example",
+        )
+        _mk_visit(
+            day=target_day,
+            path="/blog/listed-a",
+            vid_seed=91,
+            views=2,
+        )
+        call_command("analytics_rollup", "--retain-days", "180", stdout=io.StringIO())
+
+        summary_buf = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--summary",
+            "--day",
+            "2026-12-01",
+            stdout=summary_buf,
+        )
+        self.assertIn("site_uv=1 site_pv=5", summary_buf.getvalue())
+
+        rollup_buf = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--rollup",
+            "--day",
+            "2026-12-01",
+            stdout=rollup_buf,
+        )
+        self.assertIn("status=ready", rollup_buf.getvalue())
+
+        raw_buf = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--raw-day",
+            "2026-12-01",
+            stdout=raw_buf,
+        )
+        self.assertIn("path=*\tuv=1\tpv=5", raw_buf.getvalue())
+
+        assert conn.connection is not None
+        qo_row = conn.connection.execute("PRAGMA query_only;").fetchone()
+        self.assertEqual(int(qo_row[0]), 0)
+        self.assertEqual(getattr(conn, "transaction_mode", None), "IMMEDIATE")
+        self.assertFalse(conn.in_atomic_block)

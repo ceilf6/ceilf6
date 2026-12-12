@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+import contextlib
 from dataclasses import dataclass
 import datetime
 import re
 from typing import Literal
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connections, transaction
 from django.db.models import Count, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
@@ -295,6 +296,26 @@ def build_trend_svg(points: tuple[DailyTrendPoint, ...]) -> TrendSvgChart:
     )
 
 
+@contextlib.contextmanager
+def read_snapshot_atomic(alias: str) -> Iterator[None]:
+    """Enter a DEFERRED read snapshot transaction even when `alias` defaults to `IMMEDIATE` (e.g. `:memory:`)."""
+    conn = connections[alias]
+    prev_mode = getattr(conn, "transaction_mode", None)
+    swap_deferred = (
+        conn.vendor == "sqlite"
+        and not conn.in_atomic_block
+        and prev_mode == "IMMEDIATE"
+    )
+    if swap_deferred:
+        conn.transaction_mode = "DEFERRED"
+    try:
+        with transaction.atomic(using=alias):
+            yield
+    finally:
+        if swap_deferred:
+            conn.transaction_mode = prev_mode
+
+
 def build_analytics_report(
     *,
     start: datetime.date,
@@ -312,7 +333,7 @@ def build_analytics_report(
         else getattr(settings, "ANALYTICS_READ_DB_ALIAS", "default")
     )
 
-    with transaction.atomic(using=read_alias):
+    with read_snapshot_atomic(read_alias):
         state = State.objects.using(read_alias).filter(pk=1).first()
         raw_floor = state.raw_floor if state is not None else None
 
@@ -460,6 +481,10 @@ def build_analytics_report(
                     pv_val = int(row["pv"] or 0)
                     if p in known_paths:
                         known_pv_acc[p] = known_pv_acc.get(p, 0) + pv_val
+                    elif p in historical_paths_seen:
+                        historical_pv_acc[p] = (
+                            historical_pv_acc.get(p, 0) + pv_val
+                        )
                     else:
                         raw_unlisted_rows.append(
                             UnlistedDetailRow(path=p, uv=None, pv=pv_val)
@@ -514,7 +539,9 @@ def build_analytics_report(
             if selected_path == SITEWIDE_ROLLUP_PATH:
                 pass
             elif selected_path == UNLISTED_ROLLUP_PATH:
-                raw_qs = raw_qs.exclude(path__in=known_paths)
+                raw_qs = raw_qs.exclude(
+                    path__in=known_paths | historical_paths_seen
+                )
             else:
                 raw_qs = raw_qs.filter(path=selected_path)
             for row in raw_qs.values("day").annotate(
