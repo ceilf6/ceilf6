@@ -49,6 +49,11 @@ jobs:
           cache-dependency-path: site/server/requirements.txt
       - name: Install server dependencies
         run: pip install -r site/server/requirements.txt
+      - name: Verify Gunicorn privacy logger config
+        working-directory: site/server
+        env:
+          DJANGO_DEBUG: "true"
+        run: gunicorn --check-config --config ../deploy/gunicorn_conf.py config.wsgi:application
       - name: Django server tests
         working-directory: site/server
         run: python manage.py test

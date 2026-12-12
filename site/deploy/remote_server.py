@@ -95,29 +95,49 @@ def _install_gunicorn_conf_helper(app_root: Path) -> Path:
     return dst
 
 
-def _install_analytics_manage_helper(
-    app_root: Path,
-    *,
-    var_dir: Path = DEFAULT_VAR_DIR,
-    lock_file: Path = DEFAULT_LOCK_FILE,
-    etc_env: Path = DEFAULT_ETC_ENV,
-    service_user: str = DEFAULT_SERVICE_USER,
+def _render_analytics_manage_script(cfg: DeployConfig) -> str:
+    try:
+        return analytics_manage.render_bound_script(
+            app_root=cfg.app_root,
+            var_dir=cfg.var_dir,
+            lock_file=cfg.lock_file,
+            env_file=cfg.etc_env,
+            service_user=cfg.service_user,
+        )
+    except analytics_manage.AnalyticsManageError as exc:
+        raise DeployError(str(exc)) from exc
+
+
+def _snapshot_analytics_manage_bytes(app_root: Path) -> bytes | None:
+    dst = app_root / "shared" / "analytics-manage"
+    if dst.is_file() and not dst.is_symlink():
+        return dst.read_bytes()
+    return None
+
+
+def _restore_analytics_manage_bytes(
+    app_root: Path, prior_bytes: bytes | None
+) -> None:
+    dst = app_root / "shared" / "analytics-manage"
+    if prior_bytes is None:
+        dst.unlink(missing_ok=True)
+        return
+    shared_dir = app_root / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    tmp = shared_dir / f".analytics-manage.restore.{os.getpid()}"
+    tmp.write_text(prior_bytes.decode("utf-8"), encoding="utf-8")
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dst)
+
+
+def _write_bound_analytics_manage_helper(
+    app_root: Path, bound_script: str
 ) -> Path:
     shared_dir = app_root / "shared"
     shared_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(app_root, 0o755)
     os.chmod(shared_dir, 0o755)
     dst = shared_dir / "analytics-manage"
-    try:
-        bound_script = analytics_manage.render_bound_script(
-            app_root=app_root,
-            var_dir=var_dir,
-            lock_file=lock_file,
-            env_file=etc_env,
-            service_user=service_user,
-        )
-    except analytics_manage.AnalyticsManageError as exc:
-        raise DeployError(str(exc)) from exc
     tmp = shared_dir / f".analytics-manage.tmp.{os.getpid()}"
     tmp.write_text(bound_script, encoding="utf-8")
     os.chmod(tmp, 0o755)
@@ -207,6 +227,73 @@ def _validate_analytics_env_preflight(
             f"Missing or weak ANALYTICS_VISITOR_SALT in {etc_env}. "
             f"Before deploying analytics, idempotently append a strong 48-byte random salt once (see site/deploy/README.md §3): {hint}"
         )
+
+
+def _has_collect_access_log_off(nginx_text: str) -> bool:
+    api_idx = nginx_text.find("location ^~ /api/")
+    search_region = nginx_text[:api_idx] if api_idx >= 0 else nginx_text
+    for marker in (
+        "location = /api/analytics/collect/",
+        "location = /api/analytics/collect",
+        "location ^~ /api/analytics/collect",
+    ):
+        idx = search_region.find(marker)
+        if idx < 0:
+            continue
+        brace_open = search_region.find("{", idx)
+        brace_close = (
+            search_region.find("}", brace_open) if brace_open >= 0 else -1
+        )
+        if brace_open >= 0 and brace_close > brace_open:
+            block = search_region[brace_open:brace_close]
+            if "access_log off;" in block:
+                return True
+    return False
+
+
+def _validate_analytics_host_logging_preflight(
+    cfg: DeployConfig, *, staged_server: Path
+) -> None:
+    """Ensure systemd unit and Nginx snippet already suppress `/api/analytics/collect/` access logs before opening traffic."""
+    if not (staged_server / "analytics").is_dir():
+        return
+    is_default_prod_root = cfg.app_root.resolve() == DEFAULT_APP_ROOT.resolve()
+    unit_path = cfg.systemd_unit_path
+    if unit_path is None and is_default_prod_root:
+        unit_path = Path(f"/etc/systemd/system/{cfg.service_name}.service")
+    nginx_path = cfg.nginx_snippet_path
+    if nginx_path is None and is_default_prod_root:
+        nginx_path = Path("/etc/nginx/snippets/wangjinghong-api.conf")
+
+    if unit_path is not None:
+        if not unit_path.is_file():
+            raise DeployError(
+                f"Analytics preflight failed: systemd unit {unit_path} not found. "
+                "Sync wangjinghong-api.service and run `systemctl daemon-reload` before deploying analytics (see site/deploy/README.md §3)."
+            )
+        unit_text = unit_path.read_text(encoding="utf-8")
+        expected_a = f"--config {cfg.app_root / 'shared' / 'gunicorn_conf.py'}"
+        expected_b = (
+            f"--config {cfg.app_root.resolve() / 'shared' / 'gunicorn_conf.py'}"
+        )
+        if expected_a not in unit_text and expected_b not in unit_text:
+            raise DeployError(
+                f"Analytics preflight failed: {unit_path} is missing `{expected_a}` for Gunicorn access-log redaction. "
+                "Install shared/gunicorn_conf.py + updated wangjinghong-api.service and run `systemctl daemon-reload` BEFORE deploying analytics (see site/deploy/README.md §3)."
+            )
+
+    if nginx_path is not None:
+        if not nginx_path.is_file():
+            raise DeployError(
+                f"Analytics preflight failed: Nginx snippet {nginx_path} not found. "
+                "Sync nginx-wangjinghong.conf and run `nginx -t && systemctl reload nginx` before deploying analytics (see site/deploy/README.md §3)."
+            )
+        nginx_text = nginx_path.read_text(encoding="utf-8")
+        if not _has_collect_access_log_off(nginx_text):
+            raise DeployError(
+                f"Analytics preflight failed: {nginx_path} is missing `access_log off;` on `/api/analytics/collect/` before `location ^~ /api/`. "
+                "Sync nginx-wangjinghong.conf and run `nginx -t && systemctl reload nginx` BEFORE deploying analytics (see site/deploy/README.md §3)."
+            )
 
 
 def _run_sqlite_op(
@@ -308,6 +395,11 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
         _validate_analytics_env_preflight(
             parsed_env, staged_server=staged_server, etc_env=cfg.etc_env
         )
+        _validate_analytics_host_logging_preflight(
+            cfg, staged_server=staged_server
+        )
+        bound_analytics_manage = _render_analytics_manage_script(cfg)
+        prior_analytics_manage = _snapshot_analytics_manage_bytes(cfg.app_root)
         runtime_env, sqlite_path, cache_path, mail_path = build_runtime_env(
             parsed_env, var_dir=cfg.var_dir, app_root=cfg.app_root
         )
@@ -316,13 +408,6 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
         _install_gunicorn_conf_helper(cfg.app_root)
-        _install_analytics_manage_helper(
-            cfg.app_root,
-            var_dir=cfg.var_dir,
-            lock_file=cfg.lock_file,
-            etc_env=cfg.etc_env,
-            service_user=cfg.service_user,
-        )
         current_link = cfg.app_root / "current"
         previous_target = _hist.current_release_target(current_link)
         prior_history = _hist.read_release_history(cfg.app_root)
@@ -394,9 +479,16 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
             atomic_switch_symlink(current_link, release_dir)
             run_checked([cfg.systemctl_bin, "restart", cfg.service_name])
             wait_for_healthy(cfg, runtime_env)
+            _write_bound_analytics_manage_helper(
+                cfg.app_root, bound_analytics_manage
+            )
             _hist.record_activated_release(cfg.app_root, release_dir)
             _hist.exit_maintenance(cfg.app_root)
         except BaseException as deploy_exc:
+            with _rt.contextlib.suppress(OSError):
+                _restore_analytics_manage_bytes(
+                    cfg.app_root, prior_analytics_manage
+                )
             try:
                 (release_dir / ".activated").unlink(missing_ok=True)
             except OSError:
@@ -513,14 +605,12 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
         _validate_analytics_env_preflight(
             parsed_env, staged_server=target_dir / "server", etc_env=cfg.etc_env
         )
-        _install_gunicorn_conf_helper(cfg.app_root)
-        _install_analytics_manage_helper(
-            cfg.app_root,
-            var_dir=cfg.var_dir,
-            lock_file=cfg.lock_file,
-            etc_env=cfg.etc_env,
-            service_user=cfg.service_user,
+        _validate_analytics_host_logging_preflight(
+            cfg, staged_server=target_dir / "server"
         )
+        bound_analytics_manage = _render_analytics_manage_script(cfg)
+        prior_analytics_manage = _snapshot_analytics_manage_bytes(cfg.app_root)
+        _install_gunicorn_conf_helper(cfg.app_root)
 
         target_venv = ensure_release_venv(cfg.app_root, target_dir / "server" / "requirements.txt")
         py_bin = str(target_venv / "bin" / "python")
@@ -564,9 +654,16 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
             atomic_switch_symlink(current_link, target_dir)
             run_checked([cfg.systemctl_bin, "restart", cfg.service_name])
             wait_for_healthy(cfg, runtime_env)
+            _write_bound_analytics_manage_helper(
+                cfg.app_root, bound_analytics_manage
+            )
             _hist.write_release_history(cfg.app_root, next_history)
             _hist.exit_maintenance(cfg.app_root)
         except BaseException as exc:
+            with _rt.contextlib.suppress(OSError):
+                _restore_analytics_manage_bytes(
+                    cfg.app_root, prior_analytics_manage
+                )
             rb_errors = _restore_release_state(
                 cfg,
                 runtime_env=runtime_env,
@@ -615,6 +712,8 @@ _COMMON_CLI_SPECS: tuple[tuple[str, type, object], ...] = (
     ("--health-retries", int, DEFAULT_HEALTH_RETRIES),
     ("--health-interval", float, DEFAULT_HEALTH_INTERVAL),
     ("--health-timeout", float, DEFAULT_HEALTH_TIMEOUT),
+    ("--systemd-unit-path", Path, None),
+    ("--nginx-snippet-path", Path, None),
 )
 
 

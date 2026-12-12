@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import pickle
+import zlib
 from collections.abc import Iterator
 from typing import Any
 
@@ -288,9 +290,16 @@ def collect_view(request: HttpRequest) -> HttpResponse:
             lock_name=".analytics_ratelimit.lock",
             lock_timeout_sec=rl_timeout_sec,
         )
-    except OSError as exc:
+    except (
+        OSError,
+        zlib.error,
+        pickle.UnpicklingError,
+        EOFError,
+        ValueError,
+        TypeError,
+    ) as exc:
         logger.warning(
-            "Analytics rate-limit cache unavailable, dropping collect sample: %s",
+            "Analytics rate-limit cache unavailable or corrupted, dropping collect sample: %s",
             exc,
         )
         return empty_no_store(status=204)

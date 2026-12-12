@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import io
 import os
@@ -260,18 +261,45 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
         nginx_conf = (DEPLOY_DIR / "nginx-wangjinghong.conf").read_text(
             encoding="utf-8"
         )
-        collect_idx = nginx_conf.find("location ^~ /api/analytics/collect {")
+        collect_slash_idx = nginx_conf.find(
+            "location = /api/analytics/collect/ {"
+        )
+        collect_noslash_idx = nginx_conf.find(
+            "location = /api/analytics/collect {"
+        )
         api_idx = nginx_conf.find("location ^~ /api/ {")
-        self.assertGreaterEqual(collect_idx, 0)
-        self.assertGreater(api_idx, collect_idx)
-        collect_block = nginx_conf[collect_idx:api_idx]
-        self.assertIn("access_log off;", collect_block)
-        self.assertIn(".maintenance", collect_block)
+        self.assertGreaterEqual(collect_slash_idx, 0)
+        self.assertGreaterEqual(collect_noslash_idx, 0)
+        self.assertGreater(api_idx, collect_slash_idx)
+        self.assertGreater(api_idx, collect_noslash_idx)
+        collect_region = nginx_conf[
+            min(collect_slash_idx, collect_noslash_idx) : api_idx
+        ]
+        self.assertEqual(collect_region.count("access_log off;"), 2)
+        self.assertIn(".maintenance", collect_region)
 
         service_text = API_SERVICE_UNIT.read_text(encoding="utf-8")
         self.assertIn(
             "--config /opt/wangjinghong/shared/gunicorn_conf.py", service_text
         )
+
+        # Verify real gunicorn --check-config loads site/deploy/gunicorn_conf.py cleanly
+        gunicorn_bin = Path(sys.executable).resolve().parent / "gunicorn"
+        if gunicorn_bin.is_file():
+            chk = subprocess.run(
+                [
+                    str(gunicorn_bin),
+                    "--check-config",
+                    "--config",
+                    str(DEPLOY_DIR / "gunicorn_conf.py"),
+                    "config.wsgi:application",
+                ],
+                cwd=str(SERVER_SRC_DIR),
+                env={**os.environ, "DJANGO_DEBUG": "true"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr)
 
         # Verify PrivacySafeGunicornLogger suppresses /api/analytics/collect(/) ONLY
         logged_paths: list[str] = []
@@ -318,6 +346,29 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
         self.assertIn(
             "DEFAULT_SERVICE_GROUP = 'custom_analytics_svc'", bound_custom
         )
+        self.assertIn("INSTALLED_PRODUCTION_WRAPPER = True", bound_custom)
+
+        # Strict argument allowlist: malformed `--vid-stdin=<uuid>`, `--vid-s=<uuid>`,
+        # positional UUIDs, or invalid UUIDs MUST be rejected BEFORE systemd-run without echoing raw input!
+        leak_uuid = "550e8400-e29b-41d4-a716-446655440000"
+        for bad_inspect_args in (
+            [f"--vid-stdin={leak_uuid}"],
+            [f"--vid-s={leak_uuid}"],
+            ["--vid-stdin", leak_uuid],
+            [leak_uuid],
+            ["--vid", "not-a-valid-uuid-probe"],
+            ["--vid", leak_uuid, "--unknown-flag"],
+            ["--day", "2026-12-12"],  # missing --vid / --vid-stdin
+        ):
+            with self.subTest(bad_inspect_args=bad_inspect_args):
+                with self.assertRaises(
+                    analytics_manage.AnalyticsManageError
+                ) as arg_err:
+                    analytics_manage.prepare_systemd_run(
+                        "analytics_inspect", bad_inspect_args, env={}
+                    )
+                self.assertNotIn(leak_uuid, str(arg_err.exception))
+                self.assertNotIn("not-a-valid-uuid-probe", str(arg_err.exception))
 
     def test_rejects_unknown_subcommands_and_forbids_non_contract_overrides(
         self,
@@ -515,6 +566,28 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
         fake_systemd_run.chmod(0o755)
 
         custom_lock_file = sbx.root / "custom-run-lock" / "site-custom.lock"
+        sbx_unit_path = sbx.root / "etc" / "systemd" / "wangjinghong-api.service"
+        sbx_nginx_path = sbx.root / "etc" / "nginx" / "wangjinghong-api.conf"
+        sbx_unit_path.parent.mkdir(parents=True, exist_ok=True)
+        sbx_nginx_path.parent.mkdir(parents=True, exist_ok=True)
+        # Start with legacy pre-analytics unit and nginx snippet
+        sbx_unit_path.write_text(
+            API_SERVICE_UNIT.read_text(encoding="utf-8")
+            .replace(
+                "    --config /opt/wangjinghong/shared/gunicorn_conf.py \\\n",
+                "",
+            )
+            .replace("/opt/wangjinghong", str(sbx.app_root)),
+            encoding="utf-8",
+        )
+        legacy_nginx = (DEPLOY_DIR / "nginx-wangjinghong.conf").read_text(
+            encoding="utf-8"
+        )
+        sbx_nginx_path.write_text(
+            legacy_nginx[legacy_nginx.index("# JSON API endpoints") :],
+            encoding="utf-8",
+        )
+
         cfg = remote_server.DeployConfig(
             app_root=sbx.app_root,
             etc_env=sbx.etc_env,
@@ -525,10 +598,13 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             health_url=sbx.health_url,
             health_retries=15,
             health_interval=0.1,
+            systemd_unit_path=sbx_unit_path,
+            nginx_snippet_path=sbx_nginx_path,
         )
 
         # Stage pre-analytics release v0 (without analytics app) to verify code-only rollback compatibility too
         staged_v0 = sbx.clone_staged_server("v0")
+        shutil.rmtree(staged_v0 / "analytics")
         v0_settings = staged_v0 / "config" / "settings.py"
         v0_settings.write_text(
             v0_settings.read_text(encoding="utf-8").replace(
@@ -587,6 +663,40 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(repair_proc.returncode, 0, repair_proc.stderr)
+
+        # Legacy systemd unit or Nginx snippet missing access-log redaction MUST ALSO fail preflight before staging!
+        with self.assertRaises(remote_server.DeployError) as missing_unit_cm:
+            remote_server.deploy_release(
+                cfg, staged_server=staged_v1, release_id="v1-legacy-unit"
+            )
+        self.assertIn("gunicorn_conf.py", str(missing_unit_cm.exception))
+        self.assertFalse(
+            (sbx.app_root / "releases" / "v1-legacy-unit").exists()
+        )
+
+        # Sync unit first; legacy Nginx snippet must still block preflight!
+        sbx_unit_path.write_text(
+            API_SERVICE_UNIT.read_text(encoding="utf-8").replace(
+                "/opt/wangjinghong", str(sbx.app_root)
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaises(remote_server.DeployError) as missing_nginx_cm:
+            remote_server.deploy_release(
+                cfg, staged_server=staged_v1, release_id="v1-legacy-nginx"
+            )
+        self.assertIn("access_log off", str(missing_nginx_cm.exception))
+        self.assertFalse(
+            (sbx.app_root / "releases" / "v1-legacy-nginx").exists()
+        )
+
+        # Sync Nginx snippet before deploying analytics -> deploy succeeds with zero unredacted window!
+        sbx_nginx_path.write_text(
+            (DEPLOY_DIR / "nginx-wangjinghong.conf").read_text(
+                encoding="utf-8"
+            ),
+            encoding="utf-8",
+        )
         remote_server.deploy_release(
             cfg, staged_server=staged_v1, release_id="v1-analytics"
         )
@@ -625,13 +735,49 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
         )
 
         # Do NOT inject ANALYTICS_MANAGE_APP_ROOT / LOCK_FILE / ENV_FILE / VAR_DIR:
-        # the installed wrapper MUST use the exact DeployConfig paths bound at install time!
-        minimal_exec_env = {
+        # the installed wrapper MUST forbid path overrides unconditionally and require explicit sandbox flag for exec overrides!
+        base_clean_env = {
             k: v
             for k, v in os.environ.items()
             if not k.startswith("ANALYTICS_MANAGE_")
         }
-        minimal_exec_env["ANALYTICS_MANAGE_SYSTEMD_RUN"] = str(fake_systemd_run)
+        # Missing ANALYTICS_MANAGE_SANDBOX_MODE=1 with SYSTEMD_RUN override -> rejected!
+        no_sbx_flag_proc = subprocess.run(
+            [str(installed), "analytics_inspect", "--vid-stdin"],
+            input=f"{uuid.uuid4()}\n",
+            env={
+                **base_clean_env,
+                "ANALYTICS_MANAGE_SYSTEMD_RUN": str(fake_systemd_run),
+            },
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(no_sbx_flag_proc.returncode, 0)
+        self.assertIn(
+            "ANALYTICS_MANAGE_SANDBOX_MODE=1", no_sbx_flag_proc.stderr
+        )
+
+        # Path override on installed production wrapper -> rejected even with SANDBOX_MODE=1!
+        path_override_proc = subprocess.run(
+            [str(installed), "analytics_inspect", "--vid-stdin"],
+            input=f"{uuid.uuid4()}\n",
+            env={
+                **base_clean_env,
+                "ANALYTICS_MANAGE_SANDBOX_MODE": "1",
+                "ANALYTICS_MANAGE_LOCK_FILE": str(sbx.root / "bypass.lock"),
+                "ANALYTICS_MANAGE_SYSTEMD_RUN": str(fake_systemd_run),
+            },
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(path_override_proc.returncode, 0)
+        self.assertIn("forbidden", path_override_proc.stderr.lower())
+
+        minimal_exec_env = {
+            **base_clean_env,
+            "ANALYTICS_MANAGE_SANDBOX_MODE": "1",
+            "ANALYTICS_MANAGE_SYSTEMD_RUN": str(fake_systemd_run),
+        }
 
         # 1. Lock contention timeout on custom non-default lock_file via real installed executable subprocess
         maint_file = sbx.app_root / "shared" / ".maintenance"
@@ -714,7 +860,8 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
         try:
             probe_vid = str(uuid.uuid4())
             ok_proc = subprocess.run(
-                [str(installed), "analytics_inspect", "--vid", probe_vid],
+                [str(installed), "analytics_inspect", "--vid-stdin"],
+                input=f"{probe_vid}\n",
                 env=minimal_exec_env,
                 capture_output=True,
                 text=True,
@@ -728,8 +875,34 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
         finally:
             os.chmod(active_server_dir, 0o755)
 
-        # 4. Code-only rollback to pre-analytics v0 succeeds and keeps shared/analytics-manage executable
+        # 4. Failed deploy and failed rollback with altered DeployConfig MUST NOT overwrite installed wrapper binding!
         sbx.write_env_file()
+        prior_wrapper_text = installed.read_text(encoding="utf-8")
+        altered_cfg = dataclasses.replace(
+            cfg,
+            lock_file=sbx.root / "custom-run-lock" / "failed-attempt.lock",
+            service_user="failed_attempt_svc",
+        )
+        staged_v2_fail = sbx.clone_staged_server("v2-fail")
+        (sbx.root / "fail_next_restart").write_text("1", encoding="utf-8")
+        with self.assertRaises(remote_server.DeployError):
+            remote_server.deploy_release(
+                altered_cfg,
+                staged_server=staged_v2_fail,
+                release_id="v2-fail-restart",
+            )
+        self.assertEqual(
+            installed.read_text(encoding="utf-8"), prior_wrapper_text
+        )
+
+        (sbx.root / "fail_next_restart").write_text("1", encoding="utf-8")
+        with self.assertRaises(remote_server.DeployError):
+            remote_server.rollback_release(altered_cfg)
+        self.assertEqual(
+            installed.read_text(encoding="utf-8"), prior_wrapper_text
+        )
+
+        # 5. Code-only rollback to pre-analytics v0 succeeds and keeps shared/analytics-manage executable
         remote_server.rollback_release(cfg)
         self.assertTrue(installed.is_file())
         self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)

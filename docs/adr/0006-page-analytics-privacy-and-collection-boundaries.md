@@ -30,12 +30,12 @@
 1. **采集载荷契约（`POST /api/analytics/collect/`）**：
    - 请求体上限 `1024` 字节，严格校验 JSON 对象键集合必须精确等于 `{"v", "path", "vid", "ref"}`（`v == 1`，缺失 `ref` 返回 `400`，无来源须显式传 `"ref": null`），拒绝 `NaN`/`Infinity` 与多余字段；
    - `vid` 必须为合法 UUID 字符串，服务端规范化为小写标准 UUID 后仅在内存中按 `HMAC-SHA256(ANALYTICS_VISITOR_SALT, canonical_vid).hexdigest()[:32]` 计算 `visitor_key`（32 位十六进制），原始 `vid` 不落库、不入日志；
-   - `ref` 必须为 `null` 或外部来源**裸主机名**（例如 `"news.ycombinator.com"`，支持尾点与 IDNA 国际化域名转 ASCII punycode，总长 `<= 253`）。凡含空白或 URI 分隔符（`/`、`:`、`?`、`#`、`@`、`[`、`]`、`\`）的字符串均视为违反裸主机名契约，在限流后记录仅含长度的脱敏 `WARNING` 并降级为空串 `""`，绝不记录原始字符串，也不返回 `400` 丢弃有效页面访问。
+   - `ref` 必须为 `null` 或外部来源**裸主机名**（例如 `"news.ycombinator.com"`，支持尾点与 IDNA 国际化域名转 ASCII punycode，总长 `<= 253`）。服务端先 `strip()` 去除首尾空白并剥离末尾单个 `.`；随后若含内部空白或 URI 分隔符（`/`、`:`、`?`、`#`、`@`、`[`、`]`、`\`），均视为违反裸主机名契约，在限流后记录仅含长度的脱敏 `WARNING` 并降级为空串 `""`，绝不记录原始字符串，也不返回 `400` 丢弃有效页面访问。
 2. **访客过滤、同源边界与快速降级**：
    - 依次对已登录 `is_staff` 管理员、空 UA 或命中爬虫/无头/命令行工具特征的 UA、非白名单 `Origin` 以及非 `same-origin` 的 `Sec-Fetch-Site` 返回 `204` 不入库；
    - 同源请求头采取「存在即严检、双缺兼容放行」规则：`Origin` 请求头存在时必须精确命中 `ANALYTICS_ALLOWED_ORIGINS`（包含规范主域名 `https://www.wangjinghong.com` 与裸域 `https://wangjinghong.com`，开发模式追加本地端口，显式拒绝 `"null"`）；`Sec-Fetch-Site` 请求头存在时必须为 `"same-origin"`（拒绝 `"same-site"` 与 `"cross-site"`，阻断任意非授信子域跨子域伪造写入）；当隐私或旧版浏览器在同源请求中同时省略这两个请求头时放行（非浏览器脚本已由前置 UA 过滤及后续按 IP 限流与未收录基数上限兜底）；
-   - 采集链路在进入限流缓存文件锁与 SQLite 查询/写入前统一施加 `250ms`（`ANALYTICS_COLLECT_BUSY_TIMEOUT_MS`）短等待预算，SQLite 连接 `PRAGMA busy_timeout` 于 `finally` 恢复默认 `5000ms`；访客过滤（含携带 `sessionid` 触发的 `django_session` 查询）、限流进程锁/文件锁超时或 `OSError`、路径数据库分类与原子 `UPSERT` 全程纳入故障降级：SQLite 锁竞争或限流锁/缓存异常返回 `204` + `NO_STORE_CACHE_CONTROL`（`private, no-store, no-cache, must-revalidate`）并记 `WARNING`，其他数据库错误返回脱敏 `500 JSON` + `NO_STORE_CACHE_CONTROL` 并记 `ERROR`；
-   - 采集请求在反代与应用层双重豁免访问日志：`site/deploy/nginx-wangjinghong.conf` 对 `location ^~ /api/analytics/collect` 开启 `access_log off;`，`site/deploy/wangjinghong-api.service` 通过 `shared/gunicorn_conf.py`（`PrivacySafeGunicornLogger`）抑制 `/api/analytics/collect/` 的 Gunicorn 访问日志，避免客户端 IP、User-Agent 与页面 Referer 持久化到日志链路。
+   - 采集链路在进入限流缓存文件锁与 SQLite 查询/写入前统一施加 `250ms`（`ANALYTICS_COLLECT_BUSY_TIMEOUT_MS`）短等待预算，SQLite 连接 `PRAGMA busy_timeout` 于 `finally` 恢复默认 `5000ms`；访客过滤（含携带 `sessionid` 触发的 `django_session` 查询）、限流进程锁/文件锁超时或缓存文件损坏（`OSError`、`zlib.error`、`pickle.UnpicklingError`、`EOFError`）、路径数据库分类与原子 `UPSERT` 全程纳入故障降级：SQLite 锁竞争或限流锁/缓存异常返回 `204` + `NO_STORE_CACHE_CONTROL`（`private, no-store, no-cache, must-revalidate`）并记 `WARNING`，其他数据库错误返回脱敏 `500 JSON` + `NO_STORE_CACHE_CONTROL` 并记 `ERROR`；
+   - 采集请求在反代与应用层双重豁免访问日志：`site/deploy/nginx-wangjinghong.conf` 对精确路径 `location = /api/analytics/collect/` 与 `location = /api/analytics/collect` 开启 `access_log off;`，`site/deploy/wangjinghong-api.service` 通过 `shared/gunicorn_conf.py`（`PrivacySafeGunicornLogger`）抑制 `/api/analytics/collect/` 的 Gunicorn 访问日志，且 `remote_server.py` 在开放含 `analytics` 的发布版本前强制预检这两项宿主配置已就绪。
 3. **路径分源清单、每日未收录上限与写锁内取时**：
    - `site/scripts/update-note-slugs.mjs` 同步生成分源清单 `site/server/analytics/content_manifest.json`（`notes` 与 `creations` 分离，避免评论命名空间 `creation-<stem>` 混入 `/blog/<slug>` 清单），并由 `server-verify.test.mjs` 在 CI 校验同步；
    - 写事务在 SQLite `IMMEDIATE` 模式下先获取写锁再读取 `Asia/Shanghai` 自然日 `timezone.now()`，防止跨零点并发写入失真；事务内对 `unlisted` 动态路径执行每日 `50` 个不同路径上限检查，并在跨零点迟到写入命中已汇总日期时同步删除当日 `RollupDay` 触发后续重算。
@@ -57,4 +57,4 @@
 
 - 在 `ANALYTICS_RETAIN_DAYS = 180` 天的原始明细保留期内，`analytics_pagevisit` 中同一浏览器存储上下文的 `visitor_key` 跨天保持一致以支持最长 180 天区间精确去重 UV；超过保留期后原始明细由 `analytics_rollup` 删除，永久保留的 `analytics_dailypagestat` 不含任何 `visitor_key`；
 - 新增前端静态页面路由或内容分类时，须保持前端上报白名单与 `site/server/analytics/paths.py` 同构，并通过 `node site/scripts/update-note-slugs.mjs` 同步 `content_manifest.json`；
-- 首次将包含 `analytics` 的后端版本发布至存量源站前，须按 [`site/deploy/README.md`](../../site/deploy/README.md) §3 执行幂等补盐；日常线上核查统一执行 `/opt/wangjinghong/shared/analytics-manage analytics_inspect --vid <uuid>`（详见 `site/deploy/README.md` §6）。
+- 首次将包含 `analytics` 的后端版本发布至存量源站前，须按 [`site/deploy/README.md`](../../site/deploy/README.md) §3 先完成幂等补盐与 `gunicorn_conf.py` / systemd unit / Nginx 片段访问日志豁免同步（`remote_server.py` 发布前置预检强制拦截未就绪环境）；日常线上交互核查推荐通过隐藏输入与标准输入执行 `read -rs WJH_VID && printf '%s\n' "$WJH_VID" | /opt/wangjinghong/shared/analytics-manage analytics_inspect --vid-stdin && unset WJH_VID`（详见 `site/deploy/README.md` §6）。

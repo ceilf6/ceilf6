@@ -809,6 +809,70 @@ class CollectEndpointTests(TestCase):
                 if holder.stderr is not None:
                     holder.stderr.close()
 
+            # Corrupted FileBasedCache entries (truncated zlib stream and corrupted pickle header)
+            # MUST also degrade cleanly to 204 + WARNING without raising 500!
+            import pickle as _pickle
+            import zlib
+
+            corrupt_caches = {
+                **settings.CACHES,
+                "analytics_ratelimit": {
+                    "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+                    "LOCATION": rl_dir,
+                    "OPTIONS": {"MAX_ENTRIES": 10000},
+                },
+            }
+            with override_settings(CACHES=corrupt_caches):
+                # Seed real FileBasedCache entries via an actual collect call first
+                seed_res = self._post_collect(
+                    {"v": 1, "path": "/", "vid": vid, "ref": None}
+                )
+                self.assertEqual(seed_res.status_code, 204)
+                djcache_files = sorted(Path(rl_dir).glob("*.djcache"))
+                self.assertGreaterEqual(len(djcache_files), 1)
+                cache_fname = djcache_files[0]
+                raw_cache_bytes = cache_fname.read_bytes()
+                with cache_fname.open("rb") as cfh:
+                    _pickle.load(cfh)
+                    header_end = cfh.tell()
+                valid_header = raw_cache_bytes[:header_end]
+
+                # (a) Truncated zlib payload -> triggers zlib.error inside FileBasedCache.get
+                for fpath in djcache_files:
+                    fpath.write_bytes(valid_header + b"\x78\x9c\xff")
+                with self.assertLogs(
+                    "analytics.views", level="WARNING"
+                ) as zlib_warn:
+                    res_zlib = self._post_collect(
+                        {"v": 1, "path": "/awards", "vid": vid, "ref": None}
+                    )
+                self.assertEqual(res_zlib.status_code, 204)
+                self.assertEqual(
+                    res_zlib["Cache-Control"], NO_STORE_CACHE_CONTROL
+                )
+                self.assertTrue(
+                    any("corrupted" in m.lower() for m in zlib_warn.output)
+                )
+
+                # (b) Valid zlib wrapping corrupted pickle payload -> triggers UnpicklingError
+                for fpath in djcache_files:
+                    fpath.write_bytes(
+                        valid_header + zlib.compress(b"not-valid-pickle-stream")
+                    )
+                with self.assertLogs(
+                    "analytics.views", level="WARNING"
+                ) as pickle_warn:
+                    res_pickle = self._post_collect(
+                        {"v": 1, "path": "/awards", "vid": vid, "ref": None}
+                    )
+                self.assertEqual(res_pickle.status_code, 204)
+                self.assertEqual(
+                    res_pickle["Cache-Control"], NO_STORE_CACHE_CONTROL
+                )
+                self.assertTrue(
+                    any("corrupted" in m.lower() for m in pickle_warn.output)
+                )
+
     @override_settings(
         ANALYTICS_ALLOWED_ORIGINS=(
             "https://www.wangjinghong.com",
@@ -920,6 +984,9 @@ class AnalyticsInspectCommandTests(TestCase):
             call_command(
                 "analytics_inspect", "--vid", vid, "--day", "2026-99-99"
             )
+        # Abbreviated flags (e.g. --vid-s) MUST be rejected (allow_abbrev=False)
+        with self.assertRaises(CommandError):
+            call_command("analytics_inspect", "--vid-s")
 
         # Verify query_only=ON read-only enforcement (no DB mutations occur)
         before_snapshot = list(

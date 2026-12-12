@@ -10,6 +10,7 @@ with the exact `User`, `Group`, `WorkingDirectory`, `Environment`, `EnvironmentF
 from __future__ import annotations
 
 import contextlib
+import datetime
 import fcntl
 import grp
 import os
@@ -18,9 +19,11 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 
+INSTALLED_PRODUCTION_WRAPPER = False
 DEFAULT_APP_ROOT = Path("/opt/wangjinghong")
 DEFAULT_VAR_DIR = Path("/var/lib/wangjinghong")
 DEFAULT_LOCK_FILE = Path("/var/lock/wangjinghong-server-deploy.lock")
@@ -136,17 +139,80 @@ def render_bound_script(
                 f"Failed to bind {const_name} when installing analytics-manage (matched {count})."
             )
         source_text = updated
+
+    source_text, flag_count = re.subn(
+        r"^INSTALLED_PRODUCTION_WRAPPER\s*=\s*False$",
+        "INSTALLED_PRODUCTION_WRAPPER = True",
+        source_text,
+        flags=re.MULTILINE,
+    )
+    if flag_count != 1:
+        raise AnalyticsManageError(
+            f"Failed to bind INSTALLED_PRODUCTION_WRAPPER when installing analytics-manage (matched {flag_count})."
+        )
     return source_text
+
+
+_PATH_OVERRIDE_KEYS: tuple[str, ...] = (
+    "ANALYTICS_MANAGE_APP_ROOT",
+    "ANALYTICS_MANAGE_VAR_DIR",
+    "ANALYTICS_MANAGE_LOCK_FILE",
+    "ANALYTICS_MANAGE_ENV_FILE",
+)
+_EXEC_OVERRIDE_KEYS: tuple[str, ...] = (
+    "ANALYTICS_MANAGE_SYSTEMD_RUN",
+    "ANALYTICS_MANAGE_LOCK_TIMEOUT_SEC",
+)
+
+
+def _validate_override_policy(source: Mapping[str, str]) -> None:
+    """Reject path overrides unconditionally on installed production wrappers; require explicit sandbox flag for exec overrides."""
+    if not INSTALLED_PRODUCTION_WRAPPER:
+        return
+    active_path_overrides = [
+        key for key in _PATH_OVERRIDE_KEYS if source.get(key, "").strip()
+    ]
+    if active_path_overrides:
+        raise AnalyticsManageError(
+            f"Path override(s) {', '.join(active_path_overrides)} are forbidden on installed analytics-manage wrapper."
+        )
+    active_exec_overrides = [
+        key for key in _EXEC_OVERRIDE_KEYS if source.get(key, "").strip()
+    ]
+    if (
+        active_exec_overrides
+        and source.get("ANALYTICS_MANAGE_SANDBOX_MODE", "").strip() != "1"
+    ):
+        raise AnalyticsManageError(
+            f"Override(s) {', '.join(active_exec_overrides)} require ANALYTICS_MANAGE_SANDBOX_MODE=1 on installed analytics-manage wrapper."
+        )
 
 
 def _resolve_overrides(
     env: Mapping[str, str] | None = None,
 ) -> tuple[Path, Path, Path, Path, str]:
     source = os.environ if env is None else env
-    raw_app_root = source.get("ANALYTICS_MANAGE_APP_ROOT", "").strip()
-    raw_var_dir = source.get("ANALYTICS_MANAGE_VAR_DIR", "").strip()
-    raw_lock_file = source.get("ANALYTICS_MANAGE_LOCK_FILE", "").strip()
-    raw_env_file = source.get("ANALYTICS_MANAGE_ENV_FILE", "").strip()
+    _validate_override_policy(source)
+    raw_app_root = (
+        ""
+        if INSTALLED_PRODUCTION_WRAPPER
+        else source.get("ANALYTICS_MANAGE_APP_ROOT", "").strip()
+    )
+    raw_var_dir = (
+        ""
+        if INSTALLED_PRODUCTION_WRAPPER
+        else source.get("ANALYTICS_MANAGE_VAR_DIR", "").strip()
+    )
+    raw_lock_file = (
+        ""
+        if INSTALLED_PRODUCTION_WRAPPER
+        else source.get("ANALYTICS_MANAGE_LOCK_FILE", "").strip()
+    )
+    raw_env_file = (
+        ""
+        if INSTALLED_PRODUCTION_WRAPPER
+        else source.get("ANALYTICS_MANAGE_ENV_FILE", "").strip()
+    )
     raw_systemd_run = source.get("ANALYTICS_MANAGE_SYSTEMD_RUN", "").strip()
 
     app_root = Path(raw_app_root) if raw_app_root else DEFAULT_APP_ROOT
@@ -157,18 +223,86 @@ def _resolve_overrides(
     return app_root, var_dir, lock_file, env_file, systemd_run
 
 
+_ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_RETAIN_DAYS_RE = re.compile(r"^[1-9]\d{0,4}$")
+
+
+def _validate_canonical_uuid_silent(raw_value: str) -> str:
+    cleaned = raw_value.strip()
+    if not cleaned or len(cleaned) > 64:
+        raise AnalyticsManageError("Invalid visitor UUID format.")
+    try:
+        return str(uuid.UUID(cleaned))
+    except (ValueError, AttributeError, TypeError):
+        raise AnalyticsManageError("Invalid visitor UUID format.") from None
+
+
+def _validate_iso_day_silent(raw_value: str) -> str:
+    cleaned = raw_value.strip()
+    if not _ISO_DAY_RE.fullmatch(cleaned):
+        raise AnalyticsManageError("Invalid --day value; expected YYYY-MM-DD.")
+    try:
+        datetime.date.fromisoformat(cleaned)
+    except ValueError:
+        raise AnalyticsManageError(
+            "Invalid --day value; expected YYYY-MM-DD."
+        ) from None
+    return cleaned
+
+
 def _sanitize_subcommand_args(
     subcommand: str, subcommand_args: Sequence[str]
 ) -> tuple[list[str], bytes | None]:
-    """Strip `--vid <uuid>` from child argv (passing via stdin instead) so raw UUIDs never enter journald."""
+    """Enforce strict argument allowlists and route `--vid` via stdin so raw UUIDs never enter journald."""
+    raw_list = list(subcommand_args)
+
+    if subcommand == "analytics_rollup":
+        sanitized_rollup: list[str] = []
+        saw_retain = False
+        idx = 0
+        while idx < len(raw_list):
+            token = raw_list[idx]
+            if token == "--retain-days":
+                if saw_retain or idx + 1 >= len(raw_list):
+                    raise AnalyticsManageError(
+                        "Invalid or duplicate --retain-days option for analytics_rollup."
+                    )
+                val = raw_list[idx + 1].strip()
+                if not _RETAIN_DAYS_RE.fullmatch(val):
+                    raise AnalyticsManageError(
+                        "Invalid --retain-days value; expected positive integer."
+                    )
+                saw_retain = True
+                sanitized_rollup.extend(["--retain-days", val])
+                idx += 2
+                continue
+            if token.startswith("--retain-days="):
+                if saw_retain:
+                    raise AnalyticsManageError(
+                        "Duplicate --retain-days option for analytics_rollup."
+                    )
+                val = token.split("=", 1)[1].strip()
+                if not _RETAIN_DAYS_RE.fullmatch(val):
+                    raise AnalyticsManageError(
+                        "Invalid --retain-days value; expected positive integer."
+                    )
+                saw_retain = True
+                sanitized_rollup.extend(["--retain-days", val])
+                idx += 1
+                continue
+            raise AnalyticsManageError(
+                "Unsupported or malformed argument for analytics_rollup."
+            )
+        return sanitized_rollup, None
+
     if subcommand != "analytics_inspect":
-        return list(subcommand_args), None
+        raise AnalyticsManageError("Unsupported analytics subcommand.")
 
     sanitized: list[str] = []
     vid_value: str | None = None
     saw_vid_flag = False
+    saw_day_flag = False
     idx = 0
-    raw_list = list(subcommand_args)
     while idx < len(raw_list):
         token = raw_list[idx]
         if token == "--vid":
@@ -178,7 +312,7 @@ def _sanitize_subcommand_args(
                 )
             if idx + 1 >= len(raw_list):
                 raise AnalyticsManageError("--vid requires a UUID value.")
-            vid_value = raw_list[idx + 1]
+            vid_value = _validate_canonical_uuid_silent(raw_list[idx + 1])
             saw_vid_flag = True
             sanitized.append("--vid-stdin")
             idx += 2
@@ -188,7 +322,7 @@ def _sanitize_subcommand_args(
                 raise AnalyticsManageError(
                     "Duplicate --vid / --vid-stdin option."
                 )
-            vid_value = token.split("=", 1)[1]
+            vid_value = _validate_canonical_uuid_silent(token.split("=", 1)[1])
             saw_vid_flag = True
             sanitized.append("--vid-stdin")
             idx += 1
@@ -199,11 +333,36 @@ def _sanitize_subcommand_args(
                     "Duplicate --vid / --vid-stdin option."
                 )
             saw_vid_flag = True
-            sanitized.append(token)
+            sanitized.append("--vid-stdin")
             idx += 1
             continue
-        sanitized.append(token)
-        idx += 1
+        if token == "--day":
+            if saw_day_flag or idx + 1 >= len(raw_list):
+                raise AnalyticsManageError(
+                    "Missing or duplicate --day option."
+                )
+            day_clean = _validate_iso_day_silent(raw_list[idx + 1])
+            saw_day_flag = True
+            sanitized.extend(["--day", day_clean])
+            idx += 2
+            continue
+        if token.startswith("--day="):
+            if saw_day_flag:
+                raise AnalyticsManageError("Duplicate --day option.")
+            day_clean = _validate_iso_day_silent(token.split("=", 1)[1])
+            saw_day_flag = True
+            sanitized.extend(["--day", day_clean])
+            idx += 1
+            continue
+        # Reject `--vid-stdin=<uuid>`, `--vid-s=<uuid>`, positional UUIDs, or unknown flags WITHOUT echoing token!
+        raise AnalyticsManageError(
+            "Unsupported or malformed option for analytics_inspect."
+        )
+
+    if not saw_vid_flag:
+        raise AnalyticsManageError(
+            "analytics_inspect requires either --vid-stdin or --vid <uuid>."
+        )
 
     stdin_bytes = (
         f"{vid_value}\n".encode("utf-8") if vid_value is not None else None
@@ -320,15 +479,17 @@ def main(
     subcommand = args[0]
     subcommand_args = args[1:]
     source_env = os.environ if env is None else env
+    try:
+        _validate_override_policy(source_env)
+    except AnalyticsManageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     active_overrides = [
         key
         for key in (
-            "ANALYTICS_MANAGE_APP_ROOT",
-            "ANALYTICS_MANAGE_VAR_DIR",
-            "ANALYTICS_MANAGE_LOCK_FILE",
-            "ANALYTICS_MANAGE_ENV_FILE",
-            "ANALYTICS_MANAGE_SYSTEMD_RUN",
-            "ANALYTICS_MANAGE_LOCK_TIMEOUT_SEC",
+            *_PATH_OVERRIDE_KEYS,
+            *_EXEC_OVERRIDE_KEYS,
+            "ANALYTICS_MANAGE_SANDBOX_MODE",
         )
         if source_env.get(key, "").strip()
     ]

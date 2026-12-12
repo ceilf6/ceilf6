@@ -162,7 +162,16 @@
   )
   ```
 
-  完成 `publish-server.sh deploy`（会自动安装 `/opt/wangjinghong/shared/gunicorn_conf.py`）后，若源站 `/etc/systemd/system/wangjinghong-api.service` 或 `/etc/nginx/snippets/wangjinghong-api.conf` 仍为引入 `analytics` 前的旧版，需同步这两份配置并执行 `systemctl daemon-reload && systemctl restart wangjinghong-api` 与 `nginx -t && systemctl reload nginx`，以启用 `/api/analytics/collect/` 访问日志隐私豁免。
+  同时，**在首次执行 `publish-server.sh deploy` 发布含 `analytics` 的版本之前**，`remote_server.py` 会强制预检宿主机 `/etc/systemd/system/wangjinghong-api.service`（须含 `--config /opt/wangjinghong/shared/gunicorn_conf.py`）与 `/etc/nginx/snippets/wangjinghong-api.conf`（须在 `location ^~ /api/` 之前对 `/api/analytics/collect/` 开启 `access_log off;`），确保新接口开放瞬间即生效双层访问日志豁免、零未脱敏日志窗口。首次升级前请先在源站安装兼容新旧版本的 `gunicorn_conf.py` 并同步上述两份配置（注意保留源站自定义的 `DJANGO_ADMIN_PATH` 片段路径）：
+
+  ```bash
+  install -d -m 0755 /opt/wangjinghong/shared
+  install -m 0644 gunicorn_conf.py /opt/wangjinghong/shared/gunicorn_conf.py
+  install -m 0644 wangjinghong-api.service /etc/systemd/system/wangjinghong-api.service
+  systemctl daemon-reload
+  # 将 nginx-wangjinghong.conf 中 `/api/analytics/collect` 精确 location 块同步至 /etc/nginx/snippets/wangjinghong-api.conf 后校验重载：
+  nginx -t && systemctl reload nginx
+  ```
 
 - **手工健康检查命令**：
 
@@ -293,14 +302,14 @@
 
 架构决策与隐私安全边界详见 [`docs/adr/0006-page-analytics-privacy-and-collection-boundaries.md`](../../docs/adr/0006-page-analytics-privacy-and-collection-boundaries.md)。采集接口 `POST /api/analytics/collect/` 仅接受 `<= 1024` 字节的严格 JSON 载荷 `{"v": 1, "path": "<站内路径>", "vid": "<UUID>", "ref": "<外部来源裸主机名>" | null}`（`ref` 严禁传入含协议、路径、端口或查询串的完整 URL，违约值会在限流后记脱敏 `WARNING` 并降级为空串 `""`，访问本身仍以 `204` 入库）。
 
-每次发布或回退都会将 `site/deploy/analytics_manage.py` 绑定当前生效的 `DeployConfig` 路径与非 `root` 服务账号/主组后原子安装至 `/opt/wangjinghong/shared/analytics-manage`（`root:root 0755`）。源站运维与验收查询必须统一通过该包装器执行（包装器会自动把 `--vid <uuid>` 转为标准输入 `--vid-stdin` 并固定 `systemd-run --description`，避免原始 UUID 进入 `journald`）：
+每次发布或回退仅在健康探测通过、版本正式提交时才会将 `site/deploy/analytics_manage.py` 绑定当前生效的 `DeployConfig` 路径与非 `root` 服务账号/主组后原子安装至 `/opt/wangjinghong/shared/analytics-manage`（`root:root 0755`，已安装脚本默认禁止路径覆盖环境变量）。源站交互式运维与验收查询推荐通过隐藏读取与标准输入 `--vid-stdin` 执行，使原始访客 UUID 既不进入交互式 Shell 历史与包装器自身 `ps` 参数，也不进入 `systemd-run`/`journald`：
 
 ```bash
-# 按访客 UUID 只读查询当日或指定日期的访问明细
-/opt/wangjinghong/shared/analytics-manage analytics_inspect --vid <uuid> [--day YYYY-MM-DD]
+# 推荐：交互隐藏输入访客 UUID 并经 stdin 只读查询当日或指定日期的访问明细
+read -rs WJH_VID && printf '%s\n' "$WJH_VID" | /opt/wangjinghong/shared/analytics-manage analytics_inspect --vid-stdin [--day YYYY-MM-DD]; unset WJH_VID
 ```
 
-> 注：包装器白名单同时预留了 `analytics_rollup` 子命令，该管理命令将在后续汇总与后台步骤（S3）落地后启用。
+> 注：非交互自动化验收脚本也可传入 `--vid <uuid>`（包装器会严格校验参数白名单并自动改写为 `--vid-stdin` 经标准输入传给子进程）。包装器白名单同时预留了 `analytics_rollup` 子命令，将在后续汇总与后台步骤（S3）落地后启用。
 
 - 包装器内部先获取 `/var/lock/wangjinghong-server-deploy.lock` 排他锁（与发布、回退、恢复互斥），在锁内检查 `/opt/wangjinghong/shared/.maintenance` 维护屏障，再通过 `systemd-run --wait --pipe --collect` 以与 `wangjinghong-api.service` 完全一致的 `User=www-data`、`Environment=` 及 `EnvironmentFile=/etc/wangjinghong/server.env` 属性运行当前激活版本的 `manage.py`。
 - **严禁**以 `root` 身份直接执行 `manage.py` 打开生产 SQLite 数据库（会生成 `root` 属主的 `-wal`/`-shm` 文件，导致 `www-data` API 进程失去写权限）；也**严禁**在未加载 `/etc/wangjinghong/server.env` 的情况下直接执行 `manage.py`（会落入开发默认库与开发默认盐）。

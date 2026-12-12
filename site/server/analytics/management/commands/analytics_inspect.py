@@ -48,6 +48,13 @@ def _parse_iso_day(raw_day: str | None) -> datetime.date:
 class Command(BaseCommand):
     help = "Read-only inspection of analytics rows for a visitor UUID on a given day."
 
+    def create_parser(
+        self, prog_name: str, subcommand: str, **kwargs: Any
+    ) -> CommandParser:
+        parser = super().create_parser(prog_name, subcommand, **kwargs)
+        parser.allow_abbrev = False
+        return parser
+
     def add_arguments(self, parser: CommandParser) -> None:
         vid_group = parser.add_mutually_exclusive_group(required=True)
         vid_group.add_argument(
