@@ -14,6 +14,7 @@ import {
   isTrackingDisabled,
   normalizePath,
   OPTOUT_STORAGE_KEY,
+  schedulePageViewTracking,
   STATIC_WHITELIST_PATHS,
   trackPageView,
   VID_STORAGE_KEY,
@@ -136,11 +137,13 @@ describe("analytics/track", () => {
     );
     expect(normalizePath("relative/path")).toBe("");
 
-    // Cross-language parity guard against site/server/analytics/paths.py, comments/models.py, and comments/slugs.py
+    // Cross-language parity guard against site/server/analytics/paths.py, comments/models.py, comments/slugs.py, and creation/models.py:
+    // executes backend's actual `normalize_path` AND `is_syntactically_trackable_path` ASTs!
     const serverDir = resolve(import.meta.dirname, "../../server");
     const pathsPyPath = resolve(serverDir, "analytics/paths.py");
     const commentsModelsPath = resolve(serverDir, "comments/models.py");
     const commentsSlugsPath = resolve(serverDir, "comments/slugs.py");
+    const creationModelsPath = resolve(serverDir, "creation/models.py");
     expect(readFileSync(commentsModelsPath, "utf-8")).toContain(
       "MAX_NOTE_SLUG_LENGTH = 120",
     );
@@ -148,44 +151,111 @@ describe("analytics/track", () => {
       'r"^[a-z0-9]+(?:-[a-z0-9]+)*$"',
     );
 
-    const sharedVectors = [
+    const slug64 = `a${"b".repeat(62)}c`;
+    const slug65 = `a${"b".repeat(63)}c`;
+    const rawInputsToCheck = [
       "/",
       "///",
       "/?a=1#h",
       "/Blog/",
       "/Awards/Viewer/",
+      "/awards/v%69ewer",
+      "/viewer%2F",
       "/Workshop/TokenSig/",
       "/Creation/Online/",
-      "/Blog/Demo_Post-1/",
-      "/creation/up-to-the-moon/",
-      "/Creation/Online/harness-study/",
+      ...notes.map((n) => `/blog/${n.slug}`),
+      ...CREATION_WORKS.map((w) => `/creation/${w.slug}`),
+      ...CREATION_WORKS.map((w) => `/Creation/${w.slug.toUpperCase()}`),
+      "/creation/online/a",
+      `/creation/online/${slug64}`,
+      `/creation/online/${slug65}`,
+      "/creation/online/-bad",
+      "/creation/online/bad-",
+      "/creation/online/Bad_Slug",
+      "/creation/live/harness-study",
       "/blog.html",
       "relative/path",
     ];
+    const normalizedCandidates = Array.from(
+      new Set([
+        ...STATIC_WHITELIST_PATHS,
+        ...rawInputsToCheck.map((v) => normalizePath(v)).filter(Boolean),
+      ]),
+    );
+
     const pyCheckScript = [
       "import ast, json, re, sys",
-      "src = open(sys.argv[1], encoding='utf-8').read()",
-      "mod = ast.parse(src)",
+      "paths_src = open(sys.argv[1], encoding='utf-8').read()",
+      "c_models = open(sys.argv[2], encoding='utf-8').read()",
+      "c_slugs = open(sys.argv[3], encoding='utf-8').read()",
+      "cr_models = open(sys.argv[4], encoding='utf-8').read()",
       "ns = {'re': re}",
-      "for node in mod.body:",
-      "    if isinstance(node, ast.AnnAssign) and getattr(node.target, 'id', '') == 'STATIC_WHITELIST_PATHS':",
-      "        ns['STATIC_WHITELIST_PATHS'] = eval(compile(ast.Expression(node.value), '<paths>', 'eval'), ns)",
-      "    elif isinstance(node, ast.FunctionDef) and node.name == 'normalize_path':",
+      "for src, wanted in [",
+      "    (c_models, {'MAX_NOTE_SLUG_LENGTH'}),",
+      "    (c_slugs, {'CREATION_COMMENT_SLUG_PREFIX', 'MAX_CREATION_STEM_LENGTH', 'RESERVED_CREATION_SLUGS', 'VALID_CREATION_STEM_RE'}),",
+      "    (cr_models, {'SESSION_SLUG_RE'}),",
+      "]:",
+      "    for node in ast.parse(src).body:",
+      "        t = node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else (node.target.id if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) else None)",
+      "        if t in wanted:",
+      "            val = node.value",
+      "            ns[t] = eval(compile(ast.Expression(val), '<dep>', 'eval'), ns)",
+      "for node in ast.parse(paths_src).body:",
+      "    t = node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else (node.target.id if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) else None)",
+      "    if t in {'STATIC_WHITELIST_PATHS', 'NOTE_PATH_RE', 'CREATION_WORK_PATH_RE', 'CREATION_ONLINE_PATH_RE'}:",
+      "        ns[t] = eval(compile(ast.Expression(node.value), '<paths>', 'eval'), ns)",
+      "    elif isinstance(node, ast.FunctionDef) and node.name in {'normalize_path', 'is_syntactically_trackable_path'}:",
       "        exec(compile(ast.Module([node], []), '<paths>', 'exec'), ns)",
-      "vecs = json.loads(sys.argv[2])",
-      "print(json.dumps({'static': sorted(ns['STATIC_WHITELIST_PATHS']), 'norm': {v: ns['normalize_path'](v) for v in vecs}}))",
+      "cands = json.loads(sys.argv[5])",
+      "print(json.dumps({",
+      "    'static': sorted(ns['STATIC_WHITELIST_PATHS']),",
+      "    'norm': {c: ns['normalize_path'](c) for c in cands},",
+      "    'syntactic': {c: ns['is_syntactically_trackable_path'](c) for c in cands},",
+      "}))",
     ].join("\n");
     const pyOut = JSON.parse(
       execFileSync(
         "python3",
-        ["-c", pyCheckScript, pathsPyPath, JSON.stringify(sharedVectors)],
+        [
+          "-c",
+          pyCheckScript,
+          pathsPyPath,
+          commentsModelsPath,
+          commentsSlugsPath,
+          creationModelsPath,
+          JSON.stringify(normalizedCandidates),
+        ],
         { encoding: "utf-8" },
       ),
-    ) as { static: string[]; norm: Record<string, string> };
+    ) as {
+      static: string[];
+      norm: Record<string, string>;
+      syntactic: Record<string, boolean>;
+    };
 
     expect([...STATIC_WHITELIST_PATHS].sort()).toEqual(pyOut.static);
-    for (const vec of sharedVectors) {
-      expect(normalizePath(vec), `vector ${vec}`).toBe(pyOut.norm[vec]);
+    for (const cand of normalizedCandidates) {
+      // Backend normalize_path is strictly idempotent on every frontend-normalized output
+      expect(pyOut.norm[cand], `idempotent norm for ${cand}`).toBe(cand);
+      if (isTrackablePath(cand)) {
+        // Every path frontend considers trackable MUST pass backend syntactic admissibility!
+        expect(pyOut.syntactic[cand], `backend syntactic for ${cand}`).toBe(
+          true,
+        );
+      }
+    }
+    // Online session dynamic route boundary parity (1, 64, 65 chars, leading/trailing hyphen, wrong prefix)
+    expect(isTrackablePath("/creation/online/a")).toBe(true);
+    expect(isTrackablePath(`/creation/online/${slug64}`)).toBe(true);
+    for (const rejectedOnline of [
+      `/creation/online/${slug65}`,
+      "/creation/online/-bad",
+      "/creation/online/bad-",
+      "/creation/online/Bad_Slug",
+      "/creation/live/harness-study",
+    ]) {
+      expect(isTrackablePath(rejectedOnline)).toBe(false);
+      expect(pyOut.syntactic[rejectedOnline]).toBe(false);
     }
   });
 
@@ -414,6 +484,52 @@ describe("analytics/track", () => {
     applyOptoutQuery("?wjh_optout=0");
     await trackPageView("/");
     expect(beaconSpy).toHaveBeenCalledTimes(2);
+
+    // Delayed timer scheduled DURING opt-out MUST NOT retroactively report if opt-in happens before timer fires!
+    __resetTrackingStateForTests();
+    window.localStorage.clear();
+    beaconSpy.mockClear();
+    vi.useFakeTimers();
+    try {
+      applyOptoutQuery("?wjh_optout=1");
+      schedulePageViewTracking("/blog");
+      applyOptoutQuery("?wjh_optout=0");
+      await vi.runAllTimersAsync();
+      expect(beaconSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Toggle opt-out -> opt-in while awaiting Web Lock MUST ALSO invalidate the pre-optout pending task!
+    __resetTrackingStateForTests();
+    window.localStorage.clear();
+    beaconSpy.mockClear();
+    let releaseToggleGate!: () => void;
+    const toggleGate = new Promise<void>((resolve) => {
+      releaseToggleGate = resolve;
+    });
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: {
+        async request<T>(_name: string, cb: () => Promise<T> | T): Promise<T> {
+          await toggleGate;
+          return cb();
+        },
+      },
+    });
+    const inFlight = trackPageView("/");
+    window.localStorage.setItem(OPTOUT_STORAGE_KEY, "1");
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: OPTOUT_STORAGE_KEY, newValue: "1" }),
+    );
+    window.localStorage.removeItem(OPTOUT_STORAGE_KEY);
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: OPTOUT_STORAGE_KEY, newValue: null }),
+    );
+    releaseToggleGate();
+    await inFlight;
+    expect(beaconSpy).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(VID_STORAGE_KEY)).toBeNull();
   });
 
   it("clears optoutOverride after successful persistence and syncs optout across dual tabs via storage event", async () => {
@@ -522,6 +638,22 @@ describe("analytics/track", () => {
     expect(isTrackingDisabled()).toBe(false);
     await trackPageView("/awards");
     expect(beaconSpy).toHaveBeenCalledTimes(1);
+
+    // Persisting ?wjh_optout=1 succeeds first, then subsequent getItem throws SecurityError -> MUST stay opted-out!
+    if (originalLocalStorageDesc) {
+      Object.defineProperty(window, "localStorage", originalLocalStorageDesc);
+    }
+    window.localStorage.clear();
+    __resetTrackingStateForTests();
+    beaconSpy.mockClear();
+    applyOptoutQuery("?wjh_optout=1");
+    expect(window.localStorage.getItem(OPTOUT_STORAGE_KEY)).toBe("1");
+    vi.spyOn(window.localStorage, "getItem").mockImplementation(() => {
+      throw new DOMException("Transient read block", "SecurityError");
+    });
+    expect(isTrackingDisabled()).toBe(true);
+    await trackPageView("/");
+    expect(beaconSpy).not.toHaveBeenCalled();
   });
 
   it("sends text/plain beacon payload with external referrer hostname only once, and falls back to fetch", async () => {
@@ -556,8 +688,16 @@ describe("analytics/track", () => {
     expect(secondPayload.ref).toBeNull();
     expect(secondPayload.vid).toBe(firstPayload.vid);
 
-    // Same-origin referrer returns null
+    // Same-origin referrer, sibling bare/www site host, and IPv4/IPv6 literals all return null
     setDocumentReferrer(`${window.location.origin}/blog`);
+    expect(externalReferrerHost()).toBeNull();
+    setDocumentReferrer("https://wangjinghong.com/blog");
+    expect(externalReferrerHost()).toBeNull();
+    setDocumentReferrer("https://www.wangjinghong.com/blog");
+    expect(externalReferrerHost()).toBeNull();
+    setDocumentReferrer(`https://${[192, 0, 2, 1].join(".")}/`);
+    expect(externalReferrerHost()).toBeNull();
+    setDocumentReferrer("https://[2001:db8::1]/");
     expect(externalReferrerHost()).toBeNull();
 
     // When sendBeacon returns false (or is absent), falls back to fetch with keepalive & same-origin

@@ -4,7 +4,7 @@ import {
 } from "../data/creationWorks";
 import { notes } from "../data/notes";
 import { decodePathPreservingEncodedSlashes } from "../routePaths";
-import { safeGet, safeRemove, safeSet } from "./storage";
+import { safeGet, safeRead, safeRemove, safeSet } from "./storage";
 
 export const VID_STORAGE_KEY = "wjh.analytics.vid";
 export const OPTOUT_STORAGE_KEY = "wjh.analytics.optout";
@@ -30,10 +30,17 @@ const CREATION_ONLINE_PATH_RE = /^\/creation\/online\/([^/]+)$/;
 const SESSION_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const OWN_SITE_HOSTS: ReadonlySet<string> = new Set([
+  "wangjinghong.com",
+  "www.wangjinghong.com",
+]);
+const IPV4_HOST_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
 let memoryVid: string | null = null;
 let pendingVidPromise: Promise<string> | null = null;
 let optoutOverride: boolean | null = null;
+let lastKnownOptout = false;
+let optoutEpoch = 0;
 let lastSentPath: string | null = null;
 let initialReferrerConsumed = false;
 let storageListenerAttached = false;
@@ -42,6 +49,11 @@ function handleStorageSync(event: StorageEvent): void {
   try {
     if (event.key === OPTOUT_STORAGE_KEY || event.key === null) {
       optoutOverride = null;
+      const nextDisabled = event.newValue === "1";
+      if (nextDisabled) {
+        optoutEpoch += 1;
+      }
+      lastKnownOptout = nextDisabled;
     }
   } catch {
     // Ignore malformed synthetic StorageEvents
@@ -63,10 +75,11 @@ function ensureStorageSyncListener(): void {
 ensureStorageSyncListener();
 
 /**
- * Normalize pathname identically to React Router route matching & `site/server/analytics/paths.py`:
+ * Normalize a browser pathname into the canonical path accepted by `site/server/analytics/paths.py`:
  * strip hash & query, require leading `/`, decode percent-encoded segments while preserving `%2F`,
  * strip trailing `/` (preserving `"/"`), lowercase static segments, map creation work slugs to
  * their canonical lowercase stem via `getCreationWorkBySlug`, and preserve blog note slug case.
+ * Server `normalize_path` is idempotent on every output produced here.
  */
 export function normalizePath(rawPath: string): string {
   if (typeof rawPath !== "string") {
@@ -160,8 +173,18 @@ function generateUuidV4(): string {
   return `${hex[0]}${hex[1]}${hex[2]}${hex[3]}-${hex[4]}${hex[5]}-${hex[6]}${hex[7]}-${hex[8]}${hex[9]}-${hex[10]}${hex[11]}${hex[12]}${hex[13]}${hex[14]}${hex[15]}`;
 }
 
-function resolveOrCreateVid(respectOptout = false): string {
-  if (respectOptout && isTrackingDisabled()) {
+function isEpochInvalidated(expectedEpoch?: number): boolean {
+  return expectedEpoch !== undefined && expectedEpoch !== optoutEpoch;
+}
+
+function resolveOrCreateVid(
+  respectOptout = false,
+  expectedEpoch?: number,
+): string {
+  if (
+    respectOptout &&
+    (isEpochInvalidated(expectedEpoch) || isTrackingDisabled())
+  ) {
     return "";
   }
   if (memoryVid && UUID_RE.test(memoryVid)) {
@@ -172,7 +195,10 @@ function resolveOrCreateVid(respectOptout = false): string {
     memoryVid = stored.trim().toLowerCase();
     return memoryVid;
   }
-  if (respectOptout && isTrackingDisabled()) {
+  if (
+    respectOptout &&
+    (isEpochInvalidated(expectedEpoch) || isTrackingDisabled())
+  ) {
     return "";
   }
   const created = generateUuidV4();
@@ -183,8 +209,12 @@ function resolveOrCreateVid(respectOptout = false): string {
 
 async function resolveVisitorIdInternal(
   respectOptout: boolean,
+  expectedEpoch?: number,
 ): Promise<string> {
-  if (respectOptout && isTrackingDisabled()) {
+  if (
+    respectOptout &&
+    (isEpochInvalidated(expectedEpoch) || isTrackingDisabled())
+  ) {
     return "";
   }
   if (memoryVid && UUID_RE.test(memoryVid)) {
@@ -192,10 +222,13 @@ async function resolveVisitorIdInternal(
   }
   if (pendingVidPromise) {
     const shared = await pendingVidPromise;
-    if (respectOptout && isTrackingDisabled()) {
+    if (
+      respectOptout &&
+      (isEpochInvalidated(expectedEpoch) || isTrackingDisabled())
+    ) {
       return "";
     }
-    return shared || resolveOrCreateVid(respectOptout);
+    return shared || resolveOrCreateVid(respectOptout, expectedEpoch);
   }
   const task = (async () => {
     let locks: LockManager | undefined;
@@ -207,13 +240,13 @@ async function resolveVisitorIdInternal(
     if (locks && typeof locks.request === "function") {
       try {
         return await locks.request(VID_STORAGE_KEY, async () =>
-          resolveOrCreateVid(respectOptout),
+          resolveOrCreateVid(respectOptout, expectedEpoch),
         );
       } catch {
-        return resolveOrCreateVid(respectOptout);
+        return resolveOrCreateVid(respectOptout, expectedEpoch);
       }
     }
-    return resolveOrCreateVid(respectOptout);
+    return resolveOrCreateVid(respectOptout, expectedEpoch);
   })();
   pendingVidPromise = task;
   try {
@@ -286,14 +319,21 @@ export function isTrackingDisabled(): boolean {
   if (optoutOverride !== null) {
     return optoutOverride;
   }
-  return safeGet(OPTOUT_STORAGE_KEY) === "1";
+  const stored = safeRead(OPTOUT_STORAGE_KEY);
+  if (!stored.ok) {
+    return lastKnownOptout;
+  }
+  const disabled = stored.value === "1";
+  lastKnownOptout = disabled;
+  return disabled;
 }
 
 /**
  * Synchronously apply `?wjh_optout=1|0` before React renders.
  * Sets in-memory `optoutOverride` first, then persists to `localStorage`; once persistence
  * succeeds, clears `optoutOverride` back to `null` so cross-tab `localStorage` remains
- * the single source of truth (retaining `optoutOverride` only when storage is unavailable).
+ * the single source of truth (retaining `lastKnownOptout` as fail-closed fallback if a later
+ * storage read throws, and keeping `optoutOverride` when persistence itself failed).
  */
 export function applyOptoutQuery(search: string): void {
   try {
@@ -304,11 +344,14 @@ export function applyOptoutQuery(search: string): void {
     );
     const flag = params.get(OPTOUT_QUERY_PARAM);
     if (flag === "1") {
+      optoutEpoch += 1;
+      lastKnownOptout = true;
       optoutOverride = true;
       if (safeSet(OPTOUT_STORAGE_KEY, "1")) {
         optoutOverride = null;
       }
     } else if (flag === "0") {
+      lastKnownOptout = false;
       optoutOverride = false;
       if (safeRemove(OPTOUT_STORAGE_KEY)) {
         optoutOverride = null;
@@ -329,7 +372,13 @@ export function externalReferrerHost(): string | null {
       return null;
     }
     const refHost = parsed.hostname.trim().replace(/\.$/, "").toLowerCase();
-    if (!refHost) {
+    if (
+      !refHost ||
+      refHost.startsWith("[") ||
+      refHost.includes(":") ||
+      IPV4_HOST_RE.test(refHost) ||
+      OWN_SITE_HOSTS.has(refHost)
+    ) {
       return null;
     }
     const currentHost =
@@ -381,21 +430,53 @@ function sendCollectPayload(payload: {
   }
 }
 
-export async function trackPageView(pathname: string): Promise<void> {
+function recordDisabledNavigationTransition(normalized: string): void {
+  if (lastSentPath !== null && normalized !== lastSentPath) {
+    lastSentPath = null;
+  }
+}
+
+export function schedulePageViewTracking(pathname: string): void {
   try {
     const normalized = normalizePath(pathname);
     if (!normalized || !isTrackablePath(normalized)) {
       return;
     }
     if (isTrackingDisabled()) {
-      if (lastSentPath !== null && normalized !== lastSentPath) {
-        lastSentPath = null;
-      }
+      optoutEpoch += 1;
+      recordDisabledNavigationTransition(normalized);
+      return;
+    }
+    const scheduledEpoch = optoutEpoch;
+    setTimeout(() => {
+      void trackPageView(pathname, scheduledEpoch);
+    }, 0);
+  } catch {
+    // Silent failure
+  }
+}
+
+export async function trackPageView(
+  pathname: string,
+  expectedEpoch?: number,
+): Promise<void> {
+  try {
+    const normalized = normalizePath(pathname);
+    if (!normalized || !isTrackablePath(normalized)) {
+      return;
+    }
+    if (isTrackingDisabled()) {
+      optoutEpoch += 1;
+      recordDisabledNavigationTransition(normalized);
+      return;
+    }
+    if (isEpochInvalidated(expectedEpoch)) {
       return;
     }
     if (normalized === lastSentPath) {
       return;
     }
+    const activeEpoch = expectedEpoch ?? optoutEpoch;
     lastSentPath = normalized;
     const candidateRef = initialReferrerConsumed
       ? null
@@ -403,8 +484,8 @@ export async function trackPageView(pathname: string): Promise<void> {
     const consumedInitialRefOnThisCall = !initialReferrerConsumed;
     initialReferrerConsumed = true;
 
-    const vid = await resolveVisitorIdInternal(true);
-    if (!vid || isTrackingDisabled()) {
+    const vid = await resolveVisitorIdInternal(true, activeEpoch);
+    if (!vid || isEpochInvalidated(activeEpoch) || isTrackingDisabled()) {
       if (lastSentPath === normalized) {
         lastSentPath = null;
       }
@@ -428,6 +509,8 @@ export function __resetTrackingStateForTests(): void {
   memoryVid = null;
   pendingVidPromise = null;
   optoutOverride = null;
+  lastKnownOptout = false;
+  optoutEpoch = 0;
   lastSentPath = null;
   initialReferrerConsumed = false;
   ensureStorageSyncListener();

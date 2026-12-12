@@ -5,19 +5,27 @@
  * inside `try/catch` and never throws outward.
  */
 
-export function safeGet(key: string): string | null {
+export type StorageReadResult =
+  | { readonly ok: true; readonly value: string | null }
+  | { readonly ok: false; readonly value: null };
+
+export function safeRead(key: string): StorageReadResult {
   try {
     if (typeof window === "undefined") {
-      return null;
+      return { ok: false, value: null };
     }
     const storage = window.localStorage;
     if (!storage) {
-      return null;
+      return { ok: false, value: null };
     }
-    return storage.getItem(key);
+    return { ok: true, value: storage.getItem(key) };
   } catch {
-    return null;
+    return { ok: false, value: null };
   }
+}
+
+export function safeGet(key: string): string | null {
+  return safeRead(key).value;
 }
 
 export function safeSet(key: string, value: string): boolean {
