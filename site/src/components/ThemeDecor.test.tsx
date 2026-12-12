@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { AnimatePresence } from "framer-motion";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -9,9 +10,10 @@ import { resetThemeStateForTests, setTheme } from "../theme/theme";
 import { PageTransition } from "./PageTransition";
 import {
   ACCENT_MIN_GUTTER_PX,
-  MIDNIGHT_CORE_MIN_GUTTER_PX,
+  MIDNIGHT_MOON_MIN_GUTTER_PX,
   SHORE_CORE_MIN_GUTTER_PX,
   computeGutter,
+  midnightStarTopCss,
   ThemeDecor,
   type DecorPlacement,
 } from "./ThemeDecor";
@@ -104,8 +106,9 @@ describe("ThemeDecor 根节点与场景", () => {
     });
     rerender(<ThemeDecor placement="global" />);
     expect(partNames(container)).toEqual(
-      expect.arrayContaining(["midnight-moon", "midnight-moon-core", "midnight-star-1", "midnight-star-10"]),
+      expect.arrayContaining(["midnight-horizon", "midnight-moon", "midnight-star-1", "midnight-star-10"]),
     );
+    expect(partNames(container)).not.toContain("midnight-moon-core");
   });
 
   it("1920px 全量挂载下三套场景各自 SVG 节点数大于 0 且不超过 60 个", () => {
@@ -175,26 +178,31 @@ describe("ThemeDecor 根节点与场景", () => {
     expect(container.querySelector('[data-decor-part="shore-umbrella"] .decor-stroke-3')).not.toBeNull();
   });
 
-  it("星夜 hero + curtain 双实例同文档挂载时无重复 [id]，且各自 url(#...) 引用闭环", () => {
+  it("星夜 hero + global 双实例同文档挂载时无重复 [id]，且各自 url(#...) 引用闭环（与渐变定义顺序无关）", () => {
+    setClientWidth(1440);
     setTheme("midnight");
     const { container } = render(
       <>
         <ThemeDecor placement="hero" />
-        <ThemeDecor placement="curtain" />
+        <ThemeDecor placement="global" />
       </>,
     );
     const idEls = [...container.querySelectorAll("[id]")];
     const ids = idEls.map((el) => el.id);
-    expect(ids.length).toBeGreaterThanOrEqual(2);
+    expect(ids.length).toBeGreaterThanOrEqual(4);
     expect(new Set(ids).size).toBe(ids.length);
 
     const moons = [...container.querySelectorAll('[data-decor-part="midnight-moon"]')];
     expect(moons).toHaveLength(2);
     for (const moon of moons) {
-      const grad = moon.querySelector("radialGradient[id]");
-      const halo = moon.querySelector("circle[fill]");
-      expect(grad).not.toBeNull();
-      expect(halo?.getAttribute("fill")).toBe(`url(#${grad!.id})`);
+      const circles = [...moon.querySelectorAll("circle[fill]")];
+      expect(circles.length).toBeGreaterThanOrEqual(2);
+      for (const circle of circles) {
+        const fill = circle.getAttribute("fill") ?? "";
+        const m = /^url\(#([^)]+)\)$/.exec(fill);
+        expect(m).not.toBeNull();
+        expect(moon.querySelector(`radialGradient[id="${m![1]}"]`)).not.toBeNull();
+      }
     }
   });
 });
@@ -321,22 +329,35 @@ describe("外侧留白与亮点", () => {
     expect(ruleBody(".theme-decor--hero")).toMatch(/z-index:\s*1;/);
   });
 
-  it("同心光芯临界宽度：1328 仅挂竖带亮点；midnight-moon-core 在 1411/1412 翻转；shore-sun-core 在 1431/1432 翻转", () => {
-    expect(MIDNIGHT_CORE_MIN_GUTTER_PX).toBe(90);
+  it("圆月与太阳光芯临界宽度：1328 仅挂竖带亮点；midnight-moon 在 1355/1356 翻转；shore-sun-core 在 1431/1432 翻转；右侧星点含 156px 下限", () => {
+    expect(MIDNIGHT_MOON_MIN_GUTTER_PX).toBe(62);
     expect(SHORE_CORE_MIN_GUTTER_PX).toBe(100);
-    expect(computeGutter(1411)).toBeLessThan(MIDNIGHT_CORE_MIN_GUTTER_PX);
-    expect(computeGutter(1412)).toBe(MIDNIGHT_CORE_MIN_GUTTER_PX);
+    expect(computeGutter(1355)).toBeLessThan(MIDNIGHT_MOON_MIN_GUTTER_PX);
+    expect(computeGutter(1356)).toBe(MIDNIGHT_MOON_MIN_GUTTER_PX);
     expect(computeGutter(1431)).toBeLessThan(SHORE_CORE_MIN_GUTTER_PX);
     expect(computeGutter(1432)).toBe(SHORE_CORE_MIN_GUTTER_PX);
 
     setInnerHeight(900);
 
-    // 1328：星点与浪尖高光挂载，两枚同心 core 均不挂载
+    // 1328：仅挂 10 颗星点与海滩浪尖高光，圆月与海滩同心 core 均不挂载
     setClientWidth(1328);
     setTheme("midnight");
     const m1328 = render(<ThemeDecor placement="global" />);
-    expect(accents(m1328.container)).toHaveLength(10);
-    expect(m1328.container.querySelector('[data-decor-part="midnight-moon-core"]')).toBeNull();
+    expect(m1328.container.querySelectorAll('[data-decor-part^="midnight-star-"]')).toHaveLength(10);
+    expect(m1328.container.querySelector('[data-decor-part="midnight-moon"]')).toBeNull();
+    expect(m1328.container.querySelector('[data-decor-part="midnight-horizon"]')).not.toBeNull();
+    expect(midnightStarTopCss("left", 18)).toBe("max(76px, 18%)");
+    expect(midnightStarTopCss("right", 24)).toBe("max(156px, 24%)");
+    // jsdom 的 cssstyle 会丢弃 CSS max(...)，用 renderToStaticMarkup 校验每个星点 SVG 实际输出的 style 字符串
+    const staticHtml = renderToStaticMarkup(<ThemeDecor placement="global" />);
+    for (let idx = 1; idx <= 5; idx++) {
+      const tag = new RegExp(`<svg[^>]*data-decor-part="midnight-star-${idx}"[^>]*>`).exec(staticHtml)?.[0] ?? "";
+      expect(tag).toMatch(/top:max\(76px,\s*\d+%\)/);
+    }
+    for (let idx = 6; idx <= 10; idx++) {
+      const tag = new RegExp(`<svg[^>]*data-decor-part="midnight-star-${idx}"[^>]*>`).exec(staticHtml)?.[0] ?? "";
+      expect(tag).toMatch(/top:max\(156px,\s*\d+%\)/);
+    }
     m1328.unmount();
 
     setTheme("shore");
@@ -345,23 +366,39 @@ describe("外侧留白与亮点", () => {
     expect(s1328.container.querySelector('[data-decor-part="shore-sun-core"]')).toBeNull();
     s1328.unmount();
 
-    // 1411 vs 1412：midnight-moon-core 翻转挂载
+    // 1355 vs 1356：midnight-moon（accent）翻转挂载，curtain 始终不渲染圆月
     setTheme("midnight");
-    setClientWidth(1411);
-    const m1411 = render(<ThemeDecor placement="global" />);
-    expect(m1411.container.querySelector('[data-decor-part="midnight-moon-core"]')).toBeNull();
-    m1411.unmount();
+    setClientWidth(1355);
+    const m1355 = render(<ThemeDecor placement="global" />);
+    expect(m1355.container.querySelector('[data-decor-part="midnight-moon"]')).toBeNull();
+    m1355.unmount();
 
-    setClientWidth(1412);
-    const m1412 = render(<ThemeDecor placement="global" />);
-    expect(m1412.container.querySelector('[data-decor-part="midnight-moon-core"]')).not.toBeNull();
-    expect(accents(m1412.container)).toHaveLength(11);
-    m1412.unmount();
+    setClientWidth(1356);
+    for (const placement of ["global", "hero"] as const) {
+      const m1356 = render(<ThemeDecor placement={placement} />);
+      const moon = m1356.container.querySelector('[data-decor-part="midnight-moon"]');
+      expect(moon).not.toBeNull();
+      expect(moon).toHaveAttribute("data-decor-kind", "accent");
+      m1356.unmount();
+    }
+    const m1356Curtain = render(<ThemeDecor placement="curtain" />);
+    expect(m1356Curtain.container.querySelector('[data-decor-part="midnight-moon"]')).toBeNull();
+    expect(m1356Curtain.container.querySelector('[data-decor-part="midnight-horizon"]')).not.toBeNull();
+    m1356Curtain.unmount();
 
-    // 430×932（无外侧留白）：shore-sun（surface）在 global/hero/curtain 均常驻挂载并按窄屏规则收窄至 72px，shore-sun-core（accent）不挂载
-    setTheme("shore");
+    // 430×932（无外侧留白）：midnight 无月亮、只有地平线；shore-sun（surface）在 global/hero/curtain 均常驻挂载并按窄屏规则收窄至 72px，shore-sun-core（accent）不挂载
     setClientWidth(430);
     setInnerHeight(932);
+    setTheme("midnight");
+    for (const placement of ["global", "hero", "curtain"] as const) {
+      const m430 = render(<ThemeDecor placement={placement} />);
+      expect(m430.container.querySelector('[data-decor-part="midnight-moon"]')).toBeNull();
+      expect(m430.container.querySelector('[data-decor-part="midnight-horizon"]')).not.toBeNull();
+      expect(accents(m430.container)).toHaveLength(0);
+      m430.unmount();
+    }
+
+    setTheme("shore");
     for (const placement of ["global", "hero", "curtain"] as const) {
       const s430 = render(<ThemeDecor placement={placement} />);
       expect(s430.container.querySelector('[data-decor-part="shore-sun"]')).not.toBeNull();
@@ -401,7 +438,7 @@ describe("外侧留白与亮点", () => {
     s1432Curtain.unmount();
   });
 
-  it("1440×500 矮视口下卸载两枚同心 core 而保留竖带亮点，并响应 matchMedia (max-height: 540px) 动态变化", () => {
+  it("1440×500 矮视口下星夜圆月与星点保持挂载，海滩卸载同心 shore-sun-core 并响应 matchMedia (max-height: 540px) 动态变化", () => {
     let changeHandler: (() => void) | undefined;
     vi.stubGlobal("matchMedia", (query: string) => ({
       matches: query === "(max-height: 540px)" ? window.innerHeight <= 540 : false,
@@ -416,19 +453,26 @@ describe("外侧留白与亮点", () => {
     setInnerHeight(900);
     setTheme("midnight");
     const mView = render(<ThemeDecor placement="global" />);
-    expect(mView.container.querySelector('[data-decor-part="midnight-moon-core"]')).not.toBeNull();
+    expect(mView.container.querySelector('[data-decor-part="midnight-moon"]')).not.toBeNull();
 
     setInnerHeight(500);
     act(() => {
       changeHandler?.();
     });
-    expect(mView.container.querySelector('[data-decor-part="midnight-moon-core"]')).toBeNull();
-    expect(accents(mView.container)).toHaveLength(10);
+    expect(mView.container.querySelector('[data-decor-part="midnight-moon"]')).not.toBeNull();
+    expect(mView.container.querySelector('[data-decor-part="midnight-horizon"]')).not.toBeNull();
+    expect(mView.container.querySelectorAll('[data-decor-part^="midnight-star-"]')).toHaveLength(10);
     mView.unmount();
 
-    setInnerHeight(500);
+    setInnerHeight(900);
     setTheme("shore");
     const sView = render(<ThemeDecor placement="global" />);
+    expect(sView.container.querySelector('[data-decor-part="shore-sun-core"]')).not.toBeNull();
+
+    setInnerHeight(500);
+    act(() => {
+      changeHandler?.();
+    });
     expect(sView.container.querySelector('[data-decor-part="shore-sun-core"]')).toBeNull();
     expect(accents(sView.container)).toHaveLength(4);
     sView.unmount();

@@ -241,13 +241,15 @@ export const DECOR_REGIONS = Object.freeze({
     { id: "左上海鸥", x: 8, y: 6, layers: [4] }, // 海鸥细线
   ],
   midnight: [
-    { id: "右上", x: 90, y: 12, layers: [1, 2] }, // 月晕 + 月面
-    { id: "右下（矮视口新月）", x: 92, y: 92, layers: [1, 2] },
+    // 右上圆月已改为留白区 accent，不进对比度门禁；星夜 surface 主体为全宽底边远近山地平线（桌面带高 clamp(28px,6vh,64px)，<=900px 窄屏带高 clamp(20px,4vh,36px)，保守枚举两层通道与四角底部底色组合）
+    { id: "底边中点", x: 50, y: 100, layers: [1, 2] }, // 远山 + 近山
+    { id: "左下", x: 8, y: 97, layers: [1, 2] },
+    { id: "右下", x: 92, y: 97, layers: [1, 2] },
   ],
 });
 
-/** 有底边带的主题才会在页脚处叠加装饰（星夜没有底边带） */
-export const FOOTER_LAYERS = Object.freeze({ forest: [1], shore: [1, 2], midnight: [] });
+/** 有底边带的主题会在页脚处叠加装饰（森林草叶带、海滩海浪、星夜远近山地平线） */
+export const FOOTER_LAYERS = Object.freeze({ forest: [1], shore: [1, 2], midnight: [1, 2] });
 
 // ---------- 前景 ----------
 
@@ -294,6 +296,39 @@ export function evaluate({ backgrounds, fg, layerRgbs, groupOpacity }) {
     }
   }
   return { baseline: worstBaseline, after: worstAfter, pass };
+}
+
+/**
+ * 校验星夜右上圆月（midnight-moon）避开月海区域的裸月面采样点实测像素：
+ * - dRGB >= 150：区分实体象牙白月面（dRGB ≈ 240+）与仅剩柔光晕/透明退化（dRGB <= 80）；
+ * - ΔR >= 100：保证暖象牙白主调，独立报错文案避免与 dRGB 混用。
+ */
+export function assertMidnightMoonDiskPixels(renderedRgb, bgRgb, where = "midnight-moon") {
+  if (
+    !Array.isArray(renderedRgb) ||
+    renderedRgb.length !== 3 ||
+    !Array.isArray(bgRgb) ||
+    bgRgb.length !== 3
+  ) {
+    throw new Error(`${where} 实测像素门禁缺少 midnight-moon 裸月面渲染像素或同点底色采样`);
+  }
+  const dRgb = Math.hypot(
+    renderedRgb[0] - bgRgb[0],
+    renderedRgb[1] - bgRgb[1],
+    renderedRgb[2] - bgRgb[2],
+  );
+  if (!(dRgb >= 150)) {
+    throw new Error(
+      `${where} midnight-moon 裸月面实测渲染像素 rgb(${renderedRgb.join(",")}) 相对同点底色 rgb(${bgRgb.join(",")}) 色差不足 dRGB=${dRgb.toFixed(2)} < 150`,
+    );
+  }
+  const deltaR = renderedRgb[0] - bgRgb[0];
+  if (!(deltaR >= 100)) {
+    throw new Error(
+      `${where} midnight-moon 裸月面实测渲染像素 rgb(${renderedRgb.join(",")}) 相对同点底色 rgb(${bgRgb.join(",")}) 暖亮红通道增量不足 ΔR=${deltaR.toFixed(2)} < 100`,
+    );
+  }
+  return { dRgb: Number(dRgb.toFixed(2)), deltaR: Number(deltaR.toFixed(2)) };
 }
 
 /** 生成整份报告：[{ theme, region, fg, baseline, after, pass }] */

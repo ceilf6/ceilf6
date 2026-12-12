@@ -2,6 +2,15 @@
  * 浏览器页面侧注入的共享几何、CSS 裁剪与真实绘制采样点判定脚本片段（单一定义源）。
  * 注意：片段将被拼入外层模板字符串执行，请勿使用会被外层吃掉的单反斜杠转义。
  */
+import { assertMidnightMoonDiskPixels } from "./decor-contrast.mjs";
+
+/** 圆月 56×56 盒内避开全部月海子路径的裸月面采样相对坐标（距月心 (28,28) 约 12.1px < r=20） */
+export function computeBareMoonDiskSamplePoint(moonRect) {
+  return {
+    x: moonRect.left + moonRect.width * (33 / 56),
+    y: moonRect.top + moonRect.height * (39 / 56),
+  };
+}
 
 export const WAIT_TWO_FRAMES_EXPR = `new Promise((r) => {
   let done = false;
@@ -223,7 +232,7 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
   const isPointInVisibleBox = (vb, px, py) =>
     Boolean(vb && px > vb.left && px < vb.right && py > vb.top && py < vb.bottom);
 
-  const findUnclippedPaintedPoint = (shapeEl, stopAtEl, isStroke, visibleBox) => {
+  const findUnclippedPaintedPoint = (shapeEl, stopAtEl, isStroke, visibleBox, preferredX = 0.5) => {
     if (!shapeEl || !visibleBox || typeof shapeEl.getScreenCTM !== "function") return null;
     const ctm = shapeEl.getScreenCTM();
     if (!ctm) return null;
@@ -266,10 +275,11 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
     if (!(bbox.width > 0 && bbox.height > 0)) return null;
     const lp = new DOMPoint(0, 0);
     const fillGridOrder = [5, 4, 6, 3, 7, 2, 8, 1, 9, 0, 10];
+    const xRatios = [preferredX, ...fillGridOrder.map((i) => (i + 0.5) / 11)];
     for (const iy of fillGridOrder) {
       lp.y = bbox.y + bbox.height * ((iy + 0.5) / 11);
-      for (const ix of fillGridOrder) {
-        lp.x = bbox.x + bbox.width * ((ix + 0.5) / 11);
+      for (const rx of xRatios) {
+        lp.x = bbox.x + bbox.width * rx;
         if (!shapeEl.isPointInFill(lp)) continue;
         const sp = lp.matrixTransform(ctm);
         if (isPointInVisibleBox(visibleBox, sp.x, sp.y) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) {
@@ -448,7 +458,6 @@ export async function captureLiveRegionBackgroundRgbs(
     const py = Math.min(png.height - 1, Math.max(0, Math.round((r.y / 100) * vpInfo.innerHeight * dprY)));
     out[r.id] = readPngRgbAt(png, px, py);
   }
-  const gradEntries = [];
   for (const part of sample?.parts ?? []) {
     if (part.kind !== "surface" || !part.channelAlphas || typeof part.channelAlphas !== "object") {
       continue;
@@ -461,112 +470,147 @@ export async function captureLiveRegionBackgroundRgbs(
       const pt = entry?.samplePoint;
       if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
         entry.measuredBgRgb = samplePngAtCssPoint(png, pt.x, pt.y);
-        if (entry.isGradientStop) gradEntries.push(entry);
       }
     }
   }
-  if (gradEntries.length > 0) {
-    await evalInPage(
-      cdp,
-      `(() => {
-        for (const el of document.querySelectorAll(".theme-decor [data-decor-part] *")) {
-          if (!el.closest("defs") && String(getComputedStyle(el).fill || "").startsWith("url(")) {
-            el.setAttribute("data-wjh-grad-only", "1");
-          }
-        }
-        const s = document.createElement("style");
-        s.id = "__wjh-grad-only-probe";
-        s.textContent = [
-          "html::after, .site-header, .hero-bg > canvas, .hero-content, .acts-curtain > *:not(.theme-decor), .page-shell > *:not(.long-scroll), .theme-decor [data-decor-kind=\\"accent\\"], .theme-decor [data-decor-part] *:not(defs):not(defs *):not([data-wjh-grad-only=\\"1\\"]) { visibility: hidden !important; }",
-          ".theme-decor [data-wjh-grad-only=\\"1\\"] { visibility: visible !important; }"
-        ].join("\\n");
-        document.head.appendChild(s);
-        return ${WAIT_TWO_FRAMES_EXPR};
-      })()`,
-      { awaitPromise: true },
+  if (sample?.theme === "midnight" && sample?.route === "/blog") {
+    const moonPart = (sample.parts ?? []).find(
+      (p) =>
+        p.name === "midnight-moon" &&
+        p.placement === "global" &&
+        p.visibility === "visible" &&
+        p.display !== "none" &&
+        (p.baseRect?.width ?? 0) > 0 &&
+        (p.baseRect?.height ?? 0) > 0,
     );
-    let gradShot;
-    try {
-      gradShot = await cdp.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true }, 15000);
-    } finally {
+    if (moonPart) {
+      const diskPt = computeBareMoonDiskSamplePoint(moonPart.baseRect);
+      moonPart.measuredDiskBgRgb = samplePngAtCssPoint(png, diskPt.x, diskPt.y);
       await evalInPage(
         cdp,
         `(() => {
-          document.getElementById("__wjh-grad-only-probe")?.remove();
-          for (const el of document.querySelectorAll("[data-wjh-grad-only]")) el.removeAttribute("data-wjh-grad-only");
+          const s = document.createElement("style");
+          s.id = "__wjh-moon-only-probe";
+          s.textContent = "html::after, .site-header, .hero-bg > canvas, .hero-content, .acts-curtain > *:not(.theme-decor), .page-shell > *:not(.long-scroll) { visibility: hidden !important; }";
+          document.head.appendChild(s);
+          return ${WAIT_TWO_FRAMES_EXPR};
         })()`,
+        { awaitPromise: true },
       );
-    }
-    const pngGrad = decodePngRgba(Buffer.from(gradShot.data, "base64"));
-    for (const entry of gradEntries) {
-      entry.measuredRenderedRgb = samplePngAtCssPoint(pngGrad, entry.samplePoint.x, entry.samplePoint.y);
+      let moonShot;
+      try {
+        moonShot = await cdp.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true }, 15000);
+      } finally {
+        await evalInPage(cdp, `document.getElementById("__wjh-moon-only-probe")?.remove();`);
+      }
+      const pngMoon = decodePngRgba(Buffer.from(moonShot.data, "base64"));
+      moonPart.measuredDiskRgb = samplePngAtCssPoint(pngMoon, diskPt.x, diskPt.y);
     }
   }
   return out;
 }
 
 /**
- * 1440×900 星夜透明渐变回归反例（保留月晕圆、url(#...) 引用与 decor-stop-1 类名，仅将所有 stop 偏移改为 0% 使末位透明 stop 覆盖整段渐变）。
+ * 1440×900 星夜圆月（accent）裸月面实测渲染像素及三类退化反例校验：
+ * 1) 裸月面点相对夜空底色满足 dRGB >= 150 且暖亮红通道增量 ΔR >= 100；
+ * 2) 整月透明（.decor-moon { opacity: 0 }）必因 dRGB < 150 失败；
+ * 3) 仅月面圆盘透明（circle[r="20"] { fill-opacity: 0 }，保留月晕与月海）同样必因 dRGB < 150 失败；
+ * 4) 月面改为冷蓝青色（dRGB >= 150 但 ΔR < 100）必因暖亮红通道增量不足失败。
  */
-export async function runTransparentMidnightHaloNegativeCheck(
+export async function runMidnightMoonPixelChecks(
   cdp,
-  { evalInPage, buildCollectViewportSampleExpression, evaluateViewportSample, regions, decodePngRgba, readPngRgbAt, deliveredThemes },
+  { evalInPage, moonRect, decodePngRgba, readPngRgbAt },
 ) {
-  const savedOffsets = await evalInPage(
-    cdp,
-    `(() => {
-      const stops = [...document.querySelectorAll('[data-decor-part="midnight-moon"] radialGradient stop')];
-      const prev = stops.map((s) => s.getAttribute("offset") || "");
-      for (const s of stops) s.setAttribute("offset", "0%");
-      return ${WAIT_TWO_FRAMES_EXPR}.then(() => prev);
-    })()`,
-    { awaitPromise: true },
-  );
-  let negSample;
-  try {
-    negSample = await evalInPage(
+  const diskPt = computeBareMoonDiskSamplePoint(moonRect);
+  const measureDiskVsBg = async () => {
+    const vpInfo = await evalInPage(
       cdp,
-      buildCollectViewportSampleExpression({
-        label: "1440x900 / midnight / /blog#transparent-halo-stops",
-        route: "/blog",
-        theme: "midnight",
-      }),
+      `(() => {
+        const s = document.createElement("style");
+        s.id = "__wjh-moon-fg-hide";
+        s.textContent = "html::after, .site-header, .hero-bg > canvas, .hero-content, .acts-curtain > *:not(.theme-decor), .page-shell > *:not(.long-scroll) { visibility: hidden !important; }";
+        document.head.appendChild(s);
+        return ${WAIT_TWO_FRAMES_EXPR}.then(() => ({ innerWidth: window.innerWidth, innerHeight: window.innerHeight }));
+      })()`,
+      { awaitPromise: true },
     );
-    negSample.measuredRegionBgRgbs = await captureLiveRegionBackgroundRgbs(
-      cdp,
-      evalInPage,
-      negSample,
-      regions,
-      decodePngRgba,
-      readPngRgbAt,
-    );
-  } finally {
+    let withMoonShot;
+    let bgOnlyShot;
+    try {
+      withMoonShot = await cdp.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true }, 15000);
+      await evalInPage(
+        cdp,
+        `(() => {
+          const s = document.getElementById("__wjh-moon-fg-hide");
+          if (s) s.textContent += " .theme-decor { visibility: hidden !important; }";
+          return ${WAIT_TWO_FRAMES_EXPR};
+        })()`,
+        { awaitPromise: true },
+      );
+      bgOnlyShot = await cdp.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true }, 15000);
+    } finally {
+      await evalInPage(cdp, `document.getElementById("__wjh-moon-fg-hide")?.remove();`);
+    }
+    const readAtDisk = (b64) => {
+      const img = decodePngRgba(Buffer.from(b64, "base64"));
+      const px = Math.min(img.width - 1, Math.max(0, Math.round(diskPt.x * (vpInfo.innerWidth > 0 ? img.width / vpInfo.innerWidth : 1))));
+      const py = Math.min(img.height - 1, Math.max(0, Math.round(diskPt.y * (vpInfo.innerHeight > 0 ? img.height / vpInfo.innerHeight : 1))));
+      return readPngRgbAt(img, px, py);
+    };
+    const renderedRgb = readAtDisk(withMoonShot.data);
+    const bgRgb = readAtDisk(bgOnlyShot.data);
+    const metrics = assertMidnightMoonDiskPixels(renderedRgb, bgRgb, "1440x900 / midnight / /blog");
+    return { renderedRgb, bgRgb, ...metrics };
+  };
+
+  const positive = await measureDiskVsBg();
+
+  for (const [negId, cssText, expectedRe] of [
+    ["__wjh-neg-zero-moon", ".decor-moon { opacity: 0 !important; }", /midnight-moon 裸月面实测渲染像素.*色差不足 dRGB=.*< 150/],
+    [
+      "__wjh-neg-zero-disk",
+      '[data-decor-part="midnight-moon"] circle[r="20"] { fill-opacity: 0 !important; }',
+      /midnight-moon 裸月面实测渲染像素.*色差不足 dRGB=.*< 150/,
+    ],
+    [
+      "__wjh-neg-cold-disk",
+      ".decor-glow--moon-disk, .decor-glow--moon-limb { stop-color: rgb(30, 210, 255) !important; }",
+      /midnight-moon 裸月面实测渲染像素.*暖亮红通道增量不足 ΔR=.*< 100/,
+    ],
+  ]) {
     await evalInPage(
       cdp,
       `(() => {
-        const stops = [...document.querySelectorAll('[data-decor-part="midnight-moon"] radialGradient stop')];
-        const prev = ${JSON.stringify(savedOffsets)};
-        stops.forEach((s, i) => s.setAttribute("offset", prev[i] ?? "0%"));
+        const s = document.createElement("style");
+        s.id = ${JSON.stringify(negId)};
+        s.textContent = ${JSON.stringify(cssText)};
+        document.head.appendChild(s);
+        return ${WAIT_TWO_FRAMES_EXPR};
       })()`,
+      { awaitPromise: true },
     );
+    let caught = null;
+    try {
+      await measureDiskVsBg();
+    } catch (err) {
+      caught = err;
+    } finally {
+      await evalInPage(cdp, `document.getElementById(${JSON.stringify(negId)})?.remove();`);
+    }
+    if (!caught || !expectedRe.test(String(caught.message))) {
+      throw new Error(`圆月像素反例 (${negId}) 未按预期拦截: ${caught?.message ?? "no error"}`);
+    }
   }
-  if (!((negSample.parts.find((p) => p.name === "midnight-moon")?.channelAlphas?.[1]?.alpha ?? 0) > 0.5)) {
-    throw new Error("透明月晕反例前置不成立：decor-stop-1 计算透明度未被保留");
-  }
-  let caught = null;
-  try {
-    evaluateViewportSample(negSample, { deliveredThemes, requireLiveBg: true });
-  } catch (err) {
-    caught = err;
-  }
-  if (!caught || !/midnight-moon.*渐变.*decor-1.*实测渲染像素.*dRGB=.*< 24/.test(String(caught.message))) {
-    throw new Error(`当星夜月晕 stop 偏移使最终渐变透明时，门禁未按实测像素差拦截: ${caught?.message ?? "no error"}`);
-  }
-  return true;
+  return {
+    ...positive,
+    transparentMoonOpacityDetectedAsFailure: true,
+    transparentDiskOnlyDetectedAsFailure: true,
+    coldMoonDiskDetectedAsFailure: true,
+  };
 }
 
 /**
- * 1440×500 本地矩阵专属矮视口局部底色回归反例：仅在右下 midnight-moon 实际绘制点下方注入局部近黑圆斑，保持固定区域坐标 (92%, 92%) 正常底色。
+ * 1440×500 本地矩阵专属矮视口局部底色回归反例：仅在底部 midnight-horizon 实际首选绘制点（水平 25%，约 x=360px）下方注入局部近黑圆斑，保持固定区域坐标「底边中点」(50%, 100%) 正常底色。
  */
 export async function runLocalShortViewportBgCamouflageCheck(
   cdp,
@@ -577,7 +621,7 @@ export async function runLocalShortViewportBgCamouflageCheck(
     `(() => {
       const s = document.createElement("style");
       s.id = "__wjh-neg-local-spot";
-      s.textContent = "body::before { background: radial-gradient(circle 34px at calc(100% - 44px) calc(100% - 42px), rgb(2, 4, 10) 0%, rgb(2, 4, 10) 100%, transparent 100%), var(--page-background) !important; }";
+      s.textContent = "body::before { background: radial-gradient(circle 60px at 25% calc(100% - 12px), rgb(2, 4, 10) 0%, rgb(2, 4, 10) 100%, transparent 100%), var(--page-background) !important; }";
       document.head.appendChild(s);
       return ${WAIT_TWO_FRAMES_EXPR};
     })()`,
@@ -604,9 +648,9 @@ export async function runLocalShortViewportBgCamouflageCheck(
   } finally {
     await evalInPage(cdp, `document.getElementById("__wjh-neg-local-spot")?.remove();`);
   }
-  const fixedBg = negSample.measuredRegionBgRgbs["右下（矮视口新月）"];
+  const fixedBg = negSample.measuredRegionBgRgbs["底边中点"];
   if (!fixedBg || fixedBg[2] < 40) {
-    throw new Error(`1440×500 局部底色反例意外污染了固定区域坐标 (92%, 92%): ${JSON.stringify(fixedBg)}`);
+    throw new Error(`1440×500 局部底色反例意外污染了固定区域坐标「底边中点」(50%, 100%): ${JSON.stringify(fixedBg)}`);
   }
   let caught = null;
   try {
@@ -614,7 +658,7 @@ export async function runLocalShortViewportBgCamouflageCheck(
   } catch (err) {
     caught = err;
   }
-  if (!caught || !/1440x500.*midnight-moon.*dRGB=.*< 24/.test(String(caught.message))) {
+  if (!caught || !/1440x500.*midnight-horizon.*dRGB=.*< 24/.test(String(caught.message))) {
     throw new Error(`1440×500 本地视口仅篡改主体可绘制点下方底色时未被拦截: ${caught?.message ?? "no error"}`);
   }
   return true;

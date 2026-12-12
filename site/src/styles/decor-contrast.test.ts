@@ -245,7 +245,7 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
       }
     }
 
-    expect(cornerAndBandCount).toBe(11);
+    expect(cornerAndBandCount).toBe(12);
     expect(violations).toEqual([]);
   });
 
@@ -255,7 +255,7 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
     expect(findSingleChannelDiscernibilityViolations({ themes, caps })).toEqual([]);
 
     // 反例：构造通道 1 颜色退化至接近底色（单通道 dRGB < 24），但通道 2 足够亮使 [1, 2] 叠层仍满足 dRGB >= 24
-    const bgNoOrb = pageBackgroundsAt(themes.midnight, 90, 12)[2];
+    const bgNoOrb = pageBackgroundsAt(themes.midnight, 50, 100)[2];
     const mutatedMidnight = new Map(themes.midnight);
     mutatedMidnight.set(
       "--decor-1-rgb",
@@ -305,9 +305,10 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
 
     // 反例自检：若某场景新增了未登记在构图表中的通道（如 MidnightScene 使用 decor-fill-3），必须报错
     const mutatedTsx = decorTsx.replace(
-      'className="decor-fill-2" d={MOON_SURFACE_D}',
-      'className="decor-fill-3" d={MOON_SURFACE_D}',
+      'className="decor-fill-2" d={HORIZON_NEAR_D}',
+      'className="decor-fill-3" d={HORIZON_NEAR_D}',
     );
+    expect(mutatedTsx).not.toBe(decorTsx);
     expect(findUncoveredSceneChannels(mutatedTsx)).toEqual([
       "midnight (MidnightScene) 使用了通道 3，但未纳入 DECOR_REGIONS/FOOTER_LAYERS",
     ]);

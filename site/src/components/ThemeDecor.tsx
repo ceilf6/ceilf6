@@ -21,8 +21,8 @@ export const CONTENT_MAX_PX = 1200;
 export const ACCENT_MIN_GUTTER_PX = 48;
 /** 海滩右上太阳光芯（28×28，中心距右 78px）零偏移同心且留 8px 内侧余量所需最小留白（78 + 14 + 8） */
 export const SHORE_CORE_MIN_GUTTER_PX = 100;
-/** 星夜右上亮月牙芯（28×28，中心距右 68px）零偏移同心且留 8px 内侧余量所需最小留白（68 + 14 + 8） */
-export const MIDNIGHT_CORE_MIN_GUTTER_PX = 90;
+/** 星夜右上白亮圆月（56×56 含柔光晕，right: 6px）完整落入右侧留白带所需最小留白（56 + 6 = 62 -> clientWidth >= 1356） */
+export const MIDNIGHT_MOON_MIN_GUTTER_PX = 62;
 
 const SHORT_VIEWPORT_MAX_HEIGHT_PX = 540;
 
@@ -367,10 +367,57 @@ const SHORE_GLINTS = [
 
 // ---------- 星夜场景几何（确定性生成，无随机数） ----------
 
-/** 蚀月主体弯月剪影（viewBox 120×120，外圆中心 (60, 60) r=30，内切圆 (50, 52) r=23.5） */
-const MOON_SURFACE_D = "M58.38 30.04 A30 30 0 1 1 30.42 64.99 A23.5 23.5 0 1 0 58.38 30.04 Z";
-/** 同心亮月牙芯纤细新月弧（viewBox 28×28，外圆中心 (14, 14) r=12，内切圆 (10.5, 11.2) r=9.8） */
-const MOON_CORE_D = "M13.88 2 A12 12 0 1 1 2.27 16.52 A9.8 9.8 0 1 0 13.88 2 Z";
+/** 满月月海单条复合路径（viewBox 56×56，月心 (28, 28) r=20：左上雨海/风暴洋、中部澄海/静海、右侧危海、左下云海） */
+const MOON_MARE_D =
+  "M16.5 21.5 C15.2 17.8 18.8 14.2 23.2 15 C26.8 15.6 28 19.2 25.8 22.4 C24.2 24.8 21.8 26.8 18.6 26.2 C16.4 25.7 17.4 23.6 16.5 21.5 Z " +
+  "M28.4 21.2 C31.6 19.6 35.8 21 37 24.4 C38.2 27.6 36.4 31.8 33 32.6 C30.2 33.2 28.6 30.6 27.2 28.4 C25.8 26.2 25.8 22.5 28.4 21.2 Z " +
+  "M39.6 23 C41.4 22.4 43 24.2 42.6 26.4 C42.2 28.2 40.4 28.8 39.2 27.4 C38.2 26.2 38.2 23.5 39.6 23 Z " +
+  "M20.2 32.2 C22.4 30.6 26.2 31.6 27 34.2 C27.8 36.6 25 38.8 22 38.2 C19.4 37.6 18.4 33.5 20.2 32.2 Z";
+
+/** 星夜底边远山山脊（viewBox 1200×60，多正弦确定性叠加，峰高约 34–46） */
+function horizonFarPath(): string {
+  const steps = 60;
+  const cmds = ["M0 60"];
+  for (let i = 0; i <= steps; i++) {
+    const x = (1200 * i) / steps;
+    const t = i / steps;
+    const h =
+      33 +
+      6.5 * Math.sin(2 * Math.PI * t * 1.6 + 0.4) +
+      4.2 * Math.sin(2 * Math.PI * t * 3.3 + 1.7) +
+      2.3 * Math.cos(2 * Math.PI * t * 5.1 - 0.6);
+    cmds.push(`L${round(x)} ${round(60 - h)}`);
+  }
+  cmds.push("L1200 60 Z");
+  return cmds.join(" ");
+}
+
+/** 星夜底边近山丘陵（viewBox 1200×60，峰高约 18–30，左右两端略高向中间收拢） */
+function horizonNearPath(): string {
+  const steps = 60;
+  const cmds = ["M0 60"];
+  for (let i = 0; i <= steps; i++) {
+    const x = (1200 * i) / steps;
+    const t = i / steps;
+    const cornerLift = 7 * (2 * t - 1) * (2 * t - 1);
+    const h =
+      17 +
+      cornerLift +
+      3.6 * Math.sin(2 * Math.PI * t * 2.2 - 0.4) +
+      2.1 * Math.cos(2 * Math.PI * t * 4.4 - 0.5);
+    cmds.push(`L${round(x)} ${round(60 - h)}`);
+  }
+  cmds.push("L1200 60 Z");
+  return cmds.join(" ");
+}
+
+export const HORIZON_FAR_D = horizonFarPath();
+export const HORIZON_NEAR_D = horizonNearPath();
+
+/** 星夜左右星点的纵向定位表达式：右侧 5 颗星下限 156px（避让月亮盒底 140px + 16px），左侧保持 76px */
+export function midnightStarTopCss(side: "left" | "right", topPct: number): string {
+  return side === "right" ? `max(156px, ${topPct}%)` : `max(76px, ${topPct}%)`;
+}
 const MIDNIGHT_STAR_D = "M5 0 L6.2 3.8 L10 5 L6.2 6.2 L5 10 L3.8 6.2 L0 5 L3.8 3.8 Z";
 
 const MIDNIGHT_STARS = [
@@ -560,37 +607,33 @@ function ShoreScene({ accents, gutter, isShortViewport }: SceneProps): ReactElem
   );
 }
 
-function MidnightScene({ accents, gutter, isShortViewport }: SceneProps): ReactElement {
-  const rawId = useId();
-  const haloId = `decor-moon-halo-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+function MidnightScene({ accents, gutter }: SceneProps): ReactElement {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const haloId = `decor-moon-${uid}-halo`;
+  const diskId = `decor-moon-${uid}-disk`;
 
   return (
     <>
-      <svg
-        className="decor-part decor-moon-surface"
-        data-decor-part="midnight-moon"
-        data-decor-kind="surface"
-        viewBox="0 0 120 120"
-      >
-        <defs>
-          <radialGradient id={haloId} cx="50%" cy="50%" r="50%">
-            <stop offset="0%" className="decor-stop-1" />
-            <stop offset="56%" className="decor-stop-1" />
-            <stop offset="100%" className="decor-stop-1-fade" />
-          </radialGradient>
-        </defs>
-        <circle cx="60" cy="60" r="58" fill={`url(#${haloId})`} />
-        <path className="decor-fill-2" d={MOON_SURFACE_D} />
-      </svg>
-      {accents && !isShortViewport && gutter >= MIDNIGHT_CORE_MIN_GUTTER_PX && (
+      {accents && gutter >= MIDNIGHT_MOON_MIN_GUTTER_PX && (
         <svg
-          className="decor-part decor-moon-core"
-          data-decor-part="midnight-moon-core"
+          className="decor-part decor-moon"
+          data-decor-part="midnight-moon"
           data-decor-kind="accent"
-          viewBox="0 0 28 28"
+          viewBox="0 0 56 56"
         >
-          <circle className="decor-glow decor-glow--halo" cx="14" cy="14" r="14" />
-          <path className="decor-glow" d={MOON_CORE_D} />
+          <defs>
+            <radialGradient id={haloId} cx="50%" cy="50%" r="50%">
+              <stop offset="70%" className="decor-glow--moon-halo" />
+              <stop offset="100%" className="decor-glow--moon-halo-fade" />
+            </radialGradient>
+            <radialGradient id={diskId} cx="38%" cy="36%" r="68%">
+              <stop offset="0%" className="decor-glow--moon-disk" />
+              <stop offset="100%" className="decor-glow--moon-limb" />
+            </radialGradient>
+          </defs>
+          <circle cx="28" cy="28" r="28" fill={`url(#${haloId})`} />
+          <circle cx="28" cy="28" r="20" fill={`url(#${diskId})`} />
+          <path className="decor-glow--mare" d={MOON_MARE_D} />
         </svg>
       )}
       {accents &&
@@ -603,7 +646,7 @@ function MidnightScene({ accents, gutter, isShortViewport }: SceneProps): ReactE
             viewBox="0 0 10 10"
             style={{
               [s.side]: `clamp(8px, calc((var(--decor-gutter) - 10px) * ${s.along}), calc(var(--decor-gutter) - 18px))`,
-              top: `max(76px, ${s.top}%)`,
+              top: midnightStarTopCss(s.side, s.top),
               animationDuration: `${s.dur}s`,
               animationDelay: `${s.delay}s`,
             }}
@@ -611,6 +654,16 @@ function MidnightScene({ accents, gutter, isShortViewport }: SceneProps): ReactE
             <path className="decor-glow" d={MIDNIGHT_STAR_D} />
           </svg>
         ))}
+      <svg
+        className="decor-part decor-band"
+        data-decor-part="midnight-horizon"
+        data-decor-kind="surface"
+        viewBox="0 0 1200 60"
+        preserveAspectRatio="none"
+      >
+        <path className="decor-fill-1" d={HORIZON_FAR_D} />
+        <path className="decor-fill-2" d={HORIZON_NEAR_D} />
+      </svg>
     </>
   );
 }
