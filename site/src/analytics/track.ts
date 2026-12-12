@@ -42,18 +42,37 @@ let optoutOverride: boolean | null = null;
 let lastKnownOptout = false;
 let optoutEpoch = 0;
 let lastSentPath: string | null = null;
+let lastSentClaimId = 0;
 let initialReferrerConsumed = false;
 let storageListenerAttached = false;
 
+function isNonLocalStorageArea(area: Storage | null): boolean {
+  if (area === null || typeof window === "undefined") {
+    return false;
+  }
+  try {
+    return area !== window.localStorage;
+  } catch {
+    return true;
+  }
+}
+
 function handleStorageSync(event: StorageEvent): void {
   try {
-    if (event.key === OPTOUT_STORAGE_KEY || event.key === null) {
+    if (isNonLocalStorageArea(event.storageArea)) {
+      return;
+    }
+    if (event.key === OPTOUT_STORAGE_KEY) {
       optoutOverride = null;
       const nextDisabled = event.newValue === "1";
       if (nextDisabled) {
         optoutEpoch += 1;
       }
       lastKnownOptout = nextDisabled;
+    } else if (event.key === null) {
+      if (optoutOverride === null) {
+        lastKnownOptout = false;
+      }
     }
   } catch {
     // Ignore malformed synthetic StorageEvents
@@ -448,13 +467,18 @@ function recordDisabledNavigationTransition(normalized: string): void {
 export function schedulePageViewTracking(pathname: string): void {
   try {
     const normalized = normalizePath(pathname);
-    if (!normalized || !isTrackablePath(normalized)) {
+    if (!normalized) {
       return;
     }
     if (isTrackingDisabled()) {
       optoutEpoch += 1;
       initialReferrerConsumed = true;
-      recordDisabledNavigationTransition(normalized);
+      if (isTrackablePath(normalized)) {
+        recordDisabledNavigationTransition(normalized);
+      }
+      return;
+    }
+    if (!isTrackablePath(normalized)) {
       return;
     }
     const scheduledEpoch = optoutEpoch;
@@ -472,13 +496,18 @@ export async function trackPageView(
 ): Promise<void> {
   try {
     const normalized = normalizePath(pathname);
-    if (!normalized || !isTrackablePath(normalized)) {
+    if (!normalized) {
       return;
     }
     if (isTrackingDisabled()) {
       optoutEpoch += 1;
       initialReferrerConsumed = true;
-      recordDisabledNavigationTransition(normalized);
+      if (isTrackablePath(normalized)) {
+        recordDisabledNavigationTransition(normalized);
+      }
+      return;
+    }
+    if (!isTrackablePath(normalized)) {
       return;
     }
     if (isEpochInvalidated(expectedEpoch)) {
@@ -491,6 +520,8 @@ export async function trackPageView(
     }
     const activeEpoch = expectedEpoch ?? optoutEpoch;
     lastSentPath = normalized;
+    lastSentClaimId += 1;
+    const claimId = lastSentClaimId;
     const candidateRef = initialReferrerConsumed
       ? null
       : externalReferrerHost();
@@ -498,7 +529,7 @@ export async function trackPageView(
 
     const vid = await resolveVisitorIdInternal(true, activeEpoch);
     if (!vid || isEpochInvalidated(activeEpoch) || isTrackingDisabled()) {
-      if (lastSentPath === normalized) {
+      if (lastSentClaimId === claimId) {
         lastSentPath = null;
       }
       return;
@@ -521,6 +552,7 @@ export function __resetTrackingStateForTests(): void {
   lastKnownOptout = false;
   optoutEpoch = 0;
   lastSentPath = null;
+  lastSentClaimId = 0;
   initialReferrerConsumed = false;
   ensureStorageSyncListener();
 }

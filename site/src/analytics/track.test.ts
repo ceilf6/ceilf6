@@ -619,6 +619,85 @@ describe("analytics/track", () => {
     }
     await new Promise((r) => setTimeout(r, 10));
     expect(capturedPayloads.map((p) => p.path)).toEqual(["/", "/"]);
+
+    // 3. Opted-out landing on untrackable error page (/creation/online/Bad_Slug) ALSO consumes referrer!
+    __resetTrackingStateForTests();
+    window.localStorage.clear();
+    capturedPayloads.length = 0;
+    beaconSpy.mockClear();
+    setDocumentReferrer("https://news.example.org/story");
+    applyOptoutQuery("?wjh_optout=1");
+    schedulePageViewTracking("/creation/online/Bad_Slug");
+    window.localStorage.removeItem(OPTOUT_STORAGE_KEY);
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: OPTOUT_STORAGE_KEY, newValue: null }),
+    );
+    await trackPageView("/creation/online");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(beaconSpy).toHaveBeenCalledTimes(1);
+    expect(capturedPayloads[0]).toMatchObject({
+      path: "/creation/online",
+      ref: null,
+    });
+
+    // 4. Unrelated sessionStorage clear event MUST NOT clear in-memory optoutOverride when persistence failed!
+    __resetTrackingStateForTests();
+    beaconSpy.mockClear();
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        length: 0,
+        clear() {},
+        key: () => null,
+        getItem: () => null,
+        setItem() {
+          throw new DOMException("Quota", "QuotaExceededError");
+        },
+        removeItem() {},
+      } as unknown as Storage,
+    });
+    applyOptoutQuery("?wjh_optout=1");
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: null,
+        storageArea: window.sessionStorage,
+      }),
+    );
+    window.dispatchEvent(new StorageEvent("storage", { key: null }));
+    expect(isTrackingDisabled()).toBe(true);
+    await trackPageView("/blog");
+    expect(beaconSpy).not.toHaveBeenCalled();
+    if (originalLocalStorageDesc) {
+      Object.defineProperty(window, "localStorage", originalLocalStorageDesc);
+    }
+
+    // 5. Stale invalidated task rollback MUST NOT wipe a newer epoch task's claim on the same path!
+    __resetTrackingStateForTests();
+    window.localStorage.clear();
+    capturedPayloads.length = 0;
+    beaconSpy.mockClear();
+    let releaseSamePathLock!: () => void;
+    const samePathGate = new Promise<void>((resolve) => {
+      releaseSamePathLock = resolve;
+    });
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: {
+        async request<T>(_name: string, cb: () => Promise<T> | T): Promise<T> {
+          await samePathGate;
+          return cb();
+        },
+      },
+    });
+    const staleTask = trackPageView("/blog");
+    applyOptoutQuery("?wjh_optout=1");
+    await trackPageView("/");
+    applyOptoutQuery("?wjh_optout=0");
+    const freshTask = trackPageView("/blog");
+    releaseSamePathLock();
+    await Promise.all([staleTask, freshTask]);
+    await trackPageView("/Blog/");
+    expect(beaconSpy).toHaveBeenCalledTimes(1);
   });
 
   it("clears optoutOverride after successful persistence and syncs optout across dual tabs via storage event", async () => {
