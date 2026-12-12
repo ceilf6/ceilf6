@@ -1,6 +1,12 @@
 /** 主题装饰层（ThemeDecor）浏览器专项检查子流程。 */
 import assert from "node:assert/strict";
-import { DECOR_REGIONS } from "./decor-contrast.mjs";
+import {
+  DECOR_REGIONS,
+  compositeGroup,
+  loadThemeVars,
+  numberOf,
+  pageBackgroundsAt,
+} from "./decor-contrast.mjs";
 import { assertThemeSwitched, buildThemeSwitchExpression } from "./aurora-theme-switch.mjs";
 import { decodePngRgba, readPngRgbAt } from "./theme-decor-png.mjs";
 import {
@@ -14,7 +20,6 @@ import {
   PAGE_GEOMETRY_HELPERS_SOURCE,
   PAGE_PAINT_HELPERS_SOURCE,
   runLocalShortViewportBgCamouflageCheck,
-  runTransparentMidnightHaloNegativeCheck,
 } from "./theme-decor-page-helpers.mjs";
 import {
   PRELOAD_20FPS_RAF_THROTTLE_SCRIPT,
@@ -547,7 +552,9 @@ export async function runS3ViewportAndGullsChecks(
             clientWidth: document.documentElement.clientWidth,
             innerHeight: window.innerHeight,
             moon: rectOf('[data-decor-part="midnight-moon"]'),
+            moonKind: document.querySelector('[data-decor-part="midnight-moon"]')?.getAttribute("data-decor-kind") ?? null,
             moonCore: rectOf('[data-decor-part="midnight-moon-core"]'),
+            horizon: rectOf('[data-decor-part="midnight-horizon"]'),
             starCount: document.querySelectorAll('[data-decor-part^="midnight-star-"]').length,
             sun: rectOf('[data-decor-part="shore-sun"]'),
             sunCore: rectOf('[data-decor-part="shore-sun-core"]'),
@@ -561,19 +568,37 @@ export async function runS3ViewportAndGullsChecks(
       );
 
     const midnightTall = await readMoonAndSunState();
-    assert.ok(midnightTall.moon && midnightTall.moonCore, "1440×900 星夜应同时挂载月面与同心亮月牙芯");
+    const tallGutter = Math.max(0, Math.floor((midnightTall.clientWidth - 1200) / 2 - 16));
+    assert.ok(midnightTall.moon && midnightTall.moonKind === "accent", "1440×900 星夜应挂载 accent 圆月 midnight-moon");
     assert.ok(
-      Math.abs(midnightTall.moon.cx - midnightTall.moonCore.cx) < 0.5 &&
-        Math.abs(midnightTall.moon.cy - midnightTall.moonCore.cy) < 0.5,
-      `1440×900 星夜月面与亮月牙芯不同心: moon=(${midnightTall.moon.cx},${midnightTall.moon.cy}) core=(${midnightTall.moonCore.cx},${midnightTall.moonCore.cy})`,
+      Math.abs(midnightTall.moon.width - 56) < 0.5 &&
+        Math.abs(midnightTall.moon.height - 56) < 0.5 &&
+        midnightTall.moon.left >= midnightTall.clientWidth - tallGutter - 0.5 &&
+        midnightTall.moon.right <= midnightTall.clientWidth + 0.5,
+      `1440×900 星夜圆月应为 56×56 且完整落在右侧 gutter 内: ${JSON.stringify(midnightTall.moon)}`,
+    );
+    assert.equal(midnightTall.moonCore, null, "旧零件 midnight-moon-core 已移除");
+    assert.ok(
+      midnightTall.horizon?.display === "block" &&
+        midnightTall.horizon.visibility === "visible" &&
+        Math.abs(midnightTall.horizon.width - midnightTall.clientWidth) < 0.5 &&
+        Math.abs(midnightTall.horizon.bottom - midnightTall.innerHeight) < 0.5,
+      `1440×900 星夜底部地平线 midnight-horizon 必须全宽贴底可见: ${JSON.stringify(midnightTall.horizon)}`,
     );
     assert.equal(midnightTall.starCount, 10);
 
-    // 真实浏览器防假通过反例：通过 @media 覆盖月面透明度为 0、填充色改为底色，或以 clip-path: inset(50%) 完全裁掉月面路径（保留月晕与类名），门禁均必须拦截
+    const midnightVars = loadThemeVars().midnight;
+    const horizonBgNoOrb = pageBackgroundsAt(midnightVars, 50, 100)[2];
+    const camouflageRgb = horizonBgNoOrb.map((v) => Math.round(v));
+    const camAfter = compositeGroup(horizonBgNoOrb, [{ rgb: camouflageRgb, alpha: 0.7 }], numberOf(midnightVars, "decor-opacity"));
+    const camDrgb = Math.hypot(camAfter[0] - horizonBgNoOrb[0], camAfter[1] - horizonBgNoOrb[1], camAfter[2] - horizonBgNoOrb[2]);
+    assert.ok(camDrgb < 24, `星夜底边中点伪装色 rgb(${camouflageRgb.join(",")}) 自身 dRGB (${camDrgb.toFixed(2)}) 必须 < 24`);
+
+    // 真实浏览器防假通过反例：通过 @media 覆盖近山透明度为 0、填充色改为底边中点底色，或以 clip-path: inset(50%) 完全裁掉近山路径，门禁均必须拦截
     for (const [negName, cssRule] of [
-      ["mq-zero-moon", "@media (min-width: 900px) { .decor-moon-surface .decor-fill-2 { fill-opacity: 0; } }"],
-      ["mq-bgcolor-moon", "@media (min-width: 900px) { .decor-moon-surface .decor-fill-2 { fill: rgb(48, 52, 101); } }"],
-      ["clipped-moon-path", ".decor-moon-surface path.decor-fill-2 { clip-path: inset(50%) !important; }"],
+      ["mq-zero-horizon", '@media (min-width: 900px) { [data-decor-part="midnight-horizon"] .decor-fill-2 { fill-opacity: 0; } }'],
+      ["mq-bgcolor-horizon", `@media (min-width: 900px) { [data-decor-part="midnight-horizon"] .decor-fill-2 { fill: rgb(${camouflageRgb.join(", ")}); } }`],
+      ["clipped-horizon-path", '[data-decor-part="midnight-horizon"] path.decor-fill-2 { clip-path: inset(50%) !important; }'],
     ]) {
       const negSample = await evalInPage(
         cdp,
@@ -582,11 +607,7 @@ export async function runS3ViewportAndGullsChecks(
           style.textContent = ${JSON.stringify(cssRule)};
           document.head.appendChild(style);
           try {
-            return ${buildCollectViewportSampleExpression({
-              label: `1440x900 / midnight / /blog#${negName}`,
-              route: "/blog",
-              theme: "midnight",
-            })};
+            return ${buildCollectViewportSampleExpression({ label: `1440x900 / midnight / /blog#${negName}`, route: "/blog", theme: "midnight" })};
           } finally {
             style.remove();
           }
@@ -594,63 +615,54 @@ export async function runS3ViewportAndGullsChecks(
       );
       assert.throws(
         () => evaluateViewportSample(negSample, { deliveredThemes }),
-        /midnight-moon.*decor-2.*dRGB=.*< 24/,
-        `当 @media 规则注入 (${negName}) 使星夜月面失去可辨识度时，真实浏览器门禁必须报错拦截`,
+        /midnight-horizon.*decor-2.*dRGB=.*< 24/,
+        `当 @media 规则注入 (${negName}) 使星夜地平线近山失去可辨识度时，真实浏览器门禁必须报错拦截`,
       );
     }
-    midnightTall.mediaQueryZeroMoonOpacityDetectedAsFailure = true;
-    midnightTall.mediaQueryBgColorMoonDetectedAsFailure = true;
-    midnightTall.clippedMoonPathDetectedAsFailure = true;
+    midnightTall.mediaQueryZeroHorizonOpacityDetectedAsFailure = true;
+    midnightTall.mediaQueryBgColorHorizonDetectedAsFailure = true;
+    midnightTall.clippedHorizonPathDetectedAsFailure = true;
 
-    // 真实浏览器防假通过反例：运行时移除 midnight-moon 月面 <path> 的 decor-fill-2 类名（仅剩 decor-stop-1 月晕），必选通道契约必须拦截
-    const missingMoonFillClassSample = await evalInPage(
+    // 真实浏览器防假通过反例：运行时移除 midnight-horizon 近山 <path> 的 decor-fill-2 类名（仅剩远山通道 1），必选通道契约必须拦截
+    const missingHorizonFillClassSample = await evalInPage(
       cdp,
       `(() => {
-        const moonPath = document.querySelector('[data-decor-part="midnight-moon"] path.decor-fill-2');
-        if (!moonPath) throw new Error("midnight-moon 缺少 path.decor-fill-2");
-        moonPath.classList.remove("decor-fill-2");
+        const nearPath = document.querySelector('[data-decor-part="midnight-horizon"] path.decor-fill-2');
+        if (!nearPath) throw new Error("midnight-horizon 缺少 path.decor-fill-2");
+        nearPath.classList.remove("decor-fill-2");
         try {
-          return ${buildCollectViewportSampleExpression({
-            label: "1440x900 / midnight / /blog#missing-moon-fill-class-negative",
-            route: "/blog",
-            theme: "midnight",
-          })};
+          return ${buildCollectViewportSampleExpression({ label: "1440x900 / midnight / /blog#missing-horizon-fill", route: "/blog", theme: "midnight" })};
         } finally {
-          moonPath.classList.add("decor-fill-2");
+          nearPath.classList.add("decor-fill-2");
         }
       })()`,
     );
     assert.throws(
-      () => evaluateViewportSample(missingMoonFillClassSample, { deliveredThemes }),
-      /midnight-moon.*缺失必选着色通道 decor-2/,
-      "当 midnight-moon 月面 <path> 运行时丢失 decor-fill-2 类名（仅剩月晕通道 1）时，门禁必须报错拦截",
+      () => evaluateViewportSample(missingHorizonFillClassSample, { deliveredThemes }),
+      /midnight-horizon.*缺失必选着色通道 decor-2/,
+      "当 midnight-horizon 近山 <path> 运行时丢失 decor-fill-2 类名（仅剩远山通道 1）时，门禁必须报错拦截",
     );
-    midnightTall.missingMoonChannel2ClassDetectedAsFailure = true;
-    midnightTall.transparentHaloStopsDetectedAsFailure = await runTransparentMidnightHaloNegativeCheck(cdp, {
-      evalInPage,
-      buildCollectViewportSampleExpression,
-      evaluateViewportSample,
-      regions: DECOR_REGIONS.midnight,
-      decodePngRgba,
-      readPngRgbAt,
-      deliveredThemes,
-    });
+    midnightTall.missingHorizonChannel2ClassDetectedAsFailure = true;
 
     await applyViewport(cdp, { name: "1440x500_cw", width: 1440, height: 500, mobile: false, targetClientWidth: 1440 });
     const midnightShort = await readMoonAndSunState();
     assert.ok(
-      midnightShort.moon && midnightShort.moon.display === "block" && midnightShort.moon.visibility === "visible",
-      "1440×500 星夜月面必须保持可见",
+      midnightShort.moon?.display === "block" &&
+        midnightShort.moon.visibility === "visible" &&
+        Math.abs(midnightShort.moon.top - 84) < 0.5 &&
+        Math.abs(midnightShort.moon.right - (midnightShort.clientWidth - 6)) < 0.5 &&
+        Math.abs(midnightShort.moon.width - 56) < 0.5 &&
+        Math.abs(midnightShort.moon.height - 56) < 0.5,
+      `1440×500 星夜圆月应继续固定在右上角 56×56: ${JSON.stringify(midnightShort.moon)}`,
     );
+    assert.equal(midnightShort.moonCore, null);
     assert.ok(
-      midnightShort.moon.bottom >= midnightShort.innerHeight - 20 &&
-        midnightShort.moon.right >= midnightShort.clientWidth - 20 &&
-        midnightShort.moon.top > 350 &&
-        midnightShort.moon.width <= 64.5 &&
-        midnightShort.moon.height <= 72.5,
-      `1440×500 星夜月面应移至右下角且尺寸受限: ${JSON.stringify(midnightShort.moon)}`,
+      midnightShort.horizon?.display === "block" &&
+        midnightShort.horizon.visibility === "visible" &&
+        Math.abs(midnightShort.horizon.bottom - midnightShort.innerHeight) < 0.5 &&
+        Math.abs(midnightShort.horizon.width - midnightShort.clientWidth) < 0.5,
+      `1440×500 星夜地平线应保持贴底全宽可见: ${JSON.stringify(midnightShort.horizon)}`,
     );
-    assert.equal(midnightShort.moonCore, null, "1440×500 矮视口下 midnight-moon-core 必须卸载");
     assert.equal(midnightShort.starCount, 10, "1440×500 宽矮视口下左右留白星点应保留");
     midnightShort.localShortSpotCamouflageDetectedAsFailure = await runLocalShortViewportBgCamouflageCheck(cdp, {
       evalInPage,

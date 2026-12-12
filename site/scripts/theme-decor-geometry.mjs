@@ -13,10 +13,10 @@ import {
 
 const CACHED_THEME_VARS = loadThemeVars();
 const PART_DISCERNIBILITY_SPEC = Object.freeze({
-  "midnight-moon": Object.freeze({
-    region: (sample) => (sample.innerHeight <= 540 ? "右下（矮视口新月）" : "右上"),
+  "midnight-horizon": Object.freeze({
+    region: () => "底边中点",
     channels: Object.freeze([1, 2]),
-    modes: Object.freeze(["stop-1", "fill-2"]),
+    modes: Object.freeze(["fill-1", "fill-2"]),
   }),
   "forest-band": Object.freeze({ region: () => "底边中点", channels: Object.freeze([1]), modes: Object.freeze(["fill-1"]) }),
   "forest-fern": Object.freeze({ region: () => "左下", channels: Object.freeze([2, 4]), modes: Object.freeze(["fill-2", "stroke-4"]) }),
@@ -36,7 +36,7 @@ const PART_DISCERNIBILITY_SPEC = Object.freeze({
 export const ALL_THEMES = Object.freeze(["midnight", "forest", "shore"]);
 export const DEFAULT_DELIVERED_THEMES = Object.freeze(["midnight", "forest", "shore"]);
 const FULL_VIEWPORT_SURFACE_PARTS = Object.freeze({
-  midnight: Object.freeze(["midnight-moon"]),
+  midnight: Object.freeze(["midnight-horizon"]),
   forest: Object.freeze(["forest-band", "forest-fern", "forest-pines", "forest-vine"]),
   shore: Object.freeze(["shore-waves", "shore-umbrella", "shore-palm", "shore-sun", "shore-gulls"]),
 });
@@ -54,10 +54,8 @@ export const XS_DEGRADATION_RULES = Object.freeze({
     maxCornerHeightPx: 96,
   }),
   midnight: Object.freeze({
-    keep: Object.freeze(["midnight-moon"]),
+    keep: Object.freeze(["midnight-horizon"]),
     hide: Object.freeze([]),
-    maxCornerHeightPx: 48,
-    maxWidthPx: 48,
   }),
 });
 

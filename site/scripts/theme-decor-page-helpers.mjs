@@ -223,7 +223,7 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
   const isPointInVisibleBox = (vb, px, py) =>
     Boolean(vb && px > vb.left && px < vb.right && py > vb.top && py < vb.bottom);
 
-  const findUnclippedPaintedPoint = (shapeEl, stopAtEl, isStroke, visibleBox) => {
+  const findUnclippedPaintedPoint = (shapeEl, stopAtEl, isStroke, visibleBox, preferredX = 0.5) => {
     if (!shapeEl || !visibleBox || typeof shapeEl.getScreenCTM !== "function") return null;
     const ctm = shapeEl.getScreenCTM();
     if (!ctm) return null;
@@ -266,10 +266,11 @@ export const PAGE_PAINT_HELPERS_SOURCE = `
     if (!(bbox.width > 0 && bbox.height > 0)) return null;
     const lp = new DOMPoint(0, 0);
     const fillGridOrder = [5, 4, 6, 3, 7, 2, 8, 1, 9, 0, 10];
+    const xRatios = [preferredX, ...fillGridOrder.map((i) => (i + 0.5) / 11)];
     for (const iy of fillGridOrder) {
       lp.y = bbox.y + bbox.height * ((iy + 0.5) / 11);
-      for (const ix of fillGridOrder) {
-        lp.x = bbox.x + bbox.width * ((ix + 0.5) / 11);
+      for (const rx of xRatios) {
+        lp.x = bbox.x + bbox.width * rx;
         if (!shapeEl.isPointInFill(lp)) continue;
         const sp = lp.matrixTransform(ctm);
         if (isPointInVisibleBox(visibleBox, sp.x, sp.y) && isPointVisibleUnderAncestors(shapeEl, stopAtEl, sp.x, sp.y)) {
@@ -506,67 +507,7 @@ export async function captureLiveRegionBackgroundRgbs(
 }
 
 /**
- * 1440×900 星夜透明渐变回归反例（保留月晕圆、url(#...) 引用与 decor-stop-1 类名，仅将所有 stop 偏移改为 0% 使末位透明 stop 覆盖整段渐变）。
- */
-export async function runTransparentMidnightHaloNegativeCheck(
-  cdp,
-  { evalInPage, buildCollectViewportSampleExpression, evaluateViewportSample, regions, decodePngRgba, readPngRgbAt, deliveredThemes },
-) {
-  const savedOffsets = await evalInPage(
-    cdp,
-    `(() => {
-      const stops = [...document.querySelectorAll('[data-decor-part="midnight-moon"] radialGradient stop')];
-      const prev = stops.map((s) => s.getAttribute("offset") || "");
-      for (const s of stops) s.setAttribute("offset", "0%");
-      return ${WAIT_TWO_FRAMES_EXPR}.then(() => prev);
-    })()`,
-    { awaitPromise: true },
-  );
-  let negSample;
-  try {
-    negSample = await evalInPage(
-      cdp,
-      buildCollectViewportSampleExpression({
-        label: "1440x900 / midnight / /blog#transparent-halo-stops",
-        route: "/blog",
-        theme: "midnight",
-      }),
-    );
-    negSample.measuredRegionBgRgbs = await captureLiveRegionBackgroundRgbs(
-      cdp,
-      evalInPage,
-      negSample,
-      regions,
-      decodePngRgba,
-      readPngRgbAt,
-    );
-  } finally {
-    await evalInPage(
-      cdp,
-      `(() => {
-        const stops = [...document.querySelectorAll('[data-decor-part="midnight-moon"] radialGradient stop')];
-        const prev = ${JSON.stringify(savedOffsets)};
-        stops.forEach((s, i) => s.setAttribute("offset", prev[i] ?? "0%"));
-      })()`,
-    );
-  }
-  if (!((negSample.parts.find((p) => p.name === "midnight-moon")?.channelAlphas?.[1]?.alpha ?? 0) > 0.5)) {
-    throw new Error("透明月晕反例前置不成立：decor-stop-1 计算透明度未被保留");
-  }
-  let caught = null;
-  try {
-    evaluateViewportSample(negSample, { deliveredThemes, requireLiveBg: true });
-  } catch (err) {
-    caught = err;
-  }
-  if (!caught || !/midnight-moon.*渐变.*decor-1.*实测渲染像素.*dRGB=.*< 24/.test(String(caught.message))) {
-    throw new Error(`当星夜月晕 stop 偏移使最终渐变透明时，门禁未按实测像素差拦截: ${caught?.message ?? "no error"}`);
-  }
-  return true;
-}
-
-/**
- * 1440×500 本地矩阵专属矮视口局部底色回归反例：仅在右下 midnight-moon 实际绘制点下方注入局部近黑圆斑，保持固定区域坐标 (92%, 92%) 正常底色。
+ * 1440×500 本地矩阵专属矮视口局部底色回归反例：仅在底部 midnight-horizon 实际首选绘制点（水平 25%，约 x=360px）下方注入局部近黑圆斑，保持固定区域坐标「底边中点」(50%, 100%) 正常底色。
  */
 export async function runLocalShortViewportBgCamouflageCheck(
   cdp,
@@ -577,7 +518,7 @@ export async function runLocalShortViewportBgCamouflageCheck(
     `(() => {
       const s = document.createElement("style");
       s.id = "__wjh-neg-local-spot";
-      s.textContent = "body::before { background: radial-gradient(circle 34px at calc(100% - 44px) calc(100% - 42px), rgb(2, 4, 10) 0%, rgb(2, 4, 10) 100%, transparent 100%), var(--page-background) !important; }";
+      s.textContent = "body::before { background: radial-gradient(circle 60px at 25% calc(100% - 12px), rgb(2, 4, 10) 0%, rgb(2, 4, 10) 100%, transparent 100%), var(--page-background) !important; }";
       document.head.appendChild(s);
       return ${WAIT_TWO_FRAMES_EXPR};
     })()`,
@@ -604,9 +545,9 @@ export async function runLocalShortViewportBgCamouflageCheck(
   } finally {
     await evalInPage(cdp, `document.getElementById("__wjh-neg-local-spot")?.remove();`);
   }
-  const fixedBg = negSample.measuredRegionBgRgbs["右下（矮视口新月）"];
+  const fixedBg = negSample.measuredRegionBgRgbs["底边中点"];
   if (!fixedBg || fixedBg[2] < 40) {
-    throw new Error(`1440×500 局部底色反例意外污染了固定区域坐标 (92%, 92%): ${JSON.stringify(fixedBg)}`);
+    throw new Error(`1440×500 局部底色反例意外污染了固定区域坐标「底边中点」(50%, 100%): ${JSON.stringify(fixedBg)}`);
   }
   let caught = null;
   try {
@@ -614,7 +555,7 @@ export async function runLocalShortViewportBgCamouflageCheck(
   } catch (err) {
     caught = err;
   }
-  if (!caught || !/1440x500.*midnight-moon.*dRGB=.*< 24/.test(String(caught.message))) {
+  if (!caught || !/1440x500.*midnight-horizon.*dRGB=.*< 24/.test(String(caught.message))) {
     throw new Error(`1440×500 本地视口仅篡改主体可绘制点下方底色时未被拦截: ${caught?.message ?? "no error"}`);
   }
   return true;

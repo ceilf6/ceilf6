@@ -389,6 +389,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
     const measurePartComputedChannelAlphas = (partEl, rootEl, visibleBox) => {
       const out = {};
       const modes = {};
+      const preferredX = partEl.dataset.decorPart === "midnight-horizon" ? 0.25 : 0.5;
       for (const el of [partEl, ...partEl.querySelectorAll("*")]) {
         for (const cls of el.classList) {
           if (
@@ -416,7 +417,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
             (!isStroke || strokeW > 0) &&
             isVisiblyRendered(el) &&
             (elBox.width > 0 || elBox.height > 0)
-              ? findUnclippedPaintedPoint(el, rootEl, isStroke, visibleBox)
+              ? findUnclippedPaintedPoint(el, rootEl, isStroke, visibleBox, preferredX)
               : null;
           if (!isStop && !paintedPt) {
             if (!(ch in out)) out[ch] = { alpha: 0, rgb: [0, 0, 0], samplePoint: null };
@@ -457,7 +458,7 @@ export function buildCollectViewportSampleExpression({ label, route, theme }) {
                       isVisiblyRendered(u) &&
                       getComputedStyle(u).fill.includes(gradRef),
                   )
-                  .map((u) => ({ u, pt: findUnclippedPaintedPoint(u, rootEl, false, visibleBox) }))
+                  .map((u) => ({ u, pt: findUnclippedPaintedPoint(u, rootEl, false, visibleBox, preferredX) }))
                   .filter((item) => Boolean(item.pt))
               : [];
             if (userEntries.length === 0) {

@@ -241,13 +241,15 @@ export const DECOR_REGIONS = Object.freeze({
     { id: "左上海鸥", x: 8, y: 6, layers: [4] }, // 海鸥细线
   ],
   midnight: [
-    { id: "右上", x: 90, y: 12, layers: [1, 2] }, // 月晕 + 月面
-    { id: "右下（矮视口新月）", x: 92, y: 92, layers: [1, 2] },
+    // 右上圆月已改为留白区 accent，不进对比度门禁；星夜 surface 主体为全宽底边远近山地平线（带高 clamp(28px,6vh,64px)，带顶约 94%）
+    { id: "底边中点", x: 50, y: 100, layers: [1, 2] }, // 远山 + 近山
+    { id: "左下", x: 8, y: 97, layers: [1, 2] },
+    { id: "右下", x: 92, y: 97, layers: [1, 2] },
   ],
 });
 
-/** 有底边带的主题才会在页脚处叠加装饰（星夜没有底边带） */
-export const FOOTER_LAYERS = Object.freeze({ forest: [1], shore: [1, 2], midnight: [] });
+/** 有底边带的主题会在页脚处叠加装饰（森林草叶带、海滩海浪、星夜远近山地平线） */
+export const FOOTER_LAYERS = Object.freeze({ forest: [1], shore: [1, 2], midnight: [1, 2] });
 
 // ---------- 前景 ----------
 

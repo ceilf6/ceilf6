@@ -123,13 +123,11 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
     seamThemeOverride = null,
     bgPixelRgb = [48, 52, 101],
     bgPixelAt = null,
-    transparentGradient = false,
     scrollbarWidth = 0,
   } = {}) => {
     let curUrl = `${hrefHost}/`;
     let curTheme = "midnight";
     let curVp = { width: 1440, height: 900, mobile: false };
-    let isGradOnlyProbe = false;
     const switchedThemes = [];
     let activeErrors = [];
     return {
@@ -146,10 +144,6 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
             return { identifier: "mock-script" };
           }
           if (method === "Page.captureScreenshot") {
-            if (isGradOnlyProbe) {
-              const gradRgb = transparentGradient ? [48, 52, 101] : [20, 23, 48];
-              return { data: makePngBase64(100, 100, () => gradRgb) };
-            }
             if (typeof bgPixelAt === "function") {
               return { data: makePngBase64(100, 100, (x, y) => bgPixelAt(x, y, curVp)) };
             }
@@ -172,14 +166,6 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
           }
           if (method === "Runtime.evaluate") {
             const expr = String(params.expression || "");
-            if (expr.includes('s.id = "__wjh-grad-only-probe"')) {
-              isGradOnlyProbe = true;
-              return { result: { value: true } };
-            }
-            if (expr.includes('document.getElementById("__wjh-grad-only-probe")?.remove()')) {
-              isGradOnlyProbe = false;
-              return { result: { value: true } };
-            }
             if (expr.includes('localStorage.setItem("wjh-theme"')) {
               const m = expr.match(/wjh_theme=([a-z]+)/);
               if (m) curTheme = m[1];
@@ -229,11 +215,11 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
                     pairs: [
                       {
                         part: isStaticScene
-                          ? "midnight-moon"
+                          ? "midnight-horizon"
                           : renderedTheme === "shore"
                             ? "shore-waves"
                             : "forest-band",
-                        isBand: !isStaticScene,
+                        isBand: true,
                         heroRect: makeRect(0, curVp.height - 54, curVp.width, 54),
                         curtainRect: makeRect(0, curVp.height - 54, curVp.width, 54),
                         animations: isStaticScene
@@ -272,12 +258,9 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
               };
             }
             if (expr.includes("computeAnimationSampleTimes")) {
-              const isXs = curVp.width <= 400;
-              const isShort = curVp.height <= 540;
-              const moonSize = isXs ? 44 : isShort ? 60 : 108;
-              const moonLeft = effectiveClientWidth - moonSize - 8;
-              const moonTop = isShort ? curVp.height - moonSize - 12 : 68;
-              const moonSamplePt = { x: moonLeft + moonSize / 2, y: moonTop + moonSize / 2 };
+              const bandHeight = 54;
+              const horizonRect = makeRect(0, curVp.height - bandHeight, effectiveClientWidth, bandHeight);
+              const horizonSamplePt = { x: Math.round(effectiveClientWidth * 0.25), y: curVp.height - 12 };
               return {
                 result: {
                   value: {
@@ -288,7 +271,7 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
                     innerHeight: curVp.height,
                     clientWidth: effectiveClientWidth,
                     gutter: Math.max(0, Math.floor((effectiveClientWidth - 1200) / 2 - 16)),
-                    decorBandHeight: 54,
+                    decorBandHeight: bandHeight,
                     curtainTop: null,
                     reducedMotion: false,
                     siteHeaderRect: makeRect(0, 0, effectiveClientWidth, 56),
@@ -318,24 +301,19 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
                     ],
                     parts: [
                       {
-                        name: "midnight-moon",
+                        name: "midnight-horizon",
                         kind: "surface",
                         placement: "global",
                         visibility: "visible",
                         display: "block",
-                        isBand: false,
+                        isBand: true,
                         isSpin: false,
-                        baseRect: makeRect(moonLeft, moonTop, moonSize, moonSize),
+                        baseRect: horizonRect,
                         channelAlphas: {
-                          1: {
-                            alpha: 0.55,
-                            rgb: [2, 5, 14],
-                            samplePoint: moonSamplePt,
-                            isGradientStop: true,
-                          },
-                          2: { alpha: 0.7, rgb: [1, 3, 10], samplePoint: moonSamplePt },
+                          1: { alpha: 0.55, rgb: [2, 5, 14], samplePoint: horizonSamplePt },
+                          2: { alpha: 0.7, rgb: [1, 3, 10], samplePoint: horizonSamplePt },
                         },
-                        phaseRects: [makeRect(moonLeft, moonTop, moonSize, moonSize)],
+                        phaseRects: [horizonRect],
                         hitInsideDecor: false,
                       },
                       ...(effectiveClientWidth >= 1328
@@ -381,7 +359,6 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
         assert.equal(opts.requireLiveBg, true);
         assert.ok(sample.measuredRegionBgRgbs);
         assert.deepEqual(sample.parts[0].channelAlphas[1].measuredBgRgb, [48, 52, 101]);
-        assert.deepEqual(sample.parts[0].channelAlphas[1].measuredRenderedRgb, [20, 23, 48]);
         evaluatedSamples.push(sample);
       },
     },
@@ -496,10 +473,10 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
     /请求主题 \(midnight\) 下采到其他主题图元: forest-fern/,
   );
 
-  // 6) 公网模式局部底色回归反例：固定区域坐标 (90%, 12%) 保持 [48, 52, 101]，仅篡改主体 samplePoint 局部像素为 [2, 4, 10]
+  // 6) 公网模式局部底色回归反例：固定区域坐标「底边中点」(50%, 100%) 及「左下」「右下」保持 [48, 52, 101]，仅篡改主体 samplePoint (px≈25, py>=96) 局部像素为 [2, 4, 10]
   const seenLocalizedRegionBgs = [];
   const mockLocalizedCamouflage = createMockRemoteCdp({
-    bgPixelAt: (px, py) => (px >= 92 && py >= 13 ? [2, 4, 10] : [48, 52, 101]),
+    bgPixelAt: (px, py) => (px >= 22 && px <= 28 && py >= 96 ? [2, 4, 10] : [48, 52, 101]),
   });
   await assert.rejects(
     () =>
@@ -511,20 +488,23 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
           launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
           connectCdp: async () => mockLocalizedCamouflage.cdp,
           evaluateViewportSample: (sample, opts) => {
-            seenLocalizedRegionBgs.push(sample.measuredRegionBgRgbs["右上"]);
+            seenLocalizedRegionBgs.push({ ...sample.measuredRegionBgRgbs });
             return evaluateViewportSample(sample, opts);
           },
         },
       }),
-    /midnight-moon.*decor-(?:1|2).*相对底色 rgb\(2,4,10\) 色差 dRGB=.*< 24/,
+    /midnight-horizon.*decor-(?:1|2).*相对底色 rgb\(2,4,10\) 色差 dRGB=.*< 24/,
   );
-  assert.deepEqual(seenLocalizedRegionBgs[0], [48, 52, 101]);
+  assert.deepEqual(seenLocalizedRegionBgs[0]["底边中点"], [48, 52, 101]);
+  assert.deepEqual(seenLocalizedRegionBgs[0]["左下"], [48, 52, 101]);
+  assert.deepEqual(seenLocalizedRegionBgs[0]["右下"], [48, 52, 101]);
 
   // 7) 默认本地 CLI 模式（无 --url=）：仅在本地矩阵专属视口 1024×768 修改主体取样点下方背景（固定区域坐标与其他视口均正常），CLI 验收必败
+  const seenLocal1024RegionBgs = [];
   const mockLocalOnlyCamouflage = createMockRemoteCdp({
     hrefHost: "http://127.0.0.1:43210",
     bgPixelAt: (px, py, vp) =>
-      vp.width === 1024 && vp.height === 768 && px >= 92 && py >= 14 ? [2, 4, 10] : [48, 52, 101],
+      vp.width === 1024 && vp.height === 768 && px >= 22 && px <= 28 && py >= 96 ? [2, 4, 10] : [48, 52, 101],
   });
   const localCliErrors = [];
   const localCliExit = await runThemeDecorCli(
@@ -538,30 +518,23 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
             startStaticDistServer: async () => ({ origin: "http://127.0.0.1:43210", close: async () => {} }),
             launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
             connectCdp: async () => mockLocalOnlyCamouflage.cdp,
+            evaluateViewportSample: (sample, evalOpts) => {
+              if (sample.innerWidth === 1024 && sample.innerHeight === 768) {
+                seenLocal1024RegionBgs.push({ ...sample.measuredRegionBgRgbs });
+              }
+              return evaluateViewportSample(sample, evalOpts);
+            },
           },
         }),
       error: (err) => localCliErrors.push(String(err?.message ?? err)),
     },
   );
   assert.equal(localCliExit, 1);
-  assert.match(localCliErrors.join("\n"), /1024x768.*midnight-moon.*相对底色 rgb\(2,4,10\) 色差 dRGB=.*< 24/);
-
-  // 8) 星夜月晕透明渐变回归反例：保留月晕圆、渐变引用与正 stop-opacity，但最终渲染像素与底色相同，门禁必须拒绝
-  const mockTransparentHalo = createMockRemoteCdp({ transparentGradient: true });
-  await assert.rejects(
-    () =>
-      runThemeDecorVerification({
-        distDir: "/no",
-        targetUrl: "https://www.wangjinghong.com",
-        deliveredThemes: ["midnight"],
-        _deps: {
-          launchChromeWithCdp: async () => ({ wsUrl: "ws://mock", onExit: () => {}, cleanup: async () => {} }),
-          connectCdp: async () => mockTransparentHalo.cdp,
-          evaluateViewportSample,
-        },
-      }),
-    /midnight-moon.*渐变.*decor-1 在取样点实测渲染像素.*dRGB=0\.00 < 24/,
-  );
+  assert.match(localCliErrors.join("\n"), /1024x768.*midnight-horizon.*相对底色 rgb\(2,4,10\) 色差 dRGB=.*< 24/);
+  assert.ok(seenLocal1024RegionBgs.length > 0);
+  assert.deepEqual(seenLocal1024RegionBgs[0]["底边中点"], [48, 52, 101]);
+  assert.deepEqual(seenLocal1024RegionBgs[0]["左下"], [48, 52, 101]);
+  assert.deepEqual(seenLocal1024RegionBgs[0]["右下"], [48, 52, 101]);
 
   // 9) 公网 _cw 视口（含 10px 占布局宽度滚动条）：主矩阵与窗帘交界专项均补偿并断言实测 clientWidth === 1328
   const cwSeenWidths = [];

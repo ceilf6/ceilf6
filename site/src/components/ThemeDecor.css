@@ -150,19 +150,12 @@
   height: auto;
 }
 
-/* 星夜常驻蚀月剪影（surface，独立四档规则）与严格同心亮月牙芯（accent） */
-.decor-moon-surface {
-  top: 68px;
-  right: 12px;
-  width: min(12vw, 112px);
-  height: auto;
-}
-
-.decor-moon-core {
-  top: 110px;
-  right: 54px;
-  width: 28px;
-  height: 28px;
+/* 星夜右上固定白亮圆月（accent，56×56 含柔光晕，月面直径 40px，不随视口变形） */
+.decor-moon {
+  top: 84px;
+  right: 6px;
+  width: 56px;
+  height: 56px;
 }
 
 /* 亮点：只出现在外侧留白带内，水平位置由 TSX 按 --decor-gutter 计算 */
@@ -211,17 +204,6 @@
   fill-opacity: calc(var(--decor-a1) * 0.6);
 }
 
-/* 星夜蚀月暗晕径向渐变停靠点（严格遵循 --decor-a1 上限契约） */
-.decor-stop-1 {
-  stop-color: rgb(var(--decor-1-rgb));
-  stop-opacity: var(--decor-a1);
-}
-
-.decor-stop-1-fade {
-  stop-color: rgb(var(--decor-1-rgb));
-  stop-opacity: calc(var(--decor-a1) * 0);
-}
-
 .decor-stroke-3 {
   fill: none;
   stroke: rgb(var(--decor-3-rgb));
@@ -244,6 +226,29 @@
 
 .decor-glow--halo {
   fill-opacity: 0.25;
+}
+
+.decor-glow--moon-halo {
+  stop-color: rgb(var(--decor-moon-rgb));
+  stop-opacity: 0.28;
+}
+
+.decor-glow--moon-halo-fade {
+  stop-color: rgb(var(--decor-moon-rgb));
+  stop-opacity: 0;
+}
+
+.decor-glow--moon-disk {
+  stop-color: rgb(var(--decor-moon-rgb));
+}
+
+.decor-glow--moon-limb {
+  stop-color: rgb(var(--decor-moon-limb-rgb));
+}
+
+.decor-glow--mare {
+  fill: rgb(var(--decor-moon-mare-rgb));
+  fill-opacity: 0.35;
 }
 
 /* ---------- 动画（只动 transform 与 opacity） ---------- */
@@ -334,14 +339,9 @@
     left: 12px;
     width: 64px;
   }
-
-  .decor-moon-surface {
-    right: 8px;
-    width: 68px;
-  }
 }
 
-/* <= 400px：每个场景只保留专属主体（森林草叶+蕨叶、海滩海浪+遮阳伞、星夜小新月 <= 48px） */
+/* <= 400px：每个场景只保留专属主体（森林草叶+蕨叶、海滩海浪+遮阳伞、星夜底部远近山地平线） */
 @media (max-width: 400px) {
   .decor-hide-xs {
     display: none;
@@ -350,15 +350,9 @@
   .decor-corner {
     height: min(96px, 24vh);
   }
-
-  .decor-moon-surface {
-    top: 64px;
-    right: 8px;
-    width: 44px;
-  }
 }
 
-/* 矮视口（横屏手机等）：隐藏上角图元，角部主体收窄；星夜月面移至右下角防止退化为空场景 */
+/* 矮视口（横屏手机等）：隐藏上角 surface 图元，角部主体收窄；底边带（含星夜地平线）与留白圆月保持原有规则 */
 @media (max-height: 540px) {
   .decor-top,
   .decor-sun-surface,
@@ -369,14 +363,5 @@
   .decor-corner {
     height: min(80px, 24vh);
     max-width: min(9vw, 72px);
-  }
-
-  .decor-moon-surface {
-    top: auto;
-    bottom: 12px;
-    right: 12px;
-    width: min(9vw, 64px);
-    max-height: 72px;
-    display: block;
   }
 }
