@@ -177,7 +177,21 @@ elif _IS_TEST_COMMAND and _RAW_TEST_SQLITE_FILE:
     _protected_runtime_paths = {(BASE_DIR / "var" / "db.sqlite3").resolve()}
     if _RUNTIME.sqlite_name != ":memory:":
         _protected_runtime_paths.add(Path(_RUNTIME.sqlite_name).resolve())
-    if _resolved_test_sqlite in _protected_runtime_paths:
+
+    def _collides_with_runtime_db(candidate: Path, protected: Path) -> bool:
+        if candidate == protected:
+            return True
+        try:
+            if candidate.exists() and protected.exists():
+                return os.path.samefile(candidate, protected)
+        except OSError:
+            return False
+        return False
+
+    if any(
+        _collides_with_runtime_db(_resolved_test_sqlite, p)
+        for p in _protected_runtime_paths
+    ):
         raise ImproperlyConfigured(
             "DJANGO_TEST_SQLITE_FILE must not resolve to the runtime SQLITE_PATH."
         )

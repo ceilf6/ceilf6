@@ -31,6 +31,7 @@ def _build_query_href(
     end_iso: str,
     selected_path: str,
     unlisted_page: int = 1,
+    explicit_unlisted_page: bool = False,
 ) -> str:
     params: dict[str, str] = {"range": range_key}
     if range_key == "custom":
@@ -38,7 +39,7 @@ def _build_query_href(
         params["end"] = end_iso
     if selected_path and selected_path != SITEWIDE_ROLLUP_PATH:
         params["path"] = selected_path
-    if unlisted_page > 1:
+    if unlisted_page > 1 or explicit_unlisted_page:
         params["unlisted_page"] = str(unlisted_page)
     return f"?{urlencode(params)}"
 
@@ -140,6 +141,7 @@ def analytics_dashboard_view(
             end_iso=end_iso,
             selected_path=report.selected_path,
             unlisted_page=report.unlisted.page - 1,
+            explicit_unlisted_page=True,
         )
         if report.unlisted.page > 1
         else None

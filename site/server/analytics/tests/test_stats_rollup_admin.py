@@ -876,6 +876,32 @@ class AdminAnalyticsDashboardTests(TestCase):
         )
         self.assertIn("site_uv=8 site_pv=9 pv_per_uv=1.13", ratio_cli.getvalue())
 
+        # Unlisted pagination from page 2 back to page 1 preserves `unlisted_page=1` and `<details ... open>` (`r04-seat02-R3`)!
+        for idx in range(52):
+            _mk_visit(
+                day=yesterday,
+                path=f"/blog/page-nav-{idx:03d}",
+                vid_seed=300 + idx,
+                views=1,
+            )
+        p2_resp = self.client.get(
+            self.dashboard_url,
+            {
+                "range": "custom",
+                "start": yesterday.isoformat(),
+                "end": yesterday.isoformat(),
+                "unlisted_page": "2",
+            },
+        )
+        self.assertEqual(p2_resp.status_code, 200)
+        prev_href = p2_resp.context["unlisted_prev_href"]
+        self.assertIsNotNone(prev_href)
+        self.assertIn("unlisted_page=1", prev_href)
+        p1_from_prev = self.client.get(f"{self.dashboard_url}{prev_href}")
+        self.assertEqual(p1_from_prev.status_code, 200)
+        self.assertTrue(p1_from_prev.context["unlisted_default_open"])
+        self.assertContains(p1_from_prev, '<details style="margin-top: 12px;" open>')
+
 
 @override_settings(
     VALID_NOTE_SLUGS=frozenset({"listed-a"}),
@@ -937,6 +963,22 @@ class AutocommitInMemoryInspectReadOnlyGuardTests(TransactionTestCase):
             stdout=raw_buf,
         )
         self.assertIn("path=*\tuv=1\tpv=5", raw_buf.getvalue())
+
+        # Direct `build_analytics_report` call on `:memory:` ALSO enforces `PRAGMA query_only=ON` inside snapshot (`r04-seat02-R2`)!
+        observed_query_only: list[int] = []
+
+        def check_mid_query_only() -> None:
+            assert conn.connection is not None
+            mid_row = conn.connection.execute("PRAGMA query_only;").fetchone()
+            observed_query_only.append(int(mid_row[0]))
+
+        direct_rep = build_analytics_report(
+            start=target_day,
+            end=target_day,
+            _snapshot_mid_hook=check_mid_query_only,
+        )
+        self.assertEqual(direct_rep.overview.pv, 5)
+        self.assertEqual(observed_query_only, [1])
 
         assert conn.connection is not None
         qo_row = conn.connection.execute("PRAGMA query_only;").fetchone()

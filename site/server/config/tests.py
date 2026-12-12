@@ -928,6 +928,32 @@ class RuntimeSettingsSecurityTests(SimpleTestCase):
                 runtime_db.read_bytes(), b"sentinel-runtime-sqlite-payload"
             )
 
+            # 3b. `samefile()` collision protection (hardlink on Linux/macOS + case-variant alias on case-insensitive FS, `r04-seat02-R1`)
+            hardlink_alias = tmp_path / "hardlink-runtime-alias.sqlite3"
+            os.link(runtime_db, hardlink_alias)
+            samefile_candidates = [hardlink_alias]
+            case_alias = tmp_path / "RUNTIME-PROD.sqlite3"
+            if case_alias.exists() and os.path.samefile(case_alias, runtime_db):
+                samefile_candidates.append(case_alias)
+            for alias_candidate in samefile_candidates:
+                env_samefile = _isolated_env(
+                    tmp_path,
+                    DJANGO_DEBUG="true",
+                    SQLITE_PATH=str(runtime_db),
+                    DJANGO_TEST_SQLITE_FILE=str(alias_candidate),
+                )
+                samefile_proc = _run_manage(
+                    "test",
+                    "--noinput",
+                    "analytics.tests.test_snapshot",
+                    env=env_samefile,
+                )
+                self.assertNotEqual(samefile_proc.returncode, 0)
+                self.assertIn("DJANGO_TEST_SQLITE_FILE", samefile_proc.stderr)
+                self.assertEqual(
+                    runtime_db.read_bytes(), b"sentinel-runtime-sqlite-payload"
+                )
+
             # 4. `manage.py test` WITHOUT DJANGO_TEST_SQLITE_FILE uses `default` read alias even when SQLITE_PATH is a file
             env_file_sqlite_test = _isolated_env(
                 tmp_path,
