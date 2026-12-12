@@ -468,6 +468,9 @@ test("6) 门禁反向自检：移出 :root 到嵌套选择器、非规范主题�
   assert.ok(findUnresolvedVarRefs(fallbackRules).some((m) => m.includes("禁止在账号模板 var() 中提供回退值")));
 });
 
+const OPAQUE_RAW_ACCENT_RE =
+  /(?:var\(\s*--accent-(?:gold|dawn)(?:-(?!rgb\b)[a-z0-9-]+)?\s*\)|rgb\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*\)|rgba\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*,\s*1(?:\.0+)?\s*\))/i;
+
 export function findTemplateButtonTokenViolations(rulesByTemplate) {
   const violations = [];
   let hasPrimaryBaseBg = false;
@@ -490,11 +493,10 @@ export function findTemplateButtonTokenViolations(rulesByTemplate) {
           (decl.prop === "background" ||
             decl.prop === "background-color" ||
             decl.prop === "background-image") &&
-          (/gradient\s*\(/i.test(decl.value) ||
-            /var\(\s*--accent-(?:gold|dawn)/i.test(decl.value))
+          (/gradient\s*\(/i.test(decl.value) || OPAQUE_RAW_ACCENT_RE.test(decl.value))
         ) {
           violations.push(
-            `${rel}:${decl.line} (${sel}) 按钮背景禁止手写渐变或直接绑定 --accent-gold/--accent-dawn，必须复用 --btn-primary-* 或 --action-btn-*: ${decl.value}`,
+            `${rel}:${decl.line} (${sel}) 按钮背景禁止手写渐变或直接绑定不透明 --accent-gold/--accent-dawn，必须复用 --btn-primary-* 或 --action-btn-*: ${decl.value}`,
           );
         }
       }
@@ -551,4 +553,16 @@ test("7) 账号模板主/次按钮统一接入 --btn-primary-* 与 --action-btn-
   assert.ok(violations.some((v) => v.includes("禁止手写渐变")));
   assert.ok(violations.some((v) => v.includes("var(--btn-primary-bg)")));
   assert.ok(violations.some((v) => v.includes("var(--btn-primary-shadow)")));
+
+  const rgbaOneMap = new Map(rulesByTemplate);
+  rgbaOneMap.set(
+    SETTINGS_HTML_REL,
+    extractHtmlStyleRules(
+      "<style>button.custom-cta { background: rgba(var(--accent-gold-rgb), 1.0); } button.translucent-pill { background: rgba(var(--accent-gold-rgb), 0.14); }</style>",
+      SETTINGS_HTML_REL,
+    ),
+  );
+  const rgbaViolations = findTemplateButtonTokenViolations(rgbaOneMap);
+  assert.equal(rgbaViolations.length, 1);
+  assert.ok(rgbaViolations[0].includes("button.custom-cta"));
 });

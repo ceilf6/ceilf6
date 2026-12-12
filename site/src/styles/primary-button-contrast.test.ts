@@ -227,21 +227,55 @@ export function evaluatePrimaryButtonTransitionContract(
   return violations;
 }
 
+/** 按顶层逗号切分选择器分支（忽略 :not(...) 等括号内的逗号） */
+function splitSelectorBranches(selector: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i];
+    if (ch === "(" || ch === "[") depth++;
+    else if ((ch === ")" || ch === "]") && depth > 0) depth--;
+    else if (ch === "," && depth === 0) {
+      const s = selector.slice(start, i).trim();
+      if (s) out.push(s);
+      start = i + 1;
+    }
+  }
+  const tail = selector.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+const SPA_ACTION_CONTROL_BRANCH_RE =
+  /(?:-(?:btn(?:-[a-z0-9]+)*|submit(?:-[a-z0-9]+)*|back|back-link|repo-link|netease-link|refresh)|\.original-link|\.site-header-login|\.tokensig-var-pill|(?:^|[\s>+~])button(?:\.[a-z0-9_-]+)*)$/i;
+
+const OPAQUE_RAW_ACCENT_RE =
+  /(?:var\(\s*--accent-(?:gold|dawn)(?:-(?!rgb\b)[a-z0-9-]+)?\s*\)|rgb\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*\)|rgba\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*,\s*1(?:\.0+)?\s*\))/i;
+
 /**
- * 扫描全站前端 CSS 按钮选择器（`*-btn*`、`*-submit*`、`button`），禁止绕过 `--btn-primary-*` / `--action-btn-*`
- * 直接手写 `gradient(...)` 或将背景设为不透明 `--accent-gold*` / `--accent-dawn*`。
+ * 扫描全站前端 CSS 操作按钮与导航动作控件选择器（对齐 color-tokens.test.ts 操作控件集合并覆盖 `*-submit*`、`button`），
+ * 禁止绕过 `--btn-primary-*` / `--action-btn-*` 直接手写 `gradient(...)` 或将背景设为不透明 `--accent-gold*` / `--accent-dawn*`（含 alpha=1 的 rgba）。
  */
 export function findSpaAdhocPrimaryButtonViolations(
   rulesByFile: ReadonlyMap<string, ReturnType<typeof parseCssRules>>,
 ): string[] {
   const violations: string[] = [];
-  const btnSelectorRe = /(?:^|[.#\s>+~])(?:button\b|[a-z0-9_-]*-(?:btn|submit)(?:-[a-z0-9_-]+)*)(?=$|[:.[\s>+~])/i;
 
   for (const [rel, rules] of rulesByFile.entries()) {
     if (rel === "src/styles/tokens.css") continue;
     for (const rule of rules) {
-      if (/::(?:before|after)\b/i.test(rule.selector)) continue;
-      if (!btnSelectorRe.test(rule.selector)) continue;
+      const branches = splitSelectorBranches(rule.selector);
+      const hitsActionControl = branches.some((b) => {
+        if (/::(?:before|after)\b/i.test(b)) return false;
+        const base = b
+          .replace(/:not\([^)]*\)/g, "")
+          .replace(/:[a-z-]+(?:\([^)]*\))?/gi, "")
+          .replace(/\[[^\]]*\]/g, "")
+          .trim();
+        return SPA_ACTION_CONTROL_BRANCH_RE.test(base);
+      });
+      if (!hitsActionControl) continue;
 
       for (const decl of rule.declarations) {
         if (
@@ -253,13 +287,10 @@ export function findSpaAdhocPrimaryButtonViolations(
         }
         const val = decl.value.trim();
         const usesRawGradient = /gradient\s*\(/i.test(val);
-        const usesOpaqueRawAccent =
-          /(?:^|\s)(?:var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?\s*\)|rgb\(\s*var\(\s*--accent-(?:gold|dawn)(?:-[a-z0-9-]+)?-rgb\s*\)\s*\))/i.test(
-            val,
-          );
+        const usesOpaqueRawAccent = OPAQUE_RAW_ACCENT_RE.test(val);
         if (usesRawGradient || usesOpaqueRawAccent) {
           violations.push(
-            `${rel}:${decl.line} (${rule.selector}) 按钮背景禁止绕过 --btn-primary-* / --action-btn-* 手写渐变或不透明强调色: ${val}`,
+            `${rel}:${decl.line} (${rule.selector}) 操作按钮背景禁止绕过 --btn-primary-* / --action-btn-* 手写渐变或不透明强调色: ${val}`,
           );
         }
       }
@@ -376,14 +407,19 @@ describe("主操作按钮金属渐变与纯色令牌对比度及过渡契约门�
     }
     expect(findSpaAdhocPrimaryButtonViolations(rulesByFile)).toEqual([]);
 
-    const fakeCss =
-      ".fake-submit-btn { background: linear-gradient(135deg, var(--accent-gold) 0%, var(--accent-dawn) 100%); } .fake-cta-submit { background: var(--accent-gold); }";
+    const fakeCss = [
+      ".fake-submit-btn { background: linear-gradient(135deg, var(--accent-gold) 0%, var(--accent-dawn) 100%); }",
+      ".fake-cta-submit { background: var(--accent-gold); }",
+      ".creation-online-refresh { background: linear-gradient(135deg, var(--accent-gold), var(--accent-dawn)); }",
+      ".creation-stage-play-btn:hover { background: rgba(var(--accent-gold-rgb), 1); }",
+      ".creation-stage-play-btn { background: rgba(var(--accent-gold-rgb), 0.12); }",
+    ].join(" ");
     const badRules = new Map([
       [
         "src/pages/Fake.css",
         parseCssRules(fakeCss, 0, "src/pages/Fake.css", null, buildLineStarts(fakeCss)),
       ],
     ]);
-    expect(findSpaAdhocPrimaryButtonViolations(badRules)).toHaveLength(2);
+    expect(findSpaAdhocPrimaryButtonViolations(badRules)).toHaveLength(4);
   });
 });
