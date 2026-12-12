@@ -1,4 +1,4 @@
-/* 逐字迁移自旧 index.html <style> 的 .icp-footer 全系规则 */
+/* 页脚备案号与隐私友好的访问统计说明折叠面板（全部颜色均引用 tokens.css 设计变量） */
 
 .icp-footer {
   text-align: center;
@@ -8,23 +8,73 @@
   z-index: 1;
 }
 
-.icp-footer a {
+.icp-footer-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.icp-footer a,
+.icp-privacy-summary {
   color: var(--footer-fg);
   opacity: var(--footer-opacity);
   font-size: 12px;
   text-decoration: none;
+  cursor: pointer;
+  list-style: none;
   transition:
     opacity 0.25s ease,
     color 0.25s ease;
 }
 
-.icp-footer a:hover {
+.icp-privacy-summary::-webkit-details-marker {
+  display: none;
+}
+
+.icp-footer-sep {
+  color: var(--footer-fg);
+  opacity: var(--footer-opacity);
+  font-size: 12px;
+  user-select: none;
+}
+
+.icp-footer a:hover,
+.icp-privacy-summary:hover {
   color: var(--accent-gold);
   opacity: 0.9;
 }
 
-.icp-footer a:focus-visible {
+.icp-footer a:focus-visible,
+.icp-privacy-summary:focus-visible {
   outline: 2px solid var(--accent-gold);
   outline-offset: 3px;
   border-radius: 4px;
+}
+
+.icp-privacy {
+  display: inline-block;
+}
+
+.icp-privacy[open] {
+  flex-basis: 100%;
+}
+
+.icp-privacy-panel {
+  max-width: 620px;
+  margin: 10px auto 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--panel-border);
+  background: var(--panel-bg);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.65;
+  text-align: left;
+}
+
+.icp-privacy-panel code {
+  color: var(--text-main);
+  font-size: 11.5px;
 }
