@@ -114,6 +114,49 @@ def _parse_env(path: Path) -> dict[str, str]:
             out[k] = v
     return out
 
+if action == "daemon-reload":
+    unit_src = SANDBOX / "etc" / "systemd" / "system" / "wangjinghong-api.service"
+    loaded_dst = SANDBOX / "systemd_loaded_unit.service"
+    if unit_src.is_file():
+        loaded_dst.write_text(unit_src.read_text(encoding="utf-8"), encoding="utf-8")
+    raise SystemExit(0)
+
+if action == "reload":
+    if svc == "nginx":
+        if (SANDBOX / "fail_nginx_reload").exists():
+            sys.stderr.write("simulated nginx reload failure\n")
+            raise SystemExit(1)
+        raise SystemExit(0)
+    raise SystemExit(2)
+
+if action == "show":
+    svc_arg = sys.argv[-1]
+    unit_src = SANDBOX / "etc" / "systemd" / "system" / f"{{svc_arg}}.service"
+    loaded_dst = SANDBOX / "systemd_loaded_unit.service"
+    disk_text = unit_src.read_text(encoding="utf-8") if unit_src.is_file() else ""
+    loaded_text = loaded_dst.read_text(encoding="utf-8") if loaded_dst.is_file() else ""
+    need_reload = "yes" if disk_text != loaded_text else "no"
+    # Extract collapsed ExecStart from loaded_text
+    exec_lines: list[str] = []
+    collecting = False
+    for raw_l in loaded_text.splitlines():
+        s_l = raw_l.strip()
+        if s_l.startswith("ExecStart="):
+            collecting = True
+            part = s_l[len("ExecStart="):]
+        elif collecting:
+            part = s_l
+        else:
+            continue
+        if part.endswith("\\"):
+            exec_lines.append(part[:-1].strip())
+        else:
+            exec_lines.append(part.strip())
+            collecting = False
+    sys.stdout.write(f"NeedDaemonReload={{need_reload}}\n")
+    sys.stdout.write(f"ExecStart={{' '.join(exec_lines)}}\n")
+    raise SystemExit(0)
+
 if action == "stop":
     if (SANDBOX / "fail_stop").exists():
         sys.stderr.write("simulated systemctl stop failure\n")
@@ -266,6 +309,62 @@ class DeploySandbox:
             encoding="utf-8",
         )
         self.systemctl_bin.chmod(0o755)
+
+        self.systemd_unit_path = (
+            self.root / "etc" / "systemd" / "system" / "wangjinghong-api.service"
+        )
+        self.nginx_snippet_path = (
+            self.root / "etc" / "nginx" / "snippets" / "wangjinghong-api.conf"
+        )
+        self.nginx_main_conf = self.root / "etc" / "nginx" / "nginx.conf"
+        self.systemd_unit_path.parent.mkdir(parents=True, exist_ok=True)
+        self.nginx_snippet_path.parent.mkdir(parents=True, exist_ok=True)
+
+        default_unit_text = (
+            (DEPLOY_DIR / "wangjinghong-api.service")
+            .read_text(encoding="utf-8")
+            .replace("/opt/wangjinghong", str(self.app_root))
+        )
+        self.systemd_unit_path.write_text(default_unit_text, encoding="utf-8")
+        (self.root / "systemd_loaded_unit.service").write_text(
+            default_unit_text, encoding="utf-8"
+        )
+        self.nginx_snippet_path.write_text(
+            (DEPLOY_DIR / "nginx-wangjinghong.conf").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        self.nginx_main_conf.write_text(
+            f"http {{\n  server {{\n    include {self.nginx_snippet_path};\n  }}\n}}\n",
+            encoding="utf-8",
+        )
+
+        self.nginx_bin = self.bin_dir / "nginx"
+        self.nginx_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import re, sys\n"
+            "from pathlib import Path\n"
+            f"main_conf = Path({str(self.nginx_main_conf)!r})\n"
+            "if not main_conf.is_file():\n"
+            "    sys.stderr.write('nginx: main.conf missing\\n')\n"
+            "    raise SystemExit(1)\n"
+            "text = main_conf.read_text(encoding='utf-8')\n"
+            "out = []\n"
+            "for line in text.splitlines():\n"
+            "    m = re.match(r'^\\s*include\\s+([^;]+);\\s*$', line)\n"
+            "    if m:\n"
+            "        inc = Path(m.group(1).strip())\n"
+            "        if not inc.is_file():\n"
+            "            sys.stderr.write(f'nginx: include missing {inc}\\n')\n"
+            "            raise SystemExit(1)\n"
+            "        out.append(inc.read_text(encoding='utf-8'))\n"
+            "    else:\n"
+            "        out.append(line)\n"
+            "if '-T' in sys.argv[1:]:\n"
+            "    sys.stdout.write('\\n'.join(out) + '\\n')\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        self.nginx_bin.chmod(0o755)
 
     def write_env_file(self, *, mode: int = 0o600) -> None:
         body = (

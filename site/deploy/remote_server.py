@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import os
+import re
 from shlex import quote as shlex_quote
 import shutil
 import stat
@@ -229,71 +230,240 @@ def _validate_analytics_env_preflight(
         )
 
 
+def _strip_nginx_comments(nginx_text: str) -> str:
+    """Strip `#` line comments from Nginx config while preserving quoted literals."""
+    out_lines: list[str] = []
+    for raw_line in nginx_text.splitlines():
+        in_single = False
+        in_double = False
+        escaped = False
+        buf: list[str] = []
+        for ch in raw_line:
+            if escaped:
+                buf.append(ch)
+                escaped = False
+                continue
+            if ch == "\\" and (in_single or in_double):
+                buf.append(ch)
+                escaped = True
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                buf.append(ch)
+                continue
+            if ch == '"' and not in_single:
+                in_double = not in_double
+                buf.append(ch)
+                continue
+            if ch == "#" and not in_single and not in_double:
+                break
+            buf.append(ch)
+        out_lines.append("".join(buf))
+    return "\n".join(out_lines)
+
+
+def _extract_nginx_location_blocks(
+    clean_nginx: str,
+) -> list[tuple[str, int, str]]:
+    """Extract `(normalized_header, start_offset, top_level_directives)` for each `location ... { ... }` block."""
+    blocks: list[tuple[str, int, str]] = []
+    loc_re = re.compile(r"(?:^|[;{}])\s*(location\s+[^{;]+?)\s*\{", re.MULTILINE)
+    pos = 0
+    while True:
+        match = loc_re.search(clean_nginx, pos)
+        if match is None:
+            break
+        header = " ".join(match.group(1).split())
+        brace_open = clean_nginx.find("{", match.start(1))
+        depth = 1
+        idx = brace_open + 1
+        top_level_chars: list[str] = []
+        in_single = False
+        in_double = False
+        escaped = False
+        while idx < len(clean_nginx) and depth > 0:
+            ch = clean_nginx[idx]
+            if escaped:
+                if depth == 1:
+                    top_level_chars.append(ch)
+                escaped = False
+                idx += 1
+                continue
+            if ch == "\\" and (in_single or in_double):
+                if depth == 1:
+                    top_level_chars.append(ch)
+                escaped = True
+                idx += 1
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+            elif not in_single and not in_double:
+                if ch == "{":
+                    depth += 1
+                    idx += 1
+                    continue
+                if ch == "}":
+                    depth -= 1
+                    idx += 1
+                    continue
+            if depth == 1:
+                top_level_chars.append(ch)
+            idx += 1
+        if depth == 0:
+            blocks.append((header, match.start(1), "".join(top_level_chars)))
+        pos = brace_open + 1
+    return blocks
+
+
 def _has_collect_access_log_off(nginx_text: str) -> bool:
-    api_idx = nginx_text.find("location ^~ /api/")
-    search_region = nginx_text[:api_idx] if api_idx >= 0 else nginx_text
-    for marker in (
+    """Verify both exact `/api/analytics/collect/` and `/api/analytics/collect` blocks disable access_log and error_log."""
+    cleaned = _strip_nginx_comments(nginx_text)
+    blocks = _extract_nginx_location_blocks(cleaned)
+    api_offsets = [
+        offset
+        for header, offset, _ in blocks
+        if header == "location ^~ /api/"
+    ]
+    required_headers = {
         "location = /api/analytics/collect/",
         "location = /api/analytics/collect",
-        "location ^~ /api/analytics/collect",
-    ):
-        idx = search_region.find(marker)
-        if idx < 0:
+    }
+    matched_headers: set[str] = set()
+    for header, offset, top_body in blocks:
+        if header not in required_headers:
             continue
-        brace_open = search_region.find("{", idx)
-        brace_close = (
-            search_region.find("}", brace_open) if brace_open >= 0 else -1
+        if api_offsets and offset >= min(api_offsets):
+            continue
+        statements = {
+            " ".join(stmt.split())
+            for stmt in top_body.split(";")
+            if stmt.strip()
+        }
+        has_access_off = "access_log off" in statements
+        has_error_null = any(
+            stmt.startswith("error_log /dev/null") for stmt in statements
         )
-        if brace_open >= 0 and brace_close > brace_open:
-            block = search_region[brace_open:brace_close]
-            if "access_log off;" in block:
-                return True
-    return False
+        if has_access_off and has_error_null:
+            matched_headers.add(header)
+    return matched_headers == required_headers
+
+
+def _resolve_host_etc_root(etc_env: Path) -> Path:
+    resolved_env = etc_env.resolve()
+    if (
+        len(resolved_env.parents) >= 2
+        and resolved_env.parent.parent.name == "etc"
+    ):
+        return resolved_env.parent.parent
+    return Path("/etc")
+
+
+def _resolve_effective_nginx_bin(cfg: DeployConfig) -> str:
+    if cfg.nginx_bin != "nginx":
+        return cfg.nginx_bin
+    sys_bin_path = Path(cfg.systemctl_bin)
+    if sys_bin_path.is_absolute():
+        sibling = sys_bin_path.parent / "nginx"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return str(sibling)
+    return cfg.nginx_bin
 
 
 def _validate_analytics_host_logging_preflight(
     cfg: DeployConfig, *, staged_server: Path
 ) -> None:
-    """Ensure systemd unit and Nginx snippet already suppress `/api/analytics/collect/` access logs before opening traffic."""
+    """Fail-closed check of BOTH on-disk and runtime-loaded systemd/Nginx log suppression before opening traffic."""
     if not (staged_server / "analytics").is_dir():
         return
-    is_default_prod_root = cfg.app_root.resolve() == DEFAULT_APP_ROOT.resolve()
-    unit_path = cfg.systemd_unit_path
-    if unit_path is None and is_default_prod_root:
-        unit_path = Path(f"/etc/systemd/system/{cfg.service_name}.service")
-    nginx_path = cfg.nginx_snippet_path
-    if nginx_path is None and is_default_prod_root:
-        nginx_path = Path("/etc/nginx/snippets/wangjinghong-api.conf")
+    etc_root = _resolve_host_etc_root(cfg.etc_env)
+    unit_path = (
+        cfg.systemd_unit_path
+        if cfg.systemd_unit_path is not None
+        else (etc_root / "systemd" / "system" / f"{cfg.service_name}.service")
+    )
+    nginx_path = (
+        cfg.nginx_snippet_path
+        if cfg.nginx_snippet_path is not None
+        else (etc_root / "nginx" / "snippets" / "wangjinghong-api.conf")
+    )
 
-    if unit_path is not None:
-        if not unit_path.is_file():
-            raise DeployError(
-                f"Analytics preflight failed: systemd unit {unit_path} not found. "
-                "Sync wangjinghong-api.service and run `systemctl daemon-reload` before deploying analytics (see site/deploy/README.md §3)."
-            )
-        unit_text = unit_path.read_text(encoding="utf-8")
-        expected_a = f"--config {cfg.app_root / 'shared' / 'gunicorn_conf.py'}"
-        expected_b = (
-            f"--config {cfg.app_root.resolve() / 'shared' / 'gunicorn_conf.py'}"
+    if not unit_path.is_file():
+        raise DeployError(
+            f"Analytics preflight failed: systemd unit {unit_path} not found. "
+            "Sync wangjinghong-api.service and run `systemctl daemon-reload` before deploying analytics (see site/deploy/README.md §2/§3)."
         )
-        if expected_a not in unit_text and expected_b not in unit_text:
-            raise DeployError(
-                f"Analytics preflight failed: {unit_path} is missing `{expected_a}` for Gunicorn access-log redaction. "
-                "Install shared/gunicorn_conf.py + updated wangjinghong-api.service and run `systemctl daemon-reload` BEFORE deploying analytics (see site/deploy/README.md §3)."
-            )
+    unit_text = unit_path.read_text(encoding="utf-8")
+    expected_a = f"--config {cfg.app_root / 'shared' / 'gunicorn_conf.py'}"
+    expected_b = (
+        f"--config {cfg.app_root.resolve() / 'shared' / 'gunicorn_conf.py'}"
+    )
+    conf_path_a = str(cfg.app_root / "shared" / "gunicorn_conf.py")
+    conf_path_b = str(cfg.app_root.resolve() / "shared" / "gunicorn_conf.py")
+    if expected_a not in unit_text and expected_b not in unit_text:
+        raise DeployError(
+            f"Analytics preflight failed: {unit_path} is missing `{expected_a}` for Gunicorn access-log redaction. "
+            "Install shared/gunicorn_conf.py + updated wangjinghong-api.service and run `systemctl daemon-reload` BEFORE deploying analytics (see site/deploy/README.md §2/§3)."
+        )
 
-    if nginx_path is not None:
-        if not nginx_path.is_file():
-            raise DeployError(
-                f"Analytics preflight failed: Nginx snippet {nginx_path} not found. "
-                "Sync nginx-wangjinghong.conf and run `nginx -t && systemctl reload nginx` before deploying analytics (see site/deploy/README.md §3)."
-            )
-        nginx_text = nginx_path.read_text(encoding="utf-8")
-        if not _has_collect_access_log_off(nginx_text):
-            raise DeployError(
-                f"Analytics preflight failed: {nginx_path} is missing `access_log off;` on `/api/analytics/collect/` before `location ^~ /api/`. "
-                "Sync nginx-wangjinghong.conf and run `nginx -t && systemctl reload nginx` BEFORE deploying analytics (see site/deploy/README.md §3)."
-            )
+    # Verify systemd in-memory loaded unit state (`NeedDaemonReload=no` + loaded `ExecStart` contains gunicorn_conf.py)
+    show_proc = subprocess.run(
+        [
+            cfg.systemctl_bin,
+            "show",
+            "--property=NeedDaemonReload,ExecStart",
+            cfg.service_name,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if show_proc.returncode != 0:
+        raise DeployError(
+            f"Analytics preflight failed: unable to query active systemd unit state for {cfg.service_name}: {show_proc.stderr.strip()}"
+        )
+    show_out = show_proc.stdout
+    if "NeedDaemonReload=yes" in show_out or (
+        conf_path_a not in show_out and conf_path_b not in show_out
+    ):
+        raise DeployError(
+            f"Analytics preflight failed: systemd runtime state for {cfg.service_name} has not loaded `{conf_path_a}` "
+            "(NeedDaemonReload=yes or stale ExecStart). Run `systemctl daemon-reload` before deploying analytics."
+        )
+
+    if not nginx_path.is_file():
+        raise DeployError(
+            f"Analytics preflight failed: Nginx snippet {nginx_path} not found. "
+            "Sync nginx-wangjinghong.conf and run `nginx -t && systemctl reload nginx` before deploying analytics (see site/deploy/README.md §2/§3)."
+        )
+    nginx_text = nginx_path.read_text(encoding="utf-8")
+    if not _has_collect_access_log_off(nginx_text):
+        raise DeployError(
+            f"Analytics preflight failed: {nginx_path} must define both `location = /api/analytics/collect/` and "
+            "`location = /api/analytics/collect` with active `access_log off;` and `error_log /dev/null emerg;` before `location ^~ /api/`."
+        )
+
+    # Verify merged runtime Nginx config tree (`nginx -T`) actually includes the redacted blocks, then reload Nginx before opening traffic!
+    effective_nginx_bin = _resolve_effective_nginx_bin(cfg)
+    try:
+        nginx_dump = subprocess.run(
+            [effective_nginx_bin, "-T"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        raise DeployError(
+            f"Analytics preflight failed: unable to execute `{effective_nginx_bin} -T` to verify active Nginx config: {exc}"
+        ) from exc
+    merged_nginx_out = f"{nginx_dump.stdout}\n{nginx_dump.stderr}"
+    if nginx_dump.returncode != 0 or not _has_collect_access_log_off(
+        merged_nginx_out
+    ):
+        raise DeployError(
+            "Analytics preflight failed: active merged Nginx configuration (`nginx -T`) failed validation or does not include "
+            f"the `/api/analytics/collect` log-suppression blocks from {nginx_path}."
+        )
+    run_checked([cfg.systemctl_bin, "reload", "nginx"])
 
 
 def _run_sqlite_op(
@@ -714,6 +884,7 @@ _COMMON_CLI_SPECS: tuple[tuple[str, type, object], ...] = (
     ("--health-timeout", float, DEFAULT_HEALTH_TIMEOUT),
     ("--systemd-unit-path", Path, None),
     ("--nginx-snippet-path", Path, None),
+    ("--nginx-bin", str, "nginx"),
 )
 
 

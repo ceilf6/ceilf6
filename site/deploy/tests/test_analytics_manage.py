@@ -276,7 +276,70 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
             min(collect_slash_idx, collect_noslash_idx) : api_idx
         ]
         self.assertEqual(collect_region.count("access_log off;"), 2)
+        self.assertEqual(
+            collect_region.count("error_log /dev/null emerg;"), 2
+        )
         self.assertIn(".maintenance", collect_region)
+        self.assertTrue(remote_server._has_collect_access_log_off(nginx_conf))
+
+        # Negative Nginx parser cases: missing either exact block, commented-out directives,
+        # missing error_log, or sibling prefix MUST all be rejected!
+        only_noslash = nginx_conf.replace(
+            "location = /api/analytics/collect/ {",
+            "location = /api/analytics/collector/ {",
+        )
+        self.assertFalse(
+            remote_server._has_collect_access_log_off(only_noslash)
+        )
+        only_slash = nginx_conf.replace(
+            "location = /api/analytics/collect {",
+            "location = /api/analytics/collector {",
+        )
+        self.assertFalse(remote_server._has_collect_access_log_off(only_slash))
+        commented_access = nginx_conf.replace(
+            "    access_log off;", "    # access_log off;"
+        )
+        self.assertFalse(
+            remote_server._has_collect_access_log_off(commented_access)
+        )
+        missing_error_log = nginx_conf.replace(
+            "    error_log /dev/null emerg;\n", ""
+        )
+        self.assertFalse(
+            remote_server._has_collect_access_log_off(missing_error_log)
+        )
+
+        # Custom non-default app_root MUST NOT silently skip host logging preflight!
+        with tempfile.TemporaryDirectory(prefix="ceilf6-custom-root-") as ctmp:
+            custom_cfg = remote_server.DeployConfig(
+                app_root=Path(ctmp) / "opt" / "custom-app",
+                etc_env=Path(ctmp) / "custom-etc" / "server.env",
+                var_dir=Path(ctmp) / "var" / "custom",
+                lock_file=Path(ctmp) / "run" / "custom.lock",
+                systemd_unit_path=Path(ctmp) / "missing.service",
+                nginx_snippet_path=Path(ctmp) / "missing-nginx.conf",
+            )
+            with self.assertRaises(remote_server.DeployError):
+                remote_server._validate_analytics_host_logging_preflight(
+                    custom_cfg, staged_server=SERVER_SRC_DIR
+                )
+            # Even with systemd_unit_path=None & nginx_snippet_path=None under custom app_root + custom sandbox etc_env,
+            # preflight resolves <etc>/systemd/system/... and fails closed when missing!
+            custom_etc_env = (
+                Path(ctmp) / "etc" / "wangjinghong" / "server.env"
+            )
+            custom_etc_env.parent.mkdir(parents=True, exist_ok=True)
+            custom_etc_env.write_text("DJANGO_DEBUG=false\n", encoding="utf-8")
+            default_path_custom_root_cfg = remote_server.DeployConfig(
+                app_root=Path(ctmp) / "opt" / "custom-app",
+                etc_env=custom_etc_env,
+                var_dir=Path(ctmp) / "var" / "custom",
+                lock_file=Path(ctmp) / "run" / "custom.lock",
+            )
+            with self.assertRaises(remote_server.DeployError):
+                remote_server._validate_analytics_host_logging_preflight(
+                    default_path_custom_root_cfg, staged_server=SERVER_SRC_DIR
+                )
 
         service_text = API_SERVICE_UNIT.read_text(encoding="utf-8")
         self.assertIn(
@@ -566,19 +629,20 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
         fake_systemd_run.chmod(0o755)
 
         custom_lock_file = sbx.root / "custom-run-lock" / "site-custom.lock"
-        sbx_unit_path = sbx.root / "etc" / "systemd" / "wangjinghong-api.service"
-        sbx_nginx_path = sbx.root / "etc" / "nginx" / "wangjinghong-api.conf"
-        sbx_unit_path.parent.mkdir(parents=True, exist_ok=True)
-        sbx_nginx_path.parent.mkdir(parents=True, exist_ok=True)
-        # Start with legacy pre-analytics unit and nginx snippet
-        sbx_unit_path.write_text(
+        sbx_unit_path = sbx.systemd_unit_path
+        sbx_nginx_path = sbx.nginx_snippet_path
+        # Start with legacy pre-analytics unit (both on disk and in systemd loaded state) and legacy nginx snippet
+        legacy_unit_text = (
             API_SERVICE_UNIT.read_text(encoding="utf-8")
             .replace(
                 "    --config /opt/wangjinghong/shared/gunicorn_conf.py \\\n",
                 "",
             )
-            .replace("/opt/wangjinghong", str(sbx.app_root)),
-            encoding="utf-8",
+            .replace("/opt/wangjinghong", str(sbx.app_root))
+        )
+        sbx_unit_path.write_text(legacy_unit_text, encoding="utf-8")
+        (sbx.root / "systemd_loaded_unit.service").write_text(
+            legacy_unit_text, encoding="utf-8"
         )
         legacy_nginx = (DEPLOY_DIR / "nginx-wangjinghong.conf").read_text(
             encoding="utf-8"
@@ -588,6 +652,8 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        # Intentionally omit systemd_unit_path and nginx_snippet_path while using a custom non-default app_root?
+        # Here we use sbx.app_root with default None paths to prove auto-resolution works without explicit path overrides!
         cfg = remote_server.DeployConfig(
             app_root=sbx.app_root,
             etc_env=sbx.etc_env,
@@ -598,8 +664,6 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             health_url=sbx.health_url,
             health_retries=15,
             health_interval=0.1,
-            systemd_unit_path=sbx_unit_path,
-            nginx_snippet_path=sbx_nginx_path,
         )
 
         # Stage pre-analytics release v0 (without analytics app) to verify code-only rollback compatibility too
@@ -674,13 +738,24 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             (sbx.app_root / "releases" / "v1-legacy-unit").exists()
         )
 
-        # Sync unit first; legacy Nginx snippet must still block preflight!
+        # Sync unit ON DISK without `systemctl daemon-reload` -> runtime check (`NeedDaemonReload=yes`) MUST block!
         sbx_unit_path.write_text(
             API_SERVICE_UNIT.read_text(encoding="utf-8").replace(
                 "/opt/wangjinghong", str(sbx.app_root)
             ),
             encoding="utf-8",
         )
+        with self.assertRaises(remote_server.DeployError) as stale_daemon_cm:
+            remote_server.deploy_release(
+                cfg, staged_server=staged_v1, release_id="v1-stale-systemd"
+            )
+        self.assertIn("daemon-reload", str(stale_daemon_cm.exception))
+        self.assertFalse(
+            (sbx.app_root / "releases" / "v1-stale-systemd").exists()
+        )
+
+        # Run `systemctl daemon-reload`; legacy Nginx snippet on disk must still block preflight!
+        subprocess.run([str(sbx.systemctl_bin), "daemon-reload"], check=True)
         with self.assertRaises(remote_server.DeployError) as missing_nginx_cm:
             remote_server.deploy_release(
                 cfg, staged_server=staged_v1, release_id="v1-legacy-nginx"
@@ -690,11 +765,30 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             (sbx.app_root / "releases" / "v1-legacy-nginx").exists()
         )
 
-        # Sync Nginx snippet before deploying analytics -> deploy succeeds with zero unredacted window!
+        # Update Nginx snippet on disk, but omit `include` from main nginx.conf -> `nginx -T` check MUST block!
         sbx_nginx_path.write_text(
             (DEPLOY_DIR / "nginx-wangjinghong.conf").read_text(
                 encoding="utf-8"
             ),
+            encoding="utf-8",
+        )
+        sbx.nginx_main_conf.write_text(
+            "http { server { } }\n", encoding="utf-8"
+        )
+        with self.assertRaises(
+            remote_server.DeployError
+        ) as unincluded_nginx_cm:
+            remote_server.deploy_release(
+                cfg, staged_server=staged_v1, release_id="v1-unincluded-nginx"
+            )
+        self.assertIn("nginx -T", str(unincluded_nginx_cm.exception))
+        self.assertFalse(
+            (sbx.app_root / "releases" / "v1-unincluded-nginx").exists()
+        )
+
+        # Restore `include` in main nginx.conf -> deploy succeeds with zero unredacted window!
+        sbx.nginx_main_conf.write_text(
+            f"http {{\n  server {{\n    include {sbx_nginx_path};\n  }}\n}}\n",
             encoding="utf-8",
         )
         remote_server.deploy_release(
@@ -901,6 +995,27 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
         self.assertEqual(
             installed.read_text(encoding="utf-8"), prior_wrapper_text
         )
+
+        # Also exercise `_restore_analytics_manage_bytes` AFTER health check & wrapper write succeed
+        # by injecting a post-write failure in `_hist.record_activated_release`!
+        staged_v2_postwrite = sbx.clone_staged_server("v2-postwrite")
+        with (
+            unittest.mock.patch.object(
+                remote_server._hist,
+                "record_activated_release",
+                side_effect=OSError("simulated post-write commit failure"),
+            ),
+            self.assertRaises(remote_server.DeployError),
+        ):
+            remote_server.deploy_release(
+                altered_cfg,
+                staged_server=staged_v2_postwrite,
+                release_id="v2-fail-postwrite",
+            )
+        self.assertEqual(
+            installed.read_text(encoding="utf-8"), prior_wrapper_text
+        )
+        self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
 
         # 5. Code-only rollback to pre-analytics v0 succeeds and keeps shared/analytics-manage executable
         remote_server.rollback_release(cfg)

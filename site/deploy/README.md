@@ -80,23 +80,17 @@
 
    > **发信域名、真实验收与备选落盘说明**：因主域名使用 CNAME 指向阿里云 CDN（同名下 CNAME 不能与 SPF 的 TXT、MX 等记录共存），线上单独使用子域名 `mail.wangjinghong.com` 在腾讯云 DNSPod 配置 SPF、DKIM、DMARC 与 MX 记录，通过阿里云邮件推送 `smtpdm.aliyun.com:465`（SSL，触发邮件）外发注册验证链接与密码重置邮件；含空格的 `DJANGO_DEFAULT_FROM_EMAIL` 须用双引号包裹以兼容 `systemd` `EnvironmentFile` 与 `site/deploy/runtime.py` 语法校验。注意发布健康探针（`/api/health/`）不主动连接外部 SMTP，首次配置或轮换密码后须用真实邮箱执行一次注册收信或触发 `send_mail` 验证投递。若在无外部 SMTP 凭据的隔离环境演练，可按 `site/server/.env.example` 方案 A 改设 `DJANGO_EMAIL_BACKEND=django.core.mail.backends.filebased.EmailBackend`（邮件落盘至 `/var/lib/wangjinghong/mail`）。
 
-2. **安装 systemd 服务单元**：
+2. **安装 Gunicorn 日志过滤模块与 systemd 服务单元**：
 
    ```bash
+   install -d -m 0755 /opt/wangjinghong/shared
+   install -m 0644 gunicorn_conf.py /opt/wangjinghong/shared/gunicorn_conf.py
    install -m 0644 wangjinghong-api.service /etc/systemd/system/wangjinghong-api.service
    systemctl daemon-reload
    systemctl enable wangjinghong-api
    ```
 
-3. **执行首次后端发布**（在开发机或 CI 中执行）：
-
-   ```bash
-   DEPLOY_HOST=<ECS_HOST> bash site/deploy/publish-server.sh deploy
-   ```
-
-   若宿主机尚未安装 `python3-venv` / `ensurepip`，`remote_server.py` 会在 root 权限下自动执行 `apt-get install -y python3-venv` 并完成虚拟环境初始化、静态收集、数据库迁移、软链切换、服务启动与本机健康检查。
-
-4. **挂载 Nginx 同域反代片段**：
+3. **挂载 Nginx 同域反代片段并校验重载**（必须在首次后端发布之前完成，`remote_server.py` 发布预检会通过 `systemctl show` 与 `nginx -T` 核对双层日志脱敏已生效）：
 
    将 `site/deploy/nginx-wangjinghong.conf` 复制至 `/etc/nginx/snippets/wangjinghong-api.conf`，确认其中后台路径（默认 `/ops-console/`）与 `/etc/wangjinghong/server.env` 中的 `DJANGO_ADMIN_PATH` 一致，然后在源站 HTTPS `server { ... }` 块中加入：
 
@@ -109,6 +103,14 @@
    ```bash
    nginx -t && systemctl reload nginx
    ```
+
+4. **执行首次后端发布**（在开发机或 CI 中执行）：
+
+   ```bash
+   DEPLOY_HOST=<ECS_HOST> bash site/deploy/publish-server.sh deploy
+   ```
+
+   若宿主机尚未安装 `python3-venv` / `ensurepip`，`remote_server.py` 会在 root 权限下自动执行 `apt-get install -y python3-venv` 并完成虚拟环境初始化、静态收集、数据库迁移、软链切换、服务启动与本机健康检查。
 
 ---
 
@@ -162,7 +164,7 @@
   )
   ```
 
-  同时，**在首次执行 `publish-server.sh deploy` 发布含 `analytics` 的版本之前**，`remote_server.py` 会强制预检宿主机 `/etc/systemd/system/wangjinghong-api.service`（须含 `--config /opt/wangjinghong/shared/gunicorn_conf.py`）与 `/etc/nginx/snippets/wangjinghong-api.conf`（须在 `location ^~ /api/` 之前对 `/api/analytics/collect/` 开启 `access_log off;`），确保新接口开放瞬间即生效双层访问日志豁免、零未脱敏日志窗口。首次升级前请先在源站安装兼容新旧版本的 `gunicorn_conf.py` 并同步上述两份配置（注意保留源站自定义的 `DJANGO_ADMIN_PATH` 片段路径）：
+  同时，**在首次执行 `publish-server.sh deploy` 发布含 `analytics` 的版本之前**，`remote_server.py` 会通过磁盘配置 + `systemctl show`（核对 `NeedDaemonReload=no` 与运行态 `ExecStart`）及 `nginx -T` + `systemctl reload nginx` 强制核对宿主机 `/etc/systemd/system/wangjinghong-api.service`（须含 `--config /opt/wangjinghong/shared/gunicorn_conf.py`）与 `/etc/nginx/snippets/wangjinghong-api.conf`（须在 `location ^~ /api/` 之前对精确路径 `location = /api/analytics/collect/` 与 `location = /api/analytics/collect` 同时开启 `access_log off;` 与 `error_log /dev/null emerg;`），确保新接口开放瞬间即生效双层日志豁免、零未脱敏日志窗口。首次升级前请先在源站安装兼容新旧版本的 `gunicorn_conf.py` 并同步重载上述两份配置（注意保留源站自定义的 `DJANGO_ADMIN_PATH` 片段路径）：
 
   ```bash
   install -d -m 0755 /opt/wangjinghong/shared
