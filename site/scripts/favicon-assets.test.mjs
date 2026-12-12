@@ -21,6 +21,7 @@ const REPO_ROOT = resolve(SITE_DIR, "..");
 const PUBLIC_DIR = resolve(SITE_DIR, "public");
 const PROFILE_JPG_PATH = resolve(REPO_ROOT, "assets/Profile.jpg");
 
+// 门槛按当前实测最差 fg vs #bg 对比度快照锚定（实测：shore 5.43:1 / forest 8.10:1 / midnight 5.62:1，均显著高于 WCAG 3:1 图形对比度要求），防止后续配色微调静默退化。
 const THEME_SVG_SPECS = Object.freeze({
   shore: { file: "favicon-shore.svg", minContrast: 5.4 },
   forest: { file: "favicon-forest.svg", minContrast: 8.0 },

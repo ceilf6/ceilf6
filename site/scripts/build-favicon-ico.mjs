@@ -12,7 +12,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { connectCdp, findChromeBinary, launchChromeWithCdp } from "./verify-aurora-contrast.mjs";
+import { createCdpRpc, findChromeBinary, launchChromeWithCdp } from "./verify-aurora-contrast.mjs";
 
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = resolve(SCRIPTS_DIR, "..");
@@ -146,15 +146,60 @@ export function packPngFramesIntoIco(frames) {
 
 export async function rasterizeSvgWithChrome(svgMarkup, sizes) {
   const chrome = await launchChromeWithCdp({ headless: true });
-  let cdp;
+  let rpc;
+  const sessionWaiters = new Set();
   try {
-    cdp = await connectCdp(chrome.wsUrl, chrome.onExit);
-    await cdp.send("Emulation.setDefaultBackgroundColorOverride", {
+    const ws = await new Promise((resolvePromise, rejectPromise) => {
+      const sock = new WebSocket(chrome.wsUrl);
+      sock.addEventListener("open", () => resolvePromise(sock), { once: true });
+      sock.addEventListener("error", () => rejectPromise(new Error("无法连接 Chrome CDP WebSocket")), {
+        once: true,
+      });
+    });
+    rpc = createCdpRpc(ws);
+    ws.addEventListener("message", (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.method) {
+          for (const fn of [...sessionWaiters]) fn(msg);
+        }
+      } catch {
+        // createCdpRpc 已负责协议级中断
+      }
+    });
+    chrome.onExit((err) => rpc.abort(err));
+
+    const { targetInfos } = await rpc.send("Target.getTargets");
+    const pageTarget = targetInfos.find((t) => t.type === "page");
+    if (!pageTarget) throw new Error("未找到 Chrome page target");
+    const { sessionId } = await rpc.send("Target.attachToTarget", {
+      targetId: pageTarget.targetId,
+      flatten: true,
+    });
+    const send = (method, params = {}) => rpc.send(method, params, sessionId);
+    const onceLoadForSession = (timeoutMs = 10000) =>
+      new Promise((res, rej) => {
+        const timer = setTimeout(() => {
+          sessionWaiters.delete(handler);
+          rej(new Error(`等待 session=${sessionId} Page.loadEventFired 超时 (${timeoutMs}ms)`));
+        }, timeoutMs);
+        const handler = (msg) => {
+          if (msg.sessionId === sessionId && msg.method === "Page.loadEventFired") {
+            clearTimeout(timer);
+            sessionWaiters.delete(handler);
+            res(msg.params);
+          }
+        };
+        sessionWaiters.add(handler);
+      });
+
+    await send("Page.enable");
+    await send("Emulation.setDefaultBackgroundColorOverride", {
       color: { r: 0, g: 0, b: 0, a: 0 },
     });
     const out = [];
     for (const size of sizes) {
-      await cdp.send("Emulation.setDeviceMetricsOverride", {
+      await send("Emulation.setDeviceMetricsOverride", {
         width: size,
         height: size,
         deviceScaleFactor: 1,
@@ -162,10 +207,10 @@ export async function rasterizeSvgWithChrome(svgMarkup, sizes) {
       });
       const html = `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;width:${size}px;height:${size}px;background:transparent;overflow:hidden}svg{display:block;width:${size}px;height:${size}px}</style></head><body>${svgMarkup}</body></html>`;
       const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
-      const loadDone = cdp.onceEvent("Page.loadEventFired", 10000);
-      await cdp.send("Page.navigate", { url: dataUrl });
+      const loadDone = onceLoadForSession(10000);
+      await send("Page.navigate", { url: dataUrl });
       await loadDone;
-      const { data } = await cdp.send("Page.captureScreenshot", {
+      const { data } = await send("Page.captureScreenshot", {
         format: "png",
         omitBackground: true,
         captureBeyondViewport: false,
@@ -175,7 +220,8 @@ export async function rasterizeSvgWithChrome(svgMarkup, sizes) {
     }
     return out;
   } finally {
-    if (cdp) cdp.close();
+    sessionWaiters.clear();
+    if (rpc) rpc.close();
     await chrome.cleanup();
   }
 }

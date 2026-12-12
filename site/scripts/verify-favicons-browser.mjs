@@ -154,6 +154,22 @@ with tempfile.TemporaryDirectory(prefix="fav-browser-verify-") as td:
         assert 'href="/favicon-midnight.svg"' in html_ts
         pages["tokensig_midnight"] = {"status": 200, "expectedTheme": "midnight", "html": html_ts}
 
+        # 7) Allauth rate-limit 429.html with wjh_theme=forest
+        from django.core.cache import cache
+        from django.test import override_settings
+        with override_settings(ACCOUNT_RATE_LIMITS={"signup": "1/m/ip"}):
+            cache.clear()
+            c_429 = Client()
+            c_429.cookies["wjh_theme"] = "forest"
+            assert c_429.post("/accounts/signup/", data={}).status_code == 200
+            r_429 = c_429.post("/accounts/signup/", data={})
+            html_429 = r_429.content.decode("utf-8")
+            cache.clear()
+        assert r_429.status_code == 429, f"429 status={r_429.status_code}"
+        assert 'data-theme="forest"' in html_429
+        assert 'href="/favicon-forest.svg"' in html_429
+        pages["ratelimit_429_forest"] = {"status": 429, "expectedTheme": "forest", "html": html_429}
+
         print(json.dumps(pages))
     finally:
         teardown_test_environment()

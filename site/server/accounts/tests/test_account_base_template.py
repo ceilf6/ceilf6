@@ -7,6 +7,7 @@ from pathlib import Path
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.core.exceptions import BadRequest, PermissionDenied
 from django.template import Context, engines
 from django.test import (
@@ -346,19 +347,37 @@ class AccountThemeCookieRenderingTests(TestCase):
         bare_500_html = tpl_500.render(Context())
         self._assert_head_has_theme_favicons(bare_500_html, "shore")
 
-        # 3) Authenticated staff user hitting reverse("admin:index") (200 OK, admin/base_site.html)
+        # 3) Allauth rate-limit 429.html across default, valid themes, and dirty cookies
+        with override_settings(DEBUG=False, ACCOUNT_RATE_LIMITS={"signup": "1/m/ip"}):
+            for cookie_val, expected_theme in cases:
+                cache.clear()
+                rl_client = Client()
+                if cookie_val is not None:
+                    rl_client.cookies["wjh_theme"] = cookie_val
+                first_res = rl_client.post("/accounts/signup/", data={})
+                self.assertEqual(first_res.status_code, 200)
+                second_res = rl_client.post("/accounts/signup/", data={})
+                self.assertEqual(second_res.status_code, 429)
+                rl_html = second_res.content.decode("utf-8")
+                self.assertIn(f'<html lang="zh-CN" data-theme="{expected_theme}">', rl_html)
+                self._assert_head_has_theme_favicons(rl_html, expected_theme)
+            cache.clear()
+
+        # 4) Authenticated staff/superuser hitting reverse("admin:index") and admin popup_response.html
         user_model = get_user_model()
         staff = user_model.objects.create_user(
             username="u_fav_admin_staff",
             email="fav_admin_staff@example.com",
             password=gen_test_credential(),
             is_staff=True,
+            is_superuser=True,
             is_active=True,
         )
         admin_client = Client()
         admin_client.force_login(staff)
         admin_index_url = reverse("admin:index")
-        for cookie_val, expected_theme in cases:
+        group_add_popup_url = f'{reverse("admin:auth_group_add")}?_popup=1'
+        for idx, (cookie_val, expected_theme) in enumerate(cases):
             if cookie_val is None:
                 admin_client.cookies.pop("wjh_theme", None)
             else:
@@ -368,3 +387,12 @@ class AccountThemeCookieRenderingTests(TestCase):
             admin_html = res_admin.content.decode("utf-8")
             self.assertIn('<div id="site-name">', admin_html)
             self._assert_head_has_theme_favicons(admin_html, expected_theme)
+
+            res_popup = admin_client.post(
+                group_add_popup_url,
+                data={"_popup": "1", "name": f"fav_popup_grp_{idx}"},
+            )
+            self.assertEqual(res_popup.status_code, 200)
+            popup_html = res_popup.content.decode("utf-8")
+            self.assertIn('id="django-admin-popup-response-constants"', popup_html)
+            self._assert_head_has_theme_favicons(popup_html, expected_theme)

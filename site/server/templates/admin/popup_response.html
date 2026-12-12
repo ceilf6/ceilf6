@@ -1,0 +1,15 @@
+{% load i18n static %}<!DOCTYPE html>
+<html lang="zh-CN" data-theme="{{ site_theme|default:'shore' }}">
+  <head>
+    <meta charset="utf-8">
+    <link rel="icon" href="/favicon.ico" sizes="32x32">
+    <link rel="icon" id="favicon" type="image/svg+xml" sizes="any" href="/favicon-{{ site_theme|default:'shore' }}.svg">
+    <title>{% translate 'Popup closing…' %}</title>
+  </head>
+  <body>
+    <script id="django-admin-popup-response-constants"
+            src="{% static "admin/js/popup_response.js" %}"
+            data-popup-response="{{ popup_response_data }}">
+    </script>
+  </body>
+</html>
