@@ -1,0 +1,12 @@
+{% extends "account/base.html" %}
+
+{% block head_title %}安全校验未通过 (403){% endblock %}
+
+{% block content %}
+  <h1>403 · 安全校验未通过</h1>
+  <p class="auth-subtitle">表单 CSRF 安全凭证已过期或缺失，请返回页面刷新后重试。</p>
+
+  <div class="auth-form">
+    <a class="btn-primary" href="/">返回站点首页</a>
+  </div>
+{% endblock %}

@@ -305,6 +305,18 @@ class HealthAndNoStoreMiddlewareTests(TestCase):
         html_res = csrf_failure_view(rf.post("/accounts/logout/"), reason="bad")
         self.assertEqual(html_res.status_code, 403)
         self.assertIn("text/html", html_res.headers["Content-Type"])
+        html_body = html_res.content.decode("utf-8")
+        self.assertIn('<link rel="icon" href="/favicon.ico" sizes="32x32">', html_body)
+        self.assertIn(
+            '<link rel="icon" id="favicon" type="image/svg+xml" sizes="any" href="/favicon-shore.svg">',
+            html_body,
+        )
+
+        forest_req = rf.post("/accounts/logout/")
+        forest_req.COOKIES["wjh_theme"] = "forest"
+        forest_csrf_res = csrf_failure_view(forest_req, reason="bad")
+        self.assertEqual(forest_csrf_res.status_code, 403)
+        self.assertIn('href="/favicon-forest.svg"', forest_csrf_res.content.decode("utf-8"))
 
     def test_admin_and_auth_routes_emit_no_store_while_static_prefix_excluded(
         self,

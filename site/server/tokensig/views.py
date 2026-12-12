@@ -23,6 +23,7 @@ from django.utils import timezone
 from django.utils.cache import patch_vary_headers
 from django.views.decorators.csrf import csrf_exempt, csrf_protect
 
+from accounts.context_processors import resolve_site_theme
 from config.http import json_no_store
 from config.middleware import NO_STORE_CACHE_CONTROL
 from tokensig.models import DEFAULT_REDIRECT_URL, TokenSigDevice, TokenSigProfile
@@ -902,6 +903,7 @@ def redirect_view(request: HttpRequest, public_id: str) -> HttpResponse:
 
     user_agent = str(request.META.get("HTTP_USER_AGENT", "") or "")
     if is_lark_url_crawler(user_agent):
+        active_theme = resolve_site_theme(request)
         if active_profile is not None:
             devices = list(active_profile.devices.all()[:MAX_DEVICES_PER_PROFILE])
             totals = aggregate_profile_devices(devices, profile=active_profile)
@@ -909,10 +911,14 @@ def redirect_view(request: HttpRequest, public_id: str) -> HttpResponse:
                 active_profile.template, active_profile.unit, totals
             )
             description = build_lark_crawler_description(totals, active_profile.unit)
-            html_body = render_lark_crawler_html(title, description)
+            html_body = render_lark_crawler_html(
+                title, description, site_theme=active_theme
+            )
         else:
             html_body = render_lark_crawler_html(
-                FALLBACK_PREVIEW_TITLE, FALLBACK_CRAWLER_DESCRIPTION
+                FALLBACK_PREVIEW_TITLE,
+                FALLBACK_CRAWLER_DESCRIPTION,
+                site_theme=active_theme,
             )
         response: HttpResponse = HttpResponse(
             html_body, content_type="text/html; charset=utf-8", status=200
@@ -926,5 +932,5 @@ def redirect_view(request: HttpRequest, public_id: str) -> HttpResponse:
         response = HttpResponseRedirect(target)
 
     response["Cache-Control"] = NO_STORE_CACHE_CONTROL
-    patch_vary_headers(response, ("User-Agent",))
+    patch_vary_headers(response, ("User-Agent", "Cookie"))
     return response

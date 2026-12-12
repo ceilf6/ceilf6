@@ -6,9 +6,24 @@ import re
 from pathlib import Path
 
 from django.conf import settings
-from django.core.exceptions import PermissionDenied
-from django.test import Client, RequestFactory, SimpleTestCase, TestCase
-from django.views.defaults import permission_denied
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.core.exceptions import BadRequest, PermissionDenied
+from django.template import Context, engines
+from django.test import (
+    Client,
+    RequestFactory,
+    SimpleTestCase,
+    TestCase,
+    override_settings,
+)
+from django.urls import clear_url_caches, path, reverse
+from django.views.defaults import bad_request, permission_denied
+
+import config.urls as root_urlconf
+from accounts.tests.helpers import gen_test_credential
+from config.middleware import NO_STORE_CACHE_CONTROL
+from config.views import server_error_view
 
 STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.DOTALL)
 
@@ -222,3 +237,162 @@ class AccountThemeCookieRenderingTests(TestCase):
             '<html lang="zh-CN" data-theme="shore">',
             res_bad.content.decode("utf-8"),
         )
+
+    def _assert_head_has_theme_favicons(self, html: str, expected_theme: str) -> None:
+        head_match = re.search(r"<head\b[^>]*>([\s\S]*?)</head>", html, re.IGNORECASE)
+        self.assertIsNotNone(head_match, "HTML missing <head>...</head>")
+        assert head_match is not None
+        head_html = head_match.group(1)
+        self.assertIn('<link rel="icon" href="/favicon.ico" sizes="32x32">', head_html)
+        self.assertIn(
+            f'<link rel="icon" id="favicon" type="image/svg+xml" sizes="any" href="/favicon-{expected_theme}.svg">',
+            head_html,
+        )
+
+    def test_22_all_server_html_surfaces_and_authenticated_admin_emit_theme_linked_favicons(
+        self,
+    ) -> None:
+        rf = RequestFactory()
+        client = Client()
+        csrf_client = Client(enforce_csrf_checks=True)
+
+        # 1) /accounts/*, 404, 400, 403, 403_csrf, and handler500 across default, valid themes, and dirty cookies
+        cases: list[tuple[str | None, str]] = [
+            (None, "shore"),
+            ("shore", "shore"),
+            ("forest", "forest"),
+            ("midnight", "midnight"),
+            ("__proto__", "shore"),
+            ("<script>", "shore"),
+        ]
+        for cookie_val, expected_theme in cases:
+            if cookie_val is None:
+                client.cookies.pop("wjh_theme", None)
+                csrf_client.cookies.pop("wjh_theme", None)
+            else:
+                client.cookies["wjh_theme"] = cookie_val
+                csrf_client.cookies["wjh_theme"] = cookie_val
+
+            for auth_path in ("/accounts/login/", "/accounts/signup/", "/accounts/password/reset/"):
+                res_auth = client.get(auth_path)
+                self.assertEqual(res_auth.status_code, 200)
+                self._assert_head_has_theme_favicons(res_auth.content.decode("utf-8"), expected_theme)
+
+            # Nonexistent route under /accounts/ -> 404.html
+            res_404 = client.get("/accounts/nonexistent-favicon-probe/")
+            self.assertEqual(res_404.status_code, 404)
+            self._assert_head_has_theme_favicons(res_404.content.decode("utf-8"), expected_theme)
+
+            # Form POST without CSRF token -> 403_csrf.html
+            res_csrf = csrf_client.post("/accounts/login/", data={"login": "a@example.com"})
+            self.assertEqual(res_csrf.status_code, 403)
+            self._assert_head_has_theme_favicons(res_csrf.content.decode("utf-8"), expected_theme)
+
+            # 400, 403, and handler500 via RequestFactory
+            req = rf.get("/probe/")
+            if cookie_val is not None:
+                req.COOKIES["wjh_theme"] = cookie_val
+
+            res_400 = bad_request(req, BadRequest("bad"))
+            self.assertEqual(res_400.status_code, 400)
+            self._assert_head_has_theme_favicons(res_400.content.decode("utf-8"), expected_theme)
+
+            res_403 = permission_denied(req, PermissionDenied("denied"))
+            self.assertEqual(res_403.status_code, 403)
+            self._assert_head_has_theme_favicons(res_403.content.decode("utf-8"), expected_theme)
+
+            with self.assertNumQueries(0):
+                res_500 = server_error_view(req)
+            self.assertEqual(res_500.status_code, 500)
+            self.assertEqual(res_500["Cache-Control"], NO_STORE_CACHE_CONTROL)
+            self.assertIn("cookie", {v.strip().lower() for v in res_500.get("Vary", "").split(",")})
+            self._assert_head_has_theme_favicons(res_500.content.decode("utf-8"), expected_theme)
+
+        # 1b) Real URLconf handler500 end-to-end dispatch under DEBUG=False with zero DB queries
+        def _controlled_crash(_request):
+            raise RuntimeError("controlled exception to exercise config.urls.handler500")
+
+        orig_urlpatterns = list(root_urlconf.urlpatterns)
+        root_urlconf.urlpatterns = orig_urlpatterns + [
+            path("__probe_handler500__/", _controlled_crash),
+        ]
+        clear_url_caches()
+        try:
+            with override_settings(DEBUG=False):
+                crash_client = Client(raise_request_exception=False)
+                for cookie_val, expected_theme in cases:
+                    if cookie_val is None:
+                        crash_client.cookies.pop("wjh_theme", None)
+                    else:
+                        crash_client.cookies["wjh_theme"] = cookie_val
+                    with self.assertNumQueries(0):
+                        res_crash = crash_client.get("/__probe_handler500__/")
+                    self.assertEqual(res_crash.status_code, 500)
+                    self.assertEqual(res_crash["Cache-Control"], NO_STORE_CACHE_CONTROL)
+                    vary_set = {
+                        v.strip().lower()
+                        for v in res_crash.get("Vary", "").split(",")
+                        if v.strip()
+                    }
+                    self.assertIn("cookie", vary_set)
+                    crash_html = res_crash.content.decode("utf-8")
+                    self.assertIn(f'<html lang="zh-CN" data-theme="{expected_theme}">', crash_html)
+                    self._assert_head_has_theme_favicons(crash_html, expected_theme)
+        finally:
+            root_urlconf.urlpatterns = orig_urlpatterns
+            clear_url_caches()
+
+        # 2) Bare 500.html rendered with completely empty Context() safely falls back to shore
+        tpl_500 = engines["django"].engine.get_template("500.html")
+        bare_500_html = tpl_500.render(Context())
+        self._assert_head_has_theme_favicons(bare_500_html, "shore")
+
+        # 3) Allauth rate-limit 429.html across default, valid themes, and dirty cookies
+        with override_settings(DEBUG=False, ACCOUNT_RATE_LIMITS={"signup": "1/m/ip"}):
+            for cookie_val, expected_theme in cases:
+                cache.clear()
+                rl_client = Client()
+                if cookie_val is not None:
+                    rl_client.cookies["wjh_theme"] = cookie_val
+                first_res = rl_client.post("/accounts/signup/", data={})
+                self.assertEqual(first_res.status_code, 200)
+                second_res = rl_client.post("/accounts/signup/", data={})
+                self.assertEqual(second_res.status_code, 429)
+                rl_html = second_res.content.decode("utf-8")
+                self.assertIn(f'<html lang="zh-CN" data-theme="{expected_theme}">', rl_html)
+                self._assert_head_has_theme_favicons(rl_html, expected_theme)
+            cache.clear()
+
+        # 4) Authenticated staff/superuser hitting reverse("admin:index") and admin popup_response.html
+        user_model = get_user_model()
+        staff = user_model.objects.create_user(
+            username="u_fav_admin_staff",
+            email="fav_admin_staff@example.com",
+            password=gen_test_credential(),
+            is_staff=True,
+            is_superuser=True,
+            is_active=True,
+        )
+        admin_client = Client()
+        admin_client.force_login(staff)
+        admin_index_url = reverse("admin:index")
+        group_add_popup_url = f'{reverse("admin:auth_group_add")}?_popup=1'
+        for idx, (cookie_val, expected_theme) in enumerate(cases):
+            if cookie_val is None:
+                admin_client.cookies.pop("wjh_theme", None)
+            else:
+                admin_client.cookies["wjh_theme"] = cookie_val
+            res_admin = admin_client.get(admin_index_url)
+            self.assertEqual(res_admin.status_code, 200)
+            admin_html = res_admin.content.decode("utf-8")
+            self.assertIn('<div id="site-name">', admin_html)
+            self._assert_head_has_theme_favicons(admin_html, expected_theme)
+
+            res_popup = admin_client.post(
+                group_add_popup_url,
+                data={"_popup": "1", "name": f"fav_popup_grp_{idx}"},
+            )
+            self.assertEqual(res_popup.status_code, 200)
+            popup_html = res_popup.content.decode("utf-8")
+            self.assertIn('id="django-admin-popup-response-constants"', popup_html)
+            self._assert_head_has_theme_favicons(popup_html, expected_theme)

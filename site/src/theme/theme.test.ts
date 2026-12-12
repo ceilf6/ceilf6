@@ -7,12 +7,14 @@ import {
   DEFAULT_THEME,
   PUBLISHED_THEMES,
   THEME_COOKIE_NAME,
+  THEME_FAVICON_HREF,
   THEME_META_COLOR,
   THEME_OPTIONS,
   THEME_STORAGE_KEY,
   THEME_SWITCHING_CLASS,
   THEME_SWITCHING_MS,
   getTheme,
+  getThemeFaviconHref,
   initTheme,
   normalizeTheme,
   readThemeCookie,
@@ -45,11 +47,26 @@ function extractHeadInlineScript(html: string): string {
   return scripts[0][2];
 }
 
+function ensureFaviconLink(initialHref = "/favicon-shore.svg"): HTMLLinkElement {
+  let link = document.getElementById("favicon") as HTMLLinkElement | null;
+  if (!link) {
+    link = document.createElement("link");
+    link.rel = "icon";
+    link.id = "favicon";
+    link.type = "image/svg+xml";
+    link.setAttribute("sizes", "any");
+    link.setAttribute("href", initialHref);
+    document.head.appendChild(link);
+  }
+  return link;
+}
+
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   resetThemeStateForTests();
   document.querySelector('meta[name="theme-color"]')?.remove();
+  document.getElementById("favicon")?.remove();
 });
 
 describe("theme 基础设施与首屏防闪契约（三套主题完整版）", () => {
@@ -88,6 +105,10 @@ describe("theme 基础设施与首屏防闪契约（三套主题完整版）", (
     expect(headMatch).not.toBeNull();
     const headHtml = headMatch![1];
 
+    expect(headHtml).toMatch(/<link\s+rel="icon"\s+href="\/favicon\.ico"\s+sizes="32x32"\s*\/?>/);
+    expect(headHtml).toMatch(
+      /<link\s+rel="icon"\s+id="favicon"\s+type="image\/svg\+xml"\s+sizes="any"\s+href="\/favicon-shore\.svg"\s*\/?>/,
+    );
     expect(headHtml).toMatch(/<meta\s+name="theme-color"\s+content="#f7f0e1"\s*\/?>/);
 
     const styleMatch = /<style>([\s\S]*?)<\/style>/i.exec(headHtml);
@@ -362,5 +383,59 @@ describe("theme 基础设施与首屏防闪契约（三套主题完整版）", (
     expect(observed).toEqual(["forest", "midnight"]);
 
     unsubscribe();
+  });
+
+  it("三主题图标联动契约：唯一首屏脚本与 setTheme 同步 #favicon（保留 sizes=any），且 initTheme 在 href 已匹配时不重复替换节点避免二次请求", () => {
+    expect(THEME_FAVICON_HREF).toEqual({
+      shore: "/favicon-shore.svg",
+      forest: "/favicon-forest.svg",
+      midnight: "/favicon-midnight.svg",
+    });
+    expect(getThemeFaviconHref("shore")).toBe("/favicon-shore.svg");
+    expect(getThemeFaviconHref("forest")).toBe("/favicon-forest.svg");
+    expect(getThemeFaviconHref("midnight")).toBe("/favicon-midnight.svg");
+
+    const inlineScript = extractHeadInlineScript(indexHtml);
+    const runHeadScript = () => {
+      new Function(inlineScript)();
+    };
+
+    // 1) 非默认主题 Cookie (forest)：首屏唯一内联脚本直接将 #favicon 设为 /favicon-forest.svg，随后 initTheme() 保持同一 DOM 节点引用（零二次替换）
+    ensureThemeMeta();
+    const initialFav = ensureFaviconLink("/favicon-shore.svg");
+    document.cookie = `${THEME_COOKIE_NAME}=forest;path=/`;
+    runHeadScript();
+    expect(initialFav.getAttribute("href")).toBe("/favicon-forest.svg");
+    expect(initialFav.getAttribute("sizes")).toBe("any");
+
+    expect(initTheme()).toBe("forest");
+    const afterInitFav = document.getElementById("favicon") as HTMLLinkElement;
+    expect(afterInitFav).toBe(initialFav);
+    expect(afterInitFav.getAttribute("href")).toBe("/favicon-forest.svg");
+    expect(afterInitFav.getAttribute("sizes")).toBe("any");
+
+    // 2) 页内 setTheme 切换：替换 <link id="favicon"> 节点以强制浏览器刷新标签图标，且保留 type="image/svg+xml" 与 sizes="any"
+    setTheme("midnight");
+    const midnightFav = document.getElementById("favicon") as HTMLLinkElement;
+    expect(midnightFav).not.toBe(initialFav);
+    expect(midnightFav.getAttribute("rel")).toBe("icon");
+    expect(midnightFav.getAttribute("type")).toBe("image/svg+xml");
+    expect(midnightFav.getAttribute("sizes")).toBe("any");
+    expect(midnightFav.getAttribute("href")).toBe("/favicon-midnight.svg");
+
+    setTheme("shore");
+    const shoreFav = document.getElementById("favicon") as HTMLLinkElement;
+    expect(shoreFav).not.toBe(midnightFav);
+    expect(shoreFav.getAttribute("sizes")).toBe("any");
+    expect(shoreFav.getAttribute("href")).toBe("/favicon-shore.svg");
+
+    // 3) 脏 Cookie 下首屏脚本回退默认 /favicon-shore.svg
+    document.cookie = `${THEME_COOKIE_NAME}=__proto__;path=/`;
+    window.localStorage.removeItem(THEME_STORAGE_KEY);
+    shoreFav.setAttribute("href", "/favicon-midnight.svg");
+    runHeadScript();
+    expect((document.getElementById("favicon") as HTMLLinkElement).getAttribute("href")).toBe(
+      "/favicon-shore.svg",
+    );
   });
 });
