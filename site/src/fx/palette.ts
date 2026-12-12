@@ -15,7 +15,7 @@ export const FX_RGB_FALLBACKS = {
   "--particle-dot-rgb": [255, 192, 105],
   "--particle-dot2-rgb": [245, 248, 255],
   "--particle-link-rgb": [255, 192, 105],
-  "--accent-gold-rgb": [255, 192, 105],
+  "--accent-gold-rgb": [236, 200, 120],
 } as const satisfies Readonly<Record<string, readonly [number, number, number]>>;
 
 /** 画布特效消费的非颜色数值参数回退表（与 tokens.css 首个 :root 块保持一致）。 */

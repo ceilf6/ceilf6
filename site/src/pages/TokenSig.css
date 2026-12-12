@@ -720,13 +720,14 @@
 }
 
 .tokensig-btn-primary {
-  background: var(--accent-gold);
+  background: var(--btn-primary-bg);
+  box-shadow: var(--btn-primary-shadow);
   color: var(--on-accent);
 }
 
 .tokensig-btn-primary:hover:not(:disabled),
 .tokensig-btn-primary:focus-visible:not(:disabled) {
-  background: var(--accent-gold-light);
+  background: var(--btn-primary-hover-bg);
 }
 
 .tokensig-btn-secondary {

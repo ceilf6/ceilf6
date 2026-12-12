@@ -91,6 +91,10 @@ const REQUIRED_ROOT_COMPOSITES = [
   "--action-btn-hover-bg",
   "--action-btn-hover-border",
   "--action-btn-hover-fg",
+  "--btn-primary-bg",
+  "--btn-primary-hover-bg",
+  "--btn-primary-shadow",
+  "--btn-primary-play-hover-shadow",
 ] as const;
 
 /** 允许在 :root[data-theme="..."] 主题覆盖块中覆盖、且必须在 :root 中存在默认定义的复合与语义变量 */
@@ -106,6 +110,10 @@ const THEME_OVERRIDABLE_ROOT_COMPOSITES = new Set([
   "--action-btn-hover-bg",
   "--action-btn-hover-border",
   "--action-btn-hover-fg",
+  "--btn-primary-bg",
+  "--btn-primary-hover-bg",
+  "--btn-primary-shadow",
+  "--btn-primary-play-hover-shadow",
   "--card-index-fg",
   "--footer-fg",
   "--footer-opacity",
