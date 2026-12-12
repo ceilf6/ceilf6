@@ -1,4 +1,6 @@
 import "@testing-library/jest-dom/vitest";
+import { beforeEach } from "vitest";
+import { __resetTrackingStateForTests } from "../analytics/track";
 
 // jsdom 缺失的浏览器 API
 class ResizeObserverStub {
@@ -69,3 +71,15 @@ if (typeof window !== "undefined") {
     });
   }
 }
+
+if (typeof navigator !== "undefined" && typeof navigator.sendBeacon !== "function") {
+  Object.defineProperty(navigator, "sendBeacon", {
+    value: () => true,
+    configurable: true,
+    writable: true,
+  });
+}
+
+beforeEach(() => {
+  __resetTrackingStateForTests();
+});

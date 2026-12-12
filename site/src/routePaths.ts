@@ -5,7 +5,7 @@
 import { CREATION_WORK_SLUGS } from "./data/creationWorks";
 
 /** 按段解码百分号编码；段内解出的 `/` 重新编码为 %2F，任一段出现非法编码时与 React Router decodePath 一致整串保持原样 */
-function decodePathPreservingEncodedSlashes(pathname: string): string {
+export function decodePathPreservingEncodedSlashes(pathname: string): string {
   try {
     return pathname
       .split("/")

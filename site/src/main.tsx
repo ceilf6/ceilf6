@@ -11,9 +11,11 @@ import "@fontsource/zcool-xiaowei/400.css";
 import "./styles/tokens.css";
 import "./styles/global.css";
 import { initTheme } from "./theme/theme";
+import { applyOptoutQuery } from "./analytics/track";
 import App from './App.tsx'
 
 initTheme();
+applyOptoutQuery(window.location.search);
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

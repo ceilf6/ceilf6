@@ -13,6 +13,7 @@ import { SplashScreen } from "./components/SplashScreen";
 import { ToastProvider } from "./components/ToastProvider";
 import { SessionProvider, useSession } from "./session/SessionProvider";
 import { hasPageTransition, isViewerPath, showsGlobalDecor } from "./routePaths";
+import { usePageTracking } from "./analytics/usePageTracking";
 import { ThemeDecor } from "./components/ThemeDecor";
 import Home from "./pages/Home";
 import Awards from "./pages/Awards";
@@ -104,6 +105,7 @@ export function SessionToastBridge({
 }
 
 export default function App() {
+  usePageTracking();
   const location = useLocation();
   const navigationType = useNavigationType();
   const latestNavRef = useRef({ navigationType, hash: location.hash });
