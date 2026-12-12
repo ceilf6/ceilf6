@@ -853,7 +853,7 @@ export async function runAuroraContrastVerification({
         deviceScaleFactor: 1,
         mobile: vp.mobile,
       });
-      // 确保每个视口起始回到默认 midnight，先校验 a24f7626 固定基线与突变门禁，再在同一个页面原地切换扫描 forest 与 shore
+      // 确保每个视口显式注入 wjh_theme=midnight 回到固定加色回归基线 midnight（与运行期新访客默认主题 shore 解耦），先校验 a24f7626 固定基线与突变门禁，再在同一个页面原地切换扫描 forest 与 shore
       await cdp.send("Network.enable");
       await cdp.send("Network.clearBrowserCookies");
       const loadDone = cdp.onceEvent("Page.loadEventFired", 15000);

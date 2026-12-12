@@ -113,7 +113,7 @@ export function buildCollectCurtainSeamExpression({ label, tallHero = false }) {
 
     return {
       label: ${JSON.stringify(label)},
-      documentTheme: document.documentElement.dataset.theme || "midnight",
+      documentTheme: document.documentElement.dataset.theme || "shore",
       heroScene: heroRoot.getAttribute("data-scene"),
       curtainScene: curtainRoot.getAttribute("data-scene"),
       clientWidth: seamClientWidth,
