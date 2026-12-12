@@ -345,9 +345,9 @@ ssh root@<ECS_HOST> '
   /opt/wangjinghong/shared/analytics-manage analytics_inspect --rollup
 '
 
-# 日常巡检定时汇总退出状态与水位推进（确认 Result=success、pending_recompute=0、corrupt_markers=0）
+# 日常巡检定时汇总最近退出状态与水位推进（确认 Result=success、ExecMainStatus=0、pending_recompute=0、corrupt_markers=0）
 ssh root@<ECS_HOST> '
-  systemctl status wangjinghong-analytics-rollup.service --no-pager &&
+  systemctl show wangjinghong-analytics-rollup.service -p Result -p ExecMainStatus -p ExecMainExitTimestamp &&
   /opt/wangjinghong/shared/analytics-manage analytics_inspect --rollup
 '
 ```
