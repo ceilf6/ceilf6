@@ -15,6 +15,7 @@ from analytics.paths import (
     STATIC_WHITELIST_PATHS,
     UNLISTED_ROLLUP_PATH,
     get_listed_dynamic_paths,
+    parse_manifest_paths,
     serialize_manifest_paths,
 )
 
@@ -67,6 +68,76 @@ def compute_raw_day_rollup_rows(
     return len(raw_entries), rows
 
 
+def compute_expected_rollup_rows_by_day(
+    days: Sequence[datetime.date],
+    *,
+    listed_dynamic_paths: frozenset[str],
+    using: str = "default",
+) -> dict[datetime.date, list[tuple[str, int, int]]]:
+    """Independently compute sorted `[(path, uv, pv), ...]` per day via SQL `COUNT(DISTINCT)` / `SUM()`."""
+    unique_days = sorted(set(days))
+    if not unique_days:
+        return {}
+
+    known_paths = STATIC_WHITELIST_PATHS | listed_dynamic_paths
+    base_qs = PageVisit.objects.using(using).filter(day__in=unique_days)
+
+    rows_by_day: dict[datetime.date, list[tuple[str, int, int]]] = {}
+    for item in base_qs.values("day").annotate(
+        uv=Count("visitor_key", distinct=True),
+        pv=Sum("views"),
+    ):
+        pv_val = int(item["pv"] or 0)
+        if pv_val > 0:
+            rows_by_day[item["day"]] = [
+                (SITEWIDE_ROLLUP_PATH, int(item["uv"] or 0), pv_val)
+            ]
+
+    if not rows_by_day:
+        return {}
+
+    for item in (
+        base_qs.filter(path__in=known_paths)
+        .values("day", "path")
+        .annotate(
+            uv=Count("visitor_key", distinct=True),
+            pv=Sum("views"),
+        )
+    ):
+        day = item["day"]
+        if day in rows_by_day:
+            rows_by_day[day].append(
+                (
+                    str(item["path"]),
+                    int(item["uv"] or 0),
+                    int(item["pv"] or 0),
+                )
+            )
+
+    for item in (
+        base_qs.exclude(path__in=known_paths)
+        .values("day")
+        .annotate(
+            uv=Count("visitor_key", distinct=True),
+            pv=Sum("views"),
+        )
+    ):
+        day = item["day"]
+        unlisted_pv = int(item["pv"] or 0)
+        if day in rows_by_day and unlisted_pv > 0:
+            rows_by_day[day].append(
+                (
+                    UNLISTED_ROLLUP_PATH,
+                    int(item["uv"] or 0),
+                    unlisted_pv,
+                )
+            )
+
+    for day_rows in rows_by_day.values():
+        day_rows.sort(key=lambda entry: entry[0])
+    return rows_by_day
+
+
 def compute_raw_day_sql_rows(
     target_day: datetime.date,
     *,
@@ -74,57 +145,17 @@ def compute_raw_day_sql_rows(
     using: str = "default",
 ) -> tuple[int, list[tuple[str, int, int]]]:
     """Independently aggregate raw `PageVisit` rows via SQL `COUNT(DISTINCT)` / `SUM()` for `--raw-day` cross-checks."""
-    base_qs = PageVisit.objects.using(using).filter(day=target_day)
-    site_agg = base_qs.aggregate(
-        raw_rows=Count("id"),
-        uv=Count("visitor_key", distinct=True),
-        pv=Coalesce(Sum("views"), 0),
+    raw_count = (
+        PageVisit.objects.using(using).filter(day=target_day).count()
     )
-    raw_count = int(site_agg["raw_rows"] or 0)
     if raw_count == 0:
         return 0, []
-
-    known_paths = STATIC_WHITELIST_PATHS | listed_dynamic_paths
-    rows: list[tuple[str, int, int]] = [
-        (
-            SITEWIDE_ROLLUP_PATH,
-            int(site_agg["uv"] or 0),
-            int(site_agg["pv"] or 0),
-        )
-    ]
-    for item in (
-        base_qs.filter(path__in=known_paths)
-        .values("path")
-        .annotate(
-            uv=Count("visitor_key", distinct=True),
-            pv=Sum("views"),
-        )
-        .order_by("path")
-    ):
-        rows.append(
-            (
-                str(item["path"]),
-                int(item["uv"] or 0),
-                int(item["pv"] or 0),
-            )
-        )
-
-    unlisted_agg = base_qs.exclude(path__in=known_paths).aggregate(
-        uv=Count("visitor_key", distinct=True),
-        pv=Coalesce(Sum("views"), 0),
+    by_day = compute_expected_rollup_rows_by_day(
+        [target_day],
+        listed_dynamic_paths=listed_dynamic_paths,
+        using=using,
     )
-    unlisted_pv = int(unlisted_agg["pv"] or 0)
-    if unlisted_pv > 0:
-        rows.append(
-            (
-                UNLISTED_ROLLUP_PATH,
-                int(unlisted_agg["uv"] or 0),
-                unlisted_pv,
-            )
-        )
-
-    rows.sort(key=lambda entry: entry[0])
-    return raw_count, rows
+    return raw_count, by_day.get(target_day, [])
 
 
 def validate_rollup_day_integrity(
@@ -132,9 +163,9 @@ def validate_rollup_day_integrity(
     stat_rows: Sequence[DailyPageStat],
     *,
     manifest_exists: bool,
-    expected_raw_totals: tuple[int, int] | None = None,
+    expected_rows: Sequence[tuple[str, int, int]] | None = None,
 ) -> bool:
-    """Verify structural and conservation invariants of a rolled-up day before archival or reporting `ready`."""
+    """Verify structural invariants and (when raw data is available) exact per-row `(path, uv, pv)` equality."""
     if marker is None or not manifest_exists:
         return False
     if marker.page_rows < 2 or len(stat_rows) != marker.page_rows:
@@ -165,9 +196,16 @@ def validate_rollup_day_integrity(
     if not (max_page_uv <= site_row.uv <= sum_page_uv):
         return False
 
-    if expected_raw_totals is not None:
-        raw_uv, raw_pv = expected_raw_totals
-        if site_row.uv != raw_uv or site_row.pv != raw_pv:
+    if expected_rows is not None:
+        actual_tuples = sorted(
+            ((r.path, int(r.uv), int(r.pv)) for r in stat_rows),
+            key=lambda entry: entry[0],
+        )
+        expected_tuples = sorted(
+            ((p, int(u), int(v)) for p, u, v in expected_rows),
+            key=lambda entry: entry[0],
+        )
+        if actual_tuples != expected_tuples:
             return False
 
     return True
@@ -184,7 +222,7 @@ def current_manifest_snapshot(
 
 def inspect_rollup_overview(*, using: str = "default") -> dict[str, object]:
     """Compute marker counts (separating pending recompute, corrupt, and archived-different-digest) and `raw_floor`."""
-    _, current_digest, _ = current_manifest_snapshot(using=using)
+    listed_paths, current_digest, _ = current_manifest_snapshot(using=using)
     state = State.objects.using(using).filter(pk=1).first()
     raw_floor = state.raw_floor if state is not None else None
     markers = list(RollupDay.objects.using(using).order_by("day"))
@@ -199,34 +237,33 @@ def inspect_rollup_overview(*, using: str = "default") -> dict[str, object]:
         ):
             stat_rows_by_day[stat.day].append(stat)
 
-    existing_digests = (
-        set(
-            Manifest.objects.using(using)
-            .filter(digest__in={m.manifest_digest for m in markers})
-            .values_list("digest", flat=True)
-        )
-        if markers
-        else set()
-    )
-
-    retained_marker_days = [
-        d for d in marker_days if raw_floor is None or d >= raw_floor
-    ]
-    raw_totals_by_day: dict[datetime.date, tuple[int, int]] = {}
-    if retained_marker_days:
-        for item in (
-            PageVisit.objects.using(using)
-            .filter(day__in=retained_marker_days)
-            .values("day")
-            .annotate(
-                uv=Count("visitor_key", distinct=True),
-                pv=Sum("views"),
-            )
+    manifests_by_digest: dict[str, frozenset[str]] = {}
+    if markers:
+        for mf in Manifest.objects.using(using).filter(
+            digest__in={m.manifest_digest for m in markers}
         ):
-            raw_totals_by_day[item["day"]] = (
-                int(item["uv"] or 0),
-                int(item["pv"] or 0),
-            )
+            manifests_by_digest[mf.digest] = parse_manifest_paths(mf.slugs)
+
+    retained_days_by_digest: dict[str, list[datetime.date]] = defaultdict(list)
+    for marker in markers:
+        if raw_floor is None or marker.day >= raw_floor:
+            retained_days_by_digest[marker.manifest_digest].append(marker.day)
+
+    expected_rows_by_day: dict[datetime.date, list[tuple[str, int, int]]] = {}
+    for digest, digest_days in retained_days_by_digest.items():
+        if digest == current_digest:
+            manifest_paths = listed_paths
+        elif digest in manifests_by_digest:
+            manifest_paths = manifests_by_digest[digest]
+        else:
+            continue
+        computed = compute_expected_rollup_rows_by_day(
+            digest_days,
+            listed_dynamic_paths=manifest_paths,
+            using=using,
+        )
+        for d in digest_days:
+            expected_rows_by_day[d] = computed.get(d, [])
 
     pending_recompute = 0
     archived_different_digest = 0
@@ -234,16 +271,17 @@ def inspect_rollup_overview(*, using: str = "default") -> dict[str, object]:
 
     for marker in markers:
         is_archived = raw_floor is not None and marker.day < raw_floor
-        expected_raw = (
+        manifest_exists = marker.manifest_digest in manifests_by_digest
+        expected_rows = (
             None
             if is_archived
-            else raw_totals_by_day.get(marker.day, (0, 0))
+            else expected_rows_by_day.get(marker.day, [])
         )
         intact = validate_rollup_day_integrity(
             marker,
             stat_rows_by_day[marker.day],
-            manifest_exists=(marker.manifest_digest in existing_digests),
-            expected_raw_totals=expected_raw,
+            manifest_exists=manifest_exists,
+            expected_rows=expected_rows,
         )
         if not intact:
             corrupt_markers += 1
@@ -271,8 +309,8 @@ def inspect_rollup_overview(*, using: str = "default") -> dict[str, object]:
 def inspect_rollup_day(
     target_day: datetime.date, *, using: str = "default"
 ) -> dict[str, object]:
-    """Read `RollupDay` marker and `DailyPageStat` rows for `target_day` and verify rollup integrity."""
-    _, current_digest, _ = current_manifest_snapshot(using=using)
+    """Read `RollupDay` marker and `DailyPageStat` rows for `target_day` and verify exact rollup integrity."""
+    listed_paths, current_digest, _ = current_manifest_snapshot(using=using)
     state = State.objects.using(using).filter(pk=1).first()
     raw_floor = state.raw_floor if state is not None else None
     marker = RollupDay.objects.using(using).filter(day=target_day).first()
@@ -281,26 +319,28 @@ def inspect_rollup_day(
         .filter(day=target_day)
         .order_by("path")
     )
-    manifest_exists = (
+    manifest_obj = (
         Manifest.objects.using(using)
         .filter(digest=marker.manifest_digest)
-        .exists()
+        .first()
         if marker is not None
-        else False
+        else None
     )
+    manifest_exists = manifest_obj is not None
 
     is_archived = raw_floor is not None and target_day < raw_floor
-    expected_raw: tuple[int, int] | None = None
-    if marker is not None and not is_archived:
-        raw_agg = (
-            PageVisit.objects.using(using)
-            .filter(day=target_day)
-            .aggregate(
-                uv=Count("visitor_key", distinct=True),
-                pv=Coalesce(Sum("views"), 0),
-            )
+    expected_rows: list[tuple[str, int, int]] | None = None
+    if marker is not None and not is_archived and manifest_obj is not None:
+        manifest_paths = (
+            listed_paths
+            if marker.manifest_digest == current_digest
+            else parse_manifest_paths(manifest_obj.slugs)
         )
-        expected_raw = (int(raw_agg["uv"] or 0), int(raw_agg["pv"] or 0))
+        expected_rows = compute_expected_rollup_rows_by_day(
+            [target_day],
+            listed_dynamic_paths=manifest_paths,
+            using=using,
+        ).get(target_day, [])
 
     if marker is None:
         status = "missing"
@@ -308,7 +348,7 @@ def inspect_rollup_day(
         marker,
         stat_rows,
         manifest_exists=manifest_exists,
-        expected_raw_totals=expected_raw,
+        expected_rows=expected_rows,
     ):
         status = "corrupt"
     elif is_archived:

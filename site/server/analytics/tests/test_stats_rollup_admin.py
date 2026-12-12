@@ -12,6 +12,7 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connections
 from django.test import TestCase, TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
@@ -303,6 +304,42 @@ class StatsAndRollupEngineTests(TestCase):
                 [(d_old1, 0, 0), (d_old2, 0, 0)],
             )
 
+            # Archived single-day query (`start == end < raw_floor`, `r02-seat02-R2`):
+            # recovers exact single-day UV, PV, PV/UV, and per-page UV directly from DailyPageStat!
+            single_archived_rep = build_analytics_report(
+                start=d_old1, end=d_old1
+            )
+            self.assertEqual(single_archived_rep.mode, "hybrid")
+            self.assertEqual(single_archived_rep.overview.uv, 2)
+            self.assertEqual(single_archived_rep.overview.pv, 9)
+            self.assertAlmostEqual(
+                single_archived_rep.overview.pv_per_uv or 0.0, 4.5
+            )
+            self.assertEqual(
+                [(r.path, r.kind, r.uv, r.pv) for r in single_archived_rep.page_rows],
+                [
+                    ("/blog/new-post", "listed", 1, 4),
+                    ("/blog/listed-a", "historical", 1, 3),
+                    ("/", "static", 1, 2),
+                ],
+            )
+            archived_summary_out = io.StringIO()
+            call_command(
+                "analytics_inspect",
+                "--summary",
+                "--day",
+                d_old1.isoformat(),
+                stdout=archived_summary_out,
+            )
+            archived_summary_text = archived_summary_out.getvalue()
+            self.assertIn(
+                "site_uv=2 site_pv=9 pv_per_uv=4.50", archived_summary_text
+            )
+            self.assertIn(
+                "path=/blog/listed-a\tkind=historical\tuv=1\tpv=3",
+                archived_summary_text,
+            )
+
         # Restoring `listed-a` back into manifest switches its row back to `kind="listed"`!
         with override_settings(
             VALID_NOTE_SLUGS=frozenset({"listed-a", "listed-b", "new-post", "late-added"})
@@ -445,6 +482,80 @@ class StatsAndRollupEngineTests(TestCase):
             + rep_archived.unlisted.pv,
             3,
         )
+
+    def test_single_page_uv_corruption_blocks_cleanup_until_repaired_and_cleanup_skips_retained_scan(
+        self,
+    ) -> None:
+        today = timezone.localdate()
+        d_exp = today - datetime.timedelta(days=10)
+        d_ret = today - datetime.timedelta(days=1)
+
+        # On d_exp: Visitor 41 visits `/` (views=2) and `/blog` (views=1); Visitor 42 visits `/` (views=1).
+        # Exact rollup: `*`=(uv=2, pv=4), `/`=(uv=2, pv=3), `/blog`=(uv=1, pv=1).
+        _mk_visit(day=d_exp, path="/", vid_seed=41, views=2)
+        _mk_visit(day=d_exp, path="/blog", vid_seed=41, views=1)
+        _mk_visit(day=d_exp, path="/", vid_seed=42, views=1)
+        _mk_visit(day=d_ret, path="/", vid_seed=43, views=2)
+
+        call_command("analytics_rollup", "--retain-days", "180", stdout=io.StringIO())
+
+        # Verify `_cleanup_expired_prefix` when NO expired rows exist (`retain_days=180`)
+        # never executes `COUNT(DISTINCT)` across retained rows (`r02-seat02-R4`)!
+        from analytics.management.commands.analytics_rollup import (
+            Command as RollupCommand,
+        )
+
+        cmd = RollupCommand()
+        with CaptureQueriesContext(connections["default"]) as ctx_no_expired:
+            purged, _, blocked = cmd._cleanup_expired_prefix(
+                retain_days=180,
+                current_digest=RollupDay.objects.get(day=d_exp).manifest_digest,
+            )
+        self.assertEqual(purged, 0)
+        self.assertIsNone(blocked)
+        executed_sql = "\n".join(q["sql"] for q in ctx_no_expired.captured_queries)
+        self.assertNotIn("COUNT(DISTINCT", executed_sql.upper())
+
+        # Now tamper ONLY with `/` UV on `d_exp` (2 -> 1):
+        # Sitewide `*` UV=2, PV=4 is untouched, and `max(1,1)=1 <= 2 <= 1+1=2` still holds! (`r02-seat02-R1`)
+        DailyPageStat.objects.filter(day=d_exp, path="/").update(uv=1)
+
+        insp_corrupt = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--rollup",
+            "--day",
+            d_exp.isoformat(),
+            stdout=insp_corrupt,
+        )
+        self.assertIn("status=corrupt", insp_corrupt.getvalue())
+
+        # Bypassing Step 1 rollup MUST block cleanup in `_cleanup_expired_prefix`!
+        uv_err = io.StringIO()
+        with patch.object(
+            RollupCommand, "_rollup_single_day", lambda *_a, **_k: False
+        ):
+            call_command(
+                "analytics_rollup",
+                "--retain-days",
+                "3",
+                stdout=io.StringIO(),
+                stderr=uv_err,
+            )
+        self.assertIn("warning:", uv_err.getvalue())
+        self.assertTrue(PageVisit.objects.filter(day=d_exp).exists())
+        self.assertIsNone(State.objects.filter(pk=1).first())
+
+        # Normal `analytics_rollup --retain-days 3` detects single-page UV mismatch, repairs `/` UV back to 2, and purges `d_exp`!
+        repair_out = io.StringIO()
+        call_command(
+            "analytics_rollup", "--retain-days", "3", stdout=repair_out
+        )
+        self.assertIn("rolled_days=1 purged_days=1", repair_out.getvalue())
+        self.assertEqual(
+            DailyPageStat.objects.get(day=d_exp, path="/").uv, 2
+        )
+        self.assertFalse(PageVisit.objects.filter(day=d_exp).exists())
 
     def test_inspect_raw_day_matches_rollup_day_with_independent_expected_counts_and_detects_tampering(
         self,
@@ -650,7 +761,8 @@ class AutocommitInMemoryInspectReadOnlyGuardTests(TransactionTestCase):
         self.assertFalse(conn.in_atomic_block)
         self.assertEqual(getattr(conn, "transaction_mode", None), "IMMEDIATE")
 
-        target_day = datetime.date(2026, 12, 1)
+        target_day = timezone.localdate() - datetime.timedelta(days=1)
+        target_iso = target_day.isoformat()
         _mk_visit(
             day=target_day,
             path="/",
@@ -671,7 +783,7 @@ class AutocommitInMemoryInspectReadOnlyGuardTests(TransactionTestCase):
             "analytics_inspect",
             "--summary",
             "--day",
-            "2026-12-01",
+            target_iso,
             stdout=summary_buf,
         )
         self.assertIn("site_uv=1 site_pv=5", summary_buf.getvalue())
@@ -681,7 +793,7 @@ class AutocommitInMemoryInspectReadOnlyGuardTests(TransactionTestCase):
             "analytics_inspect",
             "--rollup",
             "--day",
-            "2026-12-01",
+            target_iso,
             stdout=rollup_buf,
         )
         self.assertIn("status=ready", rollup_buf.getvalue())
@@ -690,7 +802,7 @@ class AutocommitInMemoryInspectReadOnlyGuardTests(TransactionTestCase):
         call_command(
             "analytics_inspect",
             "--raw-day",
-            "2026-12-01",
+            target_iso,
             stdout=raw_buf,
         )
         self.assertIn("path=*\tuv=1\tpv=5", raw_buf.getvalue())

@@ -94,7 +94,7 @@
 
   <div class="wjh-analytics-note">
     <strong>区间：</strong>{{ start_iso }} 至 {{ end_iso }}（共 {{ span_days }} 个自然日） ·
-    <strong>数据模式：</strong>{% if report.mode == "exact" %}精确模式（原始明细表跨日去重）{% else %}混合模式（含历史日汇总表 + 原始明细表，跨日区间 UV 不可合并去重显示为「—」）{% endif %} ·
+    <strong>数据模式：</strong>{% if report.mode == "exact" %}精确模式（原始明细表跨日去重）{% elif report.overview.uv != None %}归档单日模式（历史日汇总表精确单日 UV / PV）{% else %}混合模式（含历史日汇总表 + 原始明细表，跨日区间 UV 不可合并去重显示为「—」）{% endif %} ·
     <strong>原始保留水位（raw_floor）：</strong>{% if report.raw_floor %}{{ report.raw_floor|date:"Y-m-d" }}{% else %}NULL（全部原始明细完整保留）{% endif %}<br>
     <span>口径说明：同一浏览器存储上下文（未清除站点数据）在区间内多次访问同一页面计 1 人（UV）；清缓存、多设备或不同浏览器 profile 会重复计数。不采集原始 IP、原始访客 UUID 或完整来源 URL。</span>
   </div>

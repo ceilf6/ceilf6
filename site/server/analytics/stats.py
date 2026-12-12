@@ -351,6 +351,8 @@ def build_analytics_report(
             rollup_days_count = (rollup_end - start).days + 1
             raw_segment_start = raw_floor if end >= raw_floor else None
 
+        is_single_archived_day = mode == "hybrid" and start == end
+
         # 1. Overview (first SELECT establishes SQLite WAL DEFERRED snapshot)
         if mode == "exact":
             agg = (
@@ -364,6 +366,16 @@ def build_analytics_report(
             ov_uv = int(agg["uv"] or 0)
             ov_pv = int(agg["pv"] or 0)
             ov_ratio: float | None = (ov_pv / ov_uv) if ov_uv > 0 else 0.0
+            overview = OverviewStats(uv=ov_uv, pv=ov_pv, pv_per_uv=ov_ratio)
+        elif is_single_archived_day:
+            site_stat = (
+                DailyPageStat.objects.using(read_alias)
+                .filter(day=start, path=SITEWIDE_ROLLUP_PATH)
+                .first()
+            )
+            ov_uv = int(site_stat.uv) if site_stat is not None else 0
+            ov_pv = int(site_stat.pv) if site_stat is not None else 0
+            ov_ratio = (ov_pv / ov_uv) if ov_uv > 0 else 0.0
             overview = OverviewStats(uv=ov_uv, pv=ov_pv, pv_per_uv=ov_ratio)
         else:
             assert rollup_end is not None
@@ -444,6 +456,37 @@ def build_analytics_report(
                 .count()
                 if raw_unlisted_rows
                 else 0
+            )
+        elif is_single_archived_day:
+            single_day_stats = list(
+                DailyPageStat.objects.using(read_alias)
+                .filter(day=start)
+                .exclude(path=SITEWIDE_ROLLUP_PATH)
+            )
+            unlisted_uv = 0
+            unlisted_pv = 0
+            for stat_row in single_day_stats:
+                p = stat_row.path
+                r_uv = int(stat_row.uv)
+                r_pv = int(stat_row.pv)
+                if p == UNLISTED_ROLLUP_PATH:
+                    unlisted_uv = r_uv
+                    unlisted_pv = r_pv
+                elif p in STATIC_WHITELIST_PATHS:
+                    page_rows_list.append(
+                        PageRow(path=p, kind="static", uv=r_uv, pv=r_pv)
+                    )
+                elif p in listed_dynamic_paths:
+                    page_rows_list.append(
+                        PageRow(path=p, kind="listed", uv=r_uv, pv=r_pv)
+                    )
+                else:
+                    page_rows_list.append(
+                        PageRow(path=p, kind="historical", uv=r_uv, pv=r_pv)
+                    )
+                    historical_paths_seen.add(p)
+            page_rows_list.sort(
+                key=lambda r: (-(r.uv or 0), -r.pv, r.path)
             )
         else:
             assert rollup_end is not None
