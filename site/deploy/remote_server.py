@@ -76,20 +76,28 @@ def _install_sqlite_ops_helper(app_root: Path) -> Path:
     return dst
 
 
-def _install_analytics_manage_helper(app_root: Path) -> Path:
+def _install_analytics_manage_helper(
+    app_root: Path,
+    *,
+    var_dir: Path = DEFAULT_VAR_DIR,
+    lock_file: Path = DEFAULT_LOCK_FILE,
+    etc_env: Path = DEFAULT_ETC_ENV,
+) -> Path:
     shared_dir = app_root / "shared"
     shared_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(app_root, 0o755)
     os.chmod(shared_dir, 0o755)
-    src = Path(analytics_manage.__file__).resolve()
     dst = shared_dir / "analytics-manage"
-    if src != dst:
-        tmp = shared_dir / f".analytics-manage.tmp.{os.getpid()}"
-        shutil.copyfile(src, tmp)
-        os.chmod(tmp, 0o755)
-        os.replace(tmp, dst)
-    else:
-        os.chmod(dst, 0o755)
+    bound_script = analytics_manage.render_bound_script(
+        app_root=app_root,
+        var_dir=var_dir,
+        lock_file=lock_file,
+        env_file=etc_env,
+    )
+    tmp = shared_dir / f".analytics-manage.tmp.{os.getpid()}"
+    tmp.write_text(bound_script, encoding="utf-8")
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dst)
     return dst
 
 
@@ -283,7 +291,12 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
             cfg.var_dir, sqlite_path=sqlite_path, cache_path=cache_path, email_file_path=mail_path, service_user=cfg.service_user
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
-        _install_analytics_manage_helper(cfg.app_root)
+        _install_analytics_manage_helper(
+            cfg.app_root,
+            var_dir=cfg.var_dir,
+            lock_file=cfg.lock_file,
+            etc_env=cfg.etc_env,
+        )
         current_link = cfg.app_root / "current"
         previous_target = _hist.current_release_target(current_link)
         prior_history = _hist.read_release_history(cfg.app_root)
@@ -467,13 +480,18 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
             cfg.var_dir, sqlite_path=sqlite_path, cache_path=cache_path, email_file_path=mail_path, service_user=cfg.service_user
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
-        _install_analytics_manage_helper(cfg.app_root)
         current_link = cfg.app_root / "current"
         prior_target = _hist.current_release_target(current_link)
         prior_history = _hist.read_release_history(cfg.app_root)
         target_dir, next_history = _hist.select_rollback_target(cfg.app_root, prior_target, to_release)
         _validate_analytics_env_preflight(
             parsed_env, staged_server=target_dir / "server", etc_env=cfg.etc_env
+        )
+        _install_analytics_manage_helper(
+            cfg.app_root,
+            var_dir=cfg.var_dir,
+            lock_file=cfg.lock_file,
+            etc_env=cfg.etc_env,
         )
 
         target_venv = ensure_release_venv(cfg.app_root, target_dir / "server" / "requirements.txt")

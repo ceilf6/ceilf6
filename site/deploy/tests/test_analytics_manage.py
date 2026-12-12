@@ -397,11 +397,12 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
         )
         fake_systemd_run.chmod(0o755)
 
+        custom_lock_file = sbx.root / "custom-run-lock" / "site-custom.lock"
         cfg = remote_server.DeployConfig(
             app_root=sbx.app_root,
             etc_env=sbx.etc_env,
             var_dir=sbx.var_dir,
-            lock_file=sbx.lock_file,
+            lock_file=custom_lock_file,
             systemctl_bin=str(sbx.systemctl_bin),
             health_url=sbx.health_url,
             health_retries=15,
@@ -478,16 +479,34 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
         first_line = installed.read_text(encoding="utf-8").splitlines()[0]
         self.assertEqual(first_line, "#!/usr/bin/python3")
+        installed_source = installed.read_text(encoding="utf-8")
+        self.assertIn(
+            f"DEFAULT_LOCK_FILE = Path({str(custom_lock_file.resolve())!r})",
+            installed_source,
+        )
+        self.assertIn(
+            f"DEFAULT_APP_ROOT = Path({str(sbx.app_root.resolve())!r})",
+            installed_source,
+        )
+        self.assertIn(
+            f"DEFAULT_VAR_DIR = Path({str(sbx.var_dir.resolve())!r})",
+            installed_source,
+        )
+        self.assertIn(
+            f"DEFAULT_ENV_FILE = Path({str(sbx.etc_env.resolve())!r})",
+            installed_source,
+        )
 
-        override_env = {
-            **os.environ,
-            "ANALYTICS_MANAGE_APP_ROOT": str(sbx.app_root),
-            "ANALYTICS_MANAGE_LOCK_FILE": str(sbx.lock_file),
-            "ANALYTICS_MANAGE_ENV_FILE": str(sbx.etc_env),
-            "ANALYTICS_MANAGE_SYSTEMD_RUN": str(fake_systemd_run),
+        # Do NOT inject ANALYTICS_MANAGE_APP_ROOT / LOCK_FILE / ENV_FILE / VAR_DIR:
+        # the installed wrapper MUST use the exact DeployConfig paths bound at install time!
+        minimal_exec_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("ANALYTICS_MANAGE_")
         }
+        minimal_exec_env["ANALYTICS_MANAGE_SYSTEMD_RUN"] = str(fake_systemd_run)
 
-        # 1. Lock contention timeout: hold exclusive flock in another file descriptor/process
+        # 1. Lock contention timeout on custom non-default lock_file via real installed executable subprocess
         maint_file = sbx.app_root / "shared" / ".maintenance"
         maint_file.write_text("maint\n", encoding="utf-8")
         try:
@@ -500,7 +519,7 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
                     "fcntl.flock(fd, fcntl.LOCK_EX); "
                     "sys.stdout.write('LOCKED\\n'); sys.stdout.flush(); "
                     "time.sleep(10)",
-                    str(sbx.lock_file),
+                    str(custom_lock_file),
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -509,17 +528,25 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             try:
                 assert holder.stdout is not None
                 self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
-                err_buf = io.StringIO()
-                with redirect_stderr(err_buf):
-                    rc_locked = analytics_manage.main(
-                        ["analytics_inspect", "--vid", str(uuid.uuid4())],
-                        env=override_env,
-                        lock_timeout_sec=0.25,
-                    )
-                self.assertEqual(rc_locked, 1)
-                # Must fail on lock timeout BEFORE checking .maintenance!
-                self.assertIn("lock", err_buf.getvalue().lower())
-                self.assertNotIn("maintenance", err_buf.getvalue().lower())
+                locked_proc = subprocess.run(
+                    [
+                        str(installed),
+                        "analytics_inspect",
+                        "--vid",
+                        str(uuid.uuid4()),
+                    ],
+                    env={
+                        **minimal_exec_env,
+                        "ANALYTICS_MANAGE_LOCK_TIMEOUT_SEC": "0.25",
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(locked_proc.returncode, 1)
+                # Must fail on custom lock timeout BEFORE checking .maintenance!
+                self.assertIn("lock", locked_proc.stderr.lower())
+                self.assertIn(str(custom_lock_file.resolve()), locked_proc.stderr)
+                self.assertNotIn("maintenance", locked_proc.stderr.lower())
             finally:
                 holder.terminate()
                 holder.wait(timeout=5)
@@ -528,7 +555,7 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
                 if holder.stderr is not None:
                     holder.stderr.close()
 
-            # 2. Maintenance mode refusal AFTER acquiring lock (real installed executable subprocess)
+            # 2. Maintenance mode refusal AFTER acquiring lock (real installed executable subprocess, no path overrides)
             maint_proc = subprocess.run(
                 [
                     str(installed),
@@ -536,7 +563,7 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
                     "--vid",
                     str(uuid.uuid4()),
                 ],
-                env=override_env,
+                env=minimal_exec_env,
                 capture_output=True,
                 text=True,
             )
@@ -561,7 +588,7 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             probe_vid = str(uuid.uuid4())
             ok_proc = subprocess.run(
                 [str(installed), "analytics_inspect", "--vid", probe_vid],
-                env=override_env,
+                env=minimal_exec_env,
                 capture_output=True,
                 text=True,
             )

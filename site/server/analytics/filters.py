@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
 from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.http import HttpRequest
+
+logger = logging.getLogger(__name__)
 
 BOT_UA_RE = re.compile(
     r"bot|spider|crawl|slurp|headless|lighthouse|pagespeed|preview|"
@@ -67,7 +70,13 @@ def normalize_referrer_host(raw_ref: str | None) -> str:
     candidate = raw_ref.strip()
     if candidate.endswith("."):
         candidate = candidate[:-1]
-    if not candidate or FORBIDDEN_REF_CHARS_RE.search(candidate) is not None:
+    if not candidate:
+        return ""
+    if FORBIDDEN_REF_CHARS_RE.search(candidate) is not None:
+        logger.warning(
+            "Analytics referrer degraded to empty: wire contract requires bare hostname without URI delimiters (len=%d)",
+            len(candidate),
+        )
         return ""
 
     lowered = candidate.lower()

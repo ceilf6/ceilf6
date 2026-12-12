@@ -397,3 +397,17 @@ class VisitorAndReferrerFilterTests(TestCase):
         ):
             with self.subTest(degraded=degraded):
                 self.assertEqual(normalize_referrer_host(degraded), "")
+
+        # URI-shaped or port-bearing ref values MUST degrade to "" AND emit a redacted WARNING
+        # without ever leaking raw path/query characters into server logs.
+        with self.assertLogs("analytics.filters", level="WARNING") as ref_warn:
+            self.assertEqual(
+                normalize_referrer_host(
+                    "https://example.com/private-doc?invite_code=sensitive987"
+                ),
+                "",
+            )
+        joined_warn = "\n".join(ref_warn.output)
+        self.assertIn("bare hostname", joined_warn)
+        self.assertNotIn("private-doc", joined_warn)
+        self.assertNotIn("sensitive987", joined_warn)

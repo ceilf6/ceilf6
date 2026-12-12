@@ -34,3 +34,4 @@
 | [0003](0003-creation-music-works-and-comment-namespace.md) | 研究创作音乐作品路由、独立媒体前缀与共用评论命名空间契约 | 已采纳 | 2026-12-11 |
 | [0004](0004-semantic-color-and-interactive-affordance-system.md) | 全站直觉化语义色彩体系与操作控件默认可点击性（Affordance）规范 | 已采纳 | 2026-12-11 |
 | [0005](0005-default-shore-theme-and-css-base-decoupling.md) | 新访客默认主题对齐为海滩（`shore`）并与 CSS `:root` 暗色基线解耦 | 已采纳 | 2026-12-12 |
+| [0006](0006-page-analytics-privacy-and-collection-boundaries.md) | 页面访客量（UV/PV）统计的隐私最小化派生、采集契约与运维互斥边界 | 已采纳 | 2026-12-12 |
