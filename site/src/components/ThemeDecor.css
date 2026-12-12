@@ -158,6 +158,23 @@
   height: 56px;
 }
 
+/* 星夜两侧留白斜拱星河（accent，宽度由 TSX 按 min(floor(gutter) - 12, 280) 写入；
+   单独声明 overflow: hidden 覆盖 .decor-part，确保旋转雾带与星尘绝不越出盒外） */
+.decor-river {
+  bottom: calc(var(--decor-band-h) * 0.4);
+  height: min(52vh, 480px);
+  max-height: calc(100vh - 156px - var(--decor-band-h) * 0.4);
+  overflow: hidden;
+}
+
+.decor-river--left {
+  left: 4px;
+}
+
+.decor-river--right {
+  right: 4px;
+}
+
 /* 亮点：只出现在外侧留白带内，水平位置由 TSX 按 --decor-gutter 计算 */
 .decor-firefly {
   width: 12px;
@@ -249,6 +266,32 @@
 .decor-glow--mare {
   fill: rgb(var(--decor-moon-mare-rgb));
   fill-opacity: 0.35;
+}
+
+.decor-glow--river-haze {
+  stop-color: rgb(var(--decor-glow-rgb));
+  stop-opacity: 0.16;
+}
+
+.decor-glow--river-haze-fade {
+  stop-color: rgb(var(--decor-glow-rgb));
+  stop-opacity: 0;
+}
+
+.decor-glow--river-dust {
+  fill: rgb(var(--decor-glow-rgb));
+  fill-opacity: 0.46;
+}
+
+.decor-glow--river-twinkle {
+  fill: rgb(var(--decor-glow-rgb));
+  fill-opacity: 0.88;
+  animation: decorTwinkle 6.4s ease-in-out infinite alternate;
+}
+
+.decor-glow--river-twinkle-b {
+  animation-duration: 8.2s;
+  animation-delay: -3.2s;
 }
 
 /* ---------- 动画（只动 transform 与 opacity） ---------- */
