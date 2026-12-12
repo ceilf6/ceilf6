@@ -173,6 +173,7 @@ DEPLOY_TOOLS=(
   "$DEPLOY_DIR/fs_safe.py"
   "$DEPLOY_DIR/history.py"
   "$DEPLOY_DIR/sqlite_ops.py"
+  "$DEPLOY_DIR/analytics_manage.py"
 )
 
 if [ "$MODE" = "deploy" ]; then

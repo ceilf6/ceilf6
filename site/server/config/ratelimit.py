@@ -16,6 +16,20 @@ from django.core.cache.backends.filebased import FileBasedCache
 from django.core.files import locks
 
 
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def get_process_lock_for_cache(cache_alias: str) -> threading.Lock:
+    """Return a dedicated process-wide threading.Lock per Django cache alias."""
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.get(cache_alias)
+        if lock is None:
+            lock = threading.Lock()
+            _PROCESS_LOCKS[cache_alias] = lock
+        return lock
+
+
 def build_rate_limit_cache_key(
     prefix: str, scope: str, subject: str, window: int
 ) -> str:
@@ -71,17 +85,23 @@ def consume_rate_limit_buckets(
     *,
     key_prefix: str,
     lock_filename: str,
-    process_lock: threading.Lock,
+    process_lock: threading.Lock | None = None,
+    cache_alias: str = "default",
     now_fn=None,
 ) -> tuple[bool, int]:
     """Atomically check and consume all buckets (all-or-nothing)."""
     if not buckets:
         return True, 0
 
-    backend = caches["default"]
+    backend = caches[cache_alias]
+    effective_lock = (
+        get_process_lock_for_cache(cache_alias)
+        if process_lock is None
+        else process_lock
+    )
     clock = time.time if now_fn is None else now_fn
     with _bucket_lock(
-        backend, process_lock=process_lock, lock_filename=lock_filename
+        backend, process_lock=effective_lock, lock_filename=lock_filename
     ):
         now = clock()
         staged: dict[str, tuple[int, float]] = {}

@@ -247,6 +247,7 @@ class DeploySandbox:
         self.health_url = f"http://127.0.0.1:{self.port}/api/health/"
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.secret_key = secrets.token_urlsafe(48)
+        self.analytics_visitor_salt = secrets.token_urlsafe(48)
         self.write_env_file(mode=env_mode)
 
         daemon_py = self.bin_dir / "wsgi_daemon.py"
@@ -270,6 +271,7 @@ class DeploySandbox:
         body = (
             "# Sandbox production server.env (systemd EnvironmentFile syntax)\n"
             f"DJANGO_SECRET_KEY={self.secret_key}\n"
+            f"ANALYTICS_VISITOR_SALT={self.analytics_visitor_salt}\n"
             "DJANGO_DEBUG=false\n"
             'DJANGO_ALLOWED_HOSTS="www.wangjinghong.com,127.0.0.1,localhost"\n'
             "DJANGO_TRUSTED_PROXY_COUNT=1\n"

@@ -1,0 +1,422 @@
+"""Tests for site/deploy/analytics_manage.py property parity with wangjinghong-api.service and sandbox execution."""
+
+from __future__ import annotations
+
+import fcntl
+import io
+import os
+import stat
+import subprocess
+import sys
+import unittest
+import uuid
+from contextlib import redirect_stderr
+from pathlib import Path
+
+from deploy import analytics_manage, remote_server
+from deploy.tests.helpers import DEPLOY_DIR, DeploySandbox
+
+API_SERVICE_UNIT = DEPLOY_DIR / "wangjinghong-api.service"
+
+_FAKE_SYSTEMD_RUN_TEMPLATE = r"""#!/usr/bin/env python3
+from __future__ import annotations
+import os, sys
+from pathlib import Path
+
+SANDBOX_ROOT = Path({sandbox_root!r}).resolve()
+
+def _remap_fhs(val: str) -> str:
+    for prefix in ("/var/lib/wangjinghong", "/opt/wangjinghong", "/etc/wangjinghong"):
+        if val == prefix or val.startswith(prefix + "/"):
+            rel = val.lstrip("/")
+            return str(SANDBOX_ROOT / rel)
+    return val
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {{}}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in {{"'", '"'}}:
+            v = v[1:-1]
+        if k:
+            out[k] = v
+    return out
+
+argv = sys.argv[1:]
+if "--" not in argv:
+    sys.stderr.write("fake-systemd-run: missing '--' separator\n")
+    raise SystemExit(2)
+
+sep_idx = argv.index("--")
+opts = argv[:sep_idx]
+cmd = argv[sep_idx + 1:]
+if not cmd:
+    sys.stderr.write("fake-systemd-run: empty command\n")
+    raise SystemExit(2)
+
+for required_flag in ("--wait", "--pipe", "--collect"):
+    if required_flag not in opts:
+        sys.stderr.write(f"fake-systemd-run: missing {{required_flag}}\n")
+        raise SystemExit(2)
+
+unit_env: dict[str, str] = {{}}
+env_files: list[Path] = []
+workdir: Path | None = None
+umask_val: int | None = None
+
+for token in opts:
+    if token in ("--wait", "--pipe", "--collect"):
+        continue
+    if not token.startswith("--property="):
+        sys.stderr.write(f"fake-systemd-run: unexpected option {{token}}\n")
+        raise SystemExit(2)
+    prop = token[len("--property="):]
+    name, eq, value = prop.partition("=")
+    if not eq:
+        sys.stderr.write(f"fake-systemd-run: malformed property {{prop}}\n")
+        raise SystemExit(2)
+    if name == "Environment":
+        ek, _, ev = value.partition("=")
+        unit_env[ek] = _remap_fhs(ev)
+    elif name == "EnvironmentFile":
+        env_files.append(Path(value))
+    elif name == "WorkingDirectory":
+        workdir = Path(value)
+    elif name == "UMask":
+        umask_val = int(value, 8)
+    elif name in ("User", "Group", "NoNewPrivileges", "PrivateTmp"):
+        pass
+    else:
+        sys.stderr.write(f"fake-systemd-run: unsupported property {{name}}\n")
+        raise SystemExit(2)
+
+# Match systemd.exec semantics: Environment= base defaults, then EnvironmentFile= overrides.
+child_env = {{k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "HOME", "TMPDIR", "USER", "LOGNAME") if k in os.environ}}
+child_env.update(unit_env)
+for ef in env_files:
+    child_env.update(_parse_env_file(ef))
+
+if umask_val is not None:
+    os.umask(umask_val)
+if workdir is not None:
+    os.chdir(str(workdir))
+
+os.execve(cmd[0], cmd, child_env)
+"""
+
+
+def _parse_api_service_properties(unit_path: Path) -> dict[str, object]:
+    """Parse target properties directly from site/deploy/wangjinghong-api.service."""
+    in_service = False
+    scalars: dict[str, str] = {}
+    environments: list[str] = []
+    order_tokens: list[str] = []
+    tracked_scalars = {
+        "User",
+        "Group",
+        "WorkingDirectory",
+        "EnvironmentFile",
+        "UMask",
+        "NoNewPrivileges",
+        "PrivateTmp",
+    }
+
+    for raw_line in unit_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line == "[Service]"
+            continue
+        if not in_service or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if key == "Environment":
+            environments.append(value)
+            order_tokens.append(f"Environment={value}")
+        elif key in tracked_scalars:
+            scalars[key] = value
+            if key == "EnvironmentFile":
+                order_tokens.append(f"EnvironmentFile={value}")
+
+    return {
+        "scalars": scalars,
+        "environments": environments,
+        "env_order": order_tokens,
+    }
+
+
+class AnalyticsManageUnitParityTests(unittest.TestCase):
+    def test_default_properties_match_wangjinghong_api_service_unit(
+        self,
+    ) -> None:
+        unit_spec = _parse_api_service_properties(API_SERVICE_UNIT)
+        cmd = analytics_manage.build_systemd_run_command(
+            "analytics_inspect",
+            ["--vid", "550e8400-e29b-41d4-a716-446655440000"],
+            env={},
+        )
+        self.assertEqual(
+            cmd[:4], ["systemd-run", "--wait", "--pipe", "--collect"]
+        )
+        sep_idx = cmd.index("--")
+        prop_tokens = cmd[4:sep_idx]
+        exec_tokens = cmd[sep_idx + 1 :]
+
+        parsed_scalars: dict[str, str] = {}
+        parsed_envs: list[str] = []
+        parsed_env_order: list[str] = []
+        for tok in prop_tokens:
+            self.assertTrue(tok.startswith("--property="), tok)
+            body = tok[len("--property=") :]
+            k, v = body.split("=", 1)
+            if k == "Environment":
+                parsed_envs.append(v)
+                parsed_env_order.append(f"Environment={v}")
+            else:
+                parsed_scalars[k] = v
+                if k == "EnvironmentFile":
+                    parsed_env_order.append(f"EnvironmentFile={v}")
+
+        self.assertEqual(parsed_scalars, unit_spec["scalars"])
+        self.assertEqual(parsed_envs, unit_spec["environments"])
+        # All 6 Environment= entries MUST precede EnvironmentFile= in exact unit order
+        self.assertEqual(parsed_env_order, unit_spec["env_order"])
+        self.assertEqual(
+            exec_tokens,
+            [
+                "/opt/wangjinghong/shared/venv/bin/python",
+                "manage.py",
+                "analytics_inspect",
+                "--vid",
+                "550e8400-e29b-41d4-a716-446655440000",
+            ],
+        )
+
+    def test_rejects_unknown_subcommands_and_forbids_non_contract_overrides(
+        self,
+    ) -> None:
+        for bad_argv in (
+            [],
+            ["migrate"],
+            ["shell"],
+            ["dbshell"],
+            ["runserver"],
+            ["--help"],
+            ["analytics_inspect;id"],
+        ):
+            with self.subTest(argv=bad_argv):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = analytics_manage.main(bad_argv, env={})
+                self.assertNotEqual(rc, 0)
+
+        # Only the 4 contract variables may take effect; WorkingDirectory, interpreter,
+        # User/Group, and Environment= values are NOT independently overridable.
+        sneaky_env = {
+            "ANALYTICS_MANAGE_APP_ROOT": "/tmp/sbx-app",
+            "ANALYTICS_MANAGE_LOCK_FILE": "/tmp/sbx.lock",
+            "ANALYTICS_MANAGE_ENV_FILE": "/tmp/sbx.env",
+            "ANALYTICS_MANAGE_SYSTEMD_RUN": "/tmp/bin/fake-systemd-run",
+            "ANALYTICS_MANAGE_WORKDIR": "/tmp/evil-workdir",
+            "ANALYTICS_MANAGE_PYTHON": "/tmp/evil-python",
+            "ANALYTICS_MANAGE_USER": "root",
+            "SQLITE_PATH": "/tmp/evil.sqlite3",
+        }
+        cmd = analytics_manage.build_systemd_run_command(
+            "analytics_rollup", ["--retain-days", "180"], env=sneaky_env
+        )
+        self.assertEqual(cmd[0], "/tmp/bin/fake-systemd-run")
+        self.assertIn("--property=User=www-data", cmd)
+        self.assertIn("--property=Group=www-data", cmd)
+        self.assertIn(
+            "--property=WorkingDirectory=/tmp/sbx-app/current/server", cmd
+        )
+        self.assertIn("--property=EnvironmentFile=/tmp/sbx.env", cmd)
+        self.assertIn(
+            "--property=Environment=EMAIL_FILE_PATH=/var/lib/wangjinghong/mail",
+            cmd,
+        )
+        sep_idx = cmd.index("--")
+        self.assertEqual(
+            cmd[sep_idx + 1 :],
+            [
+                "/tmp/sbx-app/shared/venv/bin/python",
+                "manage.py",
+                "analytics_rollup",
+                "--retain-days",
+                "180",
+            ],
+        )
+
+
+class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
+    def test_deploy_installs_executable_helper_and_runs_inspect_without_email_file_path_in_env(
+        self,
+    ) -> None:
+        sbx = DeploySandbox()
+        self.addCleanup(sbx.close)
+
+        fake_systemd_run = sbx.bin_dir / "fake-systemd-run"
+        fake_systemd_run.write_text(
+            _FAKE_SYSTEMD_RUN_TEMPLATE.format(sandbox_root=str(sbx.root)),
+            encoding="utf-8",
+        )
+        fake_systemd_run.chmod(0o755)
+
+        cfg = remote_server.DeployConfig(
+            app_root=sbx.app_root,
+            etc_env=sbx.etc_env,
+            var_dir=sbx.var_dir,
+            lock_file=sbx.lock_file,
+            systemctl_bin=str(sbx.systemctl_bin),
+            health_url=sbx.health_url,
+            health_retries=15,
+            health_interval=0.1,
+        )
+
+        # Stage pre-analytics release v0 (without analytics app) to verify code-only rollback compatibility too
+        staged_v0 = sbx.clone_staged_server("v0")
+        v0_settings = staged_v0 / "config" / "settings.py"
+        v0_settings.write_text(
+            v0_settings.read_text(encoding="utf-8").replace(
+                '    "analytics.apps.AnalyticsConfig",\n', ""
+            ),
+            encoding="utf-8",
+        )
+        v0_urls = staged_v0 / "config" / "urls.py"
+        v0_urls.write_text(
+            v0_urls.read_text(encoding="utf-8")
+            .replace("from analytics.views import collect_view\n", "")
+            .replace(
+                '    path(\n        "api/analytics/collect/",\n        collect_view,\n        name="api-analytics-collect",\n    ),\n',
+                "",
+            ),
+            encoding="utf-8",
+        )
+        remote_server.deploy_release(
+            cfg, staged_server=staged_v0, release_id="v0-pre-analytics"
+        )
+
+        # Now deploy current S1 server release v1
+        staged_v1 = sbx.clone_staged_server("v1")
+        remote_server.deploy_release(
+            cfg, staged_server=staged_v1, release_id="v1-analytics"
+        )
+
+        installed = sbx.app_root / "shared" / "analytics-manage"
+        self.assertTrue(installed.is_file())
+        self.assertFalse(installed.is_symlink())
+        self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+        first_line = installed.read_text(encoding="utf-8").splitlines()[0]
+        self.assertEqual(first_line, "#!/usr/bin/python3")
+
+        override_env = {
+            **os.environ,
+            "ANALYTICS_MANAGE_APP_ROOT": str(sbx.app_root),
+            "ANALYTICS_MANAGE_LOCK_FILE": str(sbx.lock_file),
+            "ANALYTICS_MANAGE_ENV_FILE": str(sbx.etc_env),
+            "ANALYTICS_MANAGE_SYSTEMD_RUN": str(fake_systemd_run),
+        }
+
+        # 1. Lock contention timeout: hold exclusive flock in another file descriptor/process
+        maint_file = sbx.app_root / "shared" / ".maintenance"
+        maint_file.write_text("maint\n", encoding="utf-8")
+        try:
+            holder = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import fcntl, os, sys, time; "
+                    "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600); "
+                    "fcntl.flock(fd, fcntl.LOCK_EX); "
+                    "sys.stdout.write('LOCKED\\n'); sys.stdout.flush(); "
+                    "time.sleep(10)",
+                    str(sbx.lock_file),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert holder.stdout is not None
+                self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc_locked = analytics_manage.main(
+                        ["analytics_inspect", "--vid", str(uuid.uuid4())],
+                        env=override_env,
+                        lock_timeout_sec=0.25,
+                    )
+                self.assertEqual(rc_locked, 1)
+                # Must fail on lock timeout BEFORE checking .maintenance!
+                self.assertIn("lock", err_buf.getvalue().lower())
+                self.assertNotIn("maintenance", err_buf.getvalue().lower())
+            finally:
+                holder.terminate()
+                holder.wait(timeout=5)
+                if holder.stdout is not None:
+                    holder.stdout.close()
+                if holder.stderr is not None:
+                    holder.stderr.close()
+
+            # 2. Maintenance mode refusal AFTER acquiring lock (real installed executable subprocess)
+            maint_proc = subprocess.run(
+                [
+                    str(installed),
+                    "analytics_inspect",
+                    "--vid",
+                    str(uuid.uuid4()),
+                ],
+                env=override_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(maint_proc.returncode, 0)
+            self.assertIn("maintenance", maint_proc.stderr.lower())
+        finally:
+            maint_file.unlink(missing_ok=True)
+
+        # 3. Omit EMAIL_FILE_PATH from server.env while using filebased.EmailBackend,
+        # and make release server dir read-only (0o555) so fallback to <WorkingDirectory>/var/mail would fail!
+        env_without_mail = "\n".join(
+            line
+            for line in sbx.etc_env.read_text(encoding="utf-8").splitlines()
+            if not line.startswith("EMAIL_FILE_PATH=")
+        ) + "\n"
+        sbx.etc_env.write_text(env_without_mail, encoding="utf-8")
+        os.chmod(sbx.etc_env, 0o600)
+
+        active_server_dir = (sbx.app_root / "current" / "server").resolve()
+        os.chmod(active_server_dir, 0o555)
+        try:
+            probe_vid = str(uuid.uuid4())
+            ok_proc = subprocess.run(
+                [str(installed), "analytics_inspect", "--vid", probe_vid],
+                env=override_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                ok_proc.returncode,
+                0,
+                msg=f"analytics-manage failed:\nstdout={ok_proc.stdout}\nstderr={ok_proc.stderr}",
+            )
+            self.assertIn("count=0", ok_proc.stdout)
+        finally:
+            os.chmod(active_server_dir, 0o755)
+
+        # 4. Code-only rollback to pre-analytics v0 succeeds and keeps shared/analytics-manage executable
+        sbx.write_env_file()
+        remote_server.rollback_release(cfg)
+        self.assertTrue(installed.is_file())
+        self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+
+
+if __name__ == "__main__":
+    unittest.main()

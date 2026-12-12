@@ -60,6 +60,27 @@ COMMENT_RATE_LIMITS = {
         (20, 60),
     ),
 }
+ANALYTICS_VISITOR_SALT = _RUNTIME.analytics_visitor_salt
+ANALYTICS_RATE_LIMITS = (
+    (60, 60),
+    (1000, 3600),
+)
+ANALYTICS_RETAIN_DAYS = 180
+ANALYTICS_UNLISTED_PATHS_PER_DAY = 50
+ANALYTICS_ALLOWED_ORIGINS = (
+    "https://www.wangjinghong.com",
+    "https://wangjinghong.com",
+    *(
+        (
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        )
+        if DEBUG
+        else ()
+    ),
+)
 
 INSTALLED_APPS = [
     "config.admin_site.UnifiedAdminConfig",
@@ -70,6 +91,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "accounts.apps.AccountsConfig",
     "comments.apps.CommentsConfig",
+    "analytics.apps.AnalyticsConfig",
     "tokensig.apps.TokenSigConfig",
     "creation.apps.CreationConfig",
     "allauth",
@@ -130,7 +152,14 @@ CACHES = {
         "OPTIONS": {
             "MAX_ENTRIES": 10000,
         },
-    }
+    },
+    "analytics_ratelimit": {
+        "BACKEND": _RUNTIME.analytics_ratelimit_cache_backend,
+        "LOCATION": _RUNTIME.analytics_ratelimit_cache_location,
+        "OPTIONS": {
+            "MAX_ENTRIES": 10000,
+        },
+    },
 }
 
 AUTH_USER_MODEL = "accounts.User"

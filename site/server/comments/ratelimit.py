@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import ipaddress
-import threading
 import time
 
 from django.conf import settings
@@ -12,10 +12,11 @@ from django.http.request import split_domain_port
 
 from config.ratelimit import (
     consume_rate_limit_buckets,
+    get_process_lock_for_cache,
     sorted_rate_limit_rules,
 )
 
-_PROCESS_LOCK = threading.Lock()
+_PROCESS_LOCK = get_process_lock_for_cache("default")
 
 
 def _normalize_ip(raw_ip: str) -> str | None:
@@ -68,6 +69,48 @@ def get_client_ip(request: HttpRequest) -> str:
     return remote_ip or "unknown"
 
 
+def consume_rate_limit(
+    *,
+    request: HttpRequest,
+    buckets: Iterable[tuple[int, int] | tuple[str, str, int, int]],
+    key_prefix: str,
+    cache_alias: str = "default",
+    lock_name: str,
+) -> tuple[bool, int]:
+    """Consume rate-limit rules or pre-built buckets in an isolated cache alias."""
+    raw_items = list(buckets)
+    if not raw_items:
+        return True, 0
+
+    resolved_buckets: list[tuple[str, str, int, int]] = []
+    ip_rules: list[tuple[int, int]] = []
+    for entry in raw_items:
+        if len(entry) == 2:
+            limit, window = entry
+            ip_rules.append((int(limit), int(window)))
+        elif len(entry) == 4:
+            scope, subject, limit, window = entry
+            resolved_buckets.append(
+                (str(scope), str(subject), int(limit), int(window))
+            )
+        else:
+            raise ValueError(f"Unsupported rate limit bucket entry: {entry!r}")
+
+    if ip_rules:
+        client_ip = get_client_ip(request)
+        for limit, window in sorted_rate_limit_rules(ip_rules):
+            resolved_buckets.append(("ip", client_ip, limit, window))
+
+    return consume_rate_limit_buckets(
+        resolved_buckets,
+        key_prefix=key_prefix,
+        lock_filename=lock_name,
+        process_lock=get_process_lock_for_cache(cache_alias),
+        cache_alias=cache_alias,
+        now_fn=time.time,
+    )
+
+
 def consume_comment_rate_limit(
     request: HttpRequest, *, user_id: int | None
 ) -> tuple[bool, int]:
@@ -87,10 +130,10 @@ def consume_comment_rate_limit(
         for limit, window in sorted_rate_limit_rules(limits_cfg.get("member_ip", ())):
             buckets.append(("member_ip", client_ip, limit, window))
 
-    return consume_rate_limit_buckets(
-        buckets,
+    return consume_rate_limit(
+        request=request,
+        buckets=buckets,
         key_prefix="comments_rl",
-        lock_filename=".comments_ratelimit.lock",
-        process_lock=_PROCESS_LOCK,
-        now_fn=time.time,
+        cache_alias="default",
+        lock_name=".comments_ratelimit.lock",
     )

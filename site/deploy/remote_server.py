@@ -18,10 +18,12 @@ if not __package__:
     _SELF_DIR = str(Path(__file__).resolve().parent)
     if _SELF_DIR not in sys.path:
         sys.path.insert(0, _SELF_DIR)
+    import analytics_manage  # type: ignore[import-not-found]
     import history as _hist  # type: ignore[import-not-found]
     import runtime as _rt  # type: ignore[import-not-found]
     import sqlite_ops  # type: ignore[no-redef]
 else:
+    from . import analytics_manage
     from . import history as _hist
     from . import runtime as _rt
     from . import sqlite_ops
@@ -70,6 +72,23 @@ def _install_sqlite_ops_helper(app_root: Path) -> Path:
         os.replace(tmp, dst)
     else:
         os.chmod(dst, 0o644)
+    return dst
+
+
+def _install_analytics_manage_helper(app_root: Path) -> Path:
+    shared_dir = app_root / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(app_root, 0o755)
+    os.chmod(shared_dir, 0o755)
+    src = Path(analytics_manage.__file__).resolve()
+    dst = shared_dir / "analytics-manage"
+    if src != dst:
+        tmp = shared_dir / f".analytics-manage.tmp.{os.getpid()}"
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, dst)
+    else:
+        os.chmod(dst, 0o755)
     return dst
 
 
@@ -176,6 +195,7 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
             cfg.var_dir, sqlite_path=sqlite_path, cache_path=cache_path, email_file_path=mail_path, service_user=cfg.service_user
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
+        _install_analytics_manage_helper(cfg.app_root)
         current_link = cfg.app_root / "current"
         previous_target = _hist.current_release_target(current_link)
         prior_history = _hist.read_release_history(cfg.app_root)
@@ -359,6 +379,7 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
             cfg.var_dir, sqlite_path=sqlite_path, cache_path=cache_path, email_file_path=mail_path, service_user=cfg.service_user
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
+        _install_analytics_manage_helper(cfg.app_root)
         current_link = cfg.app_root / "current"
         prior_target = _hist.current_release_target(current_link)
         prior_history = _hist.read_release_history(cfg.app_root)

@@ -36,6 +36,7 @@
    (
      umask 077
      python3 -c 'import secrets; print("DJANGO_SECRET_KEY=" + secrets.token_urlsafe(48))' > /etc/wangjinghong/server.env
+     python3 -c 'import secrets; print("ANALYTICS_VISITOR_SALT=" + secrets.token_urlsafe(48))' >> /etc/wangjinghong/server.env
      cat >> /etc/wangjinghong/server.env <<'EOF'
    DJANGO_DEBUG=false
    DJANGO_ALLOWED_HOSTS=www.wangjinghong.com,wangjinghong.com,127.0.0.1,localhost
@@ -195,6 +196,20 @@
     --to <previous_release_id> \
     --restore-db db-<timestamp>-<migrating_release_id>.sqlite3
   ```
+
+---
+
+## 5. 访问统计生产管理命令规范
+
+每次发布或回退都会将 `site/deploy/analytics_manage.py` 原子安装至 `/opt/wangjinghong/shared/analytics-manage`（`root:root 0755`）。源站运维与验收查询必须统一通过该包装器执行：
+
+```bash
+/opt/wangjinghong/shared/analytics-manage analytics_inspect --vid <uuid>
+/opt/wangjinghong/shared/analytics-manage analytics_rollup
+```
+
+- 包装器内部先获取 `/var/lock/wangjinghong-server-deploy.lock` 排他锁（与发布、回退、恢复互斥），在锁内检查 `/opt/wangjinghong/shared/.maintenance` 维护屏障，再通过 `systemd-run --wait --pipe --collect` 以与 `wangjinghong-api.service` 完全一致的 `User=www-data`、`Environment=` 及 `EnvironmentFile=/etc/wangjinghong/server.env` 属性运行当前激活版本的 `manage.py`。
+- **严禁**以 `root` 身份直接执行 `manage.py` 打开生产 SQLite 数据库（会生成 `root` 属主的 `-wal`/`-shm` 文件，导致 `www-data` API 进程失去写权限）；也**严禁**在未加载 `/etc/wangjinghong/server.env` 的情况下直接执行 `manage.py`（会落入开发默认库与开发默认盐）。
 
 ---
 
