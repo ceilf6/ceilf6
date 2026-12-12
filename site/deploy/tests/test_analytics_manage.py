@@ -533,6 +533,8 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
         # (`"snippets/\*.conf"`) glob patterns MUST NOT falsely inject first vhost's redaction snippet into second vhost!
         for tricky_inc in (
             "include snippets/*.conf/;",
+            "include snippets/*.conf/.;",
+            "include snippets/missing/../*.conf;",
             'include "snippets/*.conf ";',
             r'include "snippets/\*.conf";',
         ):
@@ -580,9 +582,14 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
         for api_loc_variant in (
             'location ^~ "/api/"',
             "location ^~ /api",
+            "location ^~/api/",
+            "location =/api/analytics/collect/",
             "location ~ ^/api/",
+            "location ~^/api/",
+            "location ~*^/api/",
             'location ~* "^/api/analytics/"',
             "location / { proxy_pass http://127.0.0.1:8000; }",
+            "location / { try_files $uri @app; } location @app { proxy_pass http://127.0.0.1:8000; }",
         ):
             with self.subTest(api_loc_variant=api_loc_variant):
                 variant_body = (
@@ -602,6 +609,19 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
                         api_variant_leak
                     )
                 )
+        # 15) Certbot-style `if ($host = "example.com")` where `)` immediately follows closing quote MUST succeed!
+        certbot_if_ok = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            "http {\n"
+            f"  server {{ server_name ok.test;\n{nginx_conf}\n  }}\n"
+            '  server { server_name redirect.test; if ($host = "redirect.test") { return 301 https://ok.test$request_uri; } }\n'
+            "}\n"
+        )
+        self.assertTrue(
+            remote_server._has_active_server_collect_log_redaction(
+                certbot_if_ok
+            )
+        )
         # ExecStart pointing to gunicorn_conf.py.old -> REJECTED!
         self.assertFalse(
             remote_server._exec_start_has_exact_gunicorn_conf(

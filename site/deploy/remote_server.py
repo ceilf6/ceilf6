@@ -312,7 +312,12 @@ def _tokenize_nginx_conf(nginx_text: str) -> list[tuple[str, str]]:
                 raise _NginxIncludeExpandError(
                     "Unterminated quoted string in Nginx configuration."
                 )
-            if idx < n and nginx_text[idx] not in ws and nginx_text[idx] not in delims:
+            if (
+                idx < n
+                and nginx_text[idx] not in ws
+                and nginx_text[idx] not in delims
+                and nginx_text[idx] != ")"
+            ):
                 raise _NginxIncludeExpandError(
                     "Missing token separator after quoted string in Nginx configuration."
                 )
@@ -450,18 +455,19 @@ def _has_glob_magic(pattern: str) -> bool:
 
 
 def _normalize_posix_file_parts(raw_path: str) -> tuple[str, ...] | None:
-    """Normalize absolute POSIX file path segments without stripping trailing `/` or trailing spaces."""
-    if not raw_path.startswith("/") or raw_path.endswith("/"):
+    """Normalize absolute POSIX file path segments fail-closed on trailing `/`, `/.`, or `..`."""
+    if (
+        not raw_path.startswith("/")
+        or raw_path.endswith("/")
+        or raw_path.endswith("/.")
+    ):
         return None
-    parts: list[str] = []
-    for part in raw_path.split("/"):
-        if part == "" or part == ".":
-            continue
-        if part == "..":
-            if parts:
-                parts.pop()
-            continue
-        parts.append(part)
+    raw_segments = raw_path.split("/")
+    if ".." in raw_segments:
+        raise _NginxIncludeExpandError(
+            f"Parent-traversal `..` segment unsupported in Nginx include path: {raw_path!r}."
+        )
+    parts = [part for part in raw_segments if part and part != "."]
     return tuple(parts) if parts else None
 
 
@@ -591,11 +597,20 @@ def _iter_all_directives(
 def _parse_location_header(
     node: _NginxDirective,
 ) -> tuple[str, str] | None:
-    """Return `(modifier, uri)` for a `location` block, or raise `_NginxIncludeExpandError` if malformed."""
+    """Return `(modifier, uri)` for a `location` block per `ngx_http_core_location`, or fail-closed."""
     if node.block is None or not node.args or node.args[0] != "location":
         return None
     if len(node.args) == 2:
-        return "", node.args[1]
+        raw_target = node.args[1]
+        if raw_target.startswith("="):
+            return "=", raw_target[1:]
+        if raw_target.startswith("~*"):
+            return "~*", raw_target[2:]
+        if raw_target.startswith("~"):
+            return "~", raw_target[1:]
+        if raw_target.startswith("^~"):
+            return "^~", raw_target[2:]
+        return "", raw_target
     if len(node.args) == 3 and node.args[1] in {"=", "^~", "~", "~*"}:
         return node.args[1], node.args[2]
     raise _NginxIncludeExpandError(
@@ -663,6 +678,26 @@ def _has_collect_access_log_off(nginx_text: str) -> bool:
         return False
 
 
+def _has_upstream_pass_directive(block: tuple[_NginxDirective, ...]) -> bool:
+    return any(
+        child.block is None
+        and child.args
+        and (
+            child.args[0]
+            in {
+                "proxy_pass",
+                "fastcgi_pass",
+                "uwsgi_pass",
+                "scgi_pass",
+                "grpc_pass",
+                "memcached_pass",
+            }
+            or child.args[0].endswith("_pass")
+        )
+        for child in _iter_all_directives(block)
+    )
+
+
 def _server_routes_api_or_collect(
     server_body: tuple[_NginxDirective, ...],
 ) -> bool:
@@ -673,6 +708,8 @@ def _server_routes_api_or_collect(
             continue
         mod, uri = parsed_loc
         if uri.startswith("@"):
+            if _has_upstream_pass_directive(node.block):
+                return True
             continue
         if mod == "=":
             if uri in _COLLECT_EXACT_PATHS or uri == "/api" or uri.startswith("/api/"):
@@ -687,12 +724,7 @@ def _server_routes_api_or_collect(
                 )
             ):
                 return True
-            if uri == "/" and any(
-                child.block is None
-                and child.args
-                and child.args[0] in {"proxy_pass", "fastcgi_pass", "uwsgi_pass"}
-                for child in _iter_all_directives(node.block)
-            ):
+            if uri == "/" and _has_upstream_pass_directive(node.block):
                 return True
         elif mod in {"~", "~*"}:
             flags = re.IGNORECASE if mod == "~*" else 0
