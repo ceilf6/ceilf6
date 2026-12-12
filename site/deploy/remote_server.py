@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import os
+from shlex import quote as shlex_quote
 import shutil
 import stat
 import subprocess
@@ -102,6 +103,63 @@ _INSECURE_VISITOR_SALTS = frozenset(
         "salt",
     }
 )
+_MIN_PRODUCTION_VISITOR_SALT_LENGTH = 32
+_MIN_PRODUCTION_VISITOR_SALT_UNIQUE_CHARS = 5
+
+
+def is_strong_production_visitor_salt(raw_salt: str) -> bool:
+    cleaned = raw_salt.strip()
+    return not (
+        not cleaned
+        or cleaned in _INSECURE_VISITOR_SALTS
+        or cleaned.startswith("analytics-insecure-")
+        or len(cleaned) < _MIN_PRODUCTION_VISITOR_SALT_LENGTH
+        or len(set(cleaned)) < _MIN_PRODUCTION_VISITOR_SALT_UNIQUE_CHARS
+    )
+
+
+def ensure_visitor_salt_in_env_file(env_path: Path) -> bool:
+    """Idempotently append ANALYTICS_VISITOR_SALT to an existing systemd EnvironmentFile if absent.
+
+    Follows `load_and_validate_env_file` whitespace/comment rules so indented existing keys are
+    never rotated, and inserts a leading newline if the existing file lacks a trailing LF.
+    Returns True if a new salt was appended, False if an existing strong salt was preserved.
+    """
+    import secrets
+
+    parsed = load_and_validate_env_file(env_path)
+    if "ANALYTICS_VISITOR_SALT" in parsed:
+        if not is_strong_production_visitor_salt(
+            parsed["ANALYTICS_VISITOR_SALT"]
+        ):
+            raise DeployError(
+                f"Existing ANALYTICS_VISITOR_SALT in {env_path} is empty or weak; replace it explicitly."
+            )
+        return False
+
+    raw_text = env_path.read_text(encoding="utf-8")
+    separator = "" if (not raw_text or raw_text.endswith("\n")) else "\n"
+    generated = secrets.token_urlsafe(48)
+    with env_path.open("a", encoding="utf-8") as fh:
+        fh.write(f"{separator}ANALYTICS_VISITOR_SALT={generated}\n")
+    load_and_validate_env_file(env_path)
+    return True
+
+
+def _upgrade_salt_command_hint(etc_env: Path) -> str:
+    quoted_path = shlex_quote(str(etc_env))
+    return (
+        "(umask 077 && python3 -c '"
+        "import secrets, sys; from pathlib import Path; "
+        "p = Path(sys.argv[1]); raw = p.read_text(encoding=\"utf-8\"); "
+        "vals = [l.strip().split(\"=\", 1)[1].strip().strip(\"\\x27\\x22\") for l in raw.splitlines() "
+        "if (s := l.strip()) and not s.startswith(\"#\") and \"=\" in s and s.split(\"=\", 1)[0].strip() == \"ANALYTICS_VISITOR_SALT\"]; "
+        "existing = vals[-1] if vals else None; "
+        "sep = \"\" if (not raw or raw.endswith(\"\\n\")) else \"\\n\"; "
+        "p.open(\"a\", encoding=\"utf-8\").write(f\"{sep}ANALYTICS_VISITOR_SALT={secrets.token_urlsafe(48)}\\n\") if existing is None "
+        "else (sys.exit(\"weak ANALYTICS_VISITOR_SALT\") if (len(existing) < 32 or len(set(existing)) < 5 or existing.startswith(\"analytics-insecure-\")) else None)"
+        f"' {quoted_path})"
+    )
 
 
 def _validate_analytics_env_preflight(
@@ -110,20 +168,12 @@ def _validate_analytics_env_preflight(
     """Fail fast before staging if releasing analytics without a strong ANALYTICS_VISITOR_SALT in server.env."""
     if not (staged_server / "analytics").is_dir():
         return
-    raw_salt = parsed_env.get("ANALYTICS_VISITOR_SALT", "").strip()
-    if (
-        not raw_salt
-        or raw_salt in _INSECURE_VISITOR_SALTS
-        or raw_salt.startswith("analytics-insecure-")
-        or len(raw_salt) < 32
-        or len(set(raw_salt)) < 5
-    ):
+    raw_salt = parsed_env.get("ANALYTICS_VISITOR_SALT", "")
+    if not is_strong_production_visitor_salt(raw_salt):
+        hint = _upgrade_salt_command_hint(etc_env)
         raise DeployError(
             f"Missing or weak ANALYTICS_VISITOR_SALT in {etc_env}. "
-            "Before deploying analytics, append a strong 48-byte random salt once (do not overwrite existing keys): "
-            f"grep -q '^ANALYTICS_VISITOR_SALT=' {etc_env} || (umask 077 && python3 -c "
-            f'\'import secrets; print("ANALYTICS_VISITOR_SALT=" + secrets.token_urlsafe(48))\' >> {etc_env} '
-            f"&& chmod 0600 {etc_env}) — see site/deploy/README.md §3."
+            f"Before deploying analytics, idempotently append a strong 48-byte random salt once (see site/deploy/README.md §3): {hint}"
         )
 
 

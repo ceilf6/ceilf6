@@ -133,17 +133,33 @@
 
 - **存量源站首次升级补齐访客盐（引入 `analytics` 模块版本的前置步骤，幂等不覆盖既有密钥）**：
 
-  已上线的 `/etc/wangjinghong/server.env` 不含 `ANALYTICS_VISITOR_SALT`，`remote_server.py` 会在建目录与收集静态前做前置预检并拒绝缺盐发布。首次升级前请在源站以 `root` 执行以下幂等追加命令（**若该键已存在则跳过，严禁覆盖既有 `server.env` 或随意轮换盐值**，轮换会导致同日去重与按 `vid` 核查断裂）：
+  已上线的 `/etc/wangjinghong/server.env` 不含 `ANALYTICS_VISITOR_SALT`，`remote_server.py` 会在建目录与收集静态前做前置预检并拒绝缺盐发布。首次升级前请在源站以 `root` 执行以下幂等追加脚本（按与 `runtime.load_and_validate_env_file` 一致的空白/注释规则判断键是否已存在，自动补齐末行缺失的换行符，**若该键已存在则原样保留、严禁覆盖既有 `server.env` 或轮换已有盐值**）：
 
   ```bash
-  if ! grep -q '^ANALYTICS_VISITOR_SALT=' /etc/wangjinghong/server.env; then
-    (
-      umask 077
-      python3 -c 'import secrets; print("ANALYTICS_VISITOR_SALT=" + secrets.token_urlsafe(48))' >> /etc/wangjinghong/server.env
-      chmod 0600 /etc/wangjinghong/server.env
-    )
-  fi
-  grep -q '^ANALYTICS_VISITOR_SALT=.\{32,\}' /etc/wangjinghong/server.env
+  (
+    umask 077
+    python3 - /etc/wangjinghong/server.env <<'PY'
+  import secrets, sys
+  from pathlib import Path
+
+  env_path = Path(sys.argv[1])
+  raw = env_path.read_text(encoding="utf-8")
+  existing = None
+  for line in raw.splitlines():
+      stripped = line.strip()
+      if not stripped or stripped.startswith("#") or "=" not in stripped:
+          continue
+      key, val = stripped.split("=", 1)
+      if key.strip() == "ANALYTICS_VISITOR_SALT":
+          existing = val.strip().strip("'\"")
+  if existing is None:
+      sep = "" if (not raw or raw.endswith("\n")) else "\n"
+      with env_path.open("a", encoding="utf-8") as fh:
+          fh.write(f"{sep}ANALYTICS_VISITOR_SALT={secrets.token_urlsafe(48)}\n")
+  elif len(existing) < 32 or len(set(existing)) < 5 or existing.startswith("analytics-insecure-"):
+      raise SystemExit("ANALYTICS_VISITOR_SALT exists in server.env but is empty or too weak")
+  PY
+  )
   ```
 
 - **手工健康检查命令**：

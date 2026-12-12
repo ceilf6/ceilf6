@@ -475,10 +475,15 @@ class CollectEndpointTests(TestCase):
             manifest_digest="a" * 64,
         )
 
-        observed_in_atomic: list[bool] = []
+        # Verify _record_page_visit enters its own nested savepoint/atomic block before sampling clock
+        # (real SQLite BEGIN IMMEDIATE lock-before-clock serialization is verified in ConcurrentFileSqliteUpsertTests).
+        outer_savepoint_depth = len(connection.savepoint_ids)
+        observed_nested_depth: list[int] = []
 
         def fake_now() -> datetime.datetime:
-            observed_in_atomic.append(connection.in_atomic_block)
+            observed_nested_depth.append(
+                len(connection.savepoint_ids) - outer_savepoint_depth
+            )
             return post_midnight
 
         with patch("analytics.views.timezone.now", side_effect=fake_now):
@@ -486,7 +491,7 @@ class CollectEndpointTests(TestCase):
                 {"v": 1, "path": "/", "vid": vid, "ref": None}
             )
         self.assertEqual(res.status_code, 204)
-        self.assertEqual(observed_in_atomic, [True])
+        self.assertEqual(observed_nested_depth, [1])
         self.assertFalse(
             PageVisit.objects.filter(day=datetime.date(2026, 12, 12)).exists()
         )
@@ -617,6 +622,57 @@ class CollectEndpointTests(TestCase):
             "creation_syncedsession", res_cls_err.content.decode("utf-8")
         )
         self.assertTrue(len(cls_err_logs.output) >= 1)
+
+        # DB errors during lazy request.user / django_session lookup in visitor filtering MUST also degrade cleanly!
+        self.csrf_client.cookies["sessionid"] = "stale-or-live-session-cookie"
+        try:
+            with (
+                patch(
+                    "django.contrib.sessions.backends.db.SessionStore._get_session_from_db",
+                    side_effect=OperationalError("database is locked"),
+                ),
+                self.assertLogs(
+                    "analytics.views", level="WARNING"
+                ) as sess_warn_logs,
+            ):
+                res_sess_lock = self._post_collect(
+                    {"v": 1, "path": "/", "vid": vid, "ref": None}
+                )
+            self.assertEqual(res_sess_lock.status_code, 204)
+            self.assertEqual(
+                res_sess_lock["Cache-Control"], NO_STORE_CACHE_CONTROL
+            )
+            self.assertTrue(
+                any("locked" in msg.lower() for msg in sess_warn_logs.output)
+            )
+
+            with (
+                patch(
+                    "django.contrib.sessions.backends.db.SessionStore._get_session_from_db",
+                    side_effect=OperationalError(
+                        "no such table: django_session"
+                    ),
+                ),
+                self.assertLogs(
+                    "analytics.views", level="ERROR"
+                ) as sess_err_logs,
+            ):
+                res_sess_err = self._post_collect(
+                    {"v": 1, "path": "/", "vid": vid, "ref": None}
+                )
+            self.assertEqual(res_sess_err.status_code, 500)
+            self.assertEqual(
+                res_sess_err["Cache-Control"], NO_STORE_CACHE_CONTROL
+            )
+            self.assertEqual(
+                res_sess_err.headers["Content-Type"], "application/json"
+            )
+            self.assertNotIn(
+                "django_session", res_sess_err.content.decode("utf-8")
+            )
+            self.assertTrue(len(sess_err_logs.output) >= 1)
+        finally:
+            self.csrf_client.cookies.pop("sessionid", None)
 
 
 class AnalyticsInspectCommandTests(TestCase):

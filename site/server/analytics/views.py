@@ -203,8 +203,39 @@ def collect_view(request: HttpRequest) -> HttpResponse:
         )
     raw_path, canonical_vid, raw_ref = parsed
 
-    if is_filtered_visitor(request):
-        return empty_no_store(status=204)
+    try:
+        if is_filtered_visitor(request):
+            return empty_no_store(status=204)
+    except OperationalError as exc:
+        if _is_sqlite_lock_or_busy(exc):
+            logger.warning(
+                "Analytics visitor filter skipped due to SQLite lock contention: %s",
+                exc,
+            )
+            return empty_no_store(status=204)
+        logger.error(
+            "Analytics visitor filter failed due to operational database error",
+            exc_info=True,
+        )
+        return json_no_store(
+            {
+                "code": "internal_error",
+                "message": "统计服务暂时不可用。",
+            },
+            status=500,
+        )
+    except DatabaseError:
+        logger.error(
+            "Analytics visitor filter failed due to database error",
+            exc_info=True,
+        )
+        return json_no_store(
+            {
+                "code": "internal_error",
+                "message": "统计服务暂时不可用。",
+            },
+            status=500,
+        )
 
     normalized_path = normalize_path(raw_path)
     if not is_syntactically_trackable_path(normalized_path):

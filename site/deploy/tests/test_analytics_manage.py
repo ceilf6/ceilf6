@@ -5,16 +5,20 @@ from __future__ import annotations
 import fcntl
 import io
 import os
+import re
+import secrets
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 import uuid
 from contextlib import redirect_stderr
 from pathlib import Path
 
-from deploy import analytics_manage, remote_server
-from deploy.tests.helpers import DEPLOY_DIR, DeploySandbox
+from deploy import analytics_manage, remote_server, runtime
+from deploy.tests.helpers import DEPLOY_DIR, SERVER_SRC_DIR, DeploySandbox
 
 API_SERVICE_UNIT = DEPLOY_DIR / "wangjinghong-api.service"
 
@@ -254,6 +258,130 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
             ],
         )
 
+    def test_salt_policy_parity_and_idempotent_append_handles_no_newline_and_indented_keys(
+        self,
+    ) -> None:
+        if str(SERVER_SRC_DIR) not in sys.path:
+            sys.path.insert(0, str(SERVER_SRC_DIR))
+        from config import env as server_env
+
+        self.assertEqual(
+            remote_server._INSECURE_VISITOR_SALTS,
+            server_env.INSECURE_VISITOR_SALTS,
+        )
+        self.assertEqual(
+            remote_server._MIN_PRODUCTION_VISITOR_SALT_LENGTH,
+            server_env.MIN_PRODUCTION_VISITOR_SALT_LENGTH,
+        )
+        self.assertEqual(
+            remote_server._MIN_PRODUCTION_VISITOR_SALT_UNIQUE_CHARS,
+            server_env.MIN_PRODUCTION_VISITOR_SALT_UNIQUE_CHARS,
+        )
+
+        # Extract the actual README §3 bash snippet and substitute target path
+        readme_text = (DEPLOY_DIR / "README.md").read_text(encoding="utf-8")
+        match = re.search(
+            r"```bash\n(\s*\(\n\s*umask 077\n\s*python3 - /etc/wangjinghong/server\.env <<'PY'[\s\S]*?\n\s*PY\n\s*\))\n\s*```",
+            readme_text,
+        )
+        self.assertIsNotNone(
+            match, "Could not locate README §3 idempotent salt append snippet"
+        )
+        assert match is not None
+        readme_template = "\n".join(
+            line[2:] if line.startswith("  ") else line
+            for line in match.group(1).splitlines()
+        )
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="salt-append-test-"))
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+
+        for label, runner in (
+            (
+                "readme_snippet",
+                lambda p: subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        readme_template.replace(
+                            "/etc/wangjinghong/server.env", str(p)
+                        ),
+                    ],
+                    capture_output=True,
+                    text=True,
+                ),
+            ),
+            (
+                "preflight_hint",
+                lambda p: subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        remote_server._upgrade_salt_command_hint(p),
+                    ],
+                    capture_output=True,
+                    text=True,
+                ),
+            ),
+            (
+                "python_helper",
+                lambda p: remote_server.ensure_visitor_salt_in_env_file(p),
+            ),
+        ):
+            with self.subTest(runner=label):
+                env_file = tmp_dir / f"{label}.env"
+                # 1. File WITHOUT trailing newline on last line!
+                env_file.write_text(
+                    "DJANGO_DEBUG=false\nDJANGO_TRUSTED_PROXY_COUNT=1",
+                    encoding="utf-8",
+                )
+                os.chmod(env_file, 0o600)
+
+                res1 = runner(env_file)
+                if isinstance(res1, subprocess.CompletedProcess):
+                    self.assertEqual(res1.returncode, 0, res1.stderr)
+                parsed1 = runtime.load_and_validate_env_file(env_file)
+                self.assertEqual(parsed1["DJANGO_TRUSTED_PROXY_COUNT"], "1")
+                first_salt = parsed1["ANALYTICS_VISITOR_SALT"]
+                self.assertTrue(
+                    remote_server.is_strong_production_visitor_salt(first_salt)
+                )
+
+                # 2. Repeated execution MUST NOT rotate or duplicate existing salt!
+                snapshot_after_first = env_file.read_text(encoding="utf-8")
+                res2 = runner(env_file)
+                if isinstance(res2, subprocess.CompletedProcess):
+                    self.assertEqual(res2.returncode, 0, res2.stderr)
+                self.assertEqual(
+                    env_file.read_text(encoding="utf-8"), snapshot_after_first
+                )
+
+                # 3. Existing salt with leading indentation & spaces around '=' MUST be recognized & preserved!
+                indented_salt = f"indented-{secrets.token_urlsafe(40)}"
+                indented_file = tmp_dir / f"{label}-indented.env"
+                indented_file.write_text(
+                    f"DJANGO_DEBUG=false\n  ANALYTICS_VISITOR_SALT = {indented_salt}",
+                    encoding="utf-8",
+                )
+                os.chmod(indented_file, 0o600)
+                res3 = runner(indented_file)
+                if isinstance(res3, subprocess.CompletedProcess):
+                    self.assertEqual(res3.returncode, 0, res3.stderr)
+                parsed3 = runtime.load_and_validate_env_file(indented_file)
+                self.assertEqual(
+                    parsed3["ANALYTICS_VISITOR_SALT"], indented_salt
+                )
+                self.assertEqual(
+                    indented_file.read_text(encoding="utf-8").count(
+                        "ANALYTICS_VISITOR_SALT"
+                    ),
+                    1,
+                )
+
 
 class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
     def test_deploy_installs_executable_helper_and_runs_inspect_without_email_file_path_in_env(
@@ -303,14 +431,15 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             cfg, staged_server=staged_v0, release_id="v0-pre-analytics"
         )
 
-        # Legacy server.env missing ANALYTICS_VISITOR_SALT MUST fail fast before staging/switching current!
+        # Legacy server.env missing ANALYTICS_VISITOR_SALT (and lacking trailing LF!) MUST fail fast
+        # before staging/switching current, and executing the preflight upgrade command must repair it cleanly!
         staged_v1 = sbx.clone_staged_server("v1")
-        env_without_salt = "\n".join(
+        env_without_salt_no_lf = "\n".join(
             line
             for line in sbx.etc_env.read_text(encoding="utf-8").splitlines()
             if not line.startswith("ANALYTICS_VISITOR_SALT=")
-        ) + "\n"
-        sbx.etc_env.write_text(env_without_salt, encoding="utf-8")
+        )  # intentionally no trailing '\n'
+        sbx.etc_env.write_text(env_without_salt_no_lf, encoding="utf-8")
         os.chmod(sbx.etc_env, 0o600)
         with self.assertRaises(remote_server.DeployError) as missing_salt_cm:
             remote_server.deploy_release(
@@ -326,8 +455,19 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             (sbx.app_root / "releases" / "v1-missing-salt").exists()
         )
 
-        # After appending ANALYTICS_VISITOR_SALT to existing server.env, deploy succeeds
-        sbx.write_env_file()
+        # Repair legacy server.env using the actual preflight append command (not full rewrite!)
+        repair_proc = subprocess.run(
+            [
+                "bash",
+                "-euo",
+                "pipefail",
+                "-c",
+                remote_server._upgrade_salt_command_hint(sbx.etc_env),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(repair_proc.returncode, 0, repair_proc.stderr)
         remote_server.deploy_release(
             cfg, staged_server=staged_v1, release_id="v1-analytics"
         )
