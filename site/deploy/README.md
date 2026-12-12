@@ -322,7 +322,7 @@ read -rs WJH_VID && printf '%s\n' "$WJH_VID" | /opt/wangjinghong/shared/analytic
 
 ### 6.1 每日汇总与超期清理定时任务（`systemd` timer）一次性安装
 
-在源站以 `root` 身份一次性安装并启用 `site/deploy/wangjinghong-analytics-rollup.service` 与 `site/deploy/wangjinghong-analytics-rollup.timer`（每日 `03:30:00` 源站本地时间 `Asia/Shanghai` 执行，`Persistent=true` 补跑停机错过的触发；unit 内不设置任何 `ANALYTICS_MANAGE_*` 覆盖变量）：
+在源站以 `root` 身份一次性安装并启用 `site/deploy/wangjinghong-analytics-rollup.service` 与 `site/deploy/wangjinghong-analytics-rollup.timer`（通过 `OnCalendar=*-*-* 03:30:00 Asia/Shanghai` 显式锁定 `Asia/Shanghai` 时区每日 `03:30:00` 执行，`Persistent=true` 补跑停机错过的触发；unit 内不设置任何 `ANALYTICS_MANAGE_*` 覆盖变量）：
 
 ```bash
 scp site/deploy/wangjinghong-analytics-rollup.service \

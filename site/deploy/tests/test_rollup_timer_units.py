@@ -48,7 +48,9 @@ class AnalyticsRollupSystemdUnitsTests(unittest.TestCase):
         self.assertFalse(svc.has_option("Service", "EnvironmentFile"))
 
         tmr = _parse_unit_file(ROLLUP_TIMER_PATH)
-        self.assertEqual(tmr.get("Timer", "OnCalendar"), "*-*-* 03:30:00")
+        self.assertEqual(
+            tmr.get("Timer", "OnCalendar"), "*-*-* 03:30:00 Asia/Shanghai"
+        )
         self.assertEqual(tmr.get("Timer", "Persistent"), "true")
         self.assertEqual(
             tmr.get("Timer", "Unit"), "wangjinghong-analytics-rollup.service"

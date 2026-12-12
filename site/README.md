@@ -261,8 +261,8 @@ node scripts/verify-theme-decor.mjs --headless --url=https://www.wangjinghong.co
 本站提供自建、零第三方的轻量级页面访问人数（UV）与浏览次数（PV）统计（架构决策详见 [`docs/adr/0007-page-analytics-privacy-and-collection-boundaries.md`](../docs/adr/0007-page-analytics-privacy-and-collection-boundaries.md)）：
 
 - **统计内容**：规范化站内页面路径（静态页面与已收录札记/作品/公开会话，未收录动态路径受每日基数上限保护）、浏览器本地随机生成的 UUID 经服务端 `HMAC-SHA256(ANALYTICS_VISITOR_SALT, vid)` 单向散列截断后的 32 位十六进制访客键（用于同浏览器存储上下文内的跨日 UV 去重），以及外部引荐来源裸域名（`hostname`，仅保留同一访客同日同页首次非空外部来源）。
-- **不采集内容**：不持久化原始客户端 IP（Nginx 精确匹配块与 Gunicorn 自定义 Logger 对 `/api/analytics/collect` 双重关闭访问日志，采集限流仅在独立缓存中保存带盐 HMAC 摘要）、不保存原始访客 UUID、不保存 User-Agent、不保存完整来源 URL（不含协议、路径与查询参数）、不关联任何登录账号 ID、不引入第三方统计脚本或追踪 Cookie。已登录的站点管理员（`is_staff`）访问及常见爬虫/无头探测请求由服务端直接静默忽略。
-- **数据保留周期**：按「日 × 页面 × 访客散列键」聚合的原始访问明细保留最近 **180 个自然日**；每日 `03:30`（源站本地时间 `Asia/Shanghai`）由 `wangjinghong-analytics-rollup.timer` 自动将已结束自然日汇总为永久保留、不含访客散列键的每日页面 UV/PV 计数（未收录动态路径合并为 `/blog/*unlisted` 一行），并在逐行核验汇总完整性后按连续前缀清理超过 180 天的原始明细与来源域名记录。
+- **不采集内容**：访问统计子系统不持久化原始客户端 IP（源站 Nginx 精确匹配块与 Gunicorn 自定义 Logger 对 `/api/analytics/collect` 双重关闭访问日志，采集限流仅在独立缓存中保存带盐 HMAC 摘要；不影响站点常规 Web 页面/其他接口与阿里云 CDN 边缘节点的基础运行日志）、不保存原始访客 UUID、不保存 User-Agent、不保存完整来源 URL（不含协议、路径与查询参数）、不关联任何登录账号 ID、不引入第三方统计脚本或追踪 Cookie。已登录的站点管理员（`is_staff`）访问及常见爬虫/无头探测请求由服务端直接静默忽略。
+- **数据保留周期与灾备快照说明**：在线业务数据库中的按「日 × 页面 × 访客散列键」原始访问明细保留最近 **180 个自然日**；每日 `03:30`（`OnCalendar=*-*-* 03:30:00 Asia/Shanghai` 显式锁定 `Asia/Shanghai` 时区）由 `wangjinghong-analytics-rollup.timer` 自动将已结束自然日汇总为永久保留、不含访客散列键的每日页面 UV/PV 计数（未收录动态路径合并为 `/blog/*unlisted` 一行），并在逐行核验汇总完整性后按连续前缀清理在线库中超过 180 天的原始明细与来源域名记录。此外，后端发布在执行数据库迁移前生成的源站本地全库灾备回滚快照（`db-*.sqlite3`）按发布机制最多滚动保留最近 10 份，仅用于迁移故障应急回退，不对外提供查询并随后续迁移发布自动滚动淘汰。
 - **如何关闭统计**：
-  1. 在浏览器开启 **Global Privacy Control（GPC）** 或 **Do Not Track（DNT）**，前端检测到信号后自动零上报；
-  2. 访问站内任意页面附加查询参数 `?wjh_optout=1`（例如 `https://www.wangjinghong.com/?wjh_optout=1`），前端将在当前浏览器写入本地退出标记并立即停止上报（访问 `?wjh_optout=0` 可恢复）；站主亦可在后台统计看板一键切换「排除本浏览器」。
+  1. 在浏览器开启 **Global Privacy Control（GPC）** 或 **Do Not Track（DNT）**，前端检测到信号后跨所有页面自动零上报（即使浏览器禁用本地存储亦始终生效）；
+  2. 访问前端主站路由附加查询参数 `/?wjh_optout=1`（例如点击页脚直达链接 `https://www.wangjinghong.com/?wjh_optout=1`；注意 `/accounts/*` 与后台等服务端渲染模板页不执行前端退出参数处理），前端将在当前浏览器写入 `localStorage` 退出标记并立即停止上报（访问 `/?wjh_optout=0` 可恢复；跨次访问持久生效依赖浏览器允许本站使用 `localStorage`，若浏览器禁用 `localStorage` 则参数仅在当前文档生命周期内生效，建议改用 GPC / DNT）；站主亦可在后台统计看板一键切换「排除本浏览器」。
