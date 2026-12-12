@@ -210,6 +210,19 @@ test("S3 三主题交付契约：默认 DELIVERED_THEMES 包含三主题，<= 40
   assert.equal(validMidnightXs.parts[0].baseRect.bottom, validMidnightXs.innerHeight);
   assert.equal(validMidnightXs.parts[0].baseRect.width, validMidnightXs.clientWidth);
   assert.doesNotThrow(() => evaluateViewportSample(validMidnightXs));
+
+  // 反例：global 底边带未贴紧视口底边（悬空在带高区间上半部，产生底部断档）必须失败
+  const floatingMidnightXs = {
+    ...validMidnightXs,
+    parts: [
+      {
+        ...validMidnightXs.parts[0],
+        baseRect: makeRect(0, 814, 390, 10),
+        phaseRects: [makeRect(0, 814, 390, 10)],
+      },
+    ],
+  };
+  assert.throws(() => evaluateViewportSample(floatingMidnightXs), /未贴紧视口底部 innerHeight/);
 });
 
 test("S3 防假通过反例 1：可见底边带（isBand）横向越出 clientWidth（漏写 .decor-band--clip 200% 溢出）或宽度不足断档均必败", () => {
@@ -556,10 +569,22 @@ test("S3 防假通过反例 4：20fps 自动降档初态采样超时 (elapsedMs 
 });
 
 test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如 @media 覆盖近山 fill-opacity=0）及模块化文件行数上限（< 950 行）", () => {
+  const moonAccentPart = {
+    name: "midnight-moon",
+    kind: "accent",
+    placement: "global",
+    visibility: "visible",
+    display: "block",
+    isBand: false,
+    isSpin: false,
+    baseRect: makeRect(1378, 84, 56, 56),
+    phaseRects: [makeRect(1378, 84, 56, 56)],
+    hitInsideDecor: false,
+  };
   const zeroHorizonSample = makeBaseSample({
     label: "1440x900 / midnight / /blog",
     theme: "midnight",
-    roots: [{ placement: "global", scene: "midnight", gutterCss: "104px", domPartCount: 2, sceneOpacity: 0.92 }],
+    roots: [{ placement: "global", scene: "midnight", gutterCss: "104px", domPartCount: 3, sceneOpacity: 0.92 }],
     parts: [
       {
         name: "midnight-horizon",
@@ -574,6 +599,7 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
         phaseRects: [makeRect(0, 846, 1440, 54)],
         hitInsideDecor: false,
       },
+      moonAccentPart,
       {
         name: "midnight-star-1",
         kind: "accent",
@@ -590,13 +616,24 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
   });
   assert.throws(() => evaluateViewportSample(zeroHorizonSample), /midnight-horizon.*decor-2.*dRGB=0\.00 < 24/);
 
+  // 宽屏 gutter >= 62px 时若仅渲染星点而缺失可见 midnight-moon，门禁必须拒绝
+  const missingWideMoonSample = {
+    ...zeroHorizonSample,
+    parts: [
+      { ...zeroHorizonSample.parts[0], channelAlphas: { 1: { alpha: 0.55, rgb: [2, 5, 14] }, 2: { alpha: 0.7, rgb: [1, 3, 10] } } },
+      zeroHorizonSample.parts[2],
+    ],
+  };
+  assert.throws(() => evaluateViewportSample(missingWideMoonSample), /必须挂载可见圆月 midnight-moon/);
+
   // 保留 0.7 透明度与完整几何，但真实计算填充色退化为底边中点页面底色时同样必败
   const camouflageRgb = pageBackgroundsAt(loadThemeVars().midnight, 50, 100)[2].map((v) => Math.round(v));
   const bgColoredHorizonSample = {
     ...zeroHorizonSample,
     parts: [
       { ...zeroHorizonSample.parts[0], channelAlphas: { 1: { alpha: 0.55, rgb: [2, 5, 14] }, 2: { alpha: 0.7, rgb: camouflageRgb } } },
-      zeroHorizonSample.parts[1],
+      moonAccentPart,
+      zeroHorizonSample.parts[2],
     ],
   };
   assert.throws(() => evaluateViewportSample(bgColoredHorizonSample), /midnight-horizon.*decor-2.*dRGB=.*< 24/);
@@ -606,7 +643,8 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
     ...zeroHorizonSample,
     parts: [
       { ...zeroHorizonSample.parts[0], channelAlphas: { 1: { alpha: 0.55, rgb: [2, 5, 14] } } },
-      zeroHorizonSample.parts[1],
+      moonAccentPart,
+      zeroHorizonSample.parts[2],
     ],
   };
   assert.throws(() => evaluateViewportSample(missingHorizonCh2Sample), /midnight-horizon.*缺失必选着色通道 decor-2/);
@@ -638,7 +676,8 @@ test("S3 防假通过反例 6：真实浏览器采样计算透明度退化（如
           2: { alpha: 0, rgb: null, invalidPaint: "url(#broken)" },
         },
       },
-      zeroHorizonSample.parts[1],
+      moonAccentPart,
+      zeroHorizonSample.parts[2],
     ],
   };
   assert.throws(() => evaluateViewportSample(invalidPaintSample), /不受支持或无法解析.*url\(#broken\)/);

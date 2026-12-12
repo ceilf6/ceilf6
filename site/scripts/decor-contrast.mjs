@@ -241,7 +241,7 @@ export const DECOR_REGIONS = Object.freeze({
     { id: "左上海鸥", x: 8, y: 6, layers: [4] }, // 海鸥细线
   ],
   midnight: [
-    // 右上圆月已改为留白区 accent，不进对比度门禁；星夜 surface 主体为全宽底边远近山地平线（带高 clamp(28px,6vh,64px)，带顶约 94%）
+    // 右上圆月已改为留白区 accent，不进对比度门禁；星夜 surface 主体为全宽底边远近山地平线（桌面带高 clamp(28px,6vh,64px)，<=900px 窄屏带高 clamp(20px,4vh,36px)，保守枚举两层通道与四角底部底色组合）
     { id: "底边中点", x: 50, y: 100, layers: [1, 2] }, // 远山 + 近山
     { id: "左下", x: 8, y: 97, layers: [1, 2] },
     { id: "右下", x: 92, y: 97, layers: [1, 2] },

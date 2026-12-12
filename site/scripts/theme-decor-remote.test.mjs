@@ -47,7 +47,7 @@ function makePngBase64(width, height, pixelAt) {
   ]).toString("base64");
 }
 
-test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验、双阶段核对、局部底色及透明渐变反例", async () => {
+test("公网与本地统一截图底色门禁契约：CLI 校验、双阶段核对与局部底色伪装反例", async () => {
   assert.deepEqual(parseThemeDecorCliArgs(["node", "verify-theme-decor.mjs", "--headless"]), {
     headless: true,
   });
@@ -295,7 +295,7 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
                         placement: "global",
                         scene: curTheme,
                         gutterCss: `${Math.max(0, Math.floor((effectiveClientWidth - 1200) / 2 - 16))}px`,
-                        domPartCount: 2,
+                        domPartCount: effectiveClientWidth >= 1356 ? 3 : effectiveClientWidth >= 1328 ? 2 : 1,
                         sceneOpacity: 0.92,
                       },
                     ],
@@ -316,6 +316,22 @@ test("公网与本地统一截图底色及渐变像素门禁契约：CLI 校验�
                         phaseRects: [horizonRect],
                         hitInsideDecor: false,
                       },
+                      ...(curTheme === "midnight" && effectiveClientWidth >= 1356
+                        ? [
+                            {
+                              name: "midnight-moon",
+                              kind: "accent",
+                              placement: "global",
+                              visibility: "visible",
+                              display: "block",
+                              isBand: false,
+                              isSpin: false,
+                              baseRect: makeRect(effectiveClientWidth - 62, 84, 56, 56),
+                              phaseRects: [makeRect(effectiveClientWidth - 62, 84, 56, 56)],
+                              hitInsideDecor: false,
+                            },
+                          ]
+                        : []),
                       ...(effectiveClientWidth >= 1328
                         ? [
                             {

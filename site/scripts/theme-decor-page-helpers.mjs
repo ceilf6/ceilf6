@@ -449,7 +449,6 @@ export async function captureLiveRegionBackgroundRgbs(
     const py = Math.min(png.height - 1, Math.max(0, Math.round((r.y / 100) * vpInfo.innerHeight * dprY)));
     out[r.id] = readPngRgbAt(png, px, py);
   }
-  const gradEntries = [];
   for (const part of sample?.parts ?? []) {
     if (part.kind !== "surface" || !part.channelAlphas || typeof part.channelAlphas !== "object") {
       continue;
@@ -462,48 +461,91 @@ export async function captureLiveRegionBackgroundRgbs(
       const pt = entry?.samplePoint;
       if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
         entry.measuredBgRgb = samplePngAtCssPoint(png, pt.x, pt.y);
-        if (entry.isGradientStop) gradEntries.push(entry);
       }
     }
   }
-  if (gradEntries.length > 0) {
-    await evalInPage(
+  return out;
+}
+
+/**
+ * 1440×900 星夜圆月（accent）实测渲染像素与透明退化反例校验：
+ * 核验圆月中心实际绘制像素相对同点纯夜空底色具备显著暖亮色差（dRGB >= 80），并验证注入 opacity:0 后门禁必败。
+ */
+export async function runMidnightMoonPixelChecks(
+  cdp,
+  { evalInPage, moonRect, decodePngRgba, readPngRgbAt },
+) {
+  const measureMoonCenterVsBg = async () => {
+    const vpInfo = await evalInPage(
       cdp,
       `(() => {
-        for (const el of document.querySelectorAll(".theme-decor [data-decor-part] *")) {
-          if (!el.closest("defs") && String(getComputedStyle(el).fill || "").startsWith("url(")) {
-            el.setAttribute("data-wjh-grad-only", "1");
-          }
-        }
         const s = document.createElement("style");
-        s.id = "__wjh-grad-only-probe";
-        s.textContent = [
-          "html::after, .site-header, .hero-bg > canvas, .hero-content, .acts-curtain > *:not(.theme-decor), .page-shell > *:not(.long-scroll), .theme-decor [data-decor-kind=\\"accent\\"], .theme-decor [data-decor-part] *:not(defs):not(defs *):not([data-wjh-grad-only=\\"1\\"]) { visibility: hidden !important; }",
-          ".theme-decor [data-wjh-grad-only=\\"1\\"] { visibility: visible !important; }"
-        ].join("\\n");
+        s.id = "__wjh-moon-fg-hide";
+        s.textContent = "html::after, .site-header, .hero-bg > canvas, .hero-content, .acts-curtain > *:not(.theme-decor), .page-shell > *:not(.long-scroll) { visibility: hidden !important; }";
         document.head.appendChild(s);
-        return ${WAIT_TWO_FRAMES_EXPR};
+        return ${WAIT_TWO_FRAMES_EXPR}.then(() => ({ innerWidth: window.innerWidth, innerHeight: window.innerHeight }));
       })()`,
       { awaitPromise: true },
     );
-    let gradShot;
+    let withMoonShot;
+    let bgOnlyShot;
     try {
-      gradShot = await cdp.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true }, 15000);
-    } finally {
+      withMoonShot = await cdp.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true }, 15000);
       await evalInPage(
         cdp,
         `(() => {
-          document.getElementById("__wjh-grad-only-probe")?.remove();
-          for (const el of document.querySelectorAll("[data-wjh-grad-only]")) el.removeAttribute("data-wjh-grad-only");
+          const s = document.getElementById("__wjh-moon-fg-hide");
+          if (s) s.textContent += " .theme-decor { visibility: hidden !important; }";
+          return ${WAIT_TWO_FRAMES_EXPR};
         })()`,
+        { awaitPromise: true },
+      );
+      bgOnlyShot = await cdp.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true }, 15000);
+    } finally {
+      await evalInPage(cdp, `document.getElementById("__wjh-moon-fg-hide")?.remove();`);
+    }
+    const readAtCenter = (b64) => {
+      const img = decodePngRgba(Buffer.from(b64, "base64"));
+      const px = Math.min(img.width - 1, Math.max(0, Math.round(moonRect.cx * (vpInfo.innerWidth > 0 ? img.width / vpInfo.innerWidth : 1))));
+      const py = Math.min(img.height - 1, Math.max(0, Math.round(moonRect.cy * (vpInfo.innerHeight > 0 ? img.height / vpInfo.innerHeight : 1))));
+      return readPngRgbAt(img, px, py);
+    };
+    const renderedRgb = readAtCenter(withMoonShot.data);
+    const bgRgb = readAtCenter(bgOnlyShot.data);
+    const dRgb = Math.hypot(renderedRgb[0] - bgRgb[0], renderedRgb[1] - bgRgb[1], renderedRgb[2] - bgRgb[2]);
+    if (!(dRgb >= 80 && renderedRgb[0] > bgRgb[0] + 40)) {
+      throw new Error(
+        `midnight-moon 中心实测渲染像素 rgb(${renderedRgb.join(",")}) 相对同点底色 rgb(${bgRgb.join(",")}) 色差不足 dRGB=${dRgb.toFixed(2)} < 80`,
       );
     }
-    const pngGrad = decodePngRgba(Buffer.from(gradShot.data, "base64"));
-    for (const entry of gradEntries) {
-      entry.measuredRenderedRgb = samplePngAtCssPoint(pngGrad, entry.samplePoint.x, entry.samplePoint.y);
-    }
+    return { renderedRgb, bgRgb, dRgb: Number(dRgb.toFixed(2)) };
+  };
+
+  const positive = await measureMoonCenterVsBg();
+
+  await evalInPage(
+    cdp,
+    `(() => {
+      const s = document.createElement("style");
+      s.id = "__wjh-neg-zero-moon";
+      s.textContent = ".decor-moon { opacity: 0 !important; }";
+      document.head.appendChild(s);
+      return ${WAIT_TWO_FRAMES_EXPR};
+    })()`,
+    { awaitPromise: true },
+  );
+  let caught = null;
+  try {
+    await measureMoonCenterVsBg();
+  } catch (err) {
+    caught = err;
+  } finally {
+    await evalInPage(cdp, `document.getElementById("__wjh-neg-zero-moon")?.remove();`);
   }
-  return out;
+  if (!caught || !/midnight-moon 中心实测渲染像素.*dRGB=.*< 80/.test(String(caught.message))) {
+    throw new Error(`当 .decor-moon 被设为 opacity:0 时，月面实测像素门禁未报错拦截: ${caught?.message ?? "no error"}`);
+  }
+  return { ...positive, transparentMoonOpacityDetectedAsFailure: true };
 }
 
 /**

@@ -282,6 +282,12 @@ export function evaluateViewportSample(sample, options = {}) {
           rootAccents.length > 0,
           `${where} clientWidth=${sample.clientWidth} >= 1328 时 .theme-decor--${root.placement} 必须渲染 accent 图元`,
         );
+        if (sample.theme === "midnight" && expectedGutter >= 62) {
+          const moonPart = rootAccents.find(
+            (p) => p.name === "midnight-moon" && p.visibility === "visible" && p.display !== "none" && (p.baseRect?.width ?? 0) > 0 && (p.baseRect?.height ?? 0) > 0,
+          );
+          assert.ok(moonPart, `${where} 星夜 gutter=${expectedGutter}px >= 62px 时 .theme-decor--${root.placement} 必须挂载可见圆月 midnight-moon`);
+        }
       }
     }
   }
@@ -435,6 +441,9 @@ export function evaluateViewportSample(sample, options = {}) {
           rect.top >= bandMinTop && rect.bottom <= sample.innerHeight + eps,
           `${where} 底边带 ${part.name} 纵向范围 [${rect.top.toFixed(2)}, ${rect.bottom.toFixed(2)}] 超出视口底部 --decor-band-h 区间 [${(sample.innerHeight - sample.decorBandHeight).toFixed(2)}, ${sample.innerHeight}]`,
         );
+        if (part.placement === "global") {
+          assert.ok(Math.abs(rect.bottom - sample.innerHeight) <= eps, `${where} 全局底边带 ${part.name} 下缘 (${rect.bottom.toFixed(2)}) 未贴紧视口底部 innerHeight (${sample.innerHeight})`);
+        }
         if (inViewportRects.length > 0) {
           assert.ok(
             rect.left >= -eps &&
@@ -605,11 +614,6 @@ export function evaluateViewportSample(sample, options = {}) {
               isObj && entry.samplePoint && Number.isFinite(entry.samplePoint.x) && Number.isFinite(entry.samplePoint.y) && Array.isArray(entry.measuredBgRgb) && entry.measuredBgRgb.length === 3,
               `${where} 实测背景门禁缺少主体 ${part.name} ${tag} 可绘制点底色采样`,
             );
-            if (entry.isGradientStop) {
-              assert.ok(Array.isArray(entry.measuredRenderedRgb) && entry.measuredRenderedRgb.length === 3, `${where} 缺少主体 ${part.name} 渐变 ${tag} 取样点实测渲染像素`);
-              const dGrad = Math.hypot(entry.measuredRenderedRgb[0] - entry.measuredBgRgb[0], entry.measuredRenderedRgb[1] - entry.measuredBgRgb[1], entry.measuredRenderedRgb[2] - entry.measuredBgRgb[2]);
-              assert.ok(dGrad >= 24, `${where} 主体 ${part.name} 渐变 ${tag} 在取样点实测渲染像素 rgb(${entry.measuredRenderedRgb.join(",")}) 相对同点底色 rgb(${entry.measuredBgRgb.join(",")}) 色差 dRGB=${dGrad.toFixed(2)} < 24`);
-            }
           }
           const paintRgb = isObj && Array.isArray(entry.rgb) ? entry.rgb : rgbOf(vars, `decor-${ch}`);
           const chCandidateBgs = [bgNoOrb, ...(region.y > 15 && region.y < 90 ? [bgs[3]] : []), ...extraBgs, ...(isObj && Array.isArray(entry.measuredBgRgb) ? [entry.measuredBgRgb] : [])];

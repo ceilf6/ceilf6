@@ -20,6 +20,7 @@ import {
   PAGE_GEOMETRY_HELPERS_SOURCE,
   PAGE_PAINT_HELPERS_SOURCE,
   runLocalShortViewportBgCamouflageCheck,
+  runMidnightMoonPixelChecks,
 } from "./theme-decor-page-helpers.mjs";
 import {
   PRELOAD_20FPS_RAF_THROTTLE_SCRIPT,
@@ -586,6 +587,12 @@ export async function runS3ViewportAndGullsChecks(
       `1440×900 星夜底部地平线 midnight-horizon 必须全宽贴底可见: ${JSON.stringify(midnightTall.horizon)}`,
     );
     assert.equal(midnightTall.starCount, 10);
+    midnightTall.moonPixels = await runMidnightMoonPixelChecks(cdp, {
+      evalInPage,
+      moonRect: midnightTall.moon,
+      decodePngRgba,
+      readPngRgbAt,
+    });
 
     const midnightVars = loadThemeVars().midnight;
     const horizonBgNoOrb = pageBackgroundsAt(midnightVars, 50, 100)[2];
