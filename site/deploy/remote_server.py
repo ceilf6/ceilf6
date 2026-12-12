@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import fnmatch
 import os
 import re
 import shlex
@@ -429,9 +430,82 @@ def _extract_nginx_server_blocks(clean_nginx: str) -> list[str]:
     return servers
 
 
+def _parse_nginx_dump_sections(
+    raw_dump: str,
+) -> tuple[str | None, dict[str, str]]:
+    """Parse `nginx -T` `# configuration file <path>:` sections before comment stripping."""
+    sections: dict[str, list[str]] = {}
+    first_file: str | None = None
+    current_file: str | None = None
+    header_re = re.compile(r"^# configuration file (.+):\s*$")
+    for line in raw_dump.splitlines():
+        match = header_re.match(line)
+        if match is not None:
+            current_file = match.group(1).strip()
+            if first_file is None:
+                first_file = current_file
+            sections.setdefault(current_file, [])
+            continue
+        if current_file is not None:
+            sections[current_file].append(line)
+    return first_file, {k: "\n".join(v) for k, v in sections.items()}
+
+
+def _expand_nginx_section_includes(
+    raw_text: str,
+    sections: Mapping[str, str],
+    *,
+    base_dir: Path,
+    depth: int = 0,
+) -> str:
+    cleaned = _strip_nginx_comments(raw_text)
+    if depth >= 8 or not sections:
+        return cleaned
+    include_re = re.compile(
+        r"(^|[;{}])(\s*)include\s+([^;\s]+)\s*;", re.MULTILINE
+    )
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        ws = match.group(2)
+        raw_pattern = match.group(3).strip().strip("'\"")
+        full_pattern = (
+            raw_pattern
+            if raw_pattern.startswith("/")
+            else str(base_dir / raw_pattern)
+        )
+        matched_paths = [
+            path
+            for path in sections
+            if path == full_pattern or fnmatch.fnmatch(path, full_pattern)
+        ]
+        if not matched_paths:
+            return match.group(0)
+        expanded_parts = [
+            _expand_nginx_section_includes(
+                sections[path],
+                sections,
+                base_dir=base_dir,
+                depth=depth + 1,
+            )
+            for path in matched_paths
+        ]
+        return f"{prefix}{ws}" + "\n".join(expanded_parts)
+
+    return include_re.sub(_replace, cleaned)
+
+
 def _has_active_server_collect_log_redaction(merged_nginx_text: str) -> bool:
     """Verify every API-serving `server { ... }` block in `nginx -T` enforces collect log suppression."""
-    cleaned = _strip_nginx_comments(merged_nginx_text)
+    first_file, sections = _parse_nginx_dump_sections(merged_nginx_text)
+    if first_file is not None and first_file in sections:
+        cleaned = _expand_nginx_section_includes(
+            sections[first_file],
+            sections,
+            base_dir=Path(first_file).parent,
+        )
+    else:
+        cleaned = _strip_nginx_comments(merged_nginx_text)
     server_bodies = _extract_nginx_server_blocks(cleaned)
     if not server_bodies:
         return _has_collect_access_log_off(cleaned)

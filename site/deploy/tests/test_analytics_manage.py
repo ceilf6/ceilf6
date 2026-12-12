@@ -339,6 +339,30 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
                 multi_vhost_leak
             )
         )
+        # Real Nginx 1.24 `nginx -T` multi-section dump (`# configuration file <path>:` with unexpanded `include` inside server{})
+        real_nginx_t_dump = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            "http {\n"
+            "    include /etc/nginx/sites-enabled/*;\n"
+            "}\n"
+            "# configuration file /etc/nginx/sites-enabled/wangjinghong:\n"
+            "server {\n"
+            "    server_name www.wangjinghong.com;\n"
+            "    include /etc/nginx/snippets/wangjinghong-api.conf;\n"
+            "    location / { try_files $uri /index.html; }\n"
+            "}\n"
+            "server {\n"
+            "    server_name wangjinghong.com;\n"
+            "    return 301 https://www.wangjinghong.com$request_uri;\n"
+            "}\n"
+            "# configuration file /etc/nginx/snippets/wangjinghong-api.conf:\n"
+            f"{nginx_conf}\n"
+        )
+        self.assertTrue(
+            remote_server._has_active_server_collect_log_redaction(
+                real_nginx_t_dump
+            )
+        )
         # ExecStart pointing to gunicorn_conf.py.old -> REJECTED!
         self.assertFalse(
             remote_server._exec_start_has_exact_gunicorn_conf(
