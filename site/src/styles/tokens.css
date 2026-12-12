@@ -13,10 +13,11 @@
   --text-soft-rgb: 238, 244, 255;
   --text-muted-rgb: 194, 210, 234;
   --text-faint-rgb: 175, 195, 221;
-  --accent-gold-rgb: 255, 192, 105;
-  --accent-gold-light-rgb: 255, 207, 135;
-  --accent-gold-pale-rgb: 255, 214, 166;
-  --accent-gold-mist-rgb: 255, 224, 186;
+  --accent-gold-rgb: 236, 200, 120;
+  --accent-gold-light-rgb: 244, 214, 146;
+  --accent-gold-pale-rgb: 246, 226, 184;
+  --accent-gold-mist-rgb: 250, 236, 206;
+  --accent-gold-deep-rgb: 196, 154, 72;
   --accent-dawn-rgb: 255, 154, 98;
   --accent-violet-rgb: 191, 145, 243;
   --accent-cyan-rgb: 87, 227, 207;
@@ -91,6 +92,16 @@
   --action-btn-hover-bg: rgba(var(--accent-gold-rgb), 0.24);
   --action-btn-hover-border: rgba(var(--accent-gold-rgb), 0.78);
   --action-btn-hover-fg: var(--accent-gold-mist);
+  --btn-primary-bg: linear-gradient(180deg, var(--accent-gold-light) 0%, var(--accent-gold) 52%, rgb(var(--accent-gold-deep-rgb)) 100%);
+  --btn-primary-hover-bg: linear-gradient(180deg, var(--accent-gold-mist) 0%, var(--accent-gold-light) 52%, var(--accent-gold) 100%);
+  --btn-primary-shadow:
+    inset 0 1px 0 rgba(var(--sheen-rgb), 0.45),
+    inset 0 -1px 0 rgba(var(--shadow-rgb), 0.22),
+    0 4px 14px rgba(var(--accent-gold-rgb), 0.18);
+  --btn-primary-play-hover-shadow:
+    inset 0 1px 0 rgba(var(--sheen-rgb), 0.45),
+    inset 0 -1px 0 rgba(var(--shadow-rgb), 0.22),
+    0 6px 18px rgba(var(--accent-gold-rgb), 0.3);
   --card-index-fg: rgba(var(--text-faint-rgb), 0.4);
   --footer-fg: var(--text-muted);
   --footer-opacity: 0.55;
@@ -163,6 +174,7 @@
   --accent-gold-light-rgb: 240, 212, 136;
   --accent-gold-pale-rgb: 230, 240, 215;
   --accent-gold-mist-rgb: 240, 248, 225;
+  --accent-gold-deep-rgb: 184, 150, 64;
   --accent-dawn-rgb: 143, 224, 106;
   --accent-violet-rgb: 111, 214, 176;
   --accent-cyan-rgb: 98, 224, 184;
@@ -200,6 +212,10 @@
   --decor-moon-limb-rgb: 222, 214, 192;
   --decor-moon-mare-rgb: 168, 162, 148;
 
+  --btn-primary-bg: var(--accent-gold);
+  --btn-primary-hover-bg: var(--accent-gold-light);
+  --btn-primary-shadow: 0 0 0 0 rgba(var(--shadow-rgb), 0);
+  --btn-primary-play-hover-shadow: 0 6px 18px rgba(var(--accent-gold-rgb), 0.3);
   --decor-opacity: 0.95;
 }
 
@@ -221,6 +237,7 @@
   --accent-gold-light-rgb: 152, 68, 12;
   --accent-gold-pale-rgb: 132, 70, 6;
   --accent-gold-mist-rgb: 120, 66, 0;
+  --accent-gold-deep-rgb: 110, 56, 4;
   --accent-dawn-rgb: 154, 52, 24;
   --accent-violet-rgb: 19, 92, 107;
   --accent-cyan-rgb: 12, 92, 106;
@@ -270,6 +287,10 @@
   --action-btn-hover-bg: rgba(var(--accent-gold-rgb), 0.12);
   --action-btn-hover-border: rgba(var(--accent-gold-rgb), 0.72);
   --action-btn-hover-fg: var(--accent-gold-mist);
+  --btn-primary-bg: var(--accent-gold);
+  --btn-primary-hover-bg: var(--accent-gold-light);
+  --btn-primary-shadow: 0 0 0 0 rgba(var(--shadow-rgb), 0);
+  --btn-primary-play-hover-shadow: 0 6px 18px rgba(var(--accent-gold-rgb), 0.3);
   --card-index-fg: rgba(var(--sheen-rgb), 0.72);
   --card-action-fg: var(--text-main);
   --footer-fg: var(--text-main);
@@ -336,9 +357,9 @@
   --text-main-rgb: 245, 248, 255;
   --text-soft-rgb: 238, 244, 255;
   --text-muted-rgb: 194, 210, 234;
-  --accent-gold-rgb: 255, 192, 105;
+  --accent-gold-rgb: 236, 200, 120;
   --accent-violet-rgb: 191, 145, 243;
-  --accent-gold-pale-rgb: 255, 214, 166;
+  --accent-gold-pale-rgb: 246, 226, 184;
   --sheen-rgb: 255, 255, 255;
   --on-accent-rgb: 11, 18, 38;
   /* ② 派生变量必须跟着重建一遍，否则子元素继承的是 :root 上算好的主题色 */

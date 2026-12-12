@@ -30,12 +30,12 @@
    - **语义黄（`--status-warn*`）**：用于“需要授权码且当前无访问权限”的受限胶囊（`.creation-access-chip.is-locked`：`需授权码或授权账号`）及入口提示 `验证并查看 →`，以及服务维护/退避重连警示横幅。
    - **语义红（`--danger-*`）**：保持专用于报错提示、字段校验错误与高危破坏性操作按钮。
 2. **确立全站操作控件四级交互视觉层次，根除“可用按钮默认置灰”**：
-   - **主行动按钮（Primary CTA）**：实心暖金底 + 高反差深色字（`--accent-gold` + `--on-accent`），用于每块区域唯一核心提交动作（如「登录以开通服务」「保存配置到云端」「解锁会话」）；
+   - **主行动按钮（Primary CTA）**：通过 `tokens.css` 主题级主按钮复合令牌（`--btn-primary-bg`、`--btn-primary-hover-bg`、`--btn-primary-shadow`、`--btn-primary-play-hover-shadow`）搭配高反差前景字（`--on-accent`），专用于每块区域唯一核心可点击主操作按钮（`.tokensig-btn-primary`「登录以开通服务 / 保存配置」、`.creation-primary-play-btn` 作品详情播放按钮、`.creation-lock-submit`「解锁会话」；头像底色、进度条、指示点与文字链接等非主按钮填充保持纯色 `--accent-gold`）。其中默认 `midnight`（星夜）主题采用香槟金色系（`--accent-gold-rgb: 236, 200, 120` 及暗面 `--accent-gold-deep-rgb: 196, 154, 72`）的 `180deg` 三段金属渐变与上下内高光/暗缘加柔和外发光以消除纯色平涂塑料感；`forest` 与 `shore` 主题保持纯色 `--accent-gold` / `--accent-gold-light` 与零尺寸透明阴影 `0 0 0 0 rgba(var(--shadow-rgb), 0)`（不写 `none` 以保证逗号拼接安全，并保留 `.creation-lock-submit` 的 `background-color 0.18s ease` 悬浮过渡）；
    - **次级/工具操作按钮（Secondary / Utility Action）**：默认静止态即采用带明确交互倾向的暖金微底色、清晰描边与高亮文字（`--action-btn-bg` / `--action-btn-border` / `--action-btn-fg`），悬停与键盘聚焦进一步提亮（`--action-btn-hover-*`），无需 hover 即可一眼识别为可点击控件；
    - **激活态切换/导航指示（Active Toggle）**：采用清透青色（`--accent-cyan`）或语义绿（`--status-ok`）标示当前开启状态；
    - **低强调外壳控件豁免与真禁用边界**：除顶栏非激活导航/图标触发器、弹层/Toast 关闭按钮（`*-close`）、下拉菜单项及二次确认前有意弱化的评论删除触发文字外，低对比度灰色（`--text-muted`）与低不透明度 + `cursor: not-allowed` 严格保留给真正的 `:disabled` 控件及非交互辅助元信息，确保“可点操作按钮”与“不可点禁用态”边界分明。
 3. **跨主题无障碍对比度与测试门禁固化**：
-   - `site/src/styles/color-tokens.test.ts` 第 9 项守卫在每次测试与 CI 中自动核算 `midnight`、`forest`、`shore` 三主题在三档页面底、毛玻璃面板底及账户中心面板底上的语义/按钮配对合成对比度（`>= 4.5:1`），自动扫描全站操作按钮选择器拦截静止态置灰与跨档令牌混搭；Django 账户中心模板 `site/server/templates/account/base.html` 同步对齐同一套按钮视觉规范。
+   - `site/src/styles/color-tokens.test.ts` 第 9 项守卫在每次测试与 CI 中自动核算 `midnight`、`forest`、`shore` 三主题在三档页面底、毛玻璃面板底及账户中心面板底上的语义/按钮配对合成对比度（`>= 4.5:1`），自动扫描全站操作按钮选择器拦截静止态置灰与跨档令牌混搭；`site/src/styles/primary-button-contrast.test.ts` 专门解析三主题 `--btn-primary-bg` 与 `--btn-primary-hover-bg`（覆盖静止、悬停与键盘聚焦态）中的每一个渐变/纯色色标，逐一核算其与 `--on-accent` 的 WCAG AA 对比度（`>= 4.5:1`，星夜最暗色标 `196, 154, 72` 对比 `11, 18, 38` 实测 `7.14:1`）并附暗面跌破阈值反例；Django 账户中心模板 `site/server/templates/account/base.html` 同步对齐同一套按钮视觉规范与星夜香槟金通道色值。
 
 ## 站主判断
 

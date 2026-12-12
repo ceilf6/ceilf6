@@ -172,7 +172,8 @@
   padding: 8px 20px;
   border-radius: 999px;
   border: none;
-  background: var(--accent-gold);
+  background: var(--btn-primary-bg);
+  box-shadow: var(--btn-primary-shadow);
   color: var(--on-accent);
   font-family: "Noto Sans SC", sans-serif;
   font-size: 0.88rem;
@@ -183,7 +184,7 @@
 
 .creation-lock-submit:hover:not(:disabled),
 .creation-lock-submit:focus-visible:not(:disabled) {
-  background: var(--accent-gold-light);
+  background: var(--btn-primary-hover-bg);
 }
 
 .creation-lock-submit:disabled {
