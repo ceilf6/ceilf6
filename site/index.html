@@ -1,15 +1,15 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="shore">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" id="favicon" href="/assets/Profile.jpg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#0b1226" />
+    <meta name="theme-color" content="#f7f0e1" />
     <title>王景宏 · 个人主页</title>
     <style>
-      html { background-color: #0b1226 }
+      html { background-color: #f7f0e1 }
+      html[data-theme="midnight"] { background-color: #0b1226 }
       html[data-theme="forest"] { background-color: #07120c }
-      html[data-theme="shore"] { background-color: #f7f0e1 }
     </style>
     <script>
       (function () {
@@ -25,7 +25,7 @@
         if (!fromCookie) {
           t = "";
           try { t = window.localStorage.getItem("wjh-theme") || ""; } catch (e) {}
-          if (!has.call(ok, t)) t = "midnight";
+          if (!has.call(ok, t)) t = "shore";
           try {
             document.cookie = "wjh_theme=" + t + ";path=/;max-age=31536000;samesite=lax";
           } catch (e) {}

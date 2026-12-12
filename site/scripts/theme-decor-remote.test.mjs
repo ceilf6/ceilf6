@@ -203,7 +203,7 @@ test("公网与本地统一截图底色门禁契约：CLI 校验、双阶段核�
                 },
               };
             }
-            if (expr === 'document.documentElement.dataset.theme || "midnight"') {
+            if (expr === 'document.documentElement.dataset.theme || "shore"') {
               return { result: { value: curTheme } };
             }
             const effectiveClientWidth = curVp.width - (curVp.mobile ? 0 : scrollbarWidth);

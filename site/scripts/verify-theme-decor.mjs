@@ -370,7 +370,7 @@ async function scanRouteThemeViewportMatrix(
     for (const themeId of themes) {
       const currentTheme = await evalInPage(
         cdp,
-        `document.documentElement.dataset.theme || "midnight"`,
+        `document.documentElement.dataset.theme || "shore"`,
       );
       if (currentTheme !== themeId) {
         const switchRes = await cdp.send(
