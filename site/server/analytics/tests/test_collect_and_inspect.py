@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import io
 import json
@@ -92,16 +93,22 @@ class CollectEndpointTests(TestCase):
             b'"string"',
             b"\xff\xfeinvalid-utf8",
             f'{{"v":1,"path":"/","vid":"{valid_vid}","ref":NaN}}',
-            f'{{"v":1,"path":"/","vid":"{valid_vid}","extra":1}}',
-            f'{{"v":2,"path":"/","vid":"{valid_vid}"}}',
-            f'{{"v":true,"path":"/","vid":"{valid_vid}"}}',
-            f'{{"v":1,"vid":"{valid_vid}"}}',
-            '{"v":1,"path":"/","vid":"not-a-uuid"}',
-            f'{{"v":1,"path":123,"vid":"{valid_vid}"}}',
-            f'{{"v":1,"path":"/\\u0000","vid":"{valid_vid}"}}',
+            f'{{"v":1,"path":"/","vid":"{valid_vid}","ref":null,"extra":1}}',
+            f'{{"v":1,"path":"/","vid":"{valid_vid}"}}',  # missing ref
+            f'{{"v":2,"path":"/","vid":"{valid_vid}","ref":null}}',
+            f'{{"v":true,"path":"/","vid":"{valid_vid}","ref":null}}',
+            f'{{"v":1,"vid":"{valid_vid}","ref":null}}',
+            '{"v":1,"path":"/","vid":"not-a-uuid","ref":null}',
+            f'{{"v":1,"path":123,"vid":"{valid_vid}","ref":null}}',
+            f'{{"v":1,"path":"/\\u0000","vid":"{valid_vid}","ref":null}}',
             f'{{"v":1,"path":"/","vid":"{valid_vid}","ref":123}}',
             json.dumps(
-                {"v": 1, "path": "/" + ("a" * 1100), "vid": valid_vid}
+                {
+                    "v": 1,
+                    "path": "/" + ("a" * 1100),
+                    "vid": valid_vid,
+                    "ref": None,
+                }
             ),
         ]
         for idx, raw in enumerate(bad_bodies):
@@ -674,6 +681,74 @@ class CollectEndpointTests(TestCase):
         finally:
             self.csrf_client.cookies.pop("sessionid", None)
 
+        # Rate-limit cache filesystem OSError MUST also degrade cleanly to 204 + WARNING without throwing 500
+        with (
+            patch(
+                "analytics.views.consume_rate_limit",
+                side_effect=OSError("Permission denied on ratelimit cache"),
+            ),
+            self.assertLogs(
+                "analytics.views", level="WARNING"
+            ) as cache_warn_logs,
+        ):
+            res_cache_err = self._post_collect(
+                {"v": 1, "path": "/awards", "vid": vid, "ref": None}
+            )
+        self.assertEqual(res_cache_err.status_code, 204)
+        self.assertEqual(
+            res_cache_err["Cache-Control"], NO_STORE_CACHE_CONTROL
+        )
+        self.assertFalse(PageVisit.objects.filter(path="/awards").exists())
+        self.assertTrue(
+            any("rate-limit cache" in msg.lower() for msg in cache_warn_logs.output)
+        )
+
+    @override_settings(
+        ANALYTICS_ALLOWED_ORIGINS=(
+            "https://www.wangjinghong.com",
+            "https://wangjinghong.com",
+        )
+    )
+    def test_origin_and_sec_fetch_site_header_presence_combinations_at_endpoint(
+        self,
+    ) -> None:
+        vid = str(uuid.uuid4())
+        # Sec-Fetch-Site: same-site MUST be filtered (204, 0 writes) even if Origin is valid
+        res_same_site = self._post_collect(
+            {"v": 1, "path": "/", "vid": vid, "ref": None},
+            origin="https://www.wangjinghong.com",
+            sec_fetch_site="same-site",
+        )
+        self.assertEqual(res_same_site.status_code, 204)
+        self.assertEqual(PageVisit.objects.count(), 0)
+
+        # Both headers omitted (privacy/legacy browser compatibility per D5) -> allowed
+        res_both_absent = self._post_collect(
+            {"v": 1, "path": "/", "vid": vid, "ref": None},
+            origin=None,
+            sec_fetch_site=None,
+        )
+        self.assertEqual(res_both_absent.status_code, 204)
+        self.assertEqual(PageVisit.objects.get(path="/").views, 1)
+
+        # Valid Origin only (Sec-Fetch-Site omitted) -> allowed
+        res_origin_only = self._post_collect(
+            {"v": 1, "path": "/blog", "vid": vid, "ref": None},
+            origin="https://www.wangjinghong.com",
+            sec_fetch_site=None,
+        )
+        self.assertEqual(res_origin_only.status_code, 204)
+        self.assertEqual(PageVisit.objects.get(path="/blog").views, 1)
+
+        # Valid Sec-Fetch-Site only (Origin omitted) -> allowed
+        res_sfs_only = self._post_collect(
+            {"v": 1, "path": "/vlog", "vid": vid, "ref": None},
+            origin=None,
+            sec_fetch_site="same-origin",
+        )
+        self.assertEqual(res_sfs_only.status_code, 204)
+        self.assertEqual(PageVisit.objects.get(path="/vlog").views, 1)
+
 
 class AnalyticsInspectCommandTests(TestCase):
     def test_inspect_vid_prints_matching_rows_and_is_strictly_read_only(
@@ -942,6 +1017,75 @@ class ConcurrentFileSqliteUpsertTests(unittest.TestCase):
                     )
                     .exists()
                 )
+
+                # 4. Fast lock-timeout degradation via collect_view (< 1.5s vs 5.0s default busy_timeout)
+                # and unconditional restoration of PRAGMA busy_timeout = 5000 on default connection!
+                import sqlite3
+                from django.test import RequestFactory
+                from analytics.views import collect_view
+
+                orig_default_wrapper = connections["default"]
+                orig_default_cfg = dict(connections.settings["default"])
+                orig_default_wrapper.close()
+                del connections["default"]
+                connections.settings["default"] = dict(db_cfg)
+                ext_conn = sqlite3.connect(str(db_file), isolation_level=None)
+                try:
+                    ext_conn.execute("PRAGMA journal_mode=WAL;")
+                    ext_conn.execute("BEGIN IMMEDIATE;")
+                    rf = RequestFactory()
+                    body_bytes = json.dumps(
+                        {
+                            "v": 1,
+                            "path": "/",
+                            "vid": str(uuid.uuid4()),
+                            "ref": None,
+                        }
+                    ).encode("utf-8")
+                    req = rf.generic(
+                        "POST",
+                        COLLECT_URL,
+                        body_bytes,
+                        content_type="text/plain;charset=UTF-8",
+                        HTTP_USER_AGENT=BROWSER_UA,
+                        HTTP_ORIGIN="https://www.wangjinghong.com",
+                        HTTP_SEC_FETCH_SITE="same-origin",
+                    )
+                    with (
+                        override_settings(
+                            ANALYTICS_ALLOWED_ORIGINS=(
+                                "https://www.wangjinghong.com",
+                            ),
+                            ANALYTICS_COLLECT_BUSY_TIMEOUT_MS=200,
+                        ),
+                        self.assertLogs(
+                            "analytics.views", level="WARNING"
+                        ) as fast_lock_logs,
+                    ):
+                        t0 = time.monotonic()
+                        fast_res = collect_view(req)
+                        elapsed = time.monotonic() - t0
+
+                    self.assertEqual(fast_res.status_code, 204)
+                    self.assertLess(elapsed, 1.5)
+                    self.assertGreaterEqual(elapsed, 0.15)
+                    self.assertTrue(
+                        any("locked" in m.lower() for m in fast_lock_logs.output)
+                    )
+
+                    # Verify default connection's PRAGMA busy_timeout was restored to 5000ms!
+                    with connections["default"].cursor() as cur:
+                        cur.execute("PRAGMA busy_timeout;")
+                        restored_timeout = cur.fetchone()[0]
+                    self.assertEqual(restored_timeout, 5000)
+                finally:
+                    with contextlib.suppress(sqlite3.Error):
+                        ext_conn.execute("ROLLBACK;")
+                    ext_conn.close()
+                    connections["default"].close()
+                    del connections["default"]
+                    connections.settings["default"] = orig_default_cfg
+                    connections["default"] = orig_default_wrapper
             finally:
                 for alias_name in [base_alias, *worker_aliases]:
                     connections[alias_name].close()

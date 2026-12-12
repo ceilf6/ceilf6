@@ -14,8 +14,9 @@
 
 ## 考虑过的方案
 
-- **方案 A（采纳）：按日加盐 HMAC 截断派生 + 裸主机名引荐载荷 + 独立限流缓存与未收录基数上限 + 绑定部署路径的 `analytics-manage` 包装器**
-  - 客户端生成随机 UUIDv4 `vid`，仅随同源 `POST /api/analytics/collect/` 请求体发送；服务端以 `HMAC-SHA256(ANALYTICS_VISITOR_SALT, f"{day}:{canonical_vid}").hexdigest()[:32]`（128-bit）派生当日 `visitor_key` 落库，原始 `vid` 永不入库或写入日志，且跨天不可关联；
+- **方案 A（采纳）：加盐 HMAC 截断派生 + 裸主机名引荐载荷 + 独立短锁等待预算与限流缓存 + 绑定部署路径的 `analytics-manage` 包装器**
+  - 客户端生成随机 UUIDv4 `vid`，仅随同源 `POST /api/analytics/collect/` 请求体发送；服务端以 `HMAC-SHA256(ANALYTICS_VISITOR_SALT, canonical_vid).hexdigest()[:32]`（128-bit）派生 `visitor_key` 落库，原始 `vid` 永不入库或写入日志；同一盐值下 `visitor_key` 在 `ANALYTICS_RETAIN_DAYS = 180` 天原始明细保留期内保持确定性，以支撑近 7 天、近 30 天与最长 180 天自定义区间的跨日精确去重 UV（`COUNT(DISTINCT visitor_key)`），超 180 天后原始明细由 `analytics_rollup` 清理，永久汇总表 `DailyPageStat` 仅保存无访客标识的日聚合计数；
+  - 采集请求访问 SQLite 时将连接级 `PRAGMA busy_timeout` 临时收紧至 `ANALYTICS_COLLECT_BUSY_TIMEOUT_MS = 250`（区别于业务默认 `5000ms`），退出时无条件恢复原值，确保单 worker 多线程高竞争下采集接口在百毫秒级快速降级为 `204`，绝不拖住同进程业务线程；
   - 外部来源 `ref` 在传输层严格约定为**裸主机名**（客户端取 `new URL(document.referrer).hostname`，同站或无来源传 `null`），从源头剥离外部 URL 中的路径、查询串与凭证片段；服务端对含 URI 分隔符、端口、IP 字面量、非 LDH 标签或本站域名的 `ref` 统一置空（对误传 URI 分隔符的情形在通过访客过滤与限流后记录不含原始内容的脱敏 `WARNING`），请求本身仍以 `204` 计入访问；
   - 生产模式对 `ANALYTICS_VISITOR_SALT` 实施启动期与发布期双重 fail-closed 强校验，存量源站升级通过幂等补盐脚本写入一次后严禁轮换；
   - 采集限流使用独立缓存别名 `CACHES["analytics_ratelimit"]`（`MAX_ENTRIES = 10000`）与独立进程锁；动态路径按分源清单 `analytics/content_manifest.json`（及已发布且公开列出的在线会话）区分 `listed` 与 `unlisted`，在 `IMMEDIATE` 写事务内对每日 `unlisted` 不同路径数施加 `50` 条上限，并对当日已存在的 `RollupDay` 标记做防御性失效；
@@ -27,13 +28,13 @@
 ## 决策
 
 1. **采集载荷契约（`POST /api/analytics/collect/`）**：
-   - 请求体上限 `1024` 字节，严格校验 JSON 对象键集合必须精确等于 `{"v", "path", "vid", "ref"}`（`v == 1`），拒绝 `NaN`/`Infinity` 与多余字段；
-   - `vid` 必须为合法 UUID 字符串，服务端规范化为小写标准 UUID 后仅在内存中计算当日 `visitor_key`（32 位十六进制），原始 `vid` 不落库、不入日志；
+   - 请求体上限 `1024` 字节，严格校验 JSON 对象键集合必须精确等于 `{"v", "path", "vid", "ref"}`（`v == 1`，缺失 `ref` 返回 `400`，无来源须显式传 `"ref": null`），拒绝 `NaN`/`Infinity` 与多余字段；
+   - `vid` 必须为合法 UUID 字符串，服务端规范化为小写标准 UUID 后仅在内存中按 `HMAC-SHA256(ANALYTICS_VISITOR_SALT, canonical_vid).hexdigest()[:32]` 计算 `visitor_key`（32 位十六进制），原始 `vid` 不落库、不入日志；
    - `ref` 必须为 `null` 或外部来源**裸主机名**（例如 `"news.ycombinator.com"`，支持尾点与 IDNA 国际化域名转 ASCII punycode，总长 `<= 253`）。凡含空白或 URI 分隔符（`/`、`:`、`?`、`#`、`@`、`[`、`]`、`\`）的字符串均视为违反裸主机名契约，在限流后记录仅含长度的脱敏 `WARNING` 并降级为空串 `""`，绝不记录原始字符串，也不返回 `400` 丢弃有效页面访问。
-2. **访客过滤与同源边界**：
+2. **访客过滤、同源边界与快速降级**：
    - 依次对已登录 `is_staff` 管理员、空 UA 或命中爬虫/无头/命令行工具特征的 UA、非白名单 `Origin` 以及非 `same-origin` 的 `Sec-Fetch-Site` 返回 `204` 不入库；
-   - `ANALYTICS_ALLOWED_ORIGINS` 同时声明规范主域名 `https://www.wangjinghong.com` 与裸域 `https://wangjinghong.com`（开发模式追加本地端口），而 `Sec-Fetch-Site` 严格要求 `same-origin`（拒绝 `same-site` 与 `cross-site`）：任一允许源自身承载页面并发起同源上报时满足 `Sec-Fetch-Site: same-origin`，同时可阻断未来任意非授信子域（`*.wangjinghong.com`）伪造的跨子域 `same-site` 写入；
-   - 访客过滤（含携带 `sessionid` 触发的 `django_session` 查询）、路径数据库分类与原子 `UPSERT` 全程纳入数据库异常降级：SQLite 锁竞争返回 `204 + Cache-Control: private, no-store, max-age=0` 并记 `WARNING`，其他数据库错误返回脱敏 `500 JSON + no-store` 并记 `ERROR`。
+   - 同源请求头采取「存在即严检、双缺兼容放行」规则：`Origin` 请求头存在时必须精确命中 `ANALYTICS_ALLOWED_ORIGINS`（包含规范主域名 `https://www.wangjinghong.com` 与裸域 `https://wangjinghong.com`，开发模式追加本地端口，显式拒绝 `"null"`）；`Sec-Fetch-Site` 请求头存在时必须为 `"same-origin"`（拒绝 `"same-site"` 与 `"cross-site"`，阻断任意非授信子域跨子域伪造写入）；当隐私或旧版浏览器在同源请求中同时省略这两个请求头时放行（非浏览器脚本已由前置 UA 过滤及后续按 IP 限流与未收录基数上限兜底）；
+   - 采集链路在进入 SQLite 查询/写入前将连接 `PRAGMA busy_timeout` 临时收紧为 `250ms` 并于 `finally` 恢复默认 `5000ms`；访客过滤（含携带 `sessionid` 触发的 `django_session` 查询）、限流缓存文件锁 `OSError`、路径数据库分类与原子 `UPSERT` 全程纳入故障降级：SQLite 锁竞争或限流缓存文件系统异常返回 `204 + Cache-Control: private, no-store, max-age=0` 并记 `WARNING`，其他数据库错误返回脱敏 `500 JSON + no-store` 并记 `ERROR`。
 3. **路径分源清单、每日未收录上限与写锁内取时**：
    - `site/scripts/update-note-slugs.mjs` 同步生成分源清单 `site/server/analytics/content_manifest.json`（`notes` 与 `creations` 分离，避免评论命名空间 `creation-<stem>` 混入 `/blog/<slug>` 清单），并由 `server-verify.test.mjs` 在 CI 校验同步；
    - 写事务在 SQLite `IMMEDIATE` 模式下先获取写锁再读取 `Asia/Shanghai` 自然日 `timezone.now()`，防止跨零点并发写入失真；事务内对 `unlisted` 动态路径执行每日 `50` 个不同路径上限检查，并在跨零点迟到写入命中已汇总日期时同步删除当日 `RollupDay` 触发后续重算。
@@ -53,5 +54,6 @@
 
 ## 后果与运维入口
 
+- 在 `ANALYTICS_RETAIN_DAYS = 180` 天的原始明细保留期内，`analytics_pagevisit` 中同一浏览器存储上下文的 `visitor_key` 跨天保持一致以支持最长 180 天区间精确去重 UV；超过保留期后原始明细由 `analytics_rollup` 删除，永久保留的 `analytics_dailypagestat` 不含任何 `visitor_key`；
 - 新增前端静态页面路由或内容分类时，须保持前端上报白名单与 `site/server/analytics/paths.py` 同构，并通过 `node site/scripts/update-note-slugs.mjs` 同步 `content_manifest.json`；
 - 首次将包含 `analytics` 的后端版本发布至存量源站前，须按 [`site/deploy/README.md`](../../site/deploy/README.md) §3 执行幂等补盐；日常线上核查统一执行 `/opt/wangjinghong/shared/analytics-manage analytics_inspect --vid <uuid>`（详见 `site/deploy/README.md` §6）。

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+from collections.abc import Iterator
 from typing import Any
 
 from django.conf import settings
@@ -29,8 +31,7 @@ logger = logging.getLogger(__name__)
 
 MAX_COLLECT_BYTES = 1024
 MAX_CONTENT_LENGTH_DIGITS = 10
-ALLOWED_COLLECT_KEYS = frozenset({"v", "path", "vid", "ref"})
-REQUIRED_COLLECT_KEYS = frozenset({"v", "path", "vid"})
+REQUIRED_COLLECT_KEYS = frozenset({"v", "path", "vid", "ref"})
 
 
 def _reject_json_constant(constant: str) -> None:
@@ -78,9 +79,7 @@ def _parse_collect_payload(
 
     if not isinstance(payload, dict):
         return None
-    if set(payload.keys()) - ALLOWED_COLLECT_KEYS:
-        return None
-    if not REQUIRED_COLLECT_KEYS.issubset(payload.keys()):
+    if set(payload.keys()) != REQUIRED_COLLECT_KEYS:
         return None
 
     version = payload["v"]
@@ -105,6 +104,32 @@ def _parse_collect_payload(
 def _is_sqlite_lock_or_busy(exc: OperationalError) -> bool:
     message = str(exc).lower()
     return "locked" in message or "busy" in message
+
+
+@contextlib.contextmanager
+def _sqlite_collect_busy_timeout(using: str = "default") -> Iterator[None]:
+    """Temporarily cap SQLite `busy_timeout` for analytics collect so lock contention degrades fast."""
+    conn = connections[using]
+    if conn.vendor != "sqlite":
+        yield
+        return
+    collect_ms = max(
+        1, int(getattr(settings, "ANALYTICS_COLLECT_BUSY_TIMEOUT_MS", 250))
+    )
+    conn.ensure_connection()
+    prev_ms: int | None = None
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("PRAGMA busy_timeout;")
+            row = cursor.fetchone()
+            prev_ms = int(row[0]) if row and row[0] is not None else 5000
+            cursor.execute(f"PRAGMA busy_timeout = {collect_ms};")
+        yield
+    finally:
+        if prev_ms is not None and conn.connection is not None:
+            with contextlib.suppress(DatabaseError):
+                with conn.cursor() as cursor:
+                    cursor.execute(f"PRAGMA busy_timeout = {prev_ms};")
 
 
 def _record_page_visit(
@@ -203,9 +228,16 @@ def collect_view(request: HttpRequest) -> HttpResponse:
         )
     raw_path, canonical_vid, raw_ref = parsed
 
+    session_cookie_name = getattr(settings, "SESSION_COOKIE_NAME", "sessionid")
+    has_session_cookie = session_cookie_name in request.COOKIES
     try:
-        if is_filtered_visitor(request):
-            return empty_no_store(status=204)
+        with (
+            _sqlite_collect_busy_timeout("default")
+            if has_session_cookie
+            else contextlib.nullcontext()
+        ):
+            if is_filtered_visitor(request):
+                return empty_no_store(status=204)
     except OperationalError as exc:
         if _is_sqlite_lock_or_busy(exc):
             logger.warning(
@@ -242,13 +274,20 @@ def collect_view(request: HttpRequest) -> HttpResponse:
         return empty_no_store(status=204)
 
     rate_limits = getattr(settings, "ANALYTICS_RATE_LIMITS", ())
-    allowed, retry_after = consume_rate_limit(
-        request=request,
-        buckets=rate_limits,
-        key_prefix="analytics_rl",
-        cache_alias="analytics_ratelimit",
-        lock_name=".analytics_ratelimit.lock",
-    )
+    try:
+        allowed, retry_after = consume_rate_limit(
+            request=request,
+            buckets=rate_limits,
+            key_prefix="analytics_rl",
+            cache_alias="analytics_ratelimit",
+            lock_name=".analytics_ratelimit.lock",
+        )
+    except OSError as exc:
+        logger.warning(
+            "Analytics rate-limit cache unavailable, dropping collect sample: %s",
+            exc,
+        )
+        return empty_no_store(status=204)
     if not allowed:
         res = empty_no_store(status=429)
         res["Retry-After"] = str(retry_after)
@@ -258,11 +297,12 @@ def collect_view(request: HttpRequest) -> HttpResponse:
     referrer_host = normalize_referrer_host(raw_ref)
 
     try:
-        _record_page_visit(
-            normalized_path=normalized_path,
-            visitor_key=visitor_key,
-            referrer_host=referrer_host,
-        )
+        with _sqlite_collect_busy_timeout("default"):
+            _record_page_visit(
+                normalized_path=normalized_path,
+                visitor_key=visitor_key,
+                referrer_host=referrer_host,
+            )
     except OperationalError as exc:
         if _is_sqlite_lock_or_busy(exc):
             logger.warning(
