@@ -440,6 +440,72 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
                 missing_literal_include
             )
         )
+        # 6) Unredacted first vhost BEFORE redacted second vhost (`http { server ...; server ...; }`) -> False!
+        unredacted_first_vhost = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            "http { include /etc/nginx/sites-enabled/*; }\n"
+            "# configuration file /etc/nginx/sites-enabled/01-unredacted:\n"
+            "server { server_name www.wangjinghong.com; location /api/ { proxy_pass http://127.0.0.1:8000; } }\n"
+            "# configuration file /etc/nginx/sites-enabled/02-redacted:\n"
+            f"server {{ server_name ok.test;\n{nginx_conf}\n}}\n"
+        )
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                unredacted_first_vhost
+            )
+        )
+        # 7) Unquoted URL fragment (`https://example.org/#docs;`) MUST NOT swallow `;` and skip next `include` -> False!
+        url_fragment_before_include = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            "http {\n"
+            f"  server {{ server_name ok.test;\n{nginx_conf}\n  }}\n"
+            "  add_header Link https://example.org/#docs;\n"
+            "  include /etc/nginx/b.conf;\n"
+            "}\n"
+            "# configuration file /etc/nginx/b.conf:\n"
+            "server { server_name www.wangjinghong.com; location ^~ /api/ { proxy_pass http://127.0.0.1:8000; } }\n"
+        )
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                url_fragment_before_include
+            )
+        )
+        # 8) POSIX character class glob (`[[:digit:]]*.conf` / `[a-z[:digit:]]*.conf`) or unvisited section MUST fail-closed (`False`)!
+        for bracket_pat in ("[[:digit:]]*.conf", "[a-z[:digit:]]*.conf", "[^0]*.conf"):
+            posix_class_leak = (
+                "# configuration file /etc/nginx/nginx.conf:\n"
+                "http {\n"
+                f"  server {{ server_name ok.test;\n{nginx_conf}\n  }}\n"
+                f"  include /etc/nginx/conf.d/{bracket_pat};\n"
+                "}\n"
+                "# configuration file /etc/nginx/conf.d/10-b.conf:\n"
+                "server { server_name www.wangjinghong.com; location ^~ /api/ { proxy_pass http://127.0.0.1:8000; } }\n"
+            )
+            self.assertFalse(
+                remote_server._has_active_server_collect_log_redaction(
+                    posix_class_leak
+                )
+            )
+        # 9) Duplicate `# configuration file` header (e.g. pasted inside comment) MUST fail-closed (`False`)!
+        duplicate_header_leak = (
+            "# configuration file /etc/nginx/nginx.conf:\n"
+            "http { include /etc/nginx/a.conf; }\n"
+            "# configuration file /etc/nginx/a.conf:\n"
+            f"server {{ server_name ok.test;\n{nginx_conf}\n}}\n"
+            "# configuration file /etc/nginx/a.conf:\n"
+            "server { server_name www.wangjinghong.com; location ^~ /api/ { proxy_pass http://127.0.0.1:8000; } }\n"
+        )
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                duplicate_header_leak
+            )
+        )
+        # 10) Headerless fallback containing an unexpanded `include` MUST fail-closed (`False`)!
+        self.assertFalse(
+            remote_server._has_active_server_collect_log_redaction(
+                f"http {{ server {{ server_name ok.test;\n{nginx_conf}\n}} include /etc/nginx/other.conf; }}\n"
+            )
+        )
         # ExecStart pointing to gunicorn_conf.py.old -> REJECTED!
         self.assertFalse(
             remote_server._exec_start_has_exact_gunicorn_conf(
@@ -923,6 +989,34 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
         self.assertIn("nginx -T", str(unincluded_nginx_cm.exception))
         self.assertFalse(
             (sbx.app_root / "releases" / "v1-unincluded-nginx").exists()
+        )
+
+        # Back-to-back `include a; include glob*;` on the same line where second glob loads an unredacted API vhost MUST block!
+        extra_vhosts_dir = sbx.nginx_main_conf.parent / "sites-enabled"
+        extra_vhosts_dir.mkdir(parents=True, exist_ok=True)
+        unredacted_vhost = extra_vhosts_dir / "02-unredacted.conf"
+        unredacted_vhost.write_text(
+            "server { server_name leak.test; location ^~ /api/ { proxy_pass http://127.0.0.1:8000; } }\n",
+            encoding="utf-8",
+        )
+        redacted_vhost = extra_vhosts_dir / "01-redacted.conf"
+        redacted_vhost.write_text(
+            f"server {{ server_name ok.test;\n  include {sbx_nginx_path};\n}}\n",
+            encoding="utf-8",
+        )
+        sbx.nginx_main_conf.write_text(
+            f"http {{\n  include {redacted_vhost}; include {extra_vhosts_dir}/02-*.conf;\n}}\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(
+            remote_server.DeployError
+        ) as back_to_back_leak_cm:
+            remote_server.deploy_release(
+                cfg, staged_server=staged_v1, release_id="v1-back-to-back-leak"
+            )
+        self.assertIn("nginx -T", str(back_to_back_leak_cm.exception))
+        self.assertFalse(
+            (sbx.app_root / "releases" / "v1-back-to-back-leak").exists()
         )
 
         # Restore `include` in main nginx.conf -> deploy succeeds with zero unredacted window!
