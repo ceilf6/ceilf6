@@ -29,12 +29,14 @@ const adminUser: SessionUser = {
   id: 1,
   displayName: "王景宏",
   isCommentAdmin: true,
+  adminUrl: "/admin/",
 };
 
 const memberUser: SessionUser = {
   id: 12,
   displayName: "用户 #12",
   isCommentAdmin: false,
+  adminUrl: "/ops-console/",
 };
 
 describe("AccountPanel Disclosure 面板与交互", () => {
@@ -75,7 +77,7 @@ describe("AccountPanel Disclosure 面板与交互", () => {
     expect(headerCss).toContain("var(--accent-gold)");
     expect(headerCss).toContain("var(--on-accent)");
 
-    // 点击展开后检查身份标签、设置入口与 POST 退出表单（操作项顺序：设置 -> 退出登录）
+    // 点击展开后检查身份标签、设置入口、后台管理入口与 POST 退出表单（操作项顺序：设置 -> 后台管理入口 -> 退出登录）
     fireEvent.click(trigger);
     expect(trigger).toHaveAttribute("aria-expanded", "true");
     expect(panel.hidden).toBe(false);
@@ -90,13 +92,19 @@ describe("AccountPanel Disclosure 面板与交互", () => {
       `/accounts/settings/?next=${encodeURIComponent("/blog?tag=ai")}`,
     );
 
+    const adminLink = screen.getByRole("link", { name: "后台管理入口" });
+    expect(adminLink.tagName).toBe("A");
+    expect(adminLink).toHaveClass("account-panel-item");
+    expect(adminLink).toHaveAttribute("href", "/admin/");
+    expect(adminLink).not.toHaveAttribute("target");
+
     const logoutBtn = screen.getByRole("button", { name: "退出登录" });
     const focusableItems = Array.from(
       panel.querySelectorAll<HTMLElement>(
         'a[href], button:not([disabled]), input:not([type="hidden"]), select, textarea, [tabindex]:not([tabindex="-1"])',
       ),
     );
-    expect(focusableItems).toEqual([settingsLink, logoutBtn]);
+    expect(focusableItems).toEqual([settingsLink, adminLink, logoutBtn]);
 
     const form = logoutBtn.closest("form")!;
     expect(form).toHaveAttribute("method", "post");
@@ -109,7 +117,7 @@ describe("AccountPanel Disclosure 面板与交互", () => {
     ).toHaveValue("csrf-admin");
     expect(form.querySelector('input[name="next"]')).toHaveValue("/blog?tag=ai");
 
-    // 切换为普通用户显示「用户」
+    // 切换为普通用户显示「用户」，且同样展示「后台管理入口」（前台不做角色隐藏，交由后端统一鉴权）
     rerender(
       <MemoryRouter initialEntries={["/blog?tag=ai"]}>
         <AccountPanel
@@ -122,6 +130,9 @@ describe("AccountPanel Disclosure 面板与交互", () => {
     expect(panel).toHaveTextContent("用户 #12");
     expect(panel).toHaveTextContent("用户");
     expect(panel).not.toHaveTextContent("站主");
+    const memberAdminLink = screen.getByRole("link", { name: "后台管理入口" });
+    expect(memberAdminLink).toHaveAttribute("href", "/ops-console/");
+    expect(memberAdminLink).not.toHaveAttribute("target");
   });
 
   it("精确指针 pointer hover 展开、移出 150ms 后收起；Tab 进面板后移出指针不丢焦点；hover 后点击固定展开", async () => {
@@ -297,21 +308,28 @@ describe("AccountPanel Disclosure 面板与交互", () => {
     expect(document.activeElement).toBe(settingsLink);
     expect(panel.hidden).toBe(false);
 
-    // 第 2 次 Tab 从「设置」切到「退出登录」按钮，保持展开
+    // 第 2 次 Tab 从「设置」切到「后台管理入口」链接，保持展开
+    await user.tab();
+    expect(document.activeElement).toBe(
+      screen.getByRole("link", { name: "后台管理入口" }),
+    );
+    expect(panel.hidden).toBe(false);
+
+    // 第 3 次 Tab 从「后台管理入口」切到「退出登录」按钮，保持展开
     await user.tab();
     expect(document.activeElement).toBe(
       screen.getByRole("button", { name: "退出登录" }),
     );
     expect(panel.hidden).toBe(false);
 
-    // 第 3 次 Tab 离开容器最后一项：可靠收起面板
+    // 第 4 次 Tab 离开容器最后一项：可靠收起面板
     await user.tab();
     expect(panel.hidden).toBe(true);
     expect(trigger).toHaveAttribute("aria-expanded", "false");
 
     unmount();
 
-    // 场景 2：面板后存在外部可聚焦元素时，从「设置」Tab 到「退出登录」不收起，再 Tab 到外部元素时收起
+    // 场景 2：面板后存在外部可聚焦元素时，依次 Tab 经过三项不收起，再 Tab 到外部元素时收起
     const withAfter = render(
       <MemoryRouter initialEntries={["/awards"]}>
         <AccountPanel user={adminUser} csrfToken="csrf-1" />
@@ -328,6 +346,12 @@ describe("AccountPanel Disclosure 面板与交互", () => {
 
     await user.tab();
     expect(document.activeElement).toBe(screen.getByRole("link", { name: "设置" }));
+    expect(panelAfter.hidden).toBe(false);
+
+    await user.tab();
+    expect(document.activeElement).toBe(
+      screen.getByRole("link", { name: "后台管理入口" }),
+    );
     expect(panelAfter.hidden).toBe(false);
 
     await user.tab();
@@ -473,6 +497,65 @@ describe("AccountPanel Disclosure 面板与交互", () => {
       expect(trigger).toHaveClass("account-trigger");
       expect(trigger).not.toHaveClass("has-custom-color");
       expect(trigger.getAttribute("style")).toBeNull();
+    },
+  );
+
+  it.each([
+    undefined,
+    "",
+    "/admin",
+    "//evil.example/",
+    "https://evil.example/ops-console/",
+    "javascript:alert(1)",
+  ])(
+    "组件侧二次守卫与回滚降级：user.adminUrl 为 %j 时隐藏「后台管理入口」避免生产死链",
+    async (badAdminUrl) => {
+      mockMatchMedia(false);
+      const user = userEvent.setup();
+      const { container, rerender } = render(
+        <MemoryRouter>
+          <AccountPanel user={memberUser} csrfToken="csrf-degraded" />
+          <button type="button">外部后续按钮</button>
+        </MemoryRouter>,
+      );
+
+      const trigger = screen.getByRole("button", { name: /账号/ });
+      const panel = container.querySelector("#account-panel") as HTMLElement;
+      await user.click(trigger);
+      expect(panel.hidden).toBe(false);
+      expect(
+        screen.getByRole("link", { name: "后台管理入口" }),
+      ).toHaveAttribute("href", "/ops-console/");
+
+      rerender(
+        <MemoryRouter>
+          <AccountPanel
+            user={{
+              ...memberUser,
+              adminUrl: badAdminUrl,
+            }}
+            csrfToken="csrf-degraded"
+          />
+          <button type="button">外部后续按钮</button>
+        </MemoryRouter>,
+      );
+      expect(
+        screen.queryByRole("link", { name: "后台管理入口" }),
+      ).not.toBeInTheDocument();
+
+      await user.tab();
+      expect(document.activeElement).toBe(
+        screen.getByRole("link", { name: "设置" }),
+      );
+      await user.tab();
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "退出登录" }),
+      );
+      await user.tab();
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "外部后续按钮" }),
+      );
+      expect(panel.hidden).toBe(true);
     },
   );
 });

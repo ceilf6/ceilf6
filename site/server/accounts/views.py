@@ -67,6 +67,7 @@ def me_view(request: HttpRequest) -> JsonResponse:
                 "avatarColor": resolve_avatar_color(
                     user.pk, getattr(user, "avatar_color", "")
                 ),
+                "adminUrl": reverse("admin:index"),
             },
             "csrfToken": csrf_token,
             "guestCommentsAllowed": guest_comments_allowed,

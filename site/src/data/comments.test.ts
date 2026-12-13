@@ -6,6 +6,7 @@ import {
   fetchCommentReplies,
   fetchNoteComments,
   fetchViewerSession,
+  isValidAdminUrl,
   isValidAvatarColor,
   parseCommentItem,
   readCommentDraft,
@@ -147,6 +148,113 @@ describe("fetchViewerSession 解析可选 avatarColor", () => {
       });
       expect(session.user?.avatarColor).toBeUndefined();
       expect("avatarColor" in session.user!).toBe(false);
+    },
+  );
+});
+
+describe("isValidAdminUrl 后台同源入口路径校验", () => {
+  it.each([
+    "/admin/",
+    "/ops-console/",
+    "/ops_console_2026/",
+    "/internal/admin-panel/",
+  ])("接受与后端 SAFE_ADMIN_PATH_RE 对齐的合法同源后台根路径 %s", (validPath) => {
+    expect(isValidAdminUrl(validPath)).toBe(true);
+  });
+
+  it.each<unknown[]>([
+    [undefined],
+    [null],
+    [""],
+    ["admin/"],
+    ["/admin"],
+    ["/"],
+    ["//evil.example/"],
+    ["///evil.example/"],
+    ["/\\evil.example/"],
+    ["https://evil.example/ops-console/"],
+    ["http://localhost:8000/admin/"],
+    ["javascript:alert(1)"],
+    ["data:text/html,boom"],
+    ["/../admin/"],
+    ["/./admin/"],
+    ["/ops-console//nested/"],
+    ["/ops-console/?next=/"],
+    ["/ops-console/#hash"],
+    [" /ops-console/"],
+    ["/ops-console/ "],
+    ["/ops-console/\n"],
+    [123],
+    [true],
+    [{}],
+  ])("拒绝跨源、协议注入、路径穿越或非规范路径 %j", (invalid) => {
+    expect(isValidAdminUrl(invalid)).toBe(false);
+  });
+});
+
+describe("fetchViewerSession 解析可选 adminUrl", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each(["/admin/", "/ops-console/"])(
+    "当 data.user.avatarColor 缺省且 data.user.adminUrl 为合法同源路径 %s 时保留在 SessionUser 上",
+    async (adminUrl) => {
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        jsonResponse({
+          user: {
+            id: 12,
+            displayName: "测试账号2",
+            isCommentAdmin: false,
+            adminUrl,
+          },
+          csrfToken: "csrf-ok",
+          guestCommentsAllowed: true,
+        }),
+      );
+
+      const session = await fetchViewerSession();
+      expect(session.user).toEqual({
+        id: 12,
+        displayName: "测试账号2",
+        isCommentAdmin: false,
+        adminUrl,
+      });
+    },
+  );
+
+  it.each([
+    undefined,
+    null,
+    "",
+    "//evil.example/",
+    "https://evil.example/admin/",
+    "javascript:alert(1)",
+    "/admin",
+    123,
+  ])(
+    "当 data.user.adminUrl 为缺失或非法值 %j 时静默忽略且不挂载多余字段（兼容旧后端回滚）",
+    async (badAdminUrl) => {
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        jsonResponse({
+          user: {
+            id: 12,
+            displayName: "测试账号2",
+            isCommentAdmin: false,
+            ...(badAdminUrl !== undefined ? { adminUrl: badAdminUrl } : {}),
+          },
+          csrfToken: "csrf-ok",
+          guestCommentsAllowed: true,
+        }),
+      );
+
+      const session = await fetchViewerSession();
+      expect(session.user).toEqual({
+        id: 12,
+        displayName: "测试账号2",
+        isCommentAdmin: false,
+      });
+      expect("adminUrl" in session.user!).toBe(false);
     },
   );
 });

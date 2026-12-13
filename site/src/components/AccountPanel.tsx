@@ -7,7 +7,7 @@ import {
 } from "react";
 import { useLocation } from "react-router";
 import { extractAvatarInitial, isValidAvatarColor } from "../data/avatar";
-import type { SessionUser } from "../data/comments";
+import { isValidAdminUrl, type SessionUser } from "../data/comments";
 
 const HOVER_CLOSE_DELAY_MS = 150;
 
@@ -193,6 +193,7 @@ export function AccountPanel({
   const hasCustomColor = validAvatarColor !== undefined;
   const encodedNext = encodeURIComponent(effectiveNext);
   const settingsHref = `/accounts/settings/?next=${encodedNext}`;
+  const adminHref = isValidAdminUrl(user.adminUrl) ? user.adminUrl : undefined;
   const logoutAction = `/accounts/logout/?next=${encodedNext}`;
 
   return (
@@ -236,6 +237,12 @@ export function AccountPanel({
         <a href={settingsHref} className="account-panel-item">
           设置
         </a>
+
+        {adminHref !== undefined && (
+          <a href={adminHref} className="account-panel-item">
+            后台管理入口
+          </a>
+        )}
 
         <form
           className="account-logout-form"
