@@ -610,4 +610,59 @@ describe("SiteHeader 全站单行顶栏", () => {
       expect(accountPanel.hidden).toBe(true);
     });
   });
+
+  it("SessionProvider /api/me/ 联调：普通已登录用户也接收 adminUrl 并在「设置」与「退出登录」之间渲染「后台管理入口」", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          user: {
+            id: 12,
+            displayName: "测试账号2",
+            isCommentAdmin: false,
+            avatarColor: "#BE123C",
+            adminUrl: "/ops-console/",
+          },
+          csrfToken: "csrf-member-session",
+          guestCommentsAllowed: true,
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        },
+      ),
+    );
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/creation/online/harness-study"]}>
+        <SessionProvider>
+          <SiteHeader />
+        </SessionProvider>
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByRole("button", {
+      name: "账号：测试账号2",
+    });
+    fireEvent.click(trigger);
+
+    const panel = container.querySelector("#account-panel") as HTMLElement;
+    expect(panel.hidden).toBe(false);
+
+    const settingsLink = within(panel).getByRole("link", { name: "设置" });
+    const adminLink = within(panel).getByRole("link", { name: "后台管理入口" });
+    const logoutBtn = within(panel).getByRole("button", { name: "退出登录" });
+
+    expect(adminLink.tagName).toBe("A");
+    expect(adminLink).toHaveClass("account-panel-item");
+    expect(adminLink).toHaveAttribute("href", "/ops-console/");
+    expect(adminLink).not.toHaveAttribute("target");
+    expect(
+      settingsLink.compareDocumentPosition(adminLink) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      adminLink.compareDocumentPosition(logoutBtn) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
 });

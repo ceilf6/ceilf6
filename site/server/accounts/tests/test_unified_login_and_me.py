@@ -336,6 +336,58 @@ class AdminConsolidationAndRoleCommandTests(TestCase):
                 )
             )
 
+            anon_me = self.client.get("/api/me/")
+            self.assertEqual(anon_me.status_code, 200)
+            self.assertIsNone(anon_me.json()["user"])
+            self.assertNotIn("adminUrl", anon_me.content.decode("utf-8"))
+
+            member_user = User.objects.create_user(
+                "u_custom_admin_member",
+                "custom-member@example.com",
+                gen_test_credential(),
+                display_name="普通成员",
+            )
+            staff_user = User.objects.create_user(
+                "u_custom_admin_staff",
+                "custom-staff@example.com",
+                gen_test_credential(),
+                display_name="后台管理员",
+                is_staff=True,
+                is_comment_admin=True,
+            )
+            for account in (member_user, staff_user):
+                with self.subTest(custom_account=account.username):
+                    c = Client()
+                    c.force_login(account)
+                    me_res = c.get("/api/me/")
+                    self.assertEqual(me_res.status_code, 200)
+                    self.assertEqual(
+                        me_res.json()["user"]["adminUrl"],
+                        "/ops-console/",
+                    )
+
+        default_urlconf = ModuleType("test_default_admin_urls")
+        default_urlconf.urlpatterns = [  # type: ignore[attr-defined]
+            path("admin/", admin.site.urls),
+            path("accounts/", include("allauth.account.urls")),
+            path("api/health/", health_check, name="api-health"),
+            path("api/me/", me_view, name="api-me"),
+        ]
+        with override_settings(
+            DJANGO_ADMIN_PATH="admin/",
+            ROOT_URLCONF=default_urlconf,
+        ):
+            for account in (member_user, staff_user):
+                with self.subTest(default_account=account.username):
+                    c = Client()
+                    c.force_login(account)
+                    me_res = c.get("/api/me/")
+                    self.assertEqual(me_res.status_code, 200)
+                    self.assertEqual(
+                        me_res.json()["user"]["adminUrl"],
+                        "/admin/",
+                    )
+
 class CurrentSessionMeApiTests(TestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -389,6 +441,7 @@ class CurrentSessionMeApiTests(TestCase):
         anon_json = anon_res.json()
         self.assertIsNone(anon_json["user"])
         self.assertTrue(len(anon_json["csrfToken"]) >= 32)
+        self.assertNotIn("adminUrl", anon_res.content.decode("utf-8"))
 
         head_res = anon_client.head("/api/me/")
         self.assertEqual(head_res.status_code, 200)
@@ -438,6 +491,7 @@ class CurrentSessionMeApiTests(TestCase):
         json_a = me_a.json()
         json_b = me_b.json()
         self.assertEqual((anon_json["guestCommentsAllowed"], json_a["guestCommentsAllowed"], json_b["guestCommentsAllowed"]), (True, True, True))
+        expected_admin_url = f"/{settings.DJANGO_ADMIN_PATH}"
         self.assertEqual(
             json_a["user"],
             {
@@ -445,6 +499,7 @@ class CurrentSessionMeApiTests(TestCase):
                 "displayName": "读者甲",
                 "isCommentAdmin": False,
                 "avatarColor": resolve_avatar_color(user_a.pk, user_a.avatar_color),
+                "adminUrl": expected_admin_url,
             },
         )
         self.assertEqual(
@@ -454,6 +509,7 @@ class CurrentSessionMeApiTests(TestCase):
                 "displayName": "站主乙",
                 "isCommentAdmin": True,
                 "avatarColor": resolve_avatar_color(user_b.pk, user_b.avatar_color),
+                "adminUrl": expected_admin_url,
             },
         )
         for raw_text, user_obj in (

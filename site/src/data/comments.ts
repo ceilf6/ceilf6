@@ -6,11 +6,18 @@ export const MAX_COMMENT_BODY_LENGTH = 1000;
 
 const DRAFT_STORAGE_PREFIX = "wangjinghong:note-comment-draft:";
 
+const SAFE_ADMIN_URL_RE = /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\/$/;
+
+export function isValidAdminUrl(value: unknown): value is string {
+  return typeof value === "string" && SAFE_ADMIN_URL_RE.test(value);
+}
+
 export interface SessionUser {
   id: number;
   displayName: string;
   isCommentAdmin: boolean;
   avatarColor?: string;
+  adminUrl?: string;
 }
 
 export interface ViewerSession {
@@ -320,6 +327,9 @@ export async function fetchViewerSession(signal?: AbortSignal): Promise<ViewerSe
       isCommentAdmin: data.user.isCommentAdmin,
       ...(isValidAvatarColor(data.user.avatarColor)
         ? { avatarColor: data.user.avatarColor }
+        : {}),
+      ...(isValidAdminUrl(data.user.adminUrl)
+        ? { adminUrl: data.user.adminUrl }
         : {}),
     };
   }
