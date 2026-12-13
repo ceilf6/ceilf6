@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import re
+import shutil
 import sqlite3
 import subprocess
 import unittest
+from dataclasses import replace
 
 from deploy import remote_server
 from deploy.runtime import DeployConfig, DeployError
@@ -346,7 +348,29 @@ class WriteConstraintRollbackTests(unittest.TestCase):
             count=1,
         )
         self.assertEqual(removed_count, 1)
+        # The synthetic pre-0004 server also predates 0005. The schema
+        # verifier queries every runtime model, including implicit M2M tables.
+        v1_models_stripped, removed_tags = re.subn(
+            r"\n    private_tags = models\.ManyToManyField\(\n(?:        .*\n)+?    \)\n",
+            "\n",
+            v1_models_stripped,
+        )
+        self.assertEqual(removed_tags, 1)
+        v1_models_stripped = re.sub(
+            r"class PrivateTag\(models.Model\):.*?(?=class User\()",
+            "",
+            v1_models_stripped,
+            flags=re.S,
+        )
+        v1_models_stripped = re.sub(
+            r"def delete_unused_tags\(.*?\n    delete_unused_tags\(using\)\n",
+            "",
+            v1_models_stripped,
+            flags=re.S,
+        )
         v1_models.write_text(v1_models_stripped, encoding="utf-8")
+        # This legacy server exercises CLI and HTTP writes, not the new admin.
+        (staged_v1 / "accounts" / "admin.py").write_text("", encoding="utf-8")
 
         remote_server.deploy_release(cfg, staged_server=staged_v1, release_id="v1")
         venv_py = sbx.app_root / "shared" / "venv" / "bin" / "python"
@@ -391,6 +415,16 @@ class WriteConstraintRollbackTests(unittest.TestCase):
                 "SELECT display_name, avatar_color FROM accounts_user WHERE email = ?",
                 ("pre-migration@example.com",),
             ).fetchone()
+            self.assertEqual(
+                conn.execute("SELECT count(*) FROM accounts_privatetag").fetchone(), (0,)
+            )
+            conn.execute("INSERT INTO accounts_privatetag (name) VALUES ('示例分类')")
+            conn.execute(
+                "INSERT INTO accounts_user_private_tags (user_id, privatetag_id) "
+                "SELECT id, last_insert_rowid() FROM accounts_user WHERE email = ?",
+                ("pre-migration@example.com",),
+            )
+            conn.commit()
         self.assertEqual(pre_row, ("迁移前老读者", ""))
 
         # Code-only rollback to `v1` WITHOUT `restore_db` must pass sqlite_ops schema gate!
@@ -429,10 +463,42 @@ class WriteConstraintRollbackTests(unittest.TestCase):
                 "SELECT display_name, avatar_color FROM accounts_user WHERE email = ?",
                 ("v1-after-rollback@example.com",),
             ).fetchone()
+            tagged = conn.execute(
+                "SELECT u.display_name, t.name FROM accounts_user_private_tags AS ut "
+                "JOIN accounts_user AS u ON u.id = ut.user_id "
+                "JOIN accounts_privatetag AS t ON t.id = ut.privatetag_id"
+            ).fetchall()
+        self.assertEqual(tagged, [("迁移前老读者", "示例分类")])
         self.assertEqual(row, ("回退后新注册读者", ""))
 
         _, _, comments_after = sbx.http_request("/api/notes/cc-source-analysis/comments/")
         self.assertEqual([c["id"] for c in comments_after["items"]], [live_comment["id"]])
+
+        # Negative control: restore Django's default FK in an isolated release.
+        negative = DeploySandbox()
+        self.addCleanup(negative.close)
+        negative_cfg = replace(
+            cfg,
+            app_root=negative.app_root,
+            etc_env=negative.etc_env,
+            var_dir=negative.var_dir,
+            lock_file=negative.lock_file,
+            systemctl_bin=str(negative.systemctl_bin),
+            health_url=negative.health_url,
+        )
+        legacy = shutil.copytree(v1_server_dir, negative.staging_root / "legacy")
+        bad = negative.clone_staged_server("tags-with-fk")
+        for name in ("models.py", "migrations/0005_private_user_tags.py"):
+            path = bad / "accounts" / name
+            src = path.read_text(encoding="utf-8")
+            path.write_text(src.replace("db_constraint=False", "db_constraint=True"), encoding="utf-8")
+        remote_server.deploy_release(negative_cfg, staged_server=legacy, release_id="legacy")
+        remote_server.deploy_release(negative_cfg, staged_server=bad, release_id="tags-with-fk")
+        with self.assertRaisesRegex(
+            DeployError,
+            r"Extra table accounts_user_private_tags has NO ACTION FK referencing accounts_user",
+        ):
+            remote_server.rollback_release(negative_cfg, to_release="legacy")
 
 
 if __name__ == "__main__":
