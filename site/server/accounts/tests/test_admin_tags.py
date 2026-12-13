@@ -39,6 +39,8 @@ class PrivateTagAdminTests(TestCase):
                 "is_active": "on",
                 "date_joined_0": "2026-01-01",
                 "date_joined_1": "09:30:00",
+                "initial-date_joined_0": "2026-01-01",
+                "initial-date_joined_1": "09:30:00",
                 "_save": "保存",
                 **data,
             },
@@ -166,6 +168,20 @@ class PrivateTagAdminTests(TestCase):
                 meta.object_name,
             ):
                 self.assertNotContains(page, private)
+
+    def test_tag_only_change_does_not_add_shared_history(self):
+        self.assertRedirects(self.edit(), self.list_url)
+        before = LogEntry.objects.count()
+        self.assertRedirects(self.edit(new_tags="内部分类"), self.list_url)
+        self.assertTrue(self.reader.private_tags.filter(name="内部分类").exists())
+        self.assertEqual(LogEntry.objects.count(), before)
+
+    def test_save_cleans_up_links_left_by_pre_tag_release(self):
+        obsolete = PrivateTag.objects.create(name="已删除账号的分类")
+        User.private_tags.through.objects.create(user_id=99999, privatetag=obsolete)
+        self.assertRedirects(self.edit(new_tags="新分类"), self.list_url)
+        self.assertFalse(PrivateTag.objects.filter(pk=obsolete.pk).exists())
+        self.assertFalse(User.private_tags.through.objects.filter(user_id=99999).exists())
 
     def test_user_deletion_removes_only_unused_tags(self):
         shared = self.reader.private_tags.create(name="共同分类")

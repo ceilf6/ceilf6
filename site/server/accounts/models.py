@@ -67,8 +67,10 @@ class User(AbstractUser):
         validators=[validate_safe_display_name],
         help_text="对外展示的公开昵称，与私有登录邮箱分离。",
     )
+    # As for TokenSigProfile.user, older releases must still be able to
+    # write accounts_user after a code-only rollback (SQLite schema gate).
     private_tags = models.ManyToManyField(
-        PrivateTag, related_name="+", blank=True, editable=False
+        PrivateTag, related_name="+", blank=True, editable=False, db_constraint=False
     )
     is_comment_admin = models.BooleanField(
         "站主评论管理权限",
@@ -132,8 +134,10 @@ class User(AbstractUser):
 
 
 def delete_unused_tags(using: str) -> None:
-    used = User.private_tags.through.objects.using(using).values("privatetag_id")
-    PrivateTag.objects.using(using).exclude(pk__in=used).delete()
+    links = User.private_tags.through.objects.using(using)
+    # A pre-tag release may have deleted users during a code-only rollback.
+    links.exclude(user_id__in=User.objects.using(using).values("pk")).delete()
+    PrivateTag.objects.using(using).exclude(pk__in=links.values("privatetag_id")).delete()
 
 
 @receiver(post_delete, sender=User)

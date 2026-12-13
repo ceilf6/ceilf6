@@ -84,8 +84,14 @@ class AccountUserAdmin(UserAdmin):
             private = {form.fields[key].label for key in ("tag_choices", "new_tags")}
             change = messages[0]["changed"]
             public = [label for label in change["fields"] if label not in private]
-            change["fields"] = public or ["用户资料"]
+            if not public:
+                return None  # No change to record in the shared user history.
+            change["fields"] = public
         return messages
+
+    def log_change(self, request, obj, message):
+        if message is not None:
+            return super().log_change(request, obj, message)
 
     def get_deleted_objects(self, objs, request):
         objects, counts, permissions, protected = super().get_deleted_objects(

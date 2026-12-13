@@ -26,6 +26,6 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='user',
             name='private_tags',
-            field=models.ManyToManyField(blank=True, editable=False, related_name='+', to='accounts.privatetag'),
+            field=models.ManyToManyField(blank=True, db_constraint=False, editable=False, related_name='+', to='accounts.privatetag'),
         ),
     ]
