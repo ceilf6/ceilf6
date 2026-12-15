@@ -12,7 +12,7 @@ from typing import Literal
 
 from django.conf import settings
 from django.db import connections, transaction
-from django.db.models import Count, Sum
+from django.db.models import Count, Min, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -31,9 +31,10 @@ ReportMode = Literal["exact", "hybrid"]
 PageRowKind = Literal["static", "listed", "historical"]
 
 MAX_CUSTOM_RANGE_DAYS = 180
+MAX_TREND_DAYS = MAX_CUSTOM_RANGE_DAYS
 UNLISTED_PAGE_SIZE = 50
 ALLOWED_RANGE_PRESETS: frozenset[str] = frozenset(
-    {"today", "7d", "30d", "custom"}
+    {"today", "7d", "30d", "all", "custom"}
 )
 _STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _POSITIVE_INT_RE = re.compile(r"^[1-9]\d{0,5}$")
@@ -154,6 +155,8 @@ class AnalyticsReport:
     top_referrers: tuple[ReferrerRow, ...]
     referrer_empty_rollup_only: bool
     selectable_paths: tuple[str, ...]
+    trend_start: datetime.date
+    trend_truncated: bool
 
 
 def _parse_strict_iso_date(raw: str | None, field_name: str) -> datetime.date:
@@ -178,8 +181,8 @@ def validate_date_range(
     start_raw: str | None = None,
     end_raw: str | None = None,
     today: datetime.date | None = None,
-) -> tuple[str, datetime.date, datetime.date]:
-    """Validate and resolve `(range_key, start, end)` per §4.4 (`1 <= days <= 180`, `end <= today`)."""
+) -> tuple[str, datetime.date | None, datetime.date]:
+    """Validate and resolve `(range_key, start_or_none, end)` (`all` defers `start` resolution into read snapshot)."""
     effective_today = timezone.localdate() if today is None else today
     key = (range_key or "7d").strip() or "7d"
     if key not in ALLOWED_RANGE_PRESETS:
@@ -199,6 +202,8 @@ def validate_date_range(
             effective_today - datetime.timedelta(days=29),
             effective_today,
         )
+    if key == "all":
+        return key, None, effective_today
 
     start = _parse_strict_iso_date(start_raw, "start")
     end = _parse_strict_iso_date(end_raw, "end")
@@ -341,15 +346,23 @@ def read_snapshot_atomic(alias: str) -> Iterator[None]:
 
 def build_analytics_report(
     *,
-    start: datetime.date,
-    end: datetime.date,
+    start: datetime.date | None = None,
+    end: datetime.date | None = None,
     selected_path: str = SITEWIDE_ROLLUP_PATH,
     unlisted_page: int = 1,
     range_key: str = "custom",
     using: str | None = None,
+    _snapshot_after_state_hook: Callable[[], None] | None = None,
     _snapshot_mid_hook: Callable[[], None] | None = None,
 ) -> AnalyticsReport:
     """Execute all report queries inside a single read-only SQLite snapshot (`ANALYTICS_READ_DB_ALIAS`)."""
+    effective_end = timezone.localdate() if end is None else end
+    if start is not None and start > effective_end:
+        raise StatsQueryValidationError(
+            "`start` must be less than or equal to `end`."
+        )
+    end = effective_end
+
     read_alias = (
         using
         if using is not None
@@ -359,6 +372,33 @@ def build_analytics_report(
     with read_snapshot_atomic(read_alias):
         state = State.objects.using(read_alias).filter(pk=1).first()
         raw_floor = state.raw_floor if state is not None else None
+
+        if _snapshot_after_state_hook is not None:
+            _snapshot_after_state_hook()
+
+        if start is None:
+            if raw_floor is None:
+                min_day = (
+                    PageVisit.objects.using(read_alias)
+                    .filter(day__lte=end)
+                    .aggregate(m=Min("day"))["m"]
+                )
+            else:
+                min_archived = (
+                    DailyPageStat.objects.using(read_alias)
+                    .filter(day__lt=raw_floor, day__lte=end)
+                    .aggregate(m=Min("day"))["m"]
+                )
+                min_retained = (
+                    PageVisit.objects.using(read_alias)
+                    .filter(day__gte=raw_floor, day__lte=end)
+                    .aggregate(m=Min("day"))["m"]
+                )
+                candidates = [
+                    d for d in (min_archived, min_retained) if d is not None
+                ]
+                min_day = min(candidates) if candidates else None
+            start = min_day if min_day is not None else end
 
         listed_dynamic_paths = get_listed_dynamic_paths(using=read_alias)
         known_paths = STATIC_WHITELIST_PATHS | listed_dynamic_paths
@@ -602,11 +642,19 @@ def build_analytics_report(
             total_pages=total_pages,
         )
 
-        # 3. Daily trend (`selected_path` across every calendar day in [start, end])
+        # 3. Daily trend (`selected_path` across bounded recent window [trend_start, end])
+        if (end - start).days + 1 > MAX_TREND_DAYS:
+            trend_start = end - datetime.timedelta(days=MAX_TREND_DAYS - 1)
+            trend_truncated = True
+        else:
+            trend_start = start
+            trend_truncated = False
+
         raw_trend_by_day: dict[datetime.date, tuple[int, int]] = {}
         if raw_segment_start is not None:
+            raw_trend_start = max(trend_start, raw_segment_start)
             raw_qs = PageVisit.objects.using(read_alias).filter(
-                day__gte=raw_segment_start, day__lte=end
+                day__gte=raw_trend_start, day__lte=end
             )
             if selected_path == SITEWIDE_ROLLUP_PATH:
                 pass
@@ -633,9 +681,9 @@ def build_analytics_report(
             or selected_path in STATIC_WHITELIST_PATHS
         )
 
-        if rollup_end is not None:
+        if rollup_end is not None and trend_start <= rollup_end:
             for stat in DailyPageStat.objects.using(read_alias).filter(
-                day__gte=start,
+                day__gte=trend_start,
                 day__lte=rollup_end,
                 path=selected_path,
             ):
@@ -643,7 +691,7 @@ def build_analytics_report(
 
             if not always_recoverable_in_rollup:
                 for marker in RollupDay.objects.using(read_alias).filter(
-                    day__gte=start, day__lte=rollup_end
+                    day__gte=trend_start, day__lte=rollup_end
                 ):
                     rollup_markers_by_day[marker.day] = marker.manifest_digest
                 if rollup_markers_by_day:
@@ -657,9 +705,9 @@ def build_analytics_report(
                             manifests_by_digest[mf.digest] = verified
 
         trend_points: list[DailyTrendPoint] = []
-        total_span_days = (end - start).days + 1
-        for offset in range(total_span_days):
-            cur_day = start + datetime.timedelta(days=offset)
+        trend_span_days = (end - trend_start).days + 1
+        for offset in range(trend_span_days):
+            cur_day = trend_start + datetime.timedelta(days=offset)
             if raw_floor is None or cur_day >= raw_floor:
                 d_uv, d_pv = raw_trend_by_day.get(cur_day, (0, 0))
                 trend_points.append(
@@ -776,4 +824,6 @@ def build_analytics_report(
             top_referrers=referrer_rows,
             referrer_empty_rollup_only=referrer_empty_rollup_only,
             selectable_paths=tuple(selectable),
+            trend_start=trend_start,
+            trend_truncated=trend_truncated,
         )

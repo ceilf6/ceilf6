@@ -303,6 +303,7 @@ def _sanitize_subcommand_args(
     inspect_mode: str | None = None
     day_clean: str | None = None
     raw_day_clean: str | None = None
+    saw_all = False
     idx = 0
     while idx < len(raw_list):
         token = raw_list[idx]
@@ -391,6 +392,13 @@ def _sanitize_subcommand_args(
             sanitized.extend(["--day", day_clean])
             idx += 1
             continue
+        if token == "--all":
+            if saw_all:
+                raise AnalyticsManageError("Duplicate --all option.")
+            saw_all = True
+            sanitized.append("--all")
+            idx += 1
+            continue
         # Reject `--vid-stdin=<uuid>`, `--vid-s=<uuid>`, positional UUIDs, or unknown flags WITHOUT echoing token!
         raise AnalyticsManageError(
             "Unsupported or malformed option for analytics_inspect."
@@ -400,10 +408,19 @@ def _sanitize_subcommand_args(
         raise AnalyticsManageError(
             "analytics_inspect requires one of --vid, --vid-stdin, --summary, --rollup, or --raw-day."
         )
-    if inspect_mode == "summary" and day_clean is None:
+    if saw_all and inspect_mode != "summary":
         raise AnalyticsManageError(
-            "analytics_inspect --summary requires --day YYYY-MM-DD."
+            "analytics_inspect --all is only valid with --summary."
         )
+    if inspect_mode == "summary":
+        if saw_all and day_clean is not None:
+            raise AnalyticsManageError(
+                "analytics_inspect --summary cannot combine --all with --day."
+            )
+        if not saw_all and day_clean is None:
+            raise AnalyticsManageError(
+                "analytics_inspect --summary requires --day YYYY-MM-DD or --all."
+            )
     if inspect_mode == "raw_day" and day_clean is not None:
         raise AnalyticsManageError(
             "analytics_inspect --raw-day cannot be combined with --day."

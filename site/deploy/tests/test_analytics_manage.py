@@ -743,7 +743,16 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
             ["--vid", "not-a-valid-uuid-probe"],
             ["--vid", leak_uuid, "--unknown-flag"],
             ["--day", "2026-12-12"],  # missing mode flag
-            ["--summary"],  # --summary requires --day
+            ["--all"],  # missing --summary mode flag
+            ["--summary"],  # --summary requires --day or --all
+            ["--summary", "--all", "--day", "2026-12-12"],  # conflicting --all and --day
+            ["--summary", "--day=2026-12-12", "--all"],  # conflicting --day and --all
+            ["--summary", "--all", "--all"],  # duplicate --all
+            ["--summary", "--all=1"],  # malformed --all
+            ["--rollup", "--all"],  # --all forbidden outside --summary
+            ["--raw-day", "2026-12-12", "--all"],  # --all forbidden with --raw-day
+            ["--vid", leak_uuid, "--all"],  # --all forbidden with --vid
+            ["--vid-stdin", "--all"],  # --all forbidden with --vid-stdin
             ["--raw-day", "2026-12-12", "--day", "2026-12-12"],  # conflicting --day
             ["--rollup", "--summary", "--day", "2026-12-12"],  # conflicting modes
         ):
@@ -757,9 +766,11 @@ class AnalyticsManageUnitParityTests(unittest.TestCase):
                 self.assertNotIn(leak_uuid, str(arg_err.exception))
                 self.assertNotIn("not-a-valid-uuid-probe", str(arg_err.exception))
 
-        # Valid S3 analytics_inspect modes (`--summary --day`, `--rollup`, `--rollup --day`, `--raw-day`)
+        # Valid analytics_inspect modes (`--summary --day`, `--summary --all`, `--rollup`, `--rollup --day`, `--raw-day`)
         for ok_inspect_args in (
             ["--summary", "--day", "2026-12-12"],
+            ["--summary", "--all"],
+            ["--all", "--summary"],
             ["--rollup"],
             ["--rollup", "--day=2026-12-12"],
             ["--raw-day", "2026-12-12"],
@@ -1346,6 +1357,20 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             self.assertIn("total_markers=0", rollup_inspect_proc.stdout)
             self.assertIn("pending_recompute=0", rollup_inspect_proc.stdout)
             self.assertIn("raw_floor=NULL", rollup_inspect_proc.stdout)
+
+            summary_all_proc = subprocess.run(
+                [str(installed), "analytics_inspect", "--summary", "--all"],
+                env=minimal_exec_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                summary_all_proc.returncode,
+                0,
+                msg=f"analytics-manage --summary --all failed:\nstdout={summary_all_proc.stdout}\nstderr={summary_all_proc.stderr}",
+            )
+            self.assertIn("range=all start=", summary_all_proc.stdout)
+            self.assertIn("site_pv=0", summary_all_proc.stdout)
         finally:
             os.chmod(active_server_dir, 0o755)
 

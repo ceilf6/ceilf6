@@ -19,7 +19,7 @@ from django.utils import timezone
 from analytics.identity import compute_visitor_key
 from analytics.models import DailyPageStat, Manifest, PageVisit, RollupDay, State
 from analytics.paths import SITEWIDE_ROLLUP_PATH, UNLISTED_ROLLUP_PATH
-from analytics.stats import build_analytics_report
+from analytics.stats import StatsQueryValidationError, build_analytics_report
 
 User = get_user_model()
 
@@ -901,6 +901,288 @@ class AdminAnalyticsDashboardTests(TestCase):
         self.assertEqual(p1_from_prev.status_code, 200)
         self.assertTrue(p1_from_prev.context["unlisted_default_open"])
         self.assertContains(p1_from_prev, '<details style="margin-top: 12px;" open>')
+
+    def test_all_time_range_empty_exact_long_hybrid_truncation_and_min_date_boundaries(
+        self,
+    ) -> None:
+        self.client.force_login(self.staff_user)
+        today = timezone.localdate()
+
+        # 1. Empty DB: `?range=all` and `analytics_inspect --summary --all` degrade to `[today, today]` with 0 UV / 0 PV
+        empty_resp = self.client.get(self.dashboard_url, {"range": "all"})
+        self.assertEqual(empty_resp.status_code, 200)
+        empty_rep = empty_resp.context["report"]
+        self.assertEqual(empty_rep.range_key, "all")
+        self.assertEqual(empty_rep.start, today)
+        self.assertEqual(empty_rep.end, today)
+        self.assertEqual(empty_rep.trend_start, today)
+        self.assertFalse(empty_rep.trend_truncated)
+        self.assertEqual(empty_rep.mode, "exact")
+        self.assertEqual(empty_rep.overview.uv, 0)
+        self.assertEqual(empty_rep.overview.pv, 0)
+        self.assertContains(empty_resp, "历史总计")
+
+        empty_cli = io.StringIO()
+        call_command(
+            "analytics_inspect", "--summary", "--all", stdout=empty_cli
+        )
+        self.assertIn(
+            f"range=all start={today.isoformat()} end={today.isoformat()} days=1 mode=exact raw_floor=NULL site_uv=0 site_pv=0 pv_per_uv=0.00",
+            empty_cli.getvalue(),
+        )
+
+        # 2. Minimum calendar date `0001-01-01` MUST NOT raise OverflowError (`r01-seat02-R2`)
+        min_date = datetime.date(1, 1, 1)
+        min_rep = build_analytics_report(
+            start=None, end=min_date, range_key="all"
+        )
+        self.assertEqual(min_rep.start, min_date)
+        self.assertEqual(min_rep.trend_start, min_date)
+        self.assertFalse(min_rep.trend_truncated)
+
+        min_custom_resp = self.client.get(
+            self.dashboard_url,
+            {"range": "custom", "start": "0001-01-01", "end": "0001-01-01"},
+        )
+        self.assertEqual(min_custom_resp.status_code, 200)
+
+        min_cli = io.StringIO()
+        call_command(
+            "analytics_inspect",
+            "--summary",
+            "--day",
+            "0001-01-01",
+            stdout=min_cli,
+        )
+        self.assertIn("day=0001-01-01 mode=exact", min_cli.getvalue())
+
+        # Direct `start > end` call raises StatsQueryValidationError
+        with self.assertRaises(StatsQueryValidationError):
+            build_analytics_report(
+                start=today,
+                end=today - datetime.timedelta(days=1),
+            )
+
+        # 3. Exact mode all-time (`raw_floor=NULL`, multi-day within retention, plus future row ignored and extra start/end ignored)
+        d_start = today - datetime.timedelta(days=12)
+        d_mid = today - datetime.timedelta(days=5)
+        future_day = today + datetime.timedelta(days=2)
+        _mk_visit(day=d_start, path="/", vid_seed=701, views=2, ref="early.example")
+        _mk_visit(day=d_mid, path="/", vid_seed=701, views=3)
+        _mk_visit(day=d_mid, path="/blog/listed-a", vid_seed=702, views=4)
+        for idx in range(52):
+            _mk_visit(
+                day=d_start if idx < 25 else today,
+                path=f"/blog/all-unlisted-{idx:03d}",
+                vid_seed=702 if idx % 2 == 0 else 703,
+                views=1,
+            )
+        # Future-dated row (> today) must be excluded from all-time `[resolved_start, today]`
+        _mk_visit(day=future_day, path="/", vid_seed=799, views=99)
+
+        exact_all_resp = self.client.get(
+            self.dashboard_url,
+            {
+                "range": "all",
+                "start": "not-a-date",
+                "end": "9999-99-99",
+                "unlisted_page": "2",
+            },
+        )
+        self.assertEqual(exact_all_resp.status_code, 200)
+        exact_all_rep = exact_all_resp.context["report"]
+        self.assertEqual(exact_all_rep.mode, "exact")
+        self.assertEqual(exact_all_rep.start, d_start)
+        self.assertEqual(exact_all_rep.end, today)
+        self.assertFalse(exact_all_rep.trend_truncated)
+        # Distinct visitors across [d_start, today] = {701, 702, 703} -> 3; PV = 2 + 3 + 4 + 52 = 61 (excluding future 99)
+        self.assertEqual(exact_all_rep.overview.uv, 3)
+        self.assertEqual(exact_all_rep.overview.pv, 61)
+        self.assertIn("range=all", exact_all_resp.context["unlisted_prev_href"])
+        self.assertIn("range=all", exact_all_resp.context["unlisted_trend_href"])
+        for row_disp in exact_all_resp.context["page_rows_display"]:
+            self.assertIn("range=all", row_disp["trend_href"])
+
+        PageVisit.objects.filter(day=future_day).delete()
+
+        exact_cli = io.StringIO()
+        call_command(
+            "analytics_inspect", "--summary", "--all", stdout=exact_cli
+        )
+        span_exact = (today - d_start).days + 1
+        self.assertIn(
+            f"range=all start={d_start.isoformat()} end={today.isoformat()} days={span_exact} mode=exact raw_floor=NULL site_uv=3 site_pv=61 pv_per_uv=20.33",
+            exact_cli.getvalue(),
+        )
+
+        # 4. Long-horizon (> 180 days, e.g. 400 days) hybrid all-time with archived removed article (`r01-seat01-R1`, `r01-seat02-R1`)
+        PageVisit.objects.all().delete()
+        d_400 = today - datetime.timedelta(days=399)
+        d_350 = today - datetime.timedelta(days=349)
+        d_recent = today - datetime.timedelta(days=3)
+
+        with override_settings(
+            VALID_NOTE_SLUGS=frozenset({"listed-a", "removed-old"})
+        ):
+            _mk_visit(day=d_400, path="/", vid_seed=801, views=10, ref="ancient.example")
+            _mk_visit(day=d_400, path="/blog/removed-old", vid_seed=801, views=6)
+            _mk_visit(day=d_350, path="/blog/listed-a", vid_seed=802, views=4)
+            _mk_visit(day=d_350, path="/blog/ancient-unlisted", vid_seed=803, views=5)
+            # Archive & purge days older than 180 days -> `raw_floor` advances past d_400 & d_350
+            call_command(
+                "analytics_rollup", "--retain-days", "180", stdout=io.StringIO()
+            )
+
+        state = State.objects.get(pk=1)
+        self.assertIsNotNone(state.raw_floor)
+        assert state.raw_floor is not None
+        self.assertGreater(state.raw_floor, d_350)
+
+        # Single archived day all-time boundary (`end = d_400 < raw_floor`) recovers exact single-day UV/PV
+        single_arch_all = build_analytics_report(
+            start=None, end=d_400, range_key="all"
+        )
+        self.assertEqual(single_arch_all.mode, "hybrid")
+        self.assertEqual(single_arch_all.start, d_400)
+        self.assertEqual(single_arch_all.overview.uv, 1)
+        self.assertEqual(single_arch_all.overview.pv, 16)
+
+        # Now `removed-old` is NO LONGER in VALID_NOTE_SLUGS (`{"listed-a"}` only),
+        # and in the recent retained window (`d_recent`), BOTH `/blog/removed-old` (PV=7) and `/blog/truly-unlisted` (PV=9) receive visits!
+        _mk_visit(day=d_recent, path="/", vid_seed=804, views=3, ref="modern.example")
+        _mk_visit(day=d_recent, path="/blog/removed-old", vid_seed=805, views=7)
+        _mk_visit(day=d_recent, path="/blog/truly-unlisted", vid_seed=806, views=9)
+
+        expected_trend_start = today - datetime.timedelta(days=179)
+
+        hybrid_all_resp = self.client.get(
+            self.dashboard_url,
+            {"range": "all", "path": "/blog/removed-old"},
+        )
+        self.assertEqual(hybrid_all_resp.status_code, 200)
+        hybrid_rep = hybrid_all_resp.context["report"]
+        self.assertEqual(hybrid_rep.mode, "hybrid")
+        self.assertEqual(hybrid_rep.start, d_400)
+        self.assertEqual(hybrid_rep.end, today)
+        self.assertTrue(hybrid_rep.trend_truncated)
+        self.assertEqual(hybrid_rep.trend_start, expected_trend_start)
+        self.assertEqual(len(hybrid_rep.daily_trend), 180)
+        self.assertEqual(hybrid_rep.daily_trend[0].day, expected_trend_start)
+        self.assertEqual(hybrid_rep.daily_trend[-1].day, today)
+
+        # Total PV across all 400 days = (10 + 6 + 4 + 5) archived + (3 + 7 + 9) retained = 44
+        self.assertIsNone(hybrid_rep.overview.uv)
+        self.assertIsNone(hybrid_rep.overview.pv_per_uv)
+        self.assertEqual(hybrid_rep.overview.pv, 44)
+        self.assertEqual(
+            hybrid_rep.overview.pv,
+            sum(r.pv for r in hybrid_rep.page_rows) + hybrid_rep.unlisted.pv,
+        )
+        removed_row = next(
+            r for r in hybrid_rep.page_rows if r.path == "/blog/removed-old"
+        )
+        self.assertEqual(removed_row.kind, "historical")
+        self.assertEqual(removed_row.pv, 13)  # 6 archived + 7 retained
+        self.assertEqual(hybrid_rep.unlisted.pv, 14)  # 5 archived + 9 retained
+
+        # Point-for-point parity with standalone [trend_start, today] for `*`, static, listed, and historical path
+        for check_path in ("*", "/", "/blog/listed-a", "/blog/removed-old"):
+            all_path_rep = build_analytics_report(
+                start=None,
+                end=today,
+                selected_path=check_path,
+                range_key="all",
+            )
+            bounded_path_rep = build_analytics_report(
+                start=expected_trend_start,
+                end=today,
+                selected_path=check_path,
+                range_key="custom",
+            )
+            self.assertEqual(
+                all_path_rep.daily_trend,
+                bounded_path_rep.daily_trend,
+                msg=f"Trend mismatch for {check_path}",
+            )
+
+        # For `/blog/*unlisted`, `range=all` excludes `removed-old` (historical_paths_seen from d_400),
+        # so d_recent has PV=9 (only `/blog/truly-unlisted`), whereas standalone [trend_start, today] has PV=16 (7 + 9)!
+        all_unlisted_rep = build_analytics_report(
+            start=None,
+            end=today,
+            selected_path=UNLISTED_ROLLUP_PATH,
+            range_key="all",
+        )
+        bounded_unlisted_rep = build_analytics_report(
+            start=expected_trend_start,
+            end=today,
+            selected_path=UNLISTED_ROLLUP_PATH,
+            range_key="custom",
+        )
+        all_recent_pt = next(
+            pt for pt in all_unlisted_rep.daily_trend if pt.day == d_recent
+        )
+        bounded_recent_pt = next(
+            pt for pt in bounded_unlisted_rep.daily_trend if pt.day == d_recent
+        )
+        self.assertEqual((all_recent_pt.uv, all_recent_pt.pv), (1, 9))
+        self.assertEqual((bounded_recent_pt.uv, bounded_recent_pt.pv), (2, 16))
+
+        # UI assertions: badge, SVG X-axis label (`trend_start_iso`), note banner (`d_400`), and custom form prefill (`trend_start_iso`)
+        self.assertContains(hybrid_all_resp, 'data-testid="trend-window-badge"')
+        self.assertContains(
+            hybrid_all_resp,
+            f"仅展示最近 180 天：{expected_trend_start.isoformat()} 至 {today.isoformat()}",
+        )
+        self.assertContains(
+            hybrid_all_resp,
+            f'text-anchor="start" font-size="11" fill="#6b7280">{expected_trend_start.isoformat()}</text>',
+        )
+        self.assertContains(
+            hybrid_all_resp,
+            f"{d_400.isoformat()} 至 {today.isoformat()}（历史总计，共 400 个自然日）",
+        )
+        self.assertContains(
+            hybrid_all_resp,
+            f'<input type="date" name="start" value="{expected_trend_start.isoformat()}" required>',
+        )
+        # Submitting the prefilled custom form directly succeeds with HTTP 200 (never 400!)
+        prefilled_submit = self.client.get(
+            self.dashboard_url,
+            {
+                "range": "custom",
+                "start": expected_trend_start.isoformat(),
+                "end": today.isoformat(),
+                "path": "/blog/removed-old",
+            },
+        )
+        self.assertEqual(prefilled_submit.status_code, 200)
+
+        # CLI `analytics_inspect --summary --all` in hybrid mode + invalid `--all` flag combinations
+        hybrid_cli = io.StringIO()
+        call_command(
+            "analytics_inspect", "--summary", "--all", stdout=hybrid_cli
+        )
+        hybrid_cli_text = hybrid_cli.getvalue()
+        self.assertIn(
+            f"range=all start={d_400.isoformat()} end={today.isoformat()} days=400 mode=hybrid raw_floor={state.raw_floor.isoformat()} site_uv=— site_pv=44 pv_per_uv=—",
+            hybrid_cli_text,
+        )
+        self.assertIn(
+            "path=/blog/removed-old\tkind=historical\tuv=—\tpv=13",
+            hybrid_cli_text,
+        )
+
+        for bad_cli_args in (
+            ("--summary",),
+            ("--summary", "--all", "--day", today.isoformat()),
+            ("--rollup", "--all"),
+            ("--raw-day", today.isoformat(), "--all"),
+            ("--vid", str(uuid.UUID(int=1)), "--all"),
+        ):
+            with self.subTest(bad_cli_args=bad_cli_args):
+                with self.assertRaises(CommandError):
+                    call_command("analytics_inspect", *bad_cli_args)
 
 
 @override_settings(

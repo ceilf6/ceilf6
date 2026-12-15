@@ -104,7 +104,7 @@ class Command(BaseCommand):
             "--summary",
             action="store_true",
             default=False,
-            help="Print daily summary using the exact same stats.py engine as the Admin dashboard (requires --day).",
+            help="Print daily or all-time summary using the exact same stats.py engine as the Admin dashboard (requires --day or --all).",
         )
         mode_group.add_argument(
             "--rollup",
@@ -123,12 +123,26 @@ class Command(BaseCommand):
             default=None,
             help="Target date in YYYY-MM-DD.",
         )
+        parser.add_argument(
+            "--all",
+            dest="all_time",
+            action="store_true",
+            default=False,
+            help="With --summary, aggregate all-time history from earliest recorded day through today (mutually exclusive with --day).",
+        )
 
     def handle(self, *args: Any, **options: Any) -> None:
         read_alias = getattr(settings, "ANALYTICS_READ_DB_ALIAS", "default")
+        all_time = bool(options.get("all_time"))
+        if all_time and not options.get("summary"):
+            raise CommandError("--all can only be used with --summary.")
         with _sqlite_read_only_guard("default", read_alias):
             if options.get("summary"):
-                self._handle_summary(options.get("day"), using=read_alias)
+                self._handle_summary(
+                    options.get("day"),
+                    all_time=all_time,
+                    using=read_alias,
+                )
                 return
             if options.get("rollup"):
                 self._handle_rollup(options.get("day"), using=read_alias)
@@ -171,21 +185,52 @@ class Command(BaseCommand):
                 f"first_seen={row.first_seen.isoformat()}\tlast_seen={row.last_seen.isoformat()}"
             )
 
-    def _handle_summary(self, raw_day: str | None, *, using: str) -> None:
-        target_day = _parse_iso_day(raw_day, required=True)
-        report = build_analytics_report(
-            start=target_day,
-            end=target_day,
-            range_key="custom",
-            using=using,
-        )
-        ratio_str = report.overview.pv_per_uv_display
-        self.stdout.write(
-            f"day={target_day.isoformat()} mode={report.mode} "
-            f"raw_floor={_fmt_opt_date(report.raw_floor)} "
-            f"site_uv={_fmt_opt_int(report.overview.uv)} "
-            f"site_pv={report.overview.pv} pv_per_uv={ratio_str}"
-        )
+    def _handle_summary(
+        self,
+        raw_day: str | None,
+        *,
+        all_time: bool = False,
+        using: str,
+    ) -> None:
+        if all_time and raw_day is not None:
+            raise CommandError(
+                "--summary cannot combine --all with --day."
+            )
+        if all_time:
+            report = build_analytics_report(
+                start=None,
+                end=None,
+                range_key="all",
+                using=using,
+            )
+            span_days = (report.end - report.start).days + 1
+            ratio_str = report.overview.pv_per_uv_display
+            self.stdout.write(
+                f"range=all start={report.start.isoformat()} end={report.end.isoformat()} "
+                f"days={span_days} mode={report.mode} "
+                f"raw_floor={_fmt_opt_date(report.raw_floor)} "
+                f"site_uv={_fmt_opt_int(report.overview.uv)} "
+                f"site_pv={report.overview.pv} pv_per_uv={ratio_str}"
+            )
+        else:
+            if not raw_day:
+                raise CommandError(
+                    "analytics_inspect --summary requires --day YYYY-MM-DD or --all."
+                )
+            target_day = _parse_iso_day(raw_day, required=True)
+            report = build_analytics_report(
+                start=target_day,
+                end=target_day,
+                range_key="custom",
+                using=using,
+            )
+            ratio_str = report.overview.pv_per_uv_display
+            self.stdout.write(
+                f"day={target_day.isoformat()} mode={report.mode} "
+                f"raw_floor={_fmt_opt_date(report.raw_floor)} "
+                f"site_uv={_fmt_opt_int(report.overview.uv)} "
+                f"site_pv={report.overview.pv} pv_per_uv={ratio_str}"
+            )
         self.stdout.write("[pages]")
         for row in report.page_rows:
             self.stdout.write(
