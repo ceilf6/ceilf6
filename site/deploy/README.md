@@ -313,6 +313,7 @@ read -rs WJH_VID && printf '%s\n' "$WJH_VID" | /opt/wangjinghong/shared/analytic
 
 > 注：非交互自动化验收脚本也可传入 `--vid <uuid>`（包装器会严格校验参数白名单并自动改写为 `--vid-stdin` 经标准输入传给子进程）。包装器白名单同时支持以下只读核查与每日汇总命令：
 > - `/opt/wangjinghong/shared/analytics-manage analytics_inspect --summary --day YYYY-MM-DD`（与 Django Admin 统计看板共用同一 `stats.py` 只读快照引擎输出单日摘要）
+> - `/opt/wangjinghong/shared/analytics-manage analytics_inspect --summary --all`（与 Django Admin 统计看板「历史总计」预设共用同一 `stats.py` 只读快照引擎输出全量历史累计摘要）
 > - `/opt/wangjinghong/shared/analytics-manage analytics_inspect --rollup [--day YYYY-MM-DD]`（独立于 `stats.py` 校验 `RollupDay` 标记、汇总行完整性、`pending_recompute` / `corrupt` 状态与 `raw_floor` 水位）
 > - `/opt/wangjinghong/shared/analytics-manage analytics_inspect --raw-day YYYY-MM-DD`（以独立 SQL `COUNT(DISTINCT)` / `SUM()` 直接聚合原始 `PageVisit` 表，供与 `--rollup --day` 逐行交叉核对）
 > - `/opt/wangjinghong/shared/analytics-manage analytics_rollup [--retain-days 180]`（在发布排他锁下汇总已结束自然日、重算保留期内清单变更或损坏日，并在逐日核验汇总完整性后按连续前缀清理超期原始行、单调推进 `raw_floor`）

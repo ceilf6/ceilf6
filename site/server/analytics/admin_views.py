@@ -75,6 +75,9 @@ def analytics_dashboard_view(
 
     start_iso = report.start.isoformat()
     end_iso = report.end.isoformat()
+    trend_start_iso = report.trend_start.isoformat()
+    trend_span_days = (report.end - report.trend_start).days + 1
+    custom_form_start_iso = trend_start_iso
 
     preset_links = [
         (
@@ -102,6 +105,16 @@ def analytics_dashboard_view(
             "近 30 天",
             _build_query_href(
                 range_key="30d",
+                start_iso=start_iso,
+                end_iso=end_iso,
+                selected_path=report.selected_path,
+            ),
+        ),
+        (
+            "all",
+            "历史总计",
+            _build_query_href(
+                range_key="all",
                 start_iso=start_iso,
                 end_iso=end_iso,
                 selected_path=report.selected_path,
@@ -164,6 +177,9 @@ def analytics_dashboard_view(
         "report": report,
         "start_iso": start_iso,
         "end_iso": end_iso,
+        "trend_start_iso": trend_start_iso,
+        "trend_span_days": trend_span_days,
+        "custom_form_start_iso": custom_form_start_iso,
         "span_days": (report.end - report.start).days + 1,
         "preset_links": preset_links,
         "page_rows_display": page_rows_display,
