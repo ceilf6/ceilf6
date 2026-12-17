@@ -319,7 +319,8 @@ def publish_assets(
     assets.validate(staging, require_all=False)
     _public_modes(staging)
     with _locked(lock_path):
-        _assert_readable(staging, reader_user, assets.REQUIRED)
+        staged_files = [path.name for path in sorted(staging.iterdir()) if path.is_file()]
+        _assert_readable(staging, reader_user, staged_files)
         published = live / "assets"
         published.mkdir(parents=True, exist_ok=True)
         os.chmod(published, DIR_MODE)
@@ -328,23 +329,26 @@ def publish_assets(
         added: list[Path] = []
         temporary: list[Path] = []
         try:
-            for source in sorted(staging.iterdir()):
-                if not source.is_file():
-                    continue
-                target = published / source.name
+            for name in staged_files:
+                source = staging / name
+                target = published / name
                 if target.exists():
-                    saved = backup / source.name
+                    saved = backup / name
                     shutil.copy2(target, saved)
-                    replaced[source.name] = saved
+                    replaced[name] = saved
                 else:
                     added.append(target)
-                pending = published / f".{source.name}.publish"
+                pending = published / f".{name}.publish"
                 temporary.append(pending)
                 shutil.copyfile(source, pending)
                 os.chmod(pending, FILE_MODE)
                 os.replace(pending, target)
             assets.validate(published)
-            _assert_readable(published, reader_user, assets.REQUIRED)
+            _assert_readable(
+                published,
+                reader_user,
+                list(dict.fromkeys([*assets.REQUIRED, *staged_files])),
+            )
             if origin_check:
                 origin_check()
         except BaseException:

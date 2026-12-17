@@ -84,6 +84,33 @@ class PublishAssetsTest(unittest.TestCase):
         self.assertEqual(svg(b"new card"), (self.live / "assets" / "blog-card.svg").read_bytes())
         self.assertEqual(svg(b"old card"), (self.live / "assets" / "vlog-card.svg").read_bytes())
 
+    def test_partial_upload_reader_preflight_checks_staged_and_published_files(self) -> None:
+        make_assets(self.live / "assets", b"old card")
+        self.staging.mkdir()
+        graph = "github-contribution-graph.svg"
+        compact = "github-contribution-graph-compact.svg"
+        (self.staging / graph).write_bytes(svg(b"graph"))
+        (self.staging / compact).write_bytes(svg(b"compact"))
+        checked: list[tuple[pathlib.Path, str | None, list[str]]] = []
+
+        def spy(root, user, names):
+            root_path = pathlib.Path(root)
+            name_list = list(names)
+            for name in name_list:
+                self.assertTrue((root_path / name).exists(), f"{root_path}/{name}")
+            checked.append((root_path, user, name_list))
+
+        with mock.patch.object(remote, "_assert_readable", spy):
+            remote.publish_assets(
+                self.staging, self.live, lock_path=self.lock, reader_user="www-data"
+            )
+
+        self.assertEqual(2, len(checked))
+        self.assertEqual((self.staging, "www-data", [compact, graph]), checked[0])
+        self.assertEqual(self.live / "assets", checked[1][0])
+        self.assertEqual("www-data", checked[1][1])
+        self.assertEqual([*assets.REQUIRED, compact, graph], checked[1][2])
+
     def test_partial_upload_rolls_back_when_required_assets_are_missing(self) -> None:
         self.live.mkdir()
         self.staging.mkdir()

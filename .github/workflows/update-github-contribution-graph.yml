@@ -14,27 +14,44 @@ jobs:
 
     steps:
       - name: Checkout repository
+        id: checkout
+        continue-on-error: true
         uses: actions/checkout@v4
 
       - name: Set up Python
+        id: setup-python
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install dependencies
+        id: install-deps
+        if: steps.setup-python.outcome == 'success'
+        continue-on-error: true
         run: |
           python -m pip install --upgrade pip
           pip install requests
 
       - name: Fetch GitHub contribution data
+        id: fetch-contributions
+        if: steps.install-deps.outcome == 'success'
+        continue-on-error: true
         run: python stats/scripts/fetch-github-contributions.py
         env:
           GH_PROFILE_TOKEN: ${{ secrets.GH_PROFILE_TOKEN }}
 
       - name: Generate GitHub contribution graph
+        id: generate-graph
+        if: steps.fetch-contributions.outcome == 'success'
+        continue-on-error: true
         run: python stats/scripts/generate-github-contribution-graph.py
 
       - name: Commit and push if changed
+        id: commit-push
+        if: steps.generate-graph.outcome == 'success'
+        continue-on-error: true
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -47,6 +64,9 @@ jobs:
           fi
 
       - name: Publish fresh cards
+        id: publish-cards
+        if: steps.generate-graph.outcome == 'success'
+        continue-on-error: true
         env:
           DEPLOY_KEY: /home/runner/.ssh/ecs-key.pem
           SITE_ORIGIN: https://www.wangjinghong.com
@@ -56,3 +76,48 @@ jobs:
           printf '%s\n' '${{ secrets.ECS_SSH_KEY }}' > ~/.ssh/ecs-key.pem
           chmod 600 ~/.ssh/ecs-key.pem
           bash deploy/publish.sh assets
+
+      # Best-effort scheduled refresh: report failures as warnings with exit code 0
+      # so transient upstream or network errors do not send failure emails.
+      - name: Report run status
+        if: always()
+        continue-on-error: true
+        env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SETUP_PYTHON_OUTCOME: ${{ steps.setup-python.outcome }}
+          INSTALL_DEPS_OUTCOME: ${{ steps.install-deps.outcome }}
+          FETCH_CONTRIBUTIONS_OUTCOME: ${{ steps.fetch-contributions.outcome }}
+          GENERATE_GRAPH_OUTCOME: ${{ steps.generate-graph.outcome }}
+          COMMIT_PUSH_OUTCOME: ${{ steps.commit-push.outcome }}
+          PUBLISH_CARDS_OUTCOME: ${{ steps.publish-cards.outcome }}
+        run: |
+          failed_steps=()
+
+          if [[ "$CHECKOUT_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Checkout repository")
+          fi
+          if [[ "$SETUP_PYTHON_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Set up Python")
+          fi
+          if [[ "$INSTALL_DEPS_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Install dependencies")
+          fi
+          if [[ "$FETCH_CONTRIBUTIONS_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Fetch GitHub contribution data")
+          fi
+          if [[ "$GENERATE_GRAPH_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Generate GitHub contribution graph")
+          fi
+          if [[ "$COMMIT_PUSH_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Commit and push if changed")
+          fi
+          if [[ "$PUBLISH_CARDS_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Publish fresh cards")
+          fi
+
+          if ((${#failed_steps[@]} > 0)); then
+            failed_list=$(IFS=,; echo "${failed_steps[*]}")
+            echo "::warning::Update GitHub Contribution Graph steps failed: $failed_list"
+          else
+            echo "GitHub contribution graph updated successfully"
+          fi

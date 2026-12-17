@@ -1,9 +1,6 @@
 name: Update Stats
 
 on:
-  push:
-    branches:
-      - main
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -18,30 +15,45 @@ jobs:
 
     steps:
       - name: Checkout repository
+        id: checkout
+        continue-on-error: true
         uses: actions/checkout@v4
 
       - name: Set up Python
+        id: setup-python
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Set up Node.js
+        id: setup-node
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
       - name: Install dependencies
+        id: install-deps
+        if: steps.setup-python.outcome == 'success'
+        continue-on-error: true
         run: |
           python -m pip install --upgrade pip
           pip install requests cloudscraper beautifulsoup4
 
       - name: Update award image metadata
+        id: update-image-metadata
+        if: steps.checkout.outcome == 'success' && steps.setup-node.outcome == 'success'
+        continue-on-error: true
         run: node site/scripts/update-image-metadata.mjs
 
       - name: Fetch Bilibili stats
         id: fetch-bilibili
         continue-on-error: true
         run: python stats/scripts/fetch-bilibili-stats-1.py
+        if: steps.install-deps.outcome == 'success'
         env:
           BILI_SESSDATA: ${{ secrets.BILI_SESSDATA }}
           BILI_BILI_JCT: ${{ secrets.BILI_BILI_JCT }}
@@ -50,21 +62,30 @@ jobs:
         id: fetch-csdn
         continue-on-error: true
         run: python stats/scripts/fetch-csdn-stats-2.py
+        if: steps.install-deps.outcome == 'success'
 
       - name: Fetch GitHub stats card
         id: fetch-github
         continue-on-error: true
         run: python stats/scripts/fetch-github-stats-card.py
+        if: steps.install-deps.outcome == 'success'
 
       - name: Fetch Hugging Face stats
         id: fetch-huggingface
         continue-on-error: true
         run: python stats/scripts/fetch-huggingface-stats.py
+        if: steps.install-deps.outcome == 'success'
 
       - name: Generate SVG cards
+        id: generate-svg
+        if: steps.install-deps.outcome == 'success'
+        continue-on-error: true
         run: python stats/scripts/generate-svg-cards.py
 
       - name: Commit and push if changed
+        id: commit-push
+        if: steps.generate-svg.outcome == 'success'
+        continue-on-error: true
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -77,6 +98,9 @@ jobs:
           fi
 
       - name: Publish fresh cards
+        id: publish-cards
+        if: steps.generate-svg.outcome == 'success'
+        continue-on-error: true
         env:
           DEPLOY_KEY: /home/runner/.ssh/ecs-key.pem
           SITE_ORIGIN: https://www.wangjinghong.com
@@ -86,15 +110,27 @@ jobs:
           chmod 600 ~/.ssh/ecs-key.pem
           bash deploy/publish.sh assets
 
+      # Best-effort scheduled refresh: record warnings without failing the run so
+      # transient third-party source or network errors do not trigger failure emails.
       - name: Report fetch failures
         if: always()
+        continue-on-error: true
         env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SETUP_PYTHON_OUTCOME: ${{ steps.setup-python.outcome }}
+          SETUP_NODE_OUTCOME: ${{ steps.setup-node.outcome }}
+          INSTALL_DEPS_OUTCOME: ${{ steps.install-deps.outcome }}
+          UPDATE_IMAGE_METADATA_OUTCOME: ${{ steps.update-image-metadata.outcome }}
           FETCH_BILIBILI_OUTCOME: ${{ steps.fetch-bilibili.outcome }}
           FETCH_CSDN_OUTCOME: ${{ steps.fetch-csdn.outcome }}
           FETCH_GITHUB_OUTCOME: ${{ steps.fetch-github.outcome }}
           FETCH_HUGGINGFACE_OUTCOME: ${{ steps.fetch-huggingface.outcome }}
+          GENERATE_SVG_OUTCOME: ${{ steps.generate-svg.outcome }}
+          COMMIT_PUSH_OUTCOME: ${{ steps.commit-push.outcome }}
+          PUBLISH_CARDS_OUTCOME: ${{ steps.publish-cards.outcome }}
         run: |
           failed_sources=()
+          failed_steps=()
 
           if [[ "$FETCH_BILIBILI_OUTCOME" == "failure" ]]; then
             failed_sources+=("Bilibili")
@@ -109,10 +145,39 @@ jobs:
             failed_sources+=("Hugging Face")
           fi
 
-          if ((${#failed_sources[@]} > 0)); then
-            failed_list=$(IFS=,; echo "${failed_sources[*]}")
-            echo "::error::Stats fetch failed for: $failed_list"
-            exit 1
+          if [[ "$CHECKOUT_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Checkout repository")
+          fi
+          if [[ "$SETUP_PYTHON_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Set up Python")
+          fi
+          if [[ "$SETUP_NODE_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Set up Node.js")
+          fi
+          if [[ "$INSTALL_DEPS_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Install dependencies")
+          fi
+          if [[ "$UPDATE_IMAGE_METADATA_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Update award image metadata")
+          fi
+          if [[ "$GENERATE_SVG_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Generate SVG cards")
+          fi
+          if [[ "$COMMIT_PUSH_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Commit and push if changed")
+          fi
+          if [[ "$PUBLISH_CARDS_OUTCOME" == "failure" ]]; then
+            failed_steps+=("Publish fresh cards")
           fi
 
-          echo "All stats sources fetched successfully"
+          if ((${#failed_sources[@]} > 0)); then
+            failed_list=$(IFS=,; echo "${failed_sources[*]}")
+            echo "::warning::Stats fetch failed for: $failed_list"
+          fi
+          if ((${#failed_steps[@]} > 0)); then
+            failed_step_list=$(IFS=,; echo "${failed_steps[*]}")
+            echo "::warning::Update Stats steps failed: $failed_step_list"
+          fi
+          if ((${#failed_sources[@]} == 0 && ${#failed_steps[@]} == 0)); then
+            echo "All stats sources and steps completed successfully"
+          fi
