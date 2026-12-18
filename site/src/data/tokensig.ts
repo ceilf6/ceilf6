@@ -278,6 +278,13 @@ export function formatShanghaiDate(now: Date = new Date()): string {
   return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
+/** 返回距离下一个 Asia/Shanghai 零点（外加 50ms 缓冲避免提前触发）的毫秒数。 */
+export function msUntilNextShanghaiMidnight(now: Date = new Date()): number {
+  const [year, month, day] = getShanghaiDateParts(now);
+  const nextMidnightUtcMs = Date.UTC(year, month - 1, day + 1) - SHANGHAI_OFFSET_MS;
+  return Math.max(50, nextMidnightUtcMs - now.getTime() + 50);
+}
+
 function parsePlaceholderDateDayIndex(rawDate: string): number | null {
   const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(rawDate);
   if (!match) return null;

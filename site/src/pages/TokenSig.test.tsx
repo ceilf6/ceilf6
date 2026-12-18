@@ -935,6 +935,108 @@ describe("TokenSig 飞书签名工坊页", () => {
     }
   });
 
+  it("页面保持挂载跨越上海零点及恢复可见时自动刷新日期占位符，并在卸载时清理定时器与监听", async () => {
+    vi.useFakeTimers();
+    try {
+      // 2026-12-17 23:59:59 Asia/Shanghai
+      vi.setSystemTime(new Date("2026-12-17T15:59:59Z"));
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        jsonResponse({ user: null, csrfToken: "csrf-guest", guestCommentsAllowed: true }),
+      );
+      const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+      const removeDocListenerSpy = vi.spyOn(document, "removeEventListener");
+      const removeWinListenerSpy = vi.spyOn(window, "removeEventListener");
+
+      const { unmount } = render(
+        <MemoryRouter initialEntries={["/workshop/tokensig"]}>
+          <SessionProvider>
+            <SessionToastBridge>
+              <TokenSig />
+            </SessionToastBridge>
+          </SessionProvider>
+        </MemoryRouter>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const tplInput = screen.getByLabelText("签名文案");
+      fireEvent.change(tplInput, {
+        target: {
+          value: "{day:2026-12-17} {days:2026-12-17} {until:2026-12-18}",
+        },
+      });
+      const preview = screen.getByTestId("tokensig-preview-text");
+      expect(preview).toHaveTextContent("1 0 1");
+
+      // 定时推进跨过上海零点（2026-12-18 00:00:01 Asia/Shanghai），无需重新编辑模板即自动刷新
+      await act(async () => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(preview).toHaveTextContent("2 1 0");
+
+      // 模拟休眠跳变到下一天（2026-12-19 09:00:00 Asia/Shanghai）后恢复页面可见
+      vi.setSystemTime(new Date("2026-12-19T01:00:00Z"));
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "visible",
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(preview).toHaveTextContent("3 2 0");
+
+      unmount();
+      expect(clearTimeoutSpy).toHaveBeenCalled();
+      expect(removeDocListenerSpy).toHaveBeenCalledWith(
+        "visibilitychange",
+        expect.any(Function),
+      );
+      expect(removeWinListenerSpy).toHaveBeenCalledWith("focus", expect.any(Function));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("点击追加变量在长度恰好 200 字时完整插入，差 1 字超限时保持原模板并弹错误 Toast 不截断占位符", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({ user: null, csrfToken: "csrf-guest", guestCommentsAllowed: true }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/workshop/tokensig"]}>
+        <SessionProvider>
+          <SessionToastBridge>
+            <TokenSig />
+          </SessionToastBridge>
+        </SessionProvider>
+      </MemoryRouter>,
+    );
+
+    const todayShanghai = formatShanghaiDate();
+    const expectedToken = `{day:${todayShanghai}}`; // 16 chars
+    const tplInput = await screen.findByLabelText("签名文案");
+    const dayBtn = screen.getByRole("button", { name: /\+ 第N天 \{day:YYYY-MM-DD\}/ });
+
+    // 1) 差 1 字放不下：184 + 1(space) + 16 = 201 > 200 -> 保留原值不截断，并提示错误 Toast
+    const tooLongBase = "a".repeat(200 - expectedToken.length); // 184 chars
+    fireEvent.change(tplInput, { target: { value: tooLongBase } });
+    fireEvent.click(dayBtn);
+    expect(tplInput).toHaveValue(tooLongBase);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      `签名文案最多 200 字，当前剩余空间不足以插入 ${expectedToken}`,
+    );
+
+    // 2) 恰好 200 字：183 + 1(space) + 16 = 200 -> 完整插入且无残缺花括号
+    const exactFitBase = "b".repeat(200 - expectedToken.length - 1); // 183 chars
+    fireEvent.change(tplInput, { target: { value: exactFitBase } });
+    fireEvent.click(dayBtn);
+    expect(tplInput).toHaveValue(`${exactFitBase} ${expectedToken}`);
+    expect((tplInput as HTMLInputElement).value.length).toBe(200);
+    expect((tplInput as HTMLInputElement).value.endsWith("}")).toBe(true);
+  });
+
   it("TokenSig.css 全部颜色复用 tokens.css 变量，不含裸十六进制或裸 rgb/hsl 色值，且保留预览卡片山景类与交互按钮令牌绑定", () => {
     expect(tokenSigCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(tokenSigCss).not.toMatch(/\brgba?\(\s*\d+/i);

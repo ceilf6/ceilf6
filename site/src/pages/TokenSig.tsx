@@ -15,10 +15,12 @@ import {
   TokenSigApiError,
   deleteTokenSigDevice,
   fetchTokenSigMe,
+  formatShanghaiDate,
   initTokenSigProfile,
   inspectRedirectUrl,
   isServiceUnavailableError,
   isValidIconKeyInput,
+  msUntilNextShanghaiMidnight,
   renderSignaturePreview,
   rotateTokenSigWriteToken,
   updateTokenSigProfile,
@@ -88,7 +90,10 @@ function TokenSigWorkspace({
   const [unit, setUnit] = useState<TokenSigUnit>("en");
   const [iconKey, setIconKey] = useState(DEFAULT_PREVIEW_ICON_KEY);
   const [redirectUrl, setRedirectUrl] = useState(DEFAULT_REDIRECT_URL);
+  const [shanghaiDateKey, setShanghaiDateKey] = useState(() => formatShanghaiDate());
   const dirtyRef = useRef(false);
+  const templateRef = useRef(template);
+  templateRef.current = template;
 
   const [loadingMe, setLoadingMe] = useState(false);
   const [meLoaded, setMeLoaded] = useState(false);
@@ -260,10 +265,48 @@ function TokenSigWorkspace({
   const usingSampleTotals =
     !profile || (profile.deviceCount === 0 && profile.totals.all === 0);
 
-  const previewTitle = useMemo(
-    () => renderSignaturePreview(template, unit, activeTotals),
-    [template, unit, activeTotals],
-  );
+  useEffect(() => {
+    let timerId: number | null = null;
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+    const syncDate = () => {
+      const nextKey = formatShanghaiDate();
+      setShanghaiDateKey((prev) => (prev === nextKey ? prev : nextKey));
+    };
+    const scheduleNext = () => {
+      clearTimer();
+      timerId = window.setTimeout(() => {
+        syncDate();
+        scheduleNext();
+      }, msUntilNextShanghaiMidnight());
+    };
+    const resyncAndReschedule = () => {
+      syncDate();
+      scheduleNext();
+    };
+    const handleVisible = () => {
+      if (document.visibilityState === "visible") {
+        resyncAndReschedule();
+      }
+    };
+    scheduleNext();
+    document.addEventListener("visibilitychange", handleVisible);
+    window.addEventListener("focus", resyncAndReschedule);
+    return () => {
+      clearTimer();
+      document.removeEventListener("visibilitychange", handleVisible);
+      window.removeEventListener("focus", resyncAndReschedule);
+    };
+  }, []);
+
+  const previewTitle = useMemo(() => {
+    void shanghaiDateKey;
+    return renderSignaturePreview(template, unit, activeTotals);
+  }, [template, unit, activeTotals, shanghaiDateKey]);
 
   const redirectCheck = useMemo(() => inspectRedirectUrl(redirectUrl), [redirectUrl]);
   const iconKeyValid = useMemo(() => isValidIconKeyInput(iconKey), [iconKey]);
@@ -292,11 +335,18 @@ function TokenSigWorkspace({
   };
 
   const handleAppendVariable = (variableToken: string) => {
+    const prev = templateRef.current;
+    const next = prev ? `${prev} ${variableToken}` : variableToken;
+    if (next.length > MAX_TEMPLATE_LENGTH) {
+      notify({
+        tone: "error",
+        text: `签名文案最多 ${MAX_TEMPLATE_LENGTH} 字，当前剩余空间不足以插入 ${variableToken}。`,
+      });
+      return;
+    }
     dirtyRef.current = true;
-    setTemplate((prev) => {
-      const next = prev ? `${prev} ${variableToken}` : variableToken;
-      return next.slice(0, MAX_TEMPLATE_LENGTH);
-    });
+    templateRef.current = next;
+    setTemplate(next);
   };
 
   const handleInitProfile = () =>
