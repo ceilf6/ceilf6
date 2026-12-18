@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import shutil
 from typing import Any
 
 from django.conf import settings
@@ -24,3 +25,10 @@ class ServerDiscoverRunner(DiscoverRunner):
             list(test_labels) if test_labels else [str(settings.BASE_DIR)]
         )
         return super().build_suite(effective_labels, **kwargs)
+
+    def teardown_test_environment(self, **kwargs: Any) -> None:
+        super().teardown_test_environment(**kwargs)
+        for attr in ("_TEST_COMMENT_IMAGES_TMPDIR", "_TEST_BACKUPS_TMPDIR"):
+            tmp_dir = getattr(settings, attr, None)
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)

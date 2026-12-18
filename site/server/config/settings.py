@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 from django.core.exceptions import ImproperlyConfigured
 
@@ -62,6 +63,23 @@ COMMENT_RATE_LIMITS = {
     ),
     "member_ip": (
         (20, 60),
+    ),
+}
+COMMENT_IMAGES_ENABLED = _RUNTIME.comment_images_enabled
+COMMENT_IMAGES_DISABLE_FILE = _RUNTIME.comment_images_disable_file
+ALLOW_GUEST_COMMENT_IMAGES = _RUNTIME.allow_guest_comment_images
+COMMENT_IMAGE_UPLOAD_RATE_LIMITS = {
+    "guest_ip": (
+        (8, 60),
+        (24, 3600),
+    ),
+    "member_user": (
+        (20, 60),
+        (80, 3600),
+    ),
+    "member_ip": (
+        (30, 60),
+        (120, 3600),
     ),
 }
 ANALYTICS_VISITOR_SALT = _RUNTIME.analytics_visitor_salt
@@ -144,6 +162,21 @@ _IS_TEST_COMMAND = (
     and Path(sys.argv[0]).name == "manage.py"
     and sys.argv[1] == "test"
 )
+if _IS_TEST_COMMAND and not os.environ.get("COMMENT_IMAGES_PATH", "").strip():
+    _TEST_COMMENT_IMAGES_TMPDIR = Path(
+        tempfile.mkdtemp(prefix="wjh-test-cimg-")
+    )
+    COMMENT_IMAGES_ROOT = _TEST_COMMENT_IMAGES_TMPDIR
+else:
+    _TEST_COMMENT_IMAGES_TMPDIR = None
+    COMMENT_IMAGES_ROOT = _RUNTIME.comment_images_dir
+
+if _IS_TEST_COMMAND and not os.environ.get("SQLITE_BACKUPS_PATH", "").strip():
+    _TEST_BACKUPS_TMPDIR = Path(tempfile.mkdtemp(prefix="wjh-test-backups-"))
+    SQLITE_BACKUPS_ROOT = _TEST_BACKUPS_TMPDIR
+else:
+    _TEST_BACKUPS_TMPDIR = None
+    SQLITE_BACKUPS_ROOT = _RUNTIME.sqlite_backups_dir
 _RAW_TEST_SQLITE_FILE = (
     os.environ.get("DJANGO_TEST_SQLITE_FILE", "").strip()
     if _IS_TEST_COMMAND
