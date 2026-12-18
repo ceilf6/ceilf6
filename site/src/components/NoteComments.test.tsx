@@ -230,6 +230,7 @@ describe("NoteComments 列表、分页与异常隔离", () => {
       user: { id: 1, displayName: "王景宏", isCommentAdmin: true },
       csrfToken: "csrf-123",
       guestCommentsAllowed: true,
+      guestCommentImagesAllowed: true,
     });
   });
 

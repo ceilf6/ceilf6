@@ -1,13 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
-import { createPortal } from "react-dom";
 import { Link, Navigate, useParams } from "react-router";
 import { loadNoteHtml, notes } from "../data/notes";
+import { ImageLightbox, type ImageLightboxTarget } from "../components/ImageLightbox";
 import { NoteComments } from "../components/NoteComments";
 import { PageTransition } from "../components/PageTransition";
 import "./Note.css";
-
-/** 灯箱打开期间挂在 <html> 上的状态类（供全站固定定位的主题装饰据此隐藏） */
-const LIGHTBOX_OPEN_CLASS = "is-lightbox-open";
 
 /** 正文三态绑定当前 slug：切换札记的首帧即同步视为 loading，避免旧文闪烁与评论接口提前误发；
     原子部署后旧 index.html 拉新 hash chunk 404 时落错误态，不永久停留「加载中」 */
@@ -22,11 +19,9 @@ export default function Note() {
   const [body, setBody] = useState<NoteBody>("loading");
   /** 正文配图全屏查看:并排小图与长截图在手机上可点开看清;slug 切换即收起。
       full:原尺寸模式,宽表格类截图在手机上可横向平移看清小字 */
-  const [zoom, setZoom] = useState<{ src: string; alt: string; full: boolean } | null>(null);
+  const [zoom, setZoom] = useState<ImageLightboxTarget | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
 
   const title = meta?.title;
   useEffect(() => {
@@ -50,31 +45,6 @@ export default function Note() {
   }, [slug]);
 
   const closeZoom = () => setZoom(null);
-  const closeZoomRef = useRef(closeZoom);
-  closeZoomRef.current = closeZoom;
-
-  const zoomOpen = zoom !== null;
-  useEffect(() => {
-    if (!zoomOpen) return;
-    // 背景整体 inert:点击图片后焦点即使落到 body,Tab 也只能在弹层内移动
-    const background = [...document.body.children].filter(
-      (el) => !el.contains(dialogRef.current) && !el.hasAttribute("inert"),
-    );
-    background.forEach((el) => el.setAttribute("inert", ""));
-    // 根元素状态类：灯箱期间隐藏全站固定定位的主题装饰（类名不以 .note-zoom 开头，避免落入灯箱锁定作用域）
-    document.documentElement.classList.add(LIGHTBOX_OPEN_CLASS);
-    closeRef.current?.focus();
-    const onKey = (e: globalThis.KeyboardEvent) => e.key === "Escape" && closeZoomRef.current();
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("keydown", onKey);
-      background.forEach((el) => el.removeAttribute("inert"));
-      document.documentElement.classList.remove(LIGHTBOX_OPEN_CLASS);
-      // 解除 inert 后背景才可聚焦,回焦放在这里;切文章时原图已卸载则跳过
-      const trigger = triggerRef.current;
-      if (trigger?.isConnected) trigger.focus();
-    };
-  }, [zoomOpen]);
 
   // 正文是构建期 HTML 串,img 不是 React 节点:事件委托 + 挂载后补 tabindex 让键盘可达。
   // 链接里的图片保留原导航行为,不接管。
@@ -96,7 +66,7 @@ export default function Note() {
 
   const openZoom = (img: HTMLImageElement) => {
     triggerRef.current = img;
-    setZoom({ src: img.getAttribute("src") ?? "", alt: img.alt, full: false });
+    setZoom({ src: img.getAttribute("src") ?? "", alt: img.alt });
   };
   const onBodyClick = (e: MouseEvent<HTMLDivElement>) => {
     if (zoomable(e.target)) openZoom(e.target);
@@ -150,37 +120,11 @@ export default function Note() {
           <NoteComments slug={slug} />
         )}
       </article>
-      {/* portal 到 body:PageTransition 的 transform 会建层叠上下文,
-          留在树内时 fixed 遮罩压不过全站顶栏 */}
-      {zoom &&
-        createPortal(
-          <div
-            className={`note-zoom${zoom.full ? " is-full" : ""}`}
-            role="dialog"
-            aria-modal="true"
-            aria-label={zoom.alt || "查看配图"}
-            ref={dialogRef}
-            onClick={closeZoom}
-          >
-            <button ref={closeRef} type="button" className="note-zoom-close" aria-label="关闭">
-              ×
-            </button>
-            <button
-              type="button"
-              className="note-zoom-toggle"
-              aria-pressed={zoom.full}
-              aria-label="原尺寸"
-              onClick={(e) => {
-                e.stopPropagation();
-                setZoom((z) => z && { ...z, full: !z.full });
-              }}
-            >
-              <img src={zoom.src} alt={zoom.alt} />
-            </button>
-            <p className="note-zoom-hint">轻点图片切换原尺寸 · 点空白处关闭</p>
-          </div>,
-          document.body,
-        )}
+      <ImageLightbox
+        target={zoom}
+        trigger={triggerRef.current}
+        onClose={closeZoom}
+      />
     </PageTransition>
   );
 }

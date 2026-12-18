@@ -13,8 +13,8 @@
 - **本次作业 1 新增全栈动态与全站导航能力（全部收敛在 `site/` 内，仓库根目录 `README.md` 零改动）**：
   1. **账号、身份认证与个人设置系统（`site/server/accounts/`、`site/server/templates/account/`）**：邮箱 + 密码 + 公开昵称（`display_name`）注册（`/accounts/signup/`）、邮件验证链接确认（本地默认零外部密钥 `filebased.EmailBackend` 落盘，线上生产通过阿里云邮件推送 `smtpdm.aliyun.com:465` SSL 真实发信；匿名确认邮箱后跳到登录页并提示「邮箱已确认，请登录。」）、密码重置（重设密码后跳回登录页并显示「密码已更新。」toast）、CSRF `POST /accounts/logout/` 退出登录、统一登录入口 `/accounts/login/`（收拢自定义后台入口并严格校验站内 `next` 回跳）、受登录保护的账号设置页 `GET/POST /accounts/settings/`（支持修改公开昵称与「自动 + 8 种深色调色板」头像底色，含无 JS 服务端首字母预览与 PRG 回跳）及当前会话查询接口 `GET /api/me/`（已登录时输出 `avatarColor` 与由 `reverse("admin:index")` 派生的后台入口路径 `adminUrl`）。
   2. **全站统一顶栏、证书画廊独立页、数字工坊与会话联动（`site/src/session/SessionProvider.tsx`、`site/src/components/SiteHeader.tsx`、`site/src/components/AccountPanel.tsx`、`site/src/pages/Awards.tsx`、`site/src/pages/Workshop.tsx`、`site/src/pages/TokenSig.tsx`）**：在不破坏首页长卷 `sticky` 窗帘与入场动效结构的前提下，为除沉浸式看图页 `/awards/viewer`（及旧直链 `/viewer`、`/viewer.html`）外的全站页面接入统一单行固定顶栏（左侧「首页 · 研究创作 · 博客论坛 · 项目视频 · 证书画廊 · 数字工坊」六栏目统一导航与当前项高亮、已在首页点击「首页」平滑回顶，右侧主题切换器、GitHub 外链与三种登录态账号区），新增研究创作总览、原创音乐作品演进历程与多会话实时进展终端（`/creation`、`/creation/:slug`、`/creation/online`、`/creation/online/:slug`）、证书画廊独立页 `/awards`（大图查看器 `/awards/viewer`）、数字工坊总览页 `/workshop` 与 `tokenSig` 飞书签名工坊 `/workshop/tokensig`（保留 `/viewer`、`/viewer.html`、`/tokensig` 兼容重定向）、主页两节居中标题跳转（`/awards`、`/blog`）、跨页滚动复位、看图页 `/awards/viewer` 来源锁存回跳及全站统一的 `王景宏 · …` 浏览器标签标题规范。
-  3. **札记动态评论与权限系统（`site/server/comments/`）**：支持未登录访客直发（`author = NULL`，固定展示为「未登录用户」，`author.avatarColor` 为 `null`）与已验证账号署名发言（`author.avatarColor` 与 `/api/me/` 同源输出 `#RRGGBB` 头像底色）、服务端 `ALLOW_GUEST_COMMENTS` 环境变量开关、`before` 游标分页、文件缓存原子限频与蜜罐校验、作者本人删评及站主跨札记全站审核。
-  4. **前端札记评论交互组件（`site/src/data/avatar.ts`、`site/src/data/comments.ts`、`site/src/components/CommentAvatar.tsx`、`site/src/components/NoteComment*.tsx`）**：在 `/blog/:slug` 正文底部接入评论列表游标分页、每条评论左侧 `28px` 评论者头像（已注册成员显示与顶栏一致的首字母和底色，访客显示统一的灰色人形图标）、纯文本防 XSS 渲染、访客/成员发表、按札记隔离的 `sessionStorage` 草稿保护、跨标签页登录/CSRF 轮换自动同步、与全站顶栏 `SessionProvider` 的双向会话身份同步，以及行内二次确认删评。
+  3. **札记动态评论、配图与权限系统（`site/server/comments/`）**：支持未登录访客直发（`author = NULL`，固定展示为「未登录用户」，`author.avatarColor` 为 `null`）与已验证账号署名发言（`author.avatarColor` 与 `/api/me/` 同源输出 `#RRGGBB` 头像底色）、楼中楼回复、服务端 `ALLOW_GUEST_COMMENTS` / `ALLOW_GUEST_COMMENT_IMAGES` 环境变量开关与评论发图免重启热熔断（`.comment-images-disabled`）、Pillow 全像素清洗重编码单帧静态 WebP 配图（`POST /api/comments/images/` 暂存与 `GET /api/comments/images/<32hex>.webp` 同源受控输出，单条最多 4 张、单张不超过 5 MiB，支持纯图与图文混排评论及 `cleanup_comment_images` 三方对账清理）、`before`/`after` 游标分页、文件缓存原子限频与蜜罐校验、作者本人删评及站主跨札记全站审核。
+  4. **前端札记评论交互组件（`site/src/data/avatar.ts`、`site/src/data/comments.ts`、`site/src/components/CommentAvatar.tsx`、`site/src/components/ImageLightbox.tsx`、`site/src/components/NoteComment*.tsx`）**：在 `/blog/:slug` 与 `/creation/:slug` 正文底部接入评论列表游标分页、楼中楼详情弹层、点击选图/粘贴截图/拖拽上传缩略图队列（支持在途取消、凭据过期保留原文件一键重传与运行期能力关闭显式纯文本降级）、单图自适应与多图双列网格渲染、共享全屏无障碍配图灯箱 `ImageLightbox`、每条评论左侧 `28px` 评论者头像（已注册成员显示与顶栏一致的首字母和底色，访客显示统一的灰色人形图标）、纯文本防 XSS 渲染、按札记及回复作用域隔离的 `sessionStorage` 草稿保护、跨标签页登录/CSRF 轮换自动同步、与全站顶栏 `SessionProvider` 的双向会话身份同步，以及行内二次确认删评。
   5. **独立持久化部署与回退工具链（`site/deploy/`、`site/scripts/vite-local-proxy.mjs`）**：本地 Vite 同源反代（保护 `/`、`/creation`、`/blog`、`/vlog`、`/awards`、`/workshop`、`/viewer` 等前端路由前缀不被后台配置误劫持），以及与静态站点原子切换目录完全隔离的后端版本发布、SQLite WAL 在线热备、兼容纯代码回退的迁移结构安全校验与一键回退脚本。
 
 ---
@@ -66,12 +66,13 @@
 [Gunicorn + Django 5.2 (systemd: wangjinghong-api.service，常驻约 48 MiB RSS)]
         ├── AuthenticationMiddleware + CsrfViewMiddleware (HttpOnly, SameSite=Lax, Secure)
         ├── django-allauth + settings_view (/accounts/settings/) + UnifiedLoginAdminSite
-        ├── /api/health/、/api/me/、/api/notes/<slug>/comments/、/api/comments/<id>/delete/
+        ├── /api/health/、/api/me/、/api/notes/<slug>/comments/、/api/comments/<id>/{replies/,delete/}、/api/comments/images/、/api/comments/images/<32hex>.webp
         ├── /api/tokensig/{me/,me/init/,me/rotate-token/,me/devices/<id>/delete/,report/,feishu/callback/,u/<id>}（兼容 u/<id>/；report 校验上海日期窗口 [今日-14天, 今日+1天] 与 monthKey==todayDate[:7] 并按单调高水位合并及按 device_id 归档防重；聊天 im_message 回调附带 raw 卡片，u/<id> 对 LarkUrl 抓卡返回 200 OG HTML、普通访问保持 302）
         ├── /api/creation/{sessions/,sessions/<slug>/,sessions/<slug>/steps/,sessions/<slug>/unlock/,sync/cursor/,sync/}（多会话实时增量同步、可选三级授权码/永久查看账号保护、连续游标校验与免重启热熔断）
         ├── FileBasedCache 原子限频 + Unicode 控制字符清洗 + note_slugs.json 白名单校验
         └── Django ORM ──► SQLite 3 (WAL 模式 + busy_timeout=5000 + 严格外键、db_default 与 CHECK 约束)
-                               └── /var/lib/wangjinghong/db.sqlite3 (独立于静态发布目录持久化)
+                               ├── /var/lib/wangjinghong/db.sqlite3 (独立于静态发布目录持久化)
+                               └── /var/lib/wangjinghong/comment-images/ (Pillow 全像素重编码单帧 WebP 持久化目录，0750)
 ```
 
 ### 2. 关键工程决策
@@ -98,17 +99,18 @@ site/
 │   │   ├── creationWorks.ts              # 研究创作音乐作品真值源加载（site/content/creations/*.json）、评论键派生与时间轴歌词二分定位
 │   │   ├── creation.ts                   # 研究创作实时会话列表、授权码解锁（含 403 csrf_failed 自动重取重试）与历史/增量轮询客户端
 │   │   ├── tokensig.ts                   # tokenSig 同源 API 客户端（全写操作走 POST + X-CSRFToken）与实时签名格式化/预览
-│   │   └── comments.ts                   # 同源 API 客户端（/api/me/ 与评论 author.avatarColor 校验、分页、发评、删评与草稿存储）
+│   │   └── comments.ts                   # 同源 API 客户端（/api/me/ 与评论 author.avatarColor/images 校验、图片暂存上传、分页、发评、删评与草稿存储）
 │   ├── components/
 │   │   ├── SiteHeader.tsx                # 全站单行固定顶栏（左对齐六栏目导航高亮、首页平滑回顶、主题切换、GitHub 外链与三种登录态账号区）
 │   │   ├── creation/SessionMarkdown.tsx  # 运行时不可信会话 Markdown 安全渲染器（零 dangerouslySetInnerHTML、禁外部 <img> 请求、GFM 表格与 http/https 白名单）
 │   │   ├── creation/exclusiveAudio.ts    # 跨组件单实例互斥音频播放协调器与时间格式化
 │   │   ├── ToastProvider.tsx             # 全站顶部悬浮 Toast 通知容器（常驻双 live region、4.5s 自动收起、悬停/聚焦暂停、跨账号清空与零布局抖动）
+│   │   ├── ImageLightbox.tsx             # 札记正文与评论配图共享的全屏无障碍灯箱（锁定午夜蓝、叠层 inert 与捕获阶段 Esc 隔离、卸载回退聚焦）
 │   │   ├── AccountPanel.tsx              # 32px 首字母圆形头像与常驻 DOM 的 WAI-ARIA Disclosure 账号面板
 │   │   ├── CommentAvatar.tsx             # 28px 评论者装饰头像组件（成员首字母配色 + 访客人形图标，配 CommentAvatar.css）
-│   │   ├── NoteComments.tsx              # 札记评论容器（会话双向同步、游标分页状态机、并发冲突合并重拉）
-│   │   ├── NoteCommentComposer.tsx       # 评论发表框（访客/成员身份栏、回跳链接、字数与草稿保护）
-│   │   ├── NoteCommentCard.tsx           # 单条评论卡片（左头像右正文两列防溢出网格、纯文本渲染、权限判定与二次确认删评）
+│   │   ├── NoteComments.tsx              # 札记评论容器（会话双向同步、图片能力无损探测、游标分页状态机、共享灯箱与并发冲突合并重拉）
+│   │   ├── NoteCommentComposer.tsx       # 评论发表框（访客/成员身份栏、选图/粘贴/拖拽上传与失败重试、显式纯文本降级、字数与草稿保护）
+│   │   ├── NoteCommentCard.tsx           # 单条评论卡片（左头像右正文防溢出布局、单图/双列配图网格与失效占位、纯文本渲染、权限判定与二次确认删评）
 │   │   ├── WaterfallGallery.tsx          # 获奖证书瀑布流画廊（携带 state.from 跳转看图页）
 │   │   ├── NotesPreview.tsx              # 札记列表卡片组件（支持主页可点击居中标题与栏目页静态标题）
 │   │   └── PlatformStage.tsx             # 二级外链平台舞台组件
@@ -210,10 +212,12 @@ npm run build
 node --test scripts/*.test.mjs
 python3 -m unittest discover -s deploy/tests -t .
 
-# 4. 真实浏览器极光 WebGL 对比度门禁、主题装饰几何/对齐/交互门禁与研究创作音频首屏零预取门禁（需先 npm run build 且本机装有 Chrome/Chromium）
+# 4. 真实浏览器极光 WebGL 对比度、主题装饰几何/对齐/交互、三主题矢量图标、研究创作音频首屏零预取及评论图片叠层 inert 焦点门禁（需先 npm run build 且本机装有 Chrome/Chromium）
 node scripts/verify-aurora-contrast.mjs --headless
 node scripts/verify-theme-decor.mjs --headless
+node scripts/verify-favicons-browser.mjs
 node scripts/verify-creation-audio.mjs
+node scripts/verify-comment-images-browser.mjs
 
 # 5. 部署后对目标地址执行三主题双视口（默认 1440x900,390x844）真实浏览器公网验收（无需本地 dist/，支持 --viewports= 自定义）
 node scripts/verify-theme-decor.mjs --headless --url=https://www.wangjinghong.com

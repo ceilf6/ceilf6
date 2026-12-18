@@ -15,9 +15,11 @@
 | `/opt/wangjinghong/shared/.maintenance` | 瞬态维护屏障 | 含迁移发布或数据库恢复期间由脚本自动创建，Nginx 动态路由返回 `503 no-store`，验活通过后自动解除 |
 | `/opt/wangjinghong/shared/.tokensig-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/tokensig/*` 免重启秒级降级（API 返回 `503`，短链 `/u/` 对普通 UA `302` 跳转 `/workshop/tokensig`、对 `LarkUrl` 爬虫返回不含用户数据的 `200` 通用 HTML），主站 `/api/me/` 与评论零中断 |
 | `/opt/wangjinghong/shared/.creation-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/creation/*`（含缺 CSRF 的 `POST /unlock/`）由 `CreationKillSwitchMiddleware` 免重启秒级返回 `503 no-store`，受保护正文零下发、零写入，主站 `/api/me/`、评论与 `tokenSig` 零中断 |
+| `/opt/wangjinghong/shared/.comment-images-disabled` | 按需热熔断标记 | 手动 `touch` 后评论配图上传（`POST /api/comments/images/`）与带图发评立即返回 `503 comment_images_disabled`，评论列表返回 `imagesEnabled=false` 收起上传入口；纯文字评论读写与已发表历史评论配图读取不受影响（单条违规配图通过删评即时物理删图并转为 `404 no-store`，全站动态读写止损使用 `.maintenance`） |
 | `/opt/wangjinghong/current` | 原子软链 | 指向当前生效的 `releases/<release_id>`（维护 `.release-history` 激活栈） |
 | `/etc/wangjinghong/server.env` | `root:root` (`0600` 或 `root:www-data 0640`) | `systemd` `EnvironmentFile` 格式生产配置（严禁 `export ` 前缀或宽于 `0640` 的权限） |
 | `/var/lib/wangjinghong/db.sqlite3` | `www-data:www-data` (`0640`) | SQLite WAL 主数据库（含 `-wal`、`-shm`） |
+| `/var/lib/wangjinghong/comment-images/` | `www-data:www-data` (`0750`，文件 `0640`) | Pillow 全像素清洗重编码后的单帧 WebP 评论配图持久化目录（独立于静态目录与后端版本目录） |
 | `/var/lib/wangjinghong/backups/` | `www-data:www-data` (`0750`，快照 `0600`) | 每次发布及 `--restore-db` 前生成的在线一致性备份（自动按配额清理） |
 | `/var/lib/wangjinghong/cache/` | `www-data:www-data` (`0700`) | Django 文件缓存（跨重启保留登录/注册与接口限流计数） |
 | `/var/lib/wangjinghong/mail/` | `www-data:www-data` (`0700`) | `filebased.EmailBackend` 备用邮件落盘目录（线上启用阿里云 SMTP 发信时仅保留目录、不落盘新邮件） |
@@ -56,6 +58,11 @@
    DJANGO_DEFAULT_FROM_EMAIL="wangjinghong.com <noreply@mail.wangjinghong.com>"
    EMAIL_FILE_PATH=/var/lib/wangjinghong/mail
    ALLOW_GUEST_COMMENTS=true
+   ALLOW_GUEST_COMMENT_IMAGES=true
+   # 评论配图可选配置（均有安全默认值）
+   # COMMENT_IMAGES_ENABLED=true
+   # COMMENT_IMAGES_PATH=/var/lib/wangjinghong/comment-images
+   # COMMENT_IMAGES_DISABLE_FILE=/opt/wangjinghong/shared/.comment-images-disabled
    # tokenSig 站内托管可选配置（均有安全默认值）
    TOKENSIG_ENABLED=true
    # TOKENSIG_DISABLE_FILE=/opt/wangjinghong/shared/.tokensig-disabled
@@ -171,9 +178,11 @@
   install -m 0644 gunicorn_conf.py /opt/wangjinghong/shared/gunicorn_conf.py
   install -m 0644 wangjinghong-api.service /etc/systemd/system/wangjinghong-api.service
   systemctl daemon-reload
-  # 将 nginx-wangjinghong.conf 中 `/api/analytics/collect` 精确 location 块同步至 /etc/nginx/snippets/wangjinghong-api.conf 后校验重载：
+  # 将 nginx-wangjinghong.conf 中 `/api/analytics/collect` 精确 location 块与 `/api/comments/images/` 两段 location 块同步至 /etc/nginx/snippets/wangjinghong-api.conf 后校验重载：
   nginx -t && systemctl reload nginx
   ```
+
+  > **评论配图 Nginx 块前置门禁**：`remote_server.py` 发布预检会解析 `nginx -T` 生效 AST，核对 `location ^~ /api/` 之前已声明精确上传块 `location = /api/comments/images/`（`client_max_body_size` 至少 `6m` 且保留 `Cache-Control: private, no-store, no-cache, must-revalidate`）以及已绑定配图读取前缀块 `location ^~ /api/comments/images/`（反代至 `127.0.0.1:8000` 且不在 Nginx 层覆盖源站输出的 `Cache-Control` 响应头，以便 `200`/`304` 保持 `Cache-Control: private, max-age=3600` 仅供浏览器私有缓存复用、禁止共享 CDN 跨访客缓存，`404`/`405` 保持 `Cache-Control: private, no-store, no-cache, must-revalidate` 确保删评后立即全网不可读）。
 
 - **手工健康检查命令**：
 
@@ -211,6 +220,32 @@
 
   若本机同步守护进程因会话被站主删除（`410 session_deleted`）或来源冲突（`409 source_mismatch`）进入单会话暂停态（`haltedReason`），在排障或重建会话后可执行 `python3 ~/.local/share/agy-session-sync/agy_session_sync.py reset --slug <slug>`（加 `--full` 同时清空本地游标摘要缓存）恢复同步。
 
+- **评论配图免重启秒级热熔断、访客发图开关与三方对账清理**：
+
+  在生产目录布局下，未显式配置 `COMMENT_IMAGES_DISABLE_FILE` 时默认监测 `/opt/wangjinghong/shared/.comment-images-disabled`（`touch` / `rm -f` 即刻生效，无需重启 `wangjinghong-api`，纯文字评论发表与浏览零中断；若只需限制未登录访客发图而保留注册成员发图，可在 `/etc/wangjinghong/server.env` 设置 `ALLOW_GUEST_COMMENT_IMAGES=false` 并重启 `wangjinghong-api`）：
+
+  ```bash
+  # 立即熔断评论发图（上传与带图发评返回 503 comment_images_disabled，列表返回 imagesEnabled=false；纯文字发评与已发历史配图读取保持正常）
+  touch /opt/wangjinghong/shared/.comment-images-disabled
+
+  # 立即恢复
+  rm -f /opt/wangjinghong/shared/.comment-images-disabled
+  ```
+
+  评论删除、暂存超时或执行 `--restore-db` 快照恢复后，可在源站以 `www-data` 身份加载生产环境执行三方对账清理命令 `cleanup_comment_images`（自动清理超过 2 小时的未关联暂存行与悬空记录、回收磁盘上超过 `--grace-seconds` 默认 900 秒且当前库与 `/var/lib/wangjinghong/backups` 保留快照均未引用的孤立 `.webp`/`.tmp.*` 文件，并报告缺失磁盘文件的已绑定记录；需要一并清理失效已绑定记录时可加 `--prune-missing-records`）：
+
+  ```bash
+  set -a && . /etc/wangjinghong/server.env && set +a && \
+    export DJANGO_DOTENV_PATH=/dev/null DJANGO_DEBUG=false \
+      SQLITE_PATH=/var/lib/wangjinghong/db.sqlite3 \
+      SQLITE_BACKUPS_PATH=/var/lib/wangjinghong/backups \
+      COMMENT_IMAGES_PATH=/var/lib/wangjinghong/comment-images \
+      DJANGO_CACHE_PATH=/var/lib/wangjinghong/cache \
+      EMAIL_FILE_PATH=/var/lib/wangjinghong/mail && \
+    cd /opt/wangjinghong/current/server && \
+    sudo -E -u www-data /opt/wangjinghong/shared/venv/bin/python manage.py cleanup_comment_images --json
+  ```
+
 ---
 
 ## 4. 自动回退机制与手动故障回退
@@ -232,6 +267,8 @@
   > **tokenSig 表迁移（`tokensig.0001_initial`）的回退兼容**：`TokenSigProfile.user` 对 `accounts_user` 采用 `db_constraint=False`，不会在 SQLite 中引入指向既有表的 `NO ACTION` 入站外键，因此不带 `--restore-db` 的纯代码回退可通过 `sqlite_ops.py verify-schema --allow-newer-migrations` 门禁（回归测试见 `site/deploy/tests/test_tokensig_rollback.py`）。
 
   > **研究创作表迁移（`creation.0001_initial`）的回退兼容**：`SyncedSessionAccess.user` 对 `accounts_user` 同样采用 `db_constraint=False`，不会在 SQLite 中向既有 `accounts_user` 表引入入站外键约束，因此不带 `--restore-db` 的纯代码回退可通过 `sqlite_ops.py verify-schema --allow-newer-migrations` 门禁且旧版登录/设置/评论读写无损（回归测试见 `site/deploy/tests/test_creation_rollback.py`）。
+
+  > **评论配图表迁移（`comments.0003_comment_images`）的回退兼容**：`CommentImage.comment` 与 `CommentImage.uploader` 均采用 `db_constraint=False`（级联清理在业务删除事务与 `cleanup_comment_images` 对账命令中显式执行），不会向既有 `comments_comment` 或 `accounts_user` 表引入入站外键约束；纯图评论在 `Comment.body` 持久化写入非空哨兵 `"[图片]"` 以满足 `comments_body_non_empty` 既有约束。因此不带 `--restore-db` 的纯代码回退可通过 `sqlite_ops.py verify-schema --allow-newer-migrations` 门禁且旧版读写删无损（回归测试见 `site/deploy/tests/test_comment_images_rollback.py`）。若执行带 `--restore-db` 的数据库快照回退，回退后运行 `cleanup_comment_images` 即可回收快照之后落盘的孤立 WebP 文件，前端卡片对失效图片 URL 自动原地降级为「图片已失效」占位块。
 
 - **回退到指定历史版本并恢复指定数据库快照**（注意：`db-<timestamp>-<migrating_release_id>.sqlite3` 保存的是 `<migrating_release_id>` **执行迁移之前**的数据库状态，因此 `--to` 应指定与之表结构匹配的**前一稳定版本 `<previous_release_id>`**；工具会在开放流量前对目标版本强制执行 `sqlite_ops.py verify-schema` 校验双向迁移图与 ORM 业务表读取兼容性，不匹配或中途异常将自动自愈恢复原版本与原服务）：
 

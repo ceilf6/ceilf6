@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ALLOWED_COMMENT_IMAGE_MIME_TYPES,
   CommentApiError,
+  MAX_COMMENT_IMAGE_BYTES,
+  MAX_IMAGES_PER_COMMENT,
   createNoteComment,
   deleteComment,
   fetchCommentReplies,
@@ -10,6 +13,7 @@ import {
   isValidAvatarColor,
   parseCommentItem,
   readCommentDraft,
+  uploadCommentImage,
   writeCommentDraft,
 } from "./comments";
 
@@ -93,6 +97,7 @@ describe("fetchViewerSession 解析可选 avatarColor", () => {
         },
         csrfToken: "csrf-ok",
         guestCommentsAllowed: true,
+        guestCommentImagesAllowed: true,
       });
     },
   );
@@ -111,6 +116,7 @@ describe("fetchViewerSession 解析可选 avatarColor", () => {
       user: { id: 2, displayName: "读者甲", isCommentAdmin: false },
       csrfToken: "csrf-legacy",
       guestCommentsAllowed: true,
+      guestCommentImagesAllowed: true,
     });
     expect("avatarColor" in session.user!).toBe(false);
   });
@@ -145,6 +151,7 @@ describe("fetchViewerSession 解析可选 avatarColor", () => {
         user: { id: 3, displayName: "安全测试", isCommentAdmin: false },
         csrfToken: "csrf-safe",
         guestCommentsAllowed: false,
+        guestCommentImagesAllowed: false,
       });
       expect(session.user?.avatarColor).toBeUndefined();
       expect("avatarColor" in session.user!).toBe(false);
@@ -691,5 +698,265 @@ describe("评论草稿 scope 分区", () => {
         "wangjinghong:note-comment-draft:slug-a",
       ),
     ).toBe("旧版草稿");
+  });
+});
+
+describe("评论图片契约：能力协商、同源 URL 白名单、占位正文还原与上传接口", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("导出图片限制常量且 fetchViewerSession 正确解析 guestCommentImagesAllowed（缺失时回退 guestCommentsAllowed）", async () => {
+    expect(MAX_IMAGES_PER_COMMENT).toBe(4);
+    expect(MAX_COMMENT_IMAGE_BYTES).toBe(5 * 1024 * 1024);
+    expect(ALLOWED_COMMENT_IMAGE_MIME_TYPES).toEqual([
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+    ]);
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({
+        user: null,
+        csrfToken: "csrf-1",
+        guestCommentsAllowed: true,
+        guestCommentImagesAllowed: false,
+      }),
+    );
+    const session = await fetchViewerSession();
+    expect(session.guestCommentsAllowed).toBe(true);
+    expect(session.guestCommentImagesAllowed).toBe(false);
+  });
+
+  it("fetchNoteComments 解析 imagesEnabled（旧后端缺失时为 false，非法类型抛错）及评论项 images（缺失时为 []）", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({ items: [{ ...ROOT_RAW }], nextBefore: null }),
+    );
+    const legacyPage = await fetchNoteComments("slug-a");
+    expect(legacyPage.imagesEnabled).toBe(false);
+    expect(legacyPage.items[0].images).toEqual([]);
+
+    const validKey = "a".repeat(32);
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({
+        items: [
+          {
+            ...ROOT_RAW,
+            body: "[图片]",
+            bodyIsPlaceholder: true,
+            images: [
+              {
+                id: validKey,
+                url: `/api/comments/images/${validKey}.webp`,
+                width: 1200,
+                height: 800,
+              },
+            ],
+          },
+        ],
+        nextBefore: null,
+        repliesEnabled: true,
+        imagesEnabled: true,
+      }),
+    );
+    const enabledPage = await fetchNoteComments("slug-a");
+    expect(enabledPage.imagesEnabled).toBe(true);
+    expect(enabledPage.items[0].body).toBe("");
+    expect(enabledPage.items[0].images).toEqual([
+      {
+        id: validKey,
+        url: `/api/comments/images/${validKey}.webp`,
+        width: 1200,
+        height: 800,
+      },
+    ]);
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({ items: [], nextBefore: null, imagesEnabled: "yes" }),
+    );
+    await expect(fetchNoteComments("slug-a")).rejects.toMatchObject({
+      code: "invalid_comment_page",
+    });
+  });
+
+  it("parseCommentItem 仅当 bodyIsPlaceholder === true 时将纯图占位还原为空串，手输 [图片] 原样保留", () => {
+    const key = "b".repeat(32);
+    const imageItem = {
+      id: key,
+      url: `/api/comments/images/${key}.webp`,
+      width: 640,
+      height: 480,
+    };
+
+    const pureImage = parseCommentItem({
+      ...ROOT_RAW,
+      body: "[图片]",
+      bodyIsPlaceholder: true,
+      images: [imageItem],
+    });
+    expect(pureImage.body).toBe("");
+
+    const literalTyped = parseCommentItem({
+      ...ROOT_RAW,
+      body: "[图片]",
+      bodyIsPlaceholder: false,
+      images: [imageItem],
+    });
+    expect(literalTyped.body).toBe("[图片]");
+
+    const placeholderWithoutImages = parseCommentItem({
+      ...ROOT_RAW,
+      body: "[图片]",
+      bodyIsPlaceholder: true,
+      images: [],
+    });
+    expect(placeholderWithoutImages.body).toBe("[图片]");
+  });
+
+  it.each([
+    ["https://evil.example/a.webp", 100, 100],
+    ["//evil.example/api/comments/images/" + "a".repeat(32) + ".webp", 100, 100],
+    ["javascript:alert(1)", 100, 100],
+    ["/api/comments/images/../" + "a".repeat(32) + ".webp", 100, 100],
+    ["/api/comments/images/" + "a".repeat(32) + ".svg", 100, 100],
+    ["/api/comments/images/" + "A".repeat(32) + ".webp", 100, 100],
+    ["/api/comments/images/" + "a".repeat(32) + ".webp", 0, 100],
+    ["/api/comments/images/" + "a".repeat(32) + ".webp", 100, 9000],
+  ])(
+    "parseCommentItem 拒绝非法图片 URL 或越界尺寸 (%s, %d, %d)",
+    (badUrl, width, height) => {
+      expect(() =>
+        parseCommentItem({
+          ...ROOT_RAW,
+          images: [
+            {
+              id: "a".repeat(32),
+              url: badUrl,
+              width,
+              height,
+            },
+          ],
+        }),
+      ).toThrowError(CommentApiError);
+    },
+  );
+
+  it("createNoteComment 未传或传空 imageTokens 时省略该键，非空时携带并在 400 invalid_images 解析 invalidTokens", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce((_input, init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return Promise.resolve(jsonResponse({ ...ROOT_RAW }, 201));
+      })
+      .mockImplementationOnce((_input, init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return Promise.resolve(jsonResponse({ ...ROOT_RAW }, 201));
+      })
+      .mockImplementationOnce((_input, init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return Promise.resolve(
+          jsonResponse(
+            {
+              code: "invalid_images",
+              message: "部分图片已过期",
+              invalidTokens: ["c".repeat(32)],
+            },
+            400,
+          ),
+        );
+      });
+
+    await createNoteComment(
+      "slug-a",
+      { body: "纯文字一", expectedAuthorKind: "guest" },
+      "csrf-1",
+    );
+    await createNoteComment(
+      "slug-a",
+      { body: "纯文字二", expectedAuthorKind: "guest", imageTokens: [] },
+      "csrf-1",
+    );
+    expect("imageTokens" in bodies[0]).toBe(false);
+    expect("imageTokens" in bodies[1]).toBe(false);
+
+    await expect(
+      createNoteComment(
+        "slug-a",
+        {
+          body: "",
+          expectedAuthorKind: "guest",
+          imageTokens: ["c".repeat(32)],
+        },
+        "csrf-1",
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "invalid_images",
+      invalidTokens: ["c".repeat(32)],
+    });
+    expect(bodies[2].imageTokens).toEqual(["c".repeat(32)]);
+  });
+
+  it("uploadCommentImage 发送 FormData + X-CSRFToken 并解析 201 凭据及 409/413/429 错误", async () => {
+    const file = new File([new Uint8Array([1, 2, 3])], "shot.png", {
+      type: "image/png",
+    });
+    const tok = "d".repeat(32);
+
+    let capturedUrl = "";
+    let capturedInit: RequestInit | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementationOnce((input, init) => {
+      capturedUrl = String(input);
+      capturedInit = init;
+      return Promise.resolve(
+        jsonResponse(
+          { uploadToken: tok, width: 800, height: 600, sizeBytes: 12345 },
+          201,
+        ),
+      );
+    });
+
+    const uploaded = await uploadCommentImage(
+      "harness-cold-start",
+      file,
+      "guest",
+      "csrf-up",
+    );
+    expect(capturedUrl).toBe("/api/comments/images/");
+    expect(capturedInit?.method).toBe("POST");
+    const headers = (capturedInit?.headers ?? {}) as Record<string, string>;
+    expect(headers["X-CSRFToken"]).toBe("csrf-up");
+    expect(headers["Content-Type"]).toBeUndefined();
+    const form = capturedInit?.body as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    expect(form.get("slug")).toBe("harness-cold-start");
+    expect(form.get("expectedAuthorKind")).toBe("guest");
+    expect(form.get("image")).toBe(file);
+    expect(uploaded).toEqual({
+      uploadToken: tok,
+      width: 800,
+      height: 600,
+      sizeBytes: 12345,
+    });
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ code: "rate_limited", message: "上传过于频繁" }),
+        {
+          status: 429,
+          headers: {
+            "Content-Type": "application/json",
+            "Retry-After": "18",
+          },
+        },
+      ),
+    );
+    await expect(
+      uploadCommentImage("harness-cold-start", file, "guest", "csrf-up"),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: "rate_limited",
+      retryAfterSeconds: 18,
+    });
   });
 });

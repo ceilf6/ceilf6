@@ -3,10 +3,20 @@ import { isValidAvatarColor } from "./avatar";
 export { isValidAvatarColor };
 
 export const MAX_COMMENT_BODY_LENGTH = 1000;
+export const MAX_IMAGES_PER_COMMENT = 4;
+export const MAX_COMMENT_IMAGE_BYTES = 5 * 1024 * 1024;
+export const ALLOWED_COMMENT_IMAGE_MIME_TYPES = [
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+] as const;
 
 const DRAFT_STORAGE_PREFIX = "wangjinghong:note-comment-draft:";
 
 const SAFE_ADMIN_URL_RE = /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\/$/;
+const SAFE_COMMENT_IMAGE_URL_RE = /^\/api\/comments\/images\/[0-9a-f]{32}\.webp$/;
+const SAFE_IMAGE_HEX_ID_RE = /^[0-9a-f]{32}$/;
+const MAX_IMAGE_DIMENSION = 8192;
 
 export function isValidAdminUrl(value: unknown): value is string {
   return typeof value === "string" && SAFE_ADMIN_URL_RE.test(value);
@@ -24,6 +34,21 @@ export interface ViewerSession {
   user: SessionUser | null;
   csrfToken: string;
   guestCommentsAllowed: boolean;
+  guestCommentImagesAllowed?: boolean;
+}
+
+export interface CommentImageItem {
+  id: string;
+  url: string;
+  width: number;
+  height: number;
+}
+
+export interface UploadedCommentImage {
+  uploadToken: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
 }
 
 export type CommentAuthorKind = "guest" | "member";
@@ -43,6 +68,7 @@ export interface CommentReplyTarget {
 export interface CommentItem {
   id: number;
   body: string;
+  images?: readonly CommentImageItem[];
   createdAt: string;
   canDelete: boolean;
   author: CommentAuthor;
@@ -61,6 +87,8 @@ export interface CommentListPage {
   nextBefore: number | null;
   /** 服务端是否支持楼中楼回复；字段缺失视为 false（旧后端）。 */
   repliesEnabled: boolean;
+  /** 服务端是否支持评论配图；字段缺失视为 false（旧后端）。 */
+  imagesEnabled?: boolean;
 }
 
 export interface CommentReplyPage {
@@ -77,12 +105,15 @@ export interface CreateNoteCommentInput {
   parentId?: number;
   /** 被回复的那条回复 id；回复根评论时缺省（后端不接受 null）。 */
   replyToId?: number;
+  /** 暂存图片绑定凭据（0..4）；为空或缺省时不写入请求 JSON。 */
+  imageTokens?: string[];
 }
 
 export interface CommentApiErrorOptions {
   actualAuthorKind?: CommentAuthorKind;
   retryAfterSeconds?: number;
   replyCount?: number;
+  invalidTokens?: readonly string[];
 }
 
 export class CommentApiError extends Error {
@@ -92,6 +123,8 @@ export class CommentApiError extends Error {
   readonly retryAfterSeconds?: number;
   /** 409 reply_count_changed 时服务端给出的当前回复数。 */
   readonly replyCount?: number;
+  /** 400 invalid_images 时服务端指出的已过期/失效暂存凭据。 */
+  readonly invalidTokens?: readonly string[];
 
   constructor(
     message: string,
@@ -106,6 +139,7 @@ export class CommentApiError extends Error {
     this.actualAuthorKind = options.actualAuthorKind;
     this.retryAfterSeconds = options.retryAfterSeconds;
     this.replyCount = options.replyCount;
+    this.invalidTokens = options.invalidTokens;
   }
 }
 
@@ -176,10 +210,17 @@ async function readJsonOrThrow(
       parsed.replyCount >= 0
         ? parsed.replyCount
         : undefined;
+    const invalidTokens =
+      isRecord(parsed) &&
+      Array.isArray(parsed.invalidTokens) &&
+      parsed.invalidTokens.every((tok): tok is string => typeof tok === "string")
+        ? parsed.invalidTokens
+        : undefined;
     throw new CommentApiError(message, response.status, code, {
       actualAuthorKind,
       retryAfterSeconds,
       replyCount,
+      invalidTokens,
     });
   }
 
@@ -246,9 +287,38 @@ function parseReplyCount(raw: unknown): number {
   return raw;
 }
 
+function parseCommentImages(raw: unknown): CommentImageItem[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_IMAGES_PER_COMMENT) {
+    throw new CommentApiError("评论字段格式异常。", 500, "invalid_comment_fields");
+  }
+  return raw.map((entry) => {
+    if (
+      !isRecord(entry) ||
+      typeof entry.id !== "string" ||
+      !SAFE_IMAGE_HEX_ID_RE.test(entry.id) ||
+      typeof entry.url !== "string" ||
+      !SAFE_COMMENT_IMAGE_URL_RE.test(entry.url) ||
+      !isPositiveSafeInt(entry.width) ||
+      entry.width > MAX_IMAGE_DIMENSION ||
+      !isPositiveSafeInt(entry.height) ||
+      entry.height > MAX_IMAGE_DIMENSION
+    ) {
+      throw new CommentApiError("评论字段格式异常。", 500, "invalid_comment_fields");
+    }
+    return {
+      id: entry.id,
+      url: entry.url,
+      width: entry.width,
+      height: entry.height,
+    };
+  });
+}
+
 interface ParsedCommentBase {
   id: number;
   body: string;
+  images: CommentImageItem[];
   createdAt: string;
   canDelete: boolean;
   author: CommentAuthor;
@@ -261,20 +331,24 @@ function parseCommentBase(raw: unknown): ParsedCommentBase {
     throw new CommentApiError("评论数据格式异常。", 500, "invalid_comment_item");
   }
   const author = parseCommentAuthor(raw.author);
-  const { id, body, createdAt, canDelete } = raw;
+  const { id, body, bodyIsPlaceholder, createdAt, canDelete } = raw;
 
   if (
     !isPositiveSafeInt(id) ||
     typeof body !== "string" ||
+    (bodyIsPlaceholder !== undefined && typeof bodyIsPlaceholder !== "boolean") ||
     typeof createdAt !== "string" ||
     typeof canDelete !== "boolean"
   ) {
     throw new CommentApiError("评论字段格式异常。", 500, "invalid_comment_fields");
   }
 
+  const images = parseCommentImages(raw.images);
+
   return {
     id,
-    body,
+    body: bodyIsPlaceholder === true && images.length > 0 ? "" : body,
+    images,
     createdAt,
     canDelete,
     author,
@@ -334,9 +408,15 @@ export async function fetchViewerSession(signal?: AbortSignal): Promise<ViewerSe
     };
   }
 
+  const guestCommentImagesAllowed =
+    data.guestCommentImagesAllowed === undefined
+      ? data.guestCommentsAllowed
+      : data.guestCommentImagesAllowed;
+
   if (
     typeof data.csrfToken !== "string" ||
-    typeof data.guestCommentsAllowed !== "boolean"
+    typeof data.guestCommentsAllowed !== "boolean" ||
+    typeof guestCommentImagesAllowed !== "boolean"
   ) {
     throw new CommentApiError("会话配置数据格式异常。", 500, "invalid_viewer_session");
   }
@@ -345,6 +425,7 @@ export async function fetchViewerSession(signal?: AbortSignal): Promise<ViewerSe
     user,
     csrfToken: data.csrfToken,
     guestCommentsAllowed: data.guestCommentsAllowed,
+    guestCommentImagesAllowed,
   };
 }
 
@@ -375,13 +456,15 @@ export async function fetchNoteComments(
   });
   const data = await readJsonOrThrow(response, options.signal);
 
-  // 旧后端不返回该能力标记，视为「不支持楼中楼」。
+  // 旧后端不返回能力标记时按不支持处理。
   const repliesEnabled = data.repliesEnabled === undefined ? false : data.repliesEnabled;
+  const imagesEnabled = data.imagesEnabled === undefined ? false : data.imagesEnabled;
 
   if (
     !Array.isArray(data.items) ||
     (data.nextBefore !== null && !isPositiveSafeInt(data.nextBefore)) ||
-    typeof repliesEnabled !== "boolean"
+    typeof repliesEnabled !== "boolean" ||
+    typeof imagesEnabled !== "boolean"
   ) {
     throw new CommentApiError("评论列表结构异常。", 500, "invalid_comment_page");
   }
@@ -390,6 +473,7 @@ export async function fetchNoteComments(
     items: data.items.map(parseCommentItem),
     nextBefore: data.nextBefore,
     repliesEnabled,
+    imagesEnabled,
   };
 }
 
@@ -453,7 +537,66 @@ function buildCreateCommentPayload(
   if (isPositiveSafeInt(input.replyToId)) {
     payload.replyToId = input.replyToId;
   }
+  if (Array.isArray(input.imageTokens) && input.imageTokens.length > 0) {
+    payload.imageTokens = input.imageTokens;
+  }
   return payload;
+}
+
+export async function uploadCommentImage(
+  slug: string,
+  file: File,
+  expectedAuthorKind: CommentAuthorKind,
+  csrfToken: string,
+  signal?: AbortSignal,
+): Promise<UploadedCommentImage> {
+  assertValidNoteSlug(slug);
+  const token = csrfToken.trim();
+  if (!token) {
+    throw new CommentApiError(
+      "安全令牌尚未就绪，请刷新重试。",
+      400,
+      "missing_csrf_token",
+    );
+  }
+
+  const form = new FormData();
+  form.append("slug", slug);
+  form.append("expectedAuthorKind", expectedAuthorKind);
+  form.append("image", file);
+
+  const response = await fetch("/api/comments/images/", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json",
+      "X-CSRFToken": token,
+    },
+    body: form,
+    signal,
+  });
+  const data = await readJsonOrThrow(response, signal);
+  if (
+    typeof data.uploadToken !== "string" ||
+    !SAFE_IMAGE_HEX_ID_RE.test(data.uploadToken) ||
+    !isPositiveSafeInt(data.width) ||
+    data.width > MAX_IMAGE_DIMENSION ||
+    !isPositiveSafeInt(data.height) ||
+    data.height > MAX_IMAGE_DIMENSION ||
+    !isPositiveSafeInt(data.sizeBytes)
+  ) {
+    throw new CommentApiError(
+      "图片上传响应结构异常，请稍后重试。",
+      500,
+      "invalid_upload_response",
+    );
+  }
+  return {
+    uploadToken: data.uploadToken,
+    width: data.width,
+    height: data.height,
+    sizeBytes: data.sizeBytes,
+  };
 }
 
 export async function createNoteComment(

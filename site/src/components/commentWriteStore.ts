@@ -29,7 +29,8 @@ import {
   createCommentSummaryGuard,
   getUnclaimedPendingRefresh,
   hasPendingRefreshByKey,
-  markCommentRootTerminated,
+  isCommentRootTerminated,
+  markCommentRootTerminated as markRefreshRootTerminated,
   recordCommentRootSummaryApplied,
   resetCommentRefreshStore,
   updateUncertainSummaryWatermark,
@@ -54,7 +55,6 @@ export {
   isCommentRootSummaryUncertain,
   isCommentRootTerminated,
   markCommentRootSummaryUncertain,
-  markCommentRootTerminated,
   openCommentPendingRefresh,
   releaseCommentPendingRefreshClaim,
   type CommentPendingRefresh,
@@ -78,6 +78,18 @@ export interface CommentSubmittedTarget {
   parentId: number | null;
   replyToId: number | null;
   body: string;
+  imageTokens?: readonly string[];
+}
+
+export interface CommentDraftAttachment {
+  localId: string;
+  file: File;
+  previewUrl: string;
+  status: "uploading" | "ready" | "error";
+  uploadToken: string | null;
+  width: number | null;
+  height: number | null;
+  errorMessage: string | null;
 }
 
 /** 写入落定结果。事件与回调共用同一形状，事件自带完整载荷。 */
@@ -210,6 +222,202 @@ const draftVersions = new Map<string, number>();
 /** 各作用域最近一次清空草稿时对应的提交正文：已挂载的输入框据此判断是否该清空。 */
 const draftClearedBodies = new Map<string, string | null>();
 const draftListeners = new Map<string, Set<() => void>>();
+const draftAttachments = new Map<string, readonly CommentDraftAttachment[]>();
+const attachmentListeners = new Map<string, Set<() => void>>();
+const attachmentUploadControllers = new Map<string, AbortController>();
+const EMPTY_DRAFT_ATTACHMENTS: readonly CommentDraftAttachment[] = Object.freeze([]);
+
+function safeRevokeObjectUrl(previewUrl: string): void {
+  if (!previewUrl || !previewUrl.startsWith("blob:")) return;
+  try {
+    URL.revokeObjectURL?.(previewUrl);
+  } catch {
+    // 忽略测试桩或已释放 URL 的异常
+  }
+}
+
+function parseReplyScopeRootId(scope?: string): number | null {
+  if (!scope || !scope.startsWith("reply:")) return null;
+  const parsed = Number(scope.slice("reply:".length));
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
+}
+
+function attachmentCtrlKey(scopeKey: string, localId: string): string {
+  return `${scopeKey}::${localId}`;
+}
+
+export function registerCommentAttachmentUploadController(
+  slug: string,
+  scope: string | undefined,
+  localId: string,
+  ctrl: AbortController,
+): void {
+  const scopeKey = commentDraftScopeKey(slug, scope);
+  const key = attachmentCtrlKey(scopeKey, localId);
+  const existing = attachmentUploadControllers.get(key);
+  if (existing && existing !== ctrl) {
+    existing.abort();
+  }
+  attachmentUploadControllers.set(key, ctrl);
+}
+
+export function unregisterCommentAttachmentUploadController(
+  slug: string,
+  scope: string | undefined,
+  localId: string,
+  ctrl?: AbortController,
+): void {
+  const scopeKey = commentDraftScopeKey(slug, scope);
+  const key = attachmentCtrlKey(scopeKey, localId);
+  const current = attachmentUploadControllers.get(key);
+  if (!current) return;
+  if (ctrl && current !== ctrl) return;
+  attachmentUploadControllers.delete(key);
+}
+
+export function getCommentDraftAttachments(
+  slug: string,
+  scope?: string,
+): readonly CommentDraftAttachment[] {
+  return (
+    draftAttachments.get(commentDraftScopeKey(slug, scope)) ??
+    EMPTY_DRAFT_ATTACHMENTS
+  );
+}
+
+export function subscribeCommentDraftAttachments(
+  slug: string,
+  scope: string | undefined,
+  listener: () => void,
+): () => void {
+  const key = commentDraftScopeKey(slug, scope);
+  let listeners = attachmentListeners.get(key);
+  if (!listeners) {
+    listeners = new Set();
+    attachmentListeners.set(key, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners?.delete(listener);
+  };
+}
+
+export function setCommentDraftAttachments(
+  slug: string,
+  scope: string | undefined,
+  updater: (
+    prev: readonly CommentDraftAttachment[],
+  ) => readonly CommentDraftAttachment[],
+): void {
+  const key = commentDraftScopeKey(slug, scope);
+  const prev = draftAttachments.get(key) ?? EMPTY_DRAFT_ATTACHMENTS;
+  const nextRaw = updater(prev);
+
+  const replyRootId = parseReplyScopeRootId(scope);
+  if (replyRootId !== null && isCommentRootTerminated(slug, replyRootId)) {
+    const prevUrls = new Set(prev.map((a) => a.previewUrl));
+    for (const item of nextRaw) {
+      if (!prevUrls.has(item.previewUrl)) {
+        safeRevokeObjectUrl(item.previewUrl);
+      }
+    }
+    return;
+  }
+
+  const nextIds = new Set(nextRaw.map((a) => a.localId));
+  for (const oldItem of prev) {
+    if (!nextIds.has(oldItem.localId)) {
+      const ctrlKey = attachmentCtrlKey(key, oldItem.localId);
+      attachmentUploadControllers.get(ctrlKey)?.abort();
+      attachmentUploadControllers.delete(ctrlKey);
+      safeRevokeObjectUrl(oldItem.previewUrl);
+    }
+  }
+
+  if (nextRaw.length === 0) {
+    if (prev.length === 0) return;
+    draftAttachments.delete(key);
+  } else {
+    draftAttachments.set(key, Object.freeze([...nextRaw]));
+  }
+  attachmentListeners.get(key)?.forEach((listener) => listener());
+}
+
+export function clearCommentAttachmentsIfUnchanged(
+  slug: string,
+  scope: string | undefined,
+  submittedTokens: readonly string[],
+): void {
+  if (submittedTokens.length === 0) return;
+  const tokenSet = new Set(submittedTokens);
+  setCommentDraftAttachments(slug, scope, (prev) =>
+    prev.filter(
+      (att) =>
+        !(
+          att.status === "ready" &&
+          att.uploadToken !== null &&
+          tokenSet.has(att.uploadToken)
+        ),
+    ),
+  );
+}
+
+export function invalidateCommentAttachments(
+  slug: string,
+  scope: string | undefined,
+  invalidTokens: readonly string[],
+): void {
+  if (invalidTokens.length === 0) return;
+  const invalidSet = new Set(invalidTokens);
+  setCommentDraftAttachments(slug, scope, (prev) => {
+    let changed = false;
+    const next = prev.map((att) => {
+      if (att.uploadToken !== null && invalidSet.has(att.uploadToken)) {
+        changed = true;
+        return {
+          ...att,
+          status: "error" as const,
+          uploadToken: null,
+          errorMessage: "图片暂存已过期或失效，请点击重试重新上传。",
+        };
+      }
+      return att;
+    });
+    return changed ? next : prev;
+  });
+}
+
+export function disposeCommentDraftAttachments(
+  slug: string,
+  scope?: string,
+): void {
+  const key = commentDraftScopeKey(slug, scope);
+  const prefix = `${key}::`;
+  for (const [ctrlKey, ctrl] of attachmentUploadControllers.entries()) {
+    if (ctrlKey.startsWith(prefix)) {
+      ctrl.abort();
+      attachmentUploadControllers.delete(ctrlKey);
+    }
+  }
+  const prev = draftAttachments.get(key);
+  if (!prev || prev.length === 0) return;
+  for (const item of prev) {
+    safeRevokeObjectUrl(item.previewUrl);
+  }
+  draftAttachments.delete(key);
+  attachmentListeners.get(key)?.forEach((listener) => listener());
+}
+
+/** 记录某根评论已确认不存在，并立即取消与释放该楼回复框中的图片附件。 */
+export function markCommentRootTerminated(
+  slug: string,
+  rootId: number | null,
+): void {
+  markRefreshRootTerminated(slug, rootId);
+  if (rootId !== null) {
+    disposeCommentDraftAttachments(slug, commentReplyScope(rootId));
+  }
+}
 /**
  * 各根评论下已确认删除的回复 id（跨面板实例保留）。
  *
@@ -469,10 +677,27 @@ export function settleCommentWrite(
     state.entries.delete(matchedId);
   }
 
+  const draftScope =
+    target.parentId === null ? undefined : commentReplyScope(target.parentId);
   if (outcome.status === "created" && outcome.submitted) {
-    const scope =
-      target.parentId === null ? undefined : commentReplyScope(target.parentId);
-    clearCommentDraftIfUnchanged(slug, scope, outcome.submitted.body);
+    clearCommentDraftIfUnchanged(slug, draftScope, outcome.submitted.body);
+    if (outcome.submitted.imageTokens?.length) {
+      clearCommentAttachmentsIfUnchanged(
+        slug,
+        draftScope,
+        outcome.submitted.imageTokens,
+      );
+    }
+  } else if (
+    outcome.status === "error" &&
+    outcome.error?.code === "invalid_images"
+  ) {
+    const invalidList = outcome.error.invalidTokens?.length
+      ? outcome.error.invalidTokens
+      : (outcome.submitted?.imageTokens ?? []);
+    if (invalidList.length > 0) {
+      invalidateCommentAttachments(slug, draftScope, invalidList);
+    }
   }
 
   const seq = ++globalSeq;
@@ -632,6 +857,17 @@ export function resetCommentWriteStore(): void {
   draftVersions.clear();
   draftClearedBodies.clear();
   draftListeners.clear();
+  for (const ctrl of attachmentUploadControllers.values()) {
+    ctrl.abort();
+  }
+  attachmentUploadControllers.clear();
+  for (const items of draftAttachments.values()) {
+    for (const item of items) {
+      safeRevokeObjectUrl(item.previewUrl);
+    }
+  }
+  draftAttachments.clear();
+  attachmentListeners.clear();
   deletedReplyIds.clear();
   resetCommentRefreshStore();
   globalSeq = 0;

@@ -8,6 +8,7 @@ import {
   type ViewerSession,
 } from "../data/comments";
 import { CommentAvatar } from "./CommentAvatar";
+import type { ImageLightboxTarget } from "./ImageLightbox";
 import {
   commentRootKey,
   getCommentRootSummaryAppliedCount,
@@ -34,6 +35,12 @@ function formatCommentTime(iso: string): string {
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return iso;
   return SHANGHAI_TIME_FORMATTER.format(new Date(ms)).replace(/\//g, "-");
+}
+
+function formatLatestReplyPreviewBody(reply: CommentItem): string {
+  const hasImages = (reply.images?.length ?? 0) > 0;
+  if (!hasImages) return reply.body;
+  return reply.body.length > 0 ? `${reply.body} [图片]` : "[图片]";
 }
 
 export function canViewerDeleteComment(
@@ -72,6 +79,8 @@ interface NoteCommentCardBaseProps {
   onOpenThread?: (item: CommentItem, trigger: HTMLElement) => void;
   /** 点击「回复」；第二个参数是触发入口元素，用于关闭面板时回焦。 */
   onReply?: (item: CommentItem, trigger: HTMLElement) => void;
+  /** 点击配图缩略图打开全屏灯箱；第二个参数是触发按钮，用于关闭时回焦。 */
+  onOpenImage?: (target: ImageLightboxTarget, trigger: HTMLElement) => void;
   /** 写入开始（真正发出请求前调用一次）。 */
   onWriteStart?: (target: CommentWriteTarget) => void;
   /** 写入落定（恰好一次）：deleted / error / aborted。 */
@@ -134,6 +143,7 @@ export function NoteCommentCard({
   onRootSummaryGuard,
   onOpenThread,
   onReply,
+  onOpenImage,
   onWriteStart,
   onWriteSettled,
   keepRequestOnUnmount = false,
@@ -142,6 +152,19 @@ export function NoteCommentCard({
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [trackedItemId, setTrackedItemId] = useState(item.id);
+  const [brokenImageIds, setBrokenImageIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  let activeBrokenIds = brokenImageIds;
+  if (trackedItemId !== item.id) {
+    setTrackedItemId(item.id);
+    if (brokenImageIds.size > 0) {
+      const empty = new Set<string>();
+      setBrokenImageIds(empty);
+      activeBrokenIds = empty;
+    }
+  }
   /**
    * 409 计数提示的种类：文案不缓存数字，渲染时按当前确认计数派生。
    *
@@ -504,6 +527,12 @@ export function NoteCommentCard({
   };
 
   const isRoot = variant === "root";
+  const images = item.images ?? [];
+  const bodyText = item.body;
+  const hasReplyPrefix = !isRoot && item.replyTo !== null;
+  const showBodyParagraph =
+    bodyText.length > 0 || hasReplyPrefix || images.length === 0;
+  const sourceRootId = isRoot ? item.id : (item.parentId ?? undefined);
   // 回复入口只在「服务端支持楼中楼 + 根评论 + 该楼确有回复 + 非只读形态」时出现
   const showThreadEntry =
     isRoot &&
@@ -535,14 +564,66 @@ export function NoteCommentCard({
           </time>
         </div>
 
-        <p className="note-comment-body">
-          {!isRoot && item.replyTo ? (
-            <span className="note-comment-reply-prefix">
-              回复 {item.replyTo.author.displayName}：
-            </span>
-          ) : null}
-          {item.body}
-        </p>
+        {showBodyParagraph ? (
+          <p className="note-comment-body">
+            {!isRoot && item.replyTo ? (
+              <span className="note-comment-reply-prefix">
+                回复 {item.replyTo.author.displayName}
+                {bodyText.length > 0 ? "：" : ""}
+              </span>
+            ) : null}
+            {bodyText}
+          </p>
+        ) : null}
+
+        {images.length > 0 ? (
+          <div
+            className="note-comment-images"
+            data-count={String(images.length)}
+          >
+            {images.map((img, idx) =>
+              activeBrokenIds.has(img.id) ? (
+                <div
+                  key={img.id}
+                  className="note-comment-image-missing"
+                  role="img"
+                  aria-label="图片已失效"
+                >
+                  图片已失效
+                </div>
+              ) : (
+                <button
+                  key={img.id}
+                  type="button"
+                  className="note-comment-image-btn"
+                  aria-label={`查看评论配图 ${idx + 1}（共 ${images.length} 张）`}
+                  onClick={(event) =>
+                    onOpenImage?.(
+                      {
+                        src: img.url,
+                        alt: `${item.author.displayName} 的评论配图 ${idx + 1}`,
+                        ...(sourceRootId === undefined ? {} : { sourceRootId }),
+                      },
+                      event.currentTarget,
+                    )
+                  }
+                >
+                  <img
+                    src={img.url}
+                    alt=""
+                    width={img.width}
+                    height={img.height}
+                    loading="lazy"
+                    decoding="async"
+                    onError={() =>
+                      setBrokenImageIds((prev) => new Set(prev).add(img.id))
+                    }
+                  />
+                </button>
+              ),
+            )}
+          </div>
+        ) : null}
 
         {showActions ? (
           <div className="note-comment-actions">
@@ -615,7 +696,8 @@ export function NoteCommentCard({
             >
               {item.latestReply ? (
                 <span className="note-comment-preview-latest">
-                  {item.latestReply.author.displayName}：{item.latestReply.body}
+                  {item.latestReply.author.displayName}：
+                  {formatLatestReplyPreviewBody(item.latestReply)}
                 </span>
               ) : null}
               <span className="note-comment-preview-count">
