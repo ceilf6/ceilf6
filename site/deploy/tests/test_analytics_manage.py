@@ -996,7 +996,12 @@ class AnalyticsManageSandboxIntegrationTests(unittest.TestCase):
             encoding="utf-8"
         )
         sbx_nginx_path.write_text(
-            legacy_nginx[legacy_nginx.index("# JSON API endpoints") :],
+            legacy_nginx[
+                : legacy_nginx.index(
+                    "# Privacy-preserving page analytics beacon"
+                )
+            ]
+            + legacy_nginx[legacy_nginx.index("# JSON API endpoints") :],
             encoding="utf-8",
         )
 

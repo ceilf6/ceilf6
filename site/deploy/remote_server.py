@@ -236,6 +236,8 @@ MAX_NGINX_INCLUDE_DEPTH = 16
 _COLLECT_EXACT_PATHS: frozenset[str] = frozenset(
     {"/api/analytics/collect/", "/api/analytics/collect"}
 )
+_COMMENT_IMAGES_PATH = "/api/comments/images/"
+_MIN_COMMENT_IMAGE_UPLOAD_BODY_BYTES = 6 * 1024 * 1024
 
 
 class _NginxIncludeExpandError(RuntimeError):
@@ -804,6 +806,182 @@ def _has_active_server_collect_log_redaction(merged_nginx_text: str) -> bool:
         return False
 
 
+def _parse_nginx_size_bytes(raw_token: str) -> int | None:
+    cleaned = raw_token.strip()
+    if not cleaned:
+        return None
+    if cleaned == "0":
+        return 1 << 60
+    mult = 1
+    if cleaned[-1] in {"k", "K"}:
+        mult = 1024
+        cleaned = cleaned[:-1]
+    elif cleaned[-1] in {"m", "M"}:
+        mult = 1024 * 1024
+        cleaned = cleaned[:-1]
+    elif cleaned[-1] in {"g", "G"}:
+        mult = 1024 * 1024 * 1024
+        cleaned = cleaned[:-1]
+    if not cleaned.isascii() or not cleaned.isdigit():
+        return None
+    return int(cleaned) * mult
+
+
+def _inspect_directives_comment_images_blocks(
+    directives: tuple[_NginxDirective, ...],
+) -> str | None:
+    """Return None when directives define valid `= /api/comments/images/` and `^~ /api/comments/images/` blocks before `^~ /api/`, else error reason."""
+    loc_entries: list[tuple[int, str, str, tuple[_NginxDirective, ...]]] = []
+    for idx, node in enumerate(directives):
+        parsed_loc = _parse_location_header(node)
+        if parsed_loc is not None and node.block is not None:
+            loc_entries.append((idx, parsed_loc[0], parsed_loc[1], node.block))
+
+    broader_api_indices = [
+        idx
+        for idx, mod, uri, _ in loc_entries
+        if mod == "^~"
+        and 1 < len(uri) < len(_COMMENT_IMAGES_PATH)
+        and _COMMENT_IMAGES_PATH.startswith(uri)
+    ]
+
+    exact_entry: tuple[int, tuple[_NginxDirective, ...]] | None = None
+    prefix_entry: tuple[int, tuple[_NginxDirective, ...]] | None = None
+    for idx, mod, uri, body in loc_entries:
+        if mod == "=" and uri == _COMMENT_IMAGES_PATH:
+            exact_entry = (idx, body)
+        elif mod == "^~" and uri == _COMMENT_IMAGES_PATH:
+            prefix_entry = (idx, body)
+
+    if exact_entry is None or prefix_entry is None:
+        return (
+            "must define both `location = /api/comments/images/` and "
+            "`location ^~ /api/comments/images/`"
+        )
+
+    if broader_api_indices:
+        first_api_idx = min(broader_api_indices)
+        if exact_entry[0] >= first_api_idx or prefix_entry[0] >= first_api_idx:
+            return (
+                "`location = /api/comments/images/` and `location ^~ /api/comments/images/` "
+                "must appear before `location ^~ /api/`"
+            )
+
+    exact_body = exact_entry[1]
+    if not _has_upstream_pass_directive(exact_body):
+        return "`location = /api/comments/images/` must proxy to upstream"
+
+    size_directives = [
+        d
+        for d in exact_body
+        if d.block is None and len(d.args) == 2 and d.args[0] == "client_max_body_size"
+    ]
+    if not size_directives:
+        return "`location = /api/comments/images/` must set `client_max_body_size >= 6m`"
+    parsed_sizes = [_parse_nginx_size_bytes(d.args[1]) for d in size_directives]
+    if any(
+        sz is None or sz < _MIN_COMMENT_IMAGE_UPLOAD_BODY_BYTES
+        for sz in parsed_sizes
+    ):
+        return "`location = /api/comments/images/` `client_max_body_size` must be at least `6m`"
+
+    prefix_body = prefix_entry[1]
+    if not _has_upstream_pass_directive(prefix_body):
+        return "`location ^~ /api/comments/images/` must proxy to upstream"
+
+    all_prefix_nodes = _iter_all_directives(prefix_body)
+    for d in all_prefix_nodes:
+        if d.block is not None or not d.args:
+            continue
+        if (
+            d.args[0] == "proxy_hide_header"
+            and len(d.args) >= 2
+            and d.args[1].lower() == "cache-control"
+        ):
+            return "`location ^~ /api/comments/images/` must not hide upstream `Cache-Control`"
+        if (
+            d.args[0] == "add_header"
+            and len(d.args) >= 3
+            and d.args[1].lower() == "cache-control"
+        ):
+            return "`location ^~ /api/comments/images/` must not override upstream `Cache-Control`"
+
+    has_nosniff = any(
+        d.block is None
+        and len(d.args) >= 3
+        and d.args[0] == "add_header"
+        and d.args[1].lower() == "x-content-type-options"
+        and d.args[2].lower() == "nosniff"
+        for d in prefix_body
+    )
+    has_csp = any(
+        d.block is None
+        and len(d.args) >= 3
+        and d.args[0] == "add_header"
+        and d.args[1].lower() == "content-security-policy"
+        and "sandbox" in d.args[2].lower()
+        for d in prefix_body
+    )
+    if not (has_nosniff and has_csp):
+        return (
+            "`location ^~ /api/comments/images/` must emit `X-Content-Type-Options: nosniff` "
+            "and sandbox `Content-Security-Policy`"
+        )
+    return None
+
+
+def _inspect_snippet_comment_images_blocks(nginx_text: str) -> str | None:
+    try:
+        directives = _expand_nginx_directives(
+            _parse_nginx_directives(nginx_text),
+            {},
+            base_dir=Path("/etc/nginx"),
+            allow_includes=False,
+        )
+        return _inspect_directives_comment_images_blocks(directives)
+    except _NginxIncludeExpandError as exc:
+        return f"Nginx parse error: {exc}"
+
+
+def _inspect_active_server_comment_images_blocks(merged_nginx_text: str) -> str | None:
+    try:
+        first_file, sections = _parse_nginx_dump_sections(merged_nginx_text)
+        if first_file is not None and first_file in sections:
+            visited: set[str] = {first_file}
+            root_ast = _parse_nginx_directives(sections[first_file])
+            expanded = _expand_nginx_directives(
+                root_ast,
+                sections,
+                base_dir=Path(first_file).parent,
+                visited=visited,
+                allow_includes=True,
+            )
+            if visited != set(sections.keys()):
+                return "unreferenced Nginx section in `nginx -T` output"
+        else:
+            expanded = _expand_nginx_directives(
+                _parse_nginx_directives(merged_nginx_text),
+                {},
+                base_dir=Path("/etc/nginx"),
+                allow_includes=False,
+            )
+        server_bodies = _extract_http_server_blocks(expanded)
+        if not server_bodies:
+            return _inspect_directives_comment_images_blocks(expanded)
+        api_servers = [
+            body for body in server_bodies if _server_routes_api_or_collect(body)
+        ]
+        if not api_servers:
+            return "no `/api/` virtual host found in `nginx -T` output"
+        for body in api_servers:
+            err = _inspect_directives_comment_images_blocks(body)
+            if err is not None:
+                return err
+        return None
+    except _NginxIncludeExpandError as exc:
+        return f"Nginx AST expansion error: {exc}"
+
+
 def _extract_unit_exec_start(unit_text: str) -> str:
     parts: list[str] = []
     collecting = False
@@ -981,6 +1159,55 @@ def _validate_analytics_host_logging_preflight(
     run_checked([cfg.systemctl_bin, "reload", "nginx"])
 
 
+def _validate_comment_images_nginx_preflight(
+    cfg: DeployConfig, *, staged_server: Path
+) -> None:
+    """Fail-closed check that Nginx enforces 6 MiB upload and private-cache serving for `/api/comments/images/`."""
+    if not (staged_server / "comments" / "image_storage.py").is_file():
+        return
+    etc_root = _resolve_host_etc_root(cfg.etc_env)
+    nginx_path = (
+        cfg.nginx_snippet_path
+        if cfg.nginx_snippet_path is not None
+        else (etc_root / "nginx" / "snippets" / "wangjinghong-api.conf")
+    )
+    if not nginx_path.is_file():
+        raise DeployError(
+            f"Comment images preflight failed: Nginx snippet {nginx_path} not found. "
+            "Sync nginx-wangjinghong.conf and run `nginx -t && systemctl reload nginx` before deploying comment images."
+        )
+    snippet_err = _inspect_snippet_comment_images_blocks(
+        nginx_path.read_text(encoding="utf-8")
+    )
+    if snippet_err is not None:
+        raise DeployError(
+            f"Comment images preflight failed on {nginx_path}: {snippet_err}."
+        )
+
+    effective_nginx_bin = _resolve_effective_nginx_bin(cfg)
+    try:
+        nginx_dump = subprocess.run(
+            [effective_nginx_bin, "-T"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        raise DeployError(
+            f"Comment images preflight failed: unable to execute `{effective_nginx_bin} -T`: {exc}"
+        ) from exc
+    if nginx_dump.returncode != 0:
+        raise DeployError(
+            f"Comment images preflight failed: `{effective_nginx_bin} -T` exited {nginx_dump.returncode}."
+        )
+    active_err = _inspect_active_server_comment_images_blocks(nginx_dump.stdout)
+    if active_err is not None:
+        raise DeployError(
+            f"Comment images preflight failed on active `nginx -T` configuration: {active_err}."
+        )
+    if not (staged_server / "analytics").is_dir():
+        run_checked([cfg.systemctl_bin, "reload", "nginx"])
+
+
 def _run_sqlite_op(
     action: str, src: Path, dst: Path, *, helper_py: Path, python_bin: str, cwd: Path, as_user: str | None
 ) -> None:
@@ -1083,13 +1310,21 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
         _validate_analytics_host_logging_preflight(
             cfg, staged_server=staged_server
         )
+        _validate_comment_images_nginx_preflight(
+            cfg, staged_server=staged_server
+        )
         bound_analytics_manage = _render_analytics_manage_script(cfg)
         prior_analytics_manage = _snapshot_analytics_manage_bytes(cfg.app_root)
         runtime_env, sqlite_path, cache_path, mail_path = build_runtime_env(
             parsed_env, var_dir=cfg.var_dir, app_root=cfg.app_root
         )
         run_user, owner_ids = prepare_var_dirs(
-            cfg.var_dir, sqlite_path=sqlite_path, cache_path=cache_path, email_file_path=mail_path, service_user=cfg.service_user
+            cfg.var_dir,
+            sqlite_path=sqlite_path,
+            cache_path=cache_path,
+            email_file_path=mail_path,
+            service_user=cfg.service_user,
+            comment_images_path=Path(runtime_env["COMMENT_IMAGES_PATH"]),
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
         _install_gunicorn_conf_helper(cfg.app_root)
@@ -1280,7 +1515,12 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
             parsed_env, var_dir=cfg.var_dir, app_root=cfg.app_root
         )
         run_user, _ = prepare_var_dirs(
-            cfg.var_dir, sqlite_path=sqlite_path, cache_path=cache_path, email_file_path=mail_path, service_user=cfg.service_user
+            cfg.var_dir,
+            sqlite_path=sqlite_path,
+            cache_path=cache_path,
+            email_file_path=mail_path,
+            service_user=cfg.service_user,
+            comment_images_path=Path(runtime_env["COMMENT_IMAGES_PATH"]),
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
         current_link = cfg.app_root / "current"
@@ -1291,6 +1531,9 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
             parsed_env, staged_server=target_dir / "server", etc_env=cfg.etc_env
         )
         _validate_analytics_host_logging_preflight(
+            cfg, staged_server=target_dir / "server"
+        )
+        _validate_comment_images_nginx_preflight(
             cfg, staged_server=target_dir / "server"
         )
         bound_analytics_manage = _render_analytics_manage_script(cfg)

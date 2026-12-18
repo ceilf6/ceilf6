@@ -89,8 +89,8 @@ def extract_var_rel_parts(
         raise FsConfinementError(
             f"{name} ({raw_value}) must not reside inside retention-managed backups/ directory."
         )
-    if name == "SQLITE_PATH" and rel_parts[0] in {"cache", "mail"}:
-        raise FsConfinementError(f"SQLITE_PATH ({raw_value}) must not reside inside {rel_parts[0]}/ directory.")
+    if name in {"SQLITE_PATH", "COMMENT_IMAGES_PATH"} and rel_parts[0] in {"cache", "mail"}:
+        raise FsConfinementError(f"{name} ({raw_value}) must not reside inside {rel_parts[0]}/ directory.")
     return anchored_var.joinpath(*rel_parts), rel_parts
 
 
@@ -152,15 +152,35 @@ def prepare_var_dirs_nofollow(
     cache_path: Path,
     email_file_path: Path,
     service_user: str,
+    comment_images_path: Path | None = None,
 ) -> tuple[str | None, tuple[int, int] | None]:
     anchored_var = anchor_var_root(var_dir)
-    _, sqlite_rel = extract_var_rel_parts("SQLITE_PATH", str(sqlite_path), var_dir=var_dir, anchored_var=anchored_var)
-    _, cache_rel = extract_var_rel_parts(
+    sqlite_resolved, sqlite_rel = extract_var_rel_parts(
+        "SQLITE_PATH", str(sqlite_path), var_dir=var_dir, anchored_var=anchored_var
+    )
+    cache_resolved, cache_rel = extract_var_rel_parts(
         "DJANGO_CACHE_PATH", str(cache_path), var_dir=var_dir, anchored_var=anchored_var
     )
-    _, mail_rel = extract_var_rel_parts(
+    mail_resolved, mail_rel = extract_var_rel_parts(
         "EMAIL_FILE_PATH", str(email_file_path), var_dir=var_dir, anchored_var=anchored_var
     )
+    effective_cimg = (
+        comment_images_path
+        if comment_images_path is not None
+        else (sqlite_resolved.parent / "comment-images")
+    )
+    cimg_resolved, cimg_rel = extract_var_rel_parts(
+        "COMMENT_IMAGES_PATH", str(effective_cimg), var_dir=var_dir, anchored_var=anchored_var
+    )
+    for other_label, other_p in (
+        ("SQLITE_PATH", sqlite_resolved),
+        ("DJANGO_CACHE_PATH", cache_resolved),
+        ("EMAIL_FILE_PATH", mail_resolved),
+    ):
+        if _trees_overlap(cimg_resolved, other_p):
+            raise FsConfinementError(
+                f"COMMENT_IMAGES_PATH ({cimg_resolved}) must not overlap {other_label} ({other_p})."
+            )
 
     cleaned_user: str | None = None
     owner_ids: tuple[int, int] | None = None
@@ -194,6 +214,7 @@ def prepare_var_dirs_nofollow(
             (("mail",), 0o700),
             (cache_rel, 0o700),
             (mail_rel, 0o700),
+            (cimg_rel, 0o750),
         ):
             sub_fd = _ensure_subdir_chain_fd(var_fd, anchored_var, rel_parts, leaf_mode=mode, owner_ids=owner_ids)
             os.close(sub_fd)
