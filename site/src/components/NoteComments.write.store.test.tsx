@@ -1,5 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearCommentPendingRefresh, commentReplyScope, commentRootKey, getCommentDraftVersion, getCommentEventBufferStart, getCommentRootEventsAfter, getCommentRootSnapshot, hasCommentPendingRefresh, openCommentPendingRefresh, resetCommentWriteStore, settleCommentWrite, startCommentWrite, subscribeCommentDraftVersion, subscribeCommentRootEvents, subscribeCommentSlugEvents } from "./commentWriteStore";
+import {
+  clearCommentAttachmentsIfUnchanged,
+  clearCommentPendingRefresh,
+  commentReplyScope,
+  commentRootKey,
+  disposeCommentDraftAttachments,
+  getCommentDraftAttachments,
+  getCommentDraftVersion,
+  getCommentEventBufferStart,
+  getCommentRootEventsAfter,
+  getCommentRootSnapshot,
+  hasCommentPendingRefresh,
+  invalidateCommentAttachments,
+  markCommentRootTerminated,
+  notifyCommentRootDeleted,
+  openCommentPendingRefresh,
+  resetCommentWriteStore,
+  setCommentDraftAttachments,
+  settleCommentWrite,
+  startCommentWrite,
+  subscribeCommentDraftVersion,
+  subscribeCommentRootEvents,
+  subscribeCommentSlugEvents,
+} from "./commentWriteStore";
 import type { CommentWriteEvent } from "./commentWriteStore";
 import { replyItem } from "./noteCommentsWriteTestKit";
 import { readCommentDraft, writeCommentDraft } from "../data/comments";
@@ -202,5 +225,105 @@ describe("札记评论楼中楼写入侧（S5）· 写入侧 store 单测", () =
     // 对应代次（gen2）才允许完成清除
     clearCommentPendingRefresh("cc-source-analysis", 401, gen2);
     expect(hasCommentPendingRefresh("cc-source-analysis", 401)).toBe(false);
+  });
+
+  it("图片附件草稿 store：按提交快照清理、400 invalid_images 翻转可重试错误态、根评终止态自动取消上传并释放 ObjectURL", () => {
+    const revokeSpy = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    const f1 = new File(["1"], "a.png", { type: "image/png" });
+    const f2 = new File(["2"], "b.png", { type: "image/png" });
+    const tok1 = "1".repeat(32);
+    const tok2 = "2".repeat(32);
+
+    setCommentDraftAttachments("slug-a", undefined, () => [
+      {
+        localId: "att-1",
+        file: f1,
+        previewUrl: "blob:att-1",
+        status: "ready",
+        uploadToken: tok1,
+        width: 100,
+        height: 80,
+        errorMessage: null,
+      },
+      {
+        localId: "att-2",
+        file: f2,
+        previewUrl: "blob:att-2",
+        status: "ready",
+        uploadToken: tok2,
+        width: 120,
+        height: 90,
+        errorMessage: null,
+      },
+    ]);
+
+    clearCommentAttachmentsIfUnchanged("slug-a", undefined, [tok1]);
+    expect(
+      getCommentDraftAttachments("slug-a").map((a) => a.localId),
+    ).toEqual(["att-2"]);
+    expect(revokeSpy).toHaveBeenCalledWith("blob:att-1");
+
+    invalidateCommentAttachments("slug-a", undefined, [tok2]);
+    const invalidated = getCommentDraftAttachments("slug-a")[0];
+    expect(invalidated.status).toBe("error");
+    expect(invalidated.uploadToken).toBeNull();
+    expect(invalidated.file).toBe(f2);
+    expect(invalidated.previewUrl).toBe("blob:att-2");
+
+    const replyScope401 = commentReplyScope(401);
+    const replyScope402 = commentReplyScope(402);
+    setCommentDraftAttachments("slug-a", replyScope401, () => [
+      {
+        localId: "r-401",
+        file: f1,
+        previewUrl: "blob:r-401",
+        status: "uploading",
+        uploadToken: null,
+        width: null,
+        height: null,
+        errorMessage: null,
+      },
+    ]);
+    setCommentDraftAttachments("slug-a", replyScope402, () => [
+      {
+        localId: "r-402",
+        file: f2,
+        previewUrl: "blob:r-402",
+        status: "ready",
+        uploadToken: "3".repeat(32),
+        width: 60,
+        height: 60,
+        errorMessage: null,
+      },
+    ]);
+
+    notifyCommentRootDeleted("slug-a", 401);
+    expect(getCommentDraftAttachments("slug-a", replyScope401)).toEqual([]);
+    expect(revokeSpy).toHaveBeenCalledWith("blob:r-401");
+    expect(getCommentDraftAttachments("slug-a", replyScope402)).toHaveLength(1);
+    expect(getCommentDraftAttachments("slug-a")).toHaveLength(1);
+
+    markCommentRootTerminated("slug-a", 403);
+    setCommentDraftAttachments("slug-a", commentReplyScope(403), () => [
+      {
+        localId: "late-403",
+        file: f1,
+        previewUrl: "blob:late-403",
+        status: "ready",
+        uploadToken: "4".repeat(32),
+        width: 50,
+        height: 50,
+        errorMessage: null,
+      },
+    ]);
+    expect(
+      getCommentDraftAttachments("slug-a", commentReplyScope(403)),
+    ).toEqual([]);
+    expect(revokeSpy).toHaveBeenCalledWith("blob:late-403");
+
+    disposeCommentDraftAttachments("slug-a");
+    revokeSpy.mockRestore();
   });
 });
