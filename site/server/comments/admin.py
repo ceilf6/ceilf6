@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from django.contrib import admin
+from django.db.models import Count, QuerySet
 from django.http import HttpRequest
+from django.utils.html import format_html_join
 
+from comments.image_storage import SAFE_STORAGE_KEY_RE
 from comments.models import GUEST_DISPLAY_NAME, Comment
 from comments.permissions import can_delete_comment
 
@@ -29,6 +32,7 @@ class CommentAdmin(admin.ModelAdmin):
         "note_slug",
         "author_display",
         "body_preview",
+        "image_count_display",
         "created_at",
     )
     list_filter = ("note_slug", "created_at")
@@ -38,10 +42,14 @@ class CommentAdmin(admin.ModelAdmin):
         "note_slug",
         "author",
         "body",
+        "images_preview",
         "created_at",
         "parent",
         "reply_to",
     )
+
+    def get_queryset(self, request: HttpRequest) -> QuerySet[Comment]:
+        return super().get_queryset(request).annotate(_image_count=Count("images"))
 
     @admin.display(description="评论作者", ordering="author__display_name")
     def author_display(self, obj: Comment) -> str:
@@ -55,6 +63,30 @@ class CommentAdmin(admin.ModelAdmin):
         if len(single_line) <= BODY_PREVIEW_MAX_LENGTH:
             return single_line
         return f"{single_line[:BODY_PREVIEW_MAX_LENGTH]}…"
+
+    @admin.display(description="图片数", ordering="_image_count")
+    def image_count_display(self, obj: Comment) -> str:
+        count = int(getattr(obj, "_image_count", 0) or 0)
+        return f"{count} 张" if count > 0 else "—"
+
+    @admin.display(description="评论配图")
+    def images_preview(self, obj: Comment) -> str:
+        if obj.pk is None:
+            return "—"
+        safe_urls = [
+            f"/api/comments/images/{row.storage_key}"
+            for row in obj.images.all().order_by("sort_order", "id")
+            if SAFE_STORAGE_KEY_RE.fullmatch(row.storage_key)
+        ]
+        if not safe_urls:
+            return "—"
+        return format_html_join(
+            " ",
+            '<a href="{0}" target="_blank" rel="noopener noreferrer">'
+            '<img src="{0}" alt="" style="max-height:96px;max-width:140px;'
+            'border-radius:6px;vertical-align:middle;" /></a>',
+            ((url,) for url in safe_urls),
+        )
 
     def has_module_permission(self, request: HttpRequest) -> bool:
         if _is_active_comment_moderator(request.user):

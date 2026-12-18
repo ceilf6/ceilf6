@@ -171,6 +171,8 @@ class NoteCommentsCreateApiTests(TestCase):
             {
                 "id": comment.pk,
                 "body": "第一行\n第二行",
+                "bodyIsPlaceholder": False,
+                "images": [],
                 "createdAt": created_json["createdAt"],
                 "canDelete": False,
                 "author": {
