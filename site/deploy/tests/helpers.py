@@ -182,6 +182,7 @@ if action in {{"start", "restart"}}:
         "DJANGO_DEBUG": "false",
         "WANGJINGHONG_MAINTENANCE_FILE": str(APP_ROOT / "shared" / ".maintenance"),
         "SQLITE_PATH": str(VAR_DIR / "db.sqlite3"),
+        "SQLITE_BACKUPS_PATH": str(VAR_DIR / "backups"),
         "DJANGO_CACHE_PATH": str(VAR_DIR / "cache"),
         "EMAIL_FILE_PATH": str(VAR_DIR / "mail"),
     }})

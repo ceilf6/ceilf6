@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
 from django.utils import timezone
 
 from accounts.avatar import resolve_avatar_color
-from comments.models import GUEST_DISPLAY_NAME, Comment
+from comments.models import GUEST_DISPLAY_NAME, Comment, CommentImage
 from comments.permissions import can_delete_comment
 
 
@@ -61,11 +62,60 @@ def serialize_reply_target(comment: Comment) -> dict[str, Any] | None:
     }
 
 
-def serialize_comment(comment: Comment, *, viewer: Any) -> dict[str, Any]:
+def serialize_comment_image(image: CommentImage) -> dict[str, Any]:
+    """Serialize a bound comment image without exposing internal `upload_token`."""
+    return {
+        "id": image.public_id,
+        "url": f"/api/comments/images/{image.storage_key}",
+        "width": image.width,
+        "height": image.height,
+    }
+
+
+def load_images_by_comment_ids(
+    comment_ids: Collection[int],
+) -> dict[int, list[dict[str, Any]]]:
+    """Batch-load serialized image attachments for the given comment IDs in one query."""
+    if not comment_ids:
+        return {}
+
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    rows = (
+        CommentImage.objects.filter(comment_id__in=comment_ids)
+        .only(
+            "comment_id",
+            "public_id",
+            "storage_key",
+            "width",
+            "height",
+            "sort_order",
+            "id",
+        )
+        .order_by("sort_order", "id")
+    )
+    for row in rows:
+        if row.comment_id is None:
+            continue
+        grouped.setdefault(row.comment_id, []).append(serialize_comment_image(row))
+    return grouped
+
+
+def serialize_comment(
+    comment: Comment,
+    *,
+    viewer: Any,
+    images_by_comment_id: Mapping[int, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
     """Serialize the base comment shape shared by root comments and replies."""
+    images: list[dict[str, Any]] = []
+    if images_by_comment_id is not None and comment.pk is not None:
+        images = list(images_by_comment_id.get(comment.pk, []))
+
     return {
         "id": comment.pk,
         "body": comment.body,
+        "bodyIsPlaceholder": bool(getattr(comment, "body_is_placeholder", False)),
+        "images": images,
         "createdAt": format_utc_iso(comment.created_at),
         "canDelete": can_delete_comment(viewer, comment),
         "author": serialize_comment_author(comment),
@@ -80,15 +130,22 @@ def serialize_root_comment(
     viewer: Any,
     reply_count: int,
     latest_reply: Comment | None,
+    images_by_comment_id: Mapping[int, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Serialize a root comment: the base shape plus its reply summary.
 
     `latestReply` is serialized with the base shape only (single level).
     """
-    payload = serialize_comment(comment, viewer=viewer)
+    payload = serialize_comment(
+        comment, viewer=viewer, images_by_comment_id=images_by_comment_id
+    )
     payload["replyCount"] = reply_count
     payload["latestReply"] = (
-        serialize_comment(latest_reply, viewer=viewer)
+        serialize_comment(
+            latest_reply,
+            viewer=viewer,
+            images_by_comment_id=images_by_comment_id,
+        )
         if latest_reply is not None
         else None
     )

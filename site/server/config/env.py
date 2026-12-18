@@ -86,6 +86,11 @@ class RuntimeSettings:
     tokensig_feishu_verification_tokens: tuple[str, ...]
     creation_enabled: bool
     creation_disable_file: Path | None
+    comment_images_enabled: bool
+    comment_images_disable_file: Path | None
+    allow_guest_comment_images: bool
+    comment_images_dir: Path
+    sqlite_backups_dir: Path
 
 
 def load_dotenv_file(
@@ -278,12 +283,14 @@ def resolve_runtime_settings(
     raw_sqlite = environ.get("SQLITE_PATH", "").strip()
     if raw_sqlite == ":memory:":
         sqlite_name: str | Path = ":memory:"
+        sqlite_parent = (base_dir / "var").resolve()
     else:
         sqlite_path = _resolve_path(
             base_dir, raw_sqlite, Path("var") / "db.sqlite3"
         )
         sqlite_path.parent.mkdir(parents=True, exist_ok=True)
         sqlite_name = sqlite_path
+        sqlite_parent = sqlite_path.parent
 
     raw_cache_path = environ.get("DJANGO_CACHE_PATH", "").strip()
     if raw_cache_path == ":memory:":
@@ -455,6 +462,39 @@ def resolve_runtime_settings(
     else:
         creation_disable_file = None
 
+    comment_images_enabled = parse_env_bool(
+        environ, "COMMENT_IMAGES_ENABLED", default=True
+    )
+    raw_cimg_disable = environ.get("COMMENT_IMAGES_DISABLE_FILE", "").strip()
+    if raw_cimg_disable:
+        comment_images_disable_file: Path | None = _resolve_path(
+            base_dir, raw_cimg_disable, Path(".comment-images-disabled")
+        )
+    elif base_dir.parent.parent.name == "releases":
+        comment_images_disable_file = (
+            base_dir.parent.parent.parent
+            / "shared"
+            / ".comment-images-disabled"
+        )
+    else:
+        comment_images_disable_file = None
+
+    allow_guest_comment_images = parse_env_bool(
+        environ, "ALLOW_GUEST_COMMENT_IMAGES", default=True
+    )
+    raw_cimg_dir = environ.get("COMMENT_IMAGES_PATH", "").strip()
+    comment_images_dir = (
+        _resolve_path(base_dir, raw_cimg_dir, Path("var") / "comment-images")
+        if raw_cimg_dir
+        else (sqlite_parent / "comment-images").resolve()
+    )
+    raw_backups_dir = environ.get("SQLITE_BACKUPS_PATH", "").strip()
+    sqlite_backups_dir = (
+        _resolve_path(base_dir, raw_backups_dir, Path("var") / "backups")
+        if raw_backups_dir
+        else (sqlite_parent / "backups").resolve()
+    )
+
     return RuntimeSettings(
         debug=debug,
         secret_key=secret_key,
@@ -485,4 +525,9 @@ def resolve_runtime_settings(
         tokensig_feishu_verification_tokens=tokensig_feishu_verification_tokens,
         creation_enabled=creation_enabled,
         creation_disable_file=creation_disable_file,
+        comment_images_enabled=comment_images_enabled,
+        comment_images_disable_file=comment_images_disable_file,
+        allow_guest_comment_images=allow_guest_comment_images,
+        comment_images_dir=comment_images_dir,
+        sqlite_backups_dir=sqlite_backups_dir,
     )

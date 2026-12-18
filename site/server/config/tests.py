@@ -1279,3 +1279,102 @@ class WsgiEntrypointTests(SimpleTestCase):
                 msg=f"prod gunicorn failed:\n{prod_proc.stdout}\n{prod_proc.stderr}",
             )
             self.assertFalse(prod_mail_dir.exists())
+
+    def test_comment_images_and_backups_runtime_settings_resolution(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="ceilf6-cimg-env-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            nested_sqlite = tmp_path / "var" / "db" / "live.sqlite3"
+            rt_default = resolve_runtime_settings(
+                {
+                    "DJANGO_DEBUG": "true",
+                    "SQLITE_PATH": str(nested_sqlite),
+                },
+                base_dir=tmp_path,
+            )
+            self.assertTrue(rt_default.comment_images_enabled)
+            self.assertTrue(rt_default.allow_guest_comment_images)
+            self.assertIsNone(rt_default.comment_images_disable_file)
+            self.assertEqual(
+                rt_default.comment_images_dir,
+                (nested_sqlite.parent / "comment-images").resolve(),
+            )
+            self.assertEqual(
+                rt_default.sqlite_backups_dir,
+                (nested_sqlite.parent / "backups").resolve(),
+            )
+
+            release_server_dir = tmp_path / "app" / "releases" / "rel-1" / "server"
+            release_server_dir.mkdir(parents=True)
+            explicit_cimg = tmp_path / "var" / "custom-cimg"
+            explicit_backups = tmp_path / "var" / "backups"
+            rt_release = resolve_runtime_settings(
+                {
+                    "DJANGO_DEBUG": "true",
+                    "SQLITE_PATH": str(nested_sqlite),
+                    "COMMENT_IMAGES_ENABLED": "false",
+                    "ALLOW_GUEST_COMMENT_IMAGES": "false",
+                    "COMMENT_IMAGES_PATH": str(explicit_cimg),
+                    "SQLITE_BACKUPS_PATH": str(explicit_backups),
+                },
+                base_dir=release_server_dir,
+            )
+            self.assertFalse(rt_release.comment_images_enabled)
+            self.assertFalse(rt_release.allow_guest_comment_images)
+            self.assertEqual(
+                rt_release.comment_images_disable_file,
+                tmp_path / "app" / "shared" / ".comment-images-disabled",
+            )
+            self.assertEqual(rt_release.comment_images_dir, explicit_cimg.resolve())
+            self.assertEqual(rt_release.sqlite_backups_dir, explicit_backups.resolve())
+
+    def test_dynamic_route_middleware_preserves_private_cache_control_only_when_opted_in_on_200_304(
+        self,
+    ) -> None:
+        from django.http import HttpRequest, HttpResponse
+        from config.middleware import DynamicRouteNoStoreMiddleware
+
+        req = HttpRequest()
+        req.path_info = "/api/comments/images/0123456789abcdef0123456789abcdef.webp"
+
+        def ok_opted_in(_r: HttpRequest) -> HttpResponse:
+            resp = HttpResponse(b"webp", status=200, content_type="image/webp")
+            resp["Cache-Control"] = "private, max-age=3600"
+            resp._preserve_private_cache_control = True  # type: ignore[attr-defined]
+            return resp
+
+        def not_modified_opted_in(_r: HttpRequest) -> HttpResponse:
+            resp = HttpResponse(status=304)
+            resp["Cache-Control"] = "private, max-age=3600"
+            resp._preserve_private_cache_control = True  # type: ignore[attr-defined]
+            return resp
+
+        def not_found_opted_in(_r: HttpRequest) -> HttpResponse:
+            resp = HttpResponse(b"{}", status=404, content_type="application/json")
+            resp["Cache-Control"] = "private, max-age=3600"
+            resp._preserve_private_cache_control = True  # type: ignore[attr-defined]
+            return resp
+
+        def public_accident_opted_in(_r: HttpRequest) -> HttpResponse:
+            resp = HttpResponse(b"webp", status=200, content_type="image/webp")
+            resp["Cache-Control"] = "public, max-age=3600"
+            resp._preserve_private_cache_control = True  # type: ignore[attr-defined]
+            return resp
+
+        self.assertEqual(
+            DynamicRouteNoStoreMiddleware(ok_opted_in)(req)["Cache-Control"],
+            "private, max-age=3600",
+        )
+        self.assertEqual(
+            DynamicRouteNoStoreMiddleware(not_modified_opted_in)(req)["Cache-Control"],
+            "private, max-age=3600",
+        )
+        self.assertEqual(
+            DynamicRouteNoStoreMiddleware(not_found_opted_in)(req)["Cache-Control"],
+            NO_STORE_CACHE_CONTROL,
+        )
+        self.assertEqual(
+            DynamicRouteNoStoreMiddleware(public_accident_opted_in)(req)["Cache-Control"],
+            NO_STORE_CACHE_CONTROL,
+        )

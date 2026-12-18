@@ -208,7 +208,12 @@ class NoteCommentsListApiTests(TestCase):
         self.assertEqual(empty_res.status_code, 200)
         self.assertEqual(
             empty_res.json(),
-            {"items": [], "nextBefore": None, "repliesEnabled": True},
+            {
+                "items": [],
+                "nextBefore": None,
+                "repliesEnabled": True,
+                "imagesEnabled": True,
+            },
         )
 
         for idx in range(20):
@@ -589,6 +594,11 @@ class NoteCommentsReplySummaryApiTests(TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(
             res.json(),
-            {"items": [], "nextBefore": None, "repliesEnabled": True},
+            {
+                "items": [],
+                "nextBefore": None,
+                "repliesEnabled": True,
+                "imagesEnabled": True,
+            },
         )
 

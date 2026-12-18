@@ -23,6 +23,7 @@ from accounts.avatar import (
 )
 from accounts.forms import ProfileSettingsForm
 from accounts.models import User
+from comments.capabilities import is_guest_comment_images_allowed
 from config.http import json_no_store
 
 ALLOWED_ME_METHODS = ("GET", "HEAD")
@@ -44,6 +45,7 @@ def me_view(request: HttpRequest) -> JsonResponse:
 
     csrf_token = get_token(request)
     guest_comments_allowed = bool(settings.ALLOW_GUEST_COMMENTS)
+    guest_comment_images_allowed = is_guest_comment_images_allowed()
     user = request.user
     if not user.is_authenticated or not user.is_active:
         return json_no_store(
@@ -51,6 +53,7 @@ def me_view(request: HttpRequest) -> JsonResponse:
                 "user": None,
                 "csrfToken": csrf_token,
                 "guestCommentsAllowed": guest_comments_allowed,
+                "guestCommentImagesAllowed": guest_comment_images_allowed,
             },
             status=200,
         )
@@ -71,6 +74,7 @@ def me_view(request: HttpRequest) -> JsonResponse:
             },
             "csrfToken": csrf_token,
             "guestCommentsAllowed": guest_comments_allowed,
+            "guestCommentImagesAllowed": guest_comment_images_allowed,
         },
         status=200,
     )

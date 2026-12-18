@@ -13,6 +13,8 @@ from accounts.views import (
 )
 from analytics.views import collect_view
 from comments.views import (
+    comment_image_file_view,
+    comment_images_upload_view,
     comment_replies_view,
     delete_comment_view,
     note_comments_view,
@@ -34,6 +36,16 @@ urlpatterns = [
         "api/notes/<str:slug>/comments/",
         note_comments_view,
         name="api-note-comments",
+    ),
+    path(
+        "api/comments/images/",
+        comment_images_upload_view,
+        name="api-comment-images-upload",
+    ),
+    path(
+        "api/comments/images/<str:filename>",
+        comment_image_file_view,
+        name="api-comment-image-file",
     ),
     path(
         "api/comments/<str:comment_id>/replies/",

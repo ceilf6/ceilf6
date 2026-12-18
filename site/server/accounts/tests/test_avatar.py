@@ -206,9 +206,15 @@ class AvatarMigrationAndSettingsIntegrationTests(TestCase):
         payload = anon_res.json()
         self.assertEqual(
             set(payload.keys()),
-            {"user", "csrfToken", "guestCommentsAllowed"},
+            {
+                "user",
+                "csrfToken",
+                "guestCommentsAllowed",
+                "guestCommentImagesAllowed",
+            },
         )
         self.assertIsNone(payload["user"])
+        self.assertTrue(payload["guestCommentImagesAllowed"])
         self.assertNotIn("avatarColor", anon_res.content.decode("utf-8"))
 
     def test_selecting_preset_colors_persists_updates_me_and_uses_minimal_update_fields(

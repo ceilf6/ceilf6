@@ -20,6 +20,15 @@ def is_dynamic_route(path_info: str) -> bool:
     return False
 
 
+def _has_strict_private_cache_control(raw_header: str) -> bool:
+    directives = {
+        part.split("=", 1)[0].strip().lower()
+        for part in raw_header.split(",")
+        if part.strip()
+    }
+    return "private" in directives and "public" not in directives
+
+
 class DynamicRouteNoStoreMiddleware:
     """Ensure /accounts/*, /api/*, and admin responses bypass shared/CDN caches."""
 
@@ -31,6 +40,14 @@ class DynamicRouteNoStoreMiddleware:
     def __call__(self, request: HttpRequest) -> HttpResponseBase:
         response = self.get_response(request)
         if is_dynamic_route(request.path_info):
-            response["Cache-Control"] = NO_STORE_CACHE_CONTROL
-            patch_vary_headers(response, ("Cookie",))
+            preserve_private = (
+                getattr(response, "_preserve_private_cache_control", False) is True
+                and response.status_code in (200, 304)
+                and _has_strict_private_cache_control(
+                    response.get("Cache-Control", "")
+                )
+            )
+            if not preserve_private:
+                response["Cache-Control"] = NO_STORE_CACHE_CONTROL
+                patch_vary_headers(response, ("Cookie",))
         return response

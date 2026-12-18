@@ -139,3 +139,31 @@ def consume_comment_rate_limit(
         cache_alias="default",
         lock_name=".comments_ratelimit.lock",
     )
+
+
+def consume_comment_image_rate_limit(
+    request: HttpRequest, *, user_id: int | None
+) -> tuple[bool, int]:
+    """Atomically check and consume comment image upload buckets in a dedicated namespace."""
+    limits_cfg = getattr(settings, "COMMENT_IMAGE_UPLOAD_RATE_LIMITS", None) or {}
+    if not limits_cfg:
+        return True, 0
+
+    client_ip = get_client_ip(request)
+    buckets: list[tuple[str, str, int, int]] = []
+    if user_id is None:
+        for limit, window in sorted_rate_limit_rules(limits_cfg.get("guest_ip", ())):
+            buckets.append(("guest_ip", client_ip, limit, window))
+    else:
+        for limit, window in sorted_rate_limit_rules(limits_cfg.get("member_user", ())):
+            buckets.append(("member_user", str(user_id), limit, window))
+        for limit, window in sorted_rate_limit_rules(limits_cfg.get("member_ip", ())):
+            buckets.append(("member_ip", client_ip, limit, window))
+
+    return consume_rate_limit(
+        request=request,
+        buckets=buckets,
+        key_prefix="comments_img_rl",
+        cache_alias="default",
+        lock_name=".comments_img_ratelimit.lock",
+    )

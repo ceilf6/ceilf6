@@ -204,6 +204,27 @@ def build_runtime_env(
     env["SQLITE_PATH"] = str(sqlite_path)
     env["DJANGO_CACHE_PATH"] = str(cache_path)
     env["EMAIL_FILE_PATH"] = str(mail_path)
+    raw_cimg = parsed_env.get("COMMENT_IMAGES_PATH", "").strip()
+    if not raw_cimg:
+        raw_cimg = str(sqlite_path.parent / "comment-images")
+    comment_images_path, _ = _confinement_to_deploy_error(
+        _fs.extract_var_rel_parts,
+        "COMMENT_IMAGES_PATH",
+        raw_cimg,
+        var_dir=var_dir,
+        anchored_var=anchored_var,
+    )
+    for other_label, other_p in (
+        ("SQLITE_PATH", sqlite_path),
+        ("DJANGO_CACHE_PATH", cache_path),
+        ("EMAIL_FILE_PATH", mail_path),
+    ):
+        if _fs._trees_overlap(comment_images_path, other_p):
+            raise DeployError(
+                f"COMMENT_IMAGES_PATH ({comment_images_path}) must not overlap {other_label} ({other_p})."
+            )
+    env["COMMENT_IMAGES_PATH"] = str(comment_images_path)
+    env["SQLITE_BACKUPS_PATH"] = str(anchored_var / "backups")
     return env, sqlite_path, cache_path, mail_path
 
 
@@ -214,6 +235,7 @@ def prepare_var_dirs(
     cache_path: Path,
     email_file_path: Path,
     service_user: str,
+    comment_images_path: Path | None = None,
 ) -> tuple[str | None, tuple[int, int] | None]:
     return _confinement_to_deploy_error(
         _fs.prepare_var_dirs_nofollow,
@@ -222,6 +244,7 @@ def prepare_var_dirs(
         cache_path=cache_path,
         email_file_path=email_file_path,
         service_user=service_user,
+        comment_images_path=comment_images_path,
     )
 
 

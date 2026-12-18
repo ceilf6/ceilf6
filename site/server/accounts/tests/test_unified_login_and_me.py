@@ -556,3 +556,38 @@ class CurrentSessionMeApiTests(TestCase):
         user_obj.is_active = False
         user_obj.save(update_fields=["is_active"])
         self.assertIsNone(self.client.get("/api/me/").json()["user"])
+
+    def test_me_endpoint_exposes_guest_comment_images_allowed_with_kill_switch_and_toggles(
+        self,
+    ) -> None:
+        import tempfile
+        from pathlib import Path
+
+        self.assertTrue(self.client.get("/api/me/").json()["guestCommentImagesAllowed"])
+
+        with override_settings(ALLOW_GUEST_COMMENT_IMAGES=False):
+            self.assertTrue(self.client.get("/api/me/").json()["guestCommentsAllowed"])
+            self.assertFalse(
+                self.client.get("/api/me/").json()["guestCommentImagesAllowed"]
+            )
+
+        with override_settings(ALLOW_GUEST_COMMENTS=False, ALLOW_GUEST_COMMENT_IMAGES=True):
+            self.assertFalse(
+                self.client.get("/api/me/").json()["guestCommentImagesAllowed"]
+            )
+
+        with override_settings(COMMENT_IMAGES_ENABLED=False):
+            self.assertFalse(
+                self.client.get("/api/me/").json()["guestCommentImagesAllowed"]
+            )
+
+        with tempfile.TemporaryDirectory(prefix="cimg-kill-") as tmp:
+            kill_file = Path(tmp) / ".comment-images-disabled"
+            with override_settings(COMMENT_IMAGES_DISABLE_FILE=kill_file):
+                self.assertTrue(
+                    self.client.get("/api/me/").json()["guestCommentImagesAllowed"]
+                )
+                kill_file.write_text("1", encoding="utf-8")
+                self.assertFalse(
+                    self.client.get("/api/me/").json()["guestCommentImagesAllowed"]
+                )

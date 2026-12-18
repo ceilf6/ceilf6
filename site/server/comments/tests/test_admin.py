@@ -145,3 +145,76 @@ class CommentAdminModerationTests(TestCase):
             del_res = owner_client.post(delete_url, data={"post": "yes"})
             self.assertEqual(del_res.status_code, 302)
             self.assertFalse(Comment.objects.filter(pk=target.pk).exists())
+
+    def test_admin_displays_image_counts_safe_thumbnails_and_bulk_deletes_disk_files(
+        self,
+    ) -> None:
+        from pathlib import Path
+        from django.conf import settings
+        from comments.image_storage import sanitize_and_store_comment_image
+        from comments.models import CommentImage, IMAGE_ONLY_BODY_PLACEHOLDER
+        from comments.tests.test_image_storage import _make_png_bytes
+
+        owner_client = Client()
+        owner_client.force_login(self.owner)
+        root_dir = Path(settings.COMMENT_IMAGES_ROOT)
+
+        c1 = Comment.objects.create(
+            note_slug="harness-cold-start",
+            body=IMAGE_ONLY_BODY_PLACEHOLDER,
+            body_is_placeholder=True,
+        )
+        c2 = Comment.objects.create(
+            note_slug="harness-cold-start",
+            body="带图留言二",
+        )
+        m1 = sanitize_and_store_comment_image(_make_png_bytes(), root_dir=root_dir)
+        m2 = sanitize_and_store_comment_image(_make_png_bytes(), root_dir=root_dir)
+        img1 = CommentImage.objects.create(
+            comment=c1,
+            note_slug="harness-cold-start",
+            upload_token="1" * 32,
+            public_id=m1.public_id,
+            storage_key=m1.storage_key,
+            width=m1.width,
+            height=m1.height,
+            size_bytes=m1.size_bytes,
+            sort_order=0,
+        )
+        img2 = CommentImage.objects.create(
+            comment=c2,
+            note_slug="harness-cold-start",
+            upload_token="2" * 32,
+            public_id=m2.public_id,
+            storage_key=m2.storage_key,
+            width=m2.width,
+            height=m2.height,
+            size_bytes=m2.size_bytes,
+            sort_order=0,
+        )
+
+        changelist_url = reverse("admin:comments_comment_changelist")
+        list_res = owner_client.get(changelist_url)
+        self.assertEqual(list_res.status_code, 200)
+        self.assertContains(list_res, "1 张")
+
+        detail_res = owner_client.get(
+            reverse("admin:comments_comment_change", args=[c1.pk])
+        )
+        self.assertEqual(detail_res.status_code, 200)
+        self.assertContains(detail_res, f"/api/comments/images/{img1.storage_key}")
+
+        # Bulk delete via Admin action cleans up all disk files on commit
+        with self.captureOnCommitCallbacks(execute=True):
+            bulk_res = owner_client.post(
+                changelist_url,
+                data={
+                    "action": "delete_selected",
+                    "_selected_action": [str(c1.pk), str(c2.pk)],
+                    "post": "yes",
+                },
+            )
+        self.assertEqual(bulk_res.status_code, 302)
+        self.assertFalse(Comment.objects.filter(pk__in=[c1.pk, c2.pk]).exists())
+        self.assertFalse((root_dir / img1.storage_key).exists())
+        self.assertFalse((root_dir / img2.storage_key).exists())

@@ -411,7 +411,12 @@ class CommentReplyRootListTests(TestCase):
         self.assertEqual(empty_res.status_code, 200)
         self.assertEqual(
             empty_res.json(),
-            {"items": [], "nextBefore": None, "repliesEnabled": True},
+            {
+                "items": [],
+                "nextBefore": None,
+                "repliesEnabled": True,
+                "imagesEnabled": True,
+            },
         )
 
 

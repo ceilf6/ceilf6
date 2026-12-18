@@ -2,35 +2,97 @@
 
 from __future__ import annotations
 
+import contextlib
+from datetime import timedelta
 import json
+import os
+import secrets
 import unicodedata
 from typing import Any
 
 from allauth.account.models import EmailAddress
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.core.exceptions import RequestDataTooBig, ValidationError
+from django.core.exceptions import (
+    RequestDataTooBig,
+    TooManyFieldsSent,
+    TooManyFilesSent,
+    ValidationError,
+)
 from django.db import IntegrityError, transaction
-from django.db.models import Count, OuterRef, Q, Subquery
-from django.http import HttpRequest, HttpResponse, JsonResponse, RawPostDataException
+from django.db.models import Count, Exists, OuterRef, Q, Subquery
+from django.http import (
+    FileResponse,
+    HttpRequest,
+    HttpResponse,
+    JsonResponse,
+    RawPostDataException,
+)
+from django.http.multipartparser import MultiPartParserError
+from django.utils import timezone
+from django.utils.http import parse_etags
 from django.views.decorators.csrf import csrf_exempt, csrf_protect
 
-from comments.models import MAX_COMMENT_BODY_LENGTH, Comment
+from comments.capabilities import (
+    is_comment_images_enabled,
+    is_guest_comment_images_allowed,
+)
+from comments.image_storage import (
+    MAX_COMMENT_IMAGE_BYTES,
+    MAX_IMAGES_PER_COMMENT,
+    MAX_IMAGE_UPLOAD_REQUEST_BYTES,
+    MAX_PENDING_IMAGES_PER_MEMBER,
+    SAFE_IMAGE_TOKEN_RE,
+    SAFE_STORAGE_KEY_RE,
+    STAGED_IMAGE_TTL_SECONDS,
+    CommentImageValidationError,
+    comment_image_file_exists,
+    comment_image_upload_shared_lock,
+    delete_comment_image_file,
+    open_comment_image_fd,
+    sanitize_and_store_comment_image,
+)
+from comments.models import (
+    IMAGE_ONLY_BODY_PLACEHOLDER,
+    MAX_COMMENT_BODY_LENGTH,
+    Comment,
+    CommentImage,
+    cleanup_orphan_comment_images,
+)
 from comments.permissions import can_delete_comment
-from comments.ratelimit import consume_comment_rate_limit
-from comments.serializers import serialize_comment, serialize_root_comment
+from comments.ratelimit import (
+    consume_comment_image_rate_limit,
+    consume_comment_rate_limit,
+)
+from comments.serializers import (
+    load_images_by_comment_ids,
+    serialize_comment,
+    serialize_comment_image,
+    serialize_root_comment,
+)
 from comments.slugs import get_valid_note_slugs
 from config.http import empty_no_store, json_no_store
 
 ALLOWED_COMMENTS_METHODS = ("GET", "HEAD", "POST")
 ALLOWED_REPLIES_METHODS = ("GET", "HEAD")
+ALLOWED_IMAGE_READ_METHODS = ("GET", "HEAD")
+ALLOWED_IMAGE_UPLOAD_FORM_KEYS = frozenset({"slug", "expectedAuthorKind"})
+COMMENT_IMAGE_PRIVATE_CACHE_CONTROL = "private, max-age=3600"
+COMMENT_IMAGE_CSP = "default-src 'none'; sandbox"
 PAGE_SIZE = 20
 REPLY_PAGE_SIZE = 20
 MAX_SQLITE_INT64 = (1 << 63) - 1
 MAX_SQLITE_INT64_DIGITS = 19
 MAX_COMMENT_REQUEST_BYTES = 16_384
 ALLOWED_CREATE_KEYS = frozenset(
-    {"body", "expectedAuthorKind", "website", "parentId", "replyToId"}
+    {
+        "body",
+        "expectedAuthorKind",
+        "website",
+        "parentId",
+        "replyToId",
+        "imageTokens",
+    }
 )
 ALLOWED_DELETE_KEYS = frozenset({"expectedReplyCount"})
 REQUIRED_CREATE_KEYS = frozenset({"body", "expectedAuthorKind"})
@@ -58,6 +120,7 @@ _COMMENT_ONLY_FIELDS: tuple[str, ...] = (
     "note_slug",
     "author_id",
     "body",
+    "body_is_placeholder",
     "created_at",
     "parent_id",
     "reply_to_id",
@@ -197,16 +260,18 @@ def _parse_create_payload(
     return payload, None
 
 
-def _clean_comment_body(raw_body: Any) -> tuple[str, str | None]:
+def _clean_comment_body(
+    raw_body: Any, *, allow_empty: bool = False
+) -> tuple[str, bool, str | None]:
     if not isinstance(raw_body, str):
-        return "", "评论内容格式无效。"
+        return "", False, "评论内容格式无效。"
 
     normalized = raw_body.replace("\r\n", "\n").replace("\r", "\n")
     for ch in normalized:
         if ch in ("\n", "\t") or ch in ALLOWED_EMOJI_JOINERS:
             continue
         if ch == "\x00" or unicodedata.category(ch) in FORBIDDEN_BODY_CATEGORIES:
-            return "", "评论内容包含不支持的控制字符或不可见字符。"
+            return "", False, "评论内容包含不支持的控制字符或不可见字符。"
 
     cleaned = normalized.strip()
     visible = "".join(
@@ -215,10 +280,71 @@ def _clean_comment_body(raw_body: Any) -> tuple[str, str | None]:
         if not ch.isspace() and ch not in ALLOWED_EMOJI_JOINERS
     )
     if len(cleaned) < 1 or not visible:
-        return "", "评论内容不能为空。"
+        if allow_empty:
+            return "", True, None
+        return "", False, "评论内容不能为空。"
     if len(cleaned) > MAX_COMMENT_BODY_LENGTH:
-        return "", f"评论内容不能超过 {MAX_COMMENT_BODY_LENGTH} 个字符。"
-    return cleaned, None
+        return "", False, f"评论内容不能超过 {MAX_COMMENT_BODY_LENGTH} 个字符。"
+    return cleaned, False, None
+
+
+def _parse_image_tokens(
+    payload: dict[str, Any],
+) -> tuple[list[str] | None, JsonResponse | None]:
+    if "imageTokens" not in payload:
+        return [], None
+
+    raw_tokens = payload["imageTokens"]
+    if (
+        not isinstance(raw_tokens, list)
+        or len(raw_tokens) > MAX_IMAGES_PER_COMMENT
+    ):
+        return (
+            None,
+            json_no_store(
+                {
+                    "code": "invalid_images",
+                    "message": f"单条评论最多附带 {MAX_IMAGES_PER_COMMENT} 张有效图片。",
+                    "invalidTokens": [],
+                },
+                status=400,
+            ),
+        )
+
+    seen: set[str] = set()
+    bad_tokens: list[str] = []
+    cleaned_tokens: list[str] = []
+    has_non_str = False
+    for entry in raw_tokens:
+        if not isinstance(entry, str):
+            has_non_str = True
+            continue
+        if not SAFE_IMAGE_TOKEN_RE.fullmatch(entry) or entry in seen:
+            if entry not in bad_tokens:
+                bad_tokens.append(entry)
+            continue
+        seen.add(entry)
+        cleaned_tokens.append(entry)
+
+    if has_non_str or bad_tokens:
+        return (
+            None,
+            json_no_store(
+                {
+                    "code": "invalid_images",
+                    "message": "图片暂存凭据格式无效或包含重复项。",
+                    "invalidTokens": bad_tokens,
+                },
+                status=400,
+            ),
+        )
+    return cleaned_tokens, None
+
+
+class _ImageBindConflictError(Exception):
+    def __init__(self, token: str) -> None:
+        super().__init__(token)
+        self.token = token
 
 
 def _rate_limited_response(retry_after: int) -> JsonResponse:
@@ -231,6 +357,38 @@ def _rate_limited_response(retry_after: int) -> JsonResponse:
     )
     response["Retry-After"] = str(retry_after)
     return response
+
+
+def _image_rate_limited_response(retry_after: int) -> JsonResponse:
+    response = json_no_store(
+        {
+            "code": "rate_limited",
+            "message": "图片上传过于频繁，请稍后再试。",
+        },
+        status=429,
+    )
+    response["Retry-After"] = str(retry_after)
+    return response
+
+
+def _comment_images_disabled_response() -> JsonResponse:
+    return json_no_store(
+        {
+            "code": "comment_images_disabled",
+            "message": "当前暂不支持发送评论图片。",
+        },
+        status=503,
+    )
+
+
+def _guest_comment_images_disabled_response() -> JsonResponse:
+    return json_no_store(
+        {
+            "code": "guest_comment_images_disabled",
+            "message": "当前已暂停未登录访客上传评论图片，请登录后操作。",
+        },
+        status=403,
+    )
 
 
 def _list_note_comments_view(request: HttpRequest, slug: str) -> JsonResponse:
@@ -268,6 +426,9 @@ def _list_note_comments_view(request: HttpRequest, slug: str) -> JsonResponse:
                     .order_by("-pk")
                     .values("pk")[:1]
                 ),
+                has_images=Exists(
+                    CommentImage.objects.filter(comment_id=OuterRef("pk"))
+                ),
             )
             .only(*_COMMENT_ONLY_FIELDS)
             .order_by("-pk")
@@ -290,8 +451,24 @@ def _list_note_comments_view(request: HttpRequest, slug: str) -> JsonResponse:
                 row.pk: row
                 for row in Comment.objects.filter(pk__in=latest_reply_ids)
                 .select_related("author", "reply_to__author")
+                .annotate(
+                    has_images=Exists(
+                        CommentImage.objects.filter(comment_id=OuterRef("pk"))
+                    )
+                )
                 .only(*_COMMENT_ONLY_FIELDS)
             }
+
+        image_owner_ids = [
+            row.pk
+            for row in (*page_rows, *latest_rows.values())
+            if getattr(row, "has_images", False)
+        ]
+        images_by_comment_id = (
+            load_images_by_comment_ids(image_owner_ids)
+            if image_owner_ids
+            else {}
+        )
 
         items = [
             serialize_root_comment(
@@ -299,6 +476,7 @@ def _list_note_comments_view(request: HttpRequest, slug: str) -> JsonResponse:
                 viewer=viewer,
                 reply_count=row.reply_count,
                 latest_reply=latest_rows.get(row.latest_reply_id),
+                images_by_comment_id=images_by_comment_id,
             )
             for row in page_rows
         ]
@@ -308,6 +486,7 @@ def _list_note_comments_view(request: HttpRequest, slug: str) -> JsonResponse:
             "items": items,
             "nextBefore": next_before,
             "repliesEnabled": True,
+            "imagesEnabled": is_comment_images_enabled(),
         },
         status=200,
     )
@@ -343,6 +522,14 @@ def _create_note_comment_view(request: HttpRequest, slug: str) -> JsonResponse:
             },
             status=400,
         )
+
+    image_tokens, tokens_error = _parse_image_tokens(payload)
+    if tokens_error is not None or image_tokens is None:
+        assert tokens_error is not None
+        return tokens_error
+
+    if image_tokens and not is_comment_images_enabled():
+        return _comment_images_disabled_response()
 
     user = request.user
     if user.is_authenticated and user.is_active:
@@ -381,6 +568,9 @@ def _create_note_comment_view(request: HttpRequest, slug: str) -> JsonResponse:
             status=403,
         )
 
+    if actual_kind == "guest" and image_tokens and not is_guest_comment_images_allowed():
+        return _guest_comment_images_disabled_response()
+
     rate_limit_user_id = user.pk if actual_kind == "member" else None
     if "website" in payload:
         raw_website = payload["website"]
@@ -406,7 +596,9 @@ def _create_note_comment_view(request: HttpRequest, slug: str) -> JsonResponse:
                 status=400,
             )
 
-    cleaned_body, body_error = _clean_comment_body(payload["body"])
+    cleaned_body, is_placeholder, body_error = _clean_comment_body(
+        payload["body"], allow_empty=bool(image_tokens)
+    )
     if body_error is not None:
         return json_no_store(
             {
@@ -418,11 +610,11 @@ def _create_note_comment_view(request: HttpRequest, slug: str) -> JsonResponse:
 
     parent_id = payload.get("parentId")
     reply_to_id = payload.get("replyToId")
+    bound_image_payloads: list[dict[str, Any]] = []
 
     try:
-        # The whole write (target lookup, quota, validation, insert) runs in one
-        # BEGIN IMMEDIATE transaction so the reply target cannot disappear
-        # between the check and the insert.
+        # The whole write (target lookup, image token validation, quota, insert,
+        # and image binding) runs in one BEGIN IMMEDIATE transaction.
         with transaction.atomic():
             parent_row: Comment | None = None
             reply_to_row: Comment | None = None
@@ -453,7 +645,49 @@ def _create_note_comment_view(request: HttpRequest, slug: str) -> JsonResponse:
                     if reply_to_row is None or reply_to_row.parent_id != parent_id:
                         return _reply_target_not_found_response()
 
-            # A missing reply target must not consume the shared quota.
+            ordered_images: list[CommentImage] = []
+            if image_tokens:
+                staged_by_token = {
+                    img.upload_token: img
+                    for img in CommentImage.objects.filter(
+                        upload_token__in=image_tokens
+                    )
+                }
+                cutoff = timezone.now() - timedelta(
+                    seconds=STAGED_IMAGE_TTL_SECONDS
+                )
+                invalid_tokens: list[str] = []
+                for tok in image_tokens:
+                    img = staged_by_token.get(tok)
+                    if (
+                        img is None
+                        or img.comment_id is not None
+                        or img.note_slug != slug
+                        or img.created_at < cutoff
+                    ):
+                        invalid_tokens.append(tok)
+                        continue
+                    if img.uploader_id is not None and (
+                        actual_kind != "member" or img.uploader_id != user.pk
+                    ):
+                        invalid_tokens.append(tok)
+                        continue
+                    if not comment_image_file_exists(img.storage_key):
+                        invalid_tokens.append(tok)
+                        continue
+                    ordered_images.append(img)
+
+                if invalid_tokens:
+                    return json_no_store(
+                        {
+                            "code": "invalid_images",
+                            "message": "部分图片暂存已过期或无效，请重新上传后再试。",
+                            "invalidTokens": invalid_tokens,
+                        },
+                        status=400,
+                    )
+
+            # Missing targets or invalid staged images must not consume text quota.
             allowed, retry_after = consume_comment_rate_limit(
                 request, user_id=rate_limit_user_id
             )
@@ -461,10 +695,14 @@ def _create_note_comment_view(request: HttpRequest, slug: str) -> JsonResponse:
                 return _rate_limited_response(retry_after)
 
             author = user if actual_kind == "member" else None
+            stored_body = (
+                IMAGE_ONLY_BODY_PLACEHOLDER if is_placeholder else cleaned_body
+            )
             comment = Comment(
                 note_slug=slug,
                 author=author,
-                body=cleaned_body,
+                body=stored_body,
+                body_is_placeholder=is_placeholder,
                 parent=parent_row,
                 reply_to=reply_to_row,
             )
@@ -479,17 +717,49 @@ def _create_note_comment_view(request: HttpRequest, slug: str) -> JsonResponse:
                     status=400,
                 )
             comment.save()
+
+            for idx, img in enumerate(ordered_images):
+                updated = CommentImage.objects.filter(
+                    pk=img.pk, comment__isnull=True
+                ).update(comment_id=comment.pk, sort_order=idx)
+                if updated != 1:
+                    raise _ImageBindConflictError(img.upload_token)
+                img.comment_id = comment.pk
+                img.sort_order = idx
+                bound_image_payloads.append(serialize_comment_image(img))
+    except _ImageBindConflictError as exc:
+        return json_no_store(
+            {
+                "code": "invalid_images",
+                "message": "部分图片暂存已被使用或已过期，请重新上传后再试。",
+                "invalidTokens": [exc.token],
+            },
+            status=400,
+        )
     except IntegrityError:
         # The reply foreign keys are DEFERRABLE INITIALLY DEFERRED, so a
         # conflicting target only fails when the transaction commits.
         return _comment_not_found_response()
 
+    images_map = (
+        {comment.pk: bound_image_payloads}
+        if bound_image_payloads and comment.pk is not None
+        else None
+    )
     if comment.parent_id is None:
         payload_out = serialize_root_comment(
-            comment, viewer=user, reply_count=0, latest_reply=None
+            comment,
+            viewer=user,
+            reply_count=0,
+            latest_reply=None,
+            images_by_comment_id=images_map,
         )
     else:
-        payload_out = serialize_comment(comment, viewer=user)
+        payload_out = serialize_comment(
+            comment,
+            viewer=user,
+            images_by_comment_id=images_map,
+        )
 
     return json_no_store(
         payload_out,
@@ -549,7 +819,12 @@ def _list_comment_replies_view(request: HttpRequest, comment_id: str) -> JsonRes
                 )
             )
             .select_related("author", "reply_to__author")
-            .annotate(reply_count=Count("replies"))
+            .annotate(
+                reply_count=Count("replies"),
+                has_images=Exists(
+                    CommentImage.objects.filter(comment_id=OuterRef("pk"))
+                ),
+            )
             .only(*_COMMENT_ONLY_FIELDS)
             .order_by("-pk")
         )
@@ -568,6 +843,11 @@ def _list_comment_replies_view(request: HttpRequest, comment_id: str) -> JsonRes
         page_queryset = (
             Comment.objects.filter(parent_id=parsed_id)
             .select_related("author", "reply_to__author")
+            .annotate(
+                has_images=Exists(
+                    CommentImage.objects.filter(comment_id=OuterRef("pk"))
+                )
+            )
             .only(*_COMMENT_ONLY_FIELDS)
             .order_by("pk")
         )
@@ -578,13 +858,30 @@ def _list_comment_replies_view(request: HttpRequest, comment_id: str) -> JsonRes
         page_rows = fetched[:REPLY_PAGE_SIZE]
         next_after = page_rows[-1].pk if has_more and page_rows else None
 
+        image_owner_ids = [
+            row.pk
+            for row in (*summary_rows, *page_rows)
+            if getattr(row, "has_images", False)
+        ]
+        images_by_comment_id = (
+            load_images_by_comment_ids(image_owner_ids)
+            if image_owner_ids
+            else {}
+        )
+
         root_payload = serialize_root_comment(
             root_row,
             viewer=viewer,
             reply_count=root_row.reply_count,
             latest_reply=latest_reply,
+            images_by_comment_id=images_by_comment_id,
         )
-        items = [serialize_comment(row, viewer=viewer) for row in page_rows]
+        items = [
+            serialize_comment(
+                row, viewer=viewer, images_by_comment_id=images_by_comment_id
+            )
+            for row in page_rows
+        ]
 
     return json_no_store(
         {
@@ -800,3 +1097,346 @@ def delete_comment_view(
         return response
 
     return _delete_comment_post_view(request, comment_id)
+
+
+def _image_too_large_response() -> JsonResponse:
+    return json_no_store(
+        {
+            "code": "image_too_large",
+            "message": "单张图片不能超过 5 MB。",
+        },
+        status=413,
+    )
+
+
+def _image_not_found_response() -> JsonResponse:
+    return json_no_store(
+        {
+            "code": "image_not_found",
+            "message": "未找到对应的评论图片。",
+        },
+        status=404,
+    )
+
+
+@csrf_protect
+def _upload_comment_image_post_view(request: HttpRequest) -> JsonResponse:
+    if not is_comment_images_enabled():
+        return _comment_images_disabled_response()
+
+    raw_length = str(request.META.get("CONTENT_LENGTH", "") or "").strip()
+    try:
+        parsed_len = int(raw_length)
+    except ValueError:
+        parsed_len = -1
+    if parsed_len < 1 or parsed_len > MAX_IMAGE_UPLOAD_REQUEST_BYTES:
+        return _image_too_large_response()
+
+    if (request.content_type or "").lower() != "multipart/form-data":
+        return json_no_store(
+            {
+                "code": "invalid_payload",
+                "message": "请求格式必须为 multipart/form-data。",
+            },
+            status=400,
+        )
+
+    try:
+        post_data = request.POST
+        files_data = request.FILES
+    except RequestDataTooBig:
+        return _image_too_large_response()
+    except (
+        MultiPartParserError,
+        TooManyFieldsSent,
+        TooManyFilesSent,
+        RawPostDataException,
+    ):
+        return json_no_store(
+            {
+                "code": "invalid_payload",
+                "message": "图片上传表单格式无效。",
+            },
+            status=400,
+        )
+
+    if (
+        set(post_data.keys()) != ALLOWED_IMAGE_UPLOAD_FORM_KEYS
+        or len(post_data.getlist("slug")) != 1
+        or len(post_data.getlist("expectedAuthorKind")) != 1
+        or set(files_data.keys()) != {"image"}
+        or len(files_data.getlist("image")) != 1
+    ):
+        return json_no_store(
+            {
+                "code": "invalid_payload",
+                "message": "图片上传参数不合法。",
+            },
+            status=400,
+        )
+
+    slug = post_data["slug"]
+    if slug not in get_valid_note_slugs():
+        return json_no_store(
+            {
+                "code": "note_not_found",
+                "message": "未找到对应的札记。",
+            },
+            status=404,
+        )
+
+    expected_kind = post_data["expectedAuthorKind"]
+    if expected_kind not in VALID_AUTHOR_KINDS:
+        return json_no_store(
+            {
+                "code": "invalid_payload",
+                "message": "身份类型参数无效。",
+            },
+            status=400,
+        )
+
+    user = request.user
+    if user.is_authenticated and user.is_active:
+        has_verified_email = bool(
+            user.is_superuser
+            or EmailAddress.objects.filter(user=user, verified=True).exists()
+        )
+        if not has_verified_email:
+            return json_no_store(
+                {
+                    "code": "email_not_verified",
+                    "message": "请先完成邮箱验证后再上传评论图片。",
+                },
+                status=403,
+            )
+        actual_kind = "member"
+    else:
+        actual_kind = "guest"
+
+    if expected_kind != actual_kind:
+        return json_no_store(
+            {
+                "code": "author_state_changed",
+                "actualAuthorKind": actual_kind,
+                "message": "当前登录状态已变化，请确认后再上传图片。",
+            },
+            status=409,
+        )
+
+    if actual_kind == "guest":
+        if not settings.ALLOW_GUEST_COMMENTS:
+            return json_no_store(
+                {
+                    "code": "guest_comments_disabled",
+                    "message": "当前已暂停未登录访客发表评论，请登录后发言。",
+                },
+                status=403,
+            )
+        if not is_guest_comment_images_allowed():
+            return _guest_comment_images_disabled_response()
+
+    rate_limit_user_id = user.pk if actual_kind == "member" else None
+    allowed, retry_after = consume_comment_image_rate_limit(
+        request, user_id=rate_limit_user_id
+    )
+    if not allowed:
+        return _image_rate_limited_response(retry_after)
+
+    uploaded_file = files_data["image"]
+    if (
+        getattr(uploaded_file, "size", None) is not None
+        and int(uploaded_file.size) > MAX_COMMENT_IMAGE_BYTES
+    ):
+        return _image_too_large_response()
+
+    raw_bytes = uploaded_file.read(MAX_COMMENT_IMAGE_BYTES + 1)
+    if len(raw_bytes) > MAX_COMMENT_IMAGE_BYTES:
+        return _image_too_large_response()
+
+    upload_token = secrets.token_hex(16)
+    with comment_image_upload_shared_lock():
+        try:
+            stored = sanitize_and_store_comment_image(raw_bytes)
+        except CommentImageValidationError as exc:
+            return json_no_store(
+                {"code": exc.code, "message": exc.message},
+                status=exc.status,
+            )
+
+        db_committed = False
+
+        def _mark_committed() -> None:
+            nonlocal db_committed
+            db_committed = True
+
+        try:
+            with transaction.atomic():
+                transaction.on_commit(_mark_committed)
+                if actual_kind == "member":
+                    cutoff = timezone.now() - timedelta(
+                        seconds=STAGED_IMAGE_TTL_SECONDS
+                    )
+                    for expired_row in list(
+                        CommentImage.objects.filter(
+                            uploader_id=user.pk,
+                            comment__isnull=True,
+                            created_at__lt=cutoff,
+                        )
+                    ):
+                        expired_row._check_backups_before_unlink = True  # type: ignore[attr-defined]
+                        expired_row.delete()
+
+                    pending_rows = list(
+                        CommentImage.objects.filter(
+                            uploader_id=user.pk,
+                            comment__isnull=True,
+                        ).order_by("created_at", "id")
+                    )
+                    overflow = (
+                        len(pending_rows) - MAX_PENDING_IMAGES_PER_MEMBER + 1
+                    )
+                    if overflow > 0:
+                        for old_row in pending_rows[:overflow]:
+                            old_row._check_backups_before_unlink = True  # type: ignore[attr-defined]
+                            old_row.delete()
+
+                CommentImage.objects.create(
+                    comment=None,
+                    note_slug=slug,
+                    uploader=user if actual_kind == "member" else None,
+                    upload_token=upload_token,
+                    public_id=stored.public_id,
+                    storage_key=stored.storage_key,
+                    width=stored.width,
+                    height=stored.height,
+                    size_bytes=stored.size_bytes,
+                    sort_order=0,
+                )
+        except BaseException:
+            if not db_committed:
+                delete_comment_image_file(stored.storage_key)
+            raise
+
+    with contextlib.suppress(Exception):
+        cleanup_orphan_comment_images(batch_limit=20)
+
+    return json_no_store(
+        {
+            "uploadToken": upload_token,
+            "width": stored.width,
+            "height": stored.height,
+            "sizeBytes": stored.size_bytes,
+        },
+        status=201,
+    )
+
+
+@csrf_exempt
+def comment_images_upload_view(request: HttpRequest) -> JsonResponse:
+    """Dispatch CSRF-enforced POST comment image uploads; reject non-POST with 405."""
+    if request.method != "POST":
+        response = json_no_store(
+            {"code": "method_not_allowed", "message": "Method not allowed."},
+            status=405,
+        )
+        response["Allow"] = "POST"
+        return response
+
+    raw_length = str(request.META.get("CONTENT_LENGTH", "") or "").strip()
+    if raw_length:
+        try:
+            if int(raw_length) > MAX_IMAGE_UPLOAD_REQUEST_BYTES:
+                return _image_too_large_response()
+        except ValueError:
+            return _image_too_large_response()
+
+    return _upload_comment_image_post_view(request)
+
+
+@csrf_exempt
+def comment_image_file_view(request: HttpRequest, filename: str) -> HttpResponse:
+    """Serve sanitized WebP files strictly for attached, live comments."""
+    if request.method not in ALLOWED_IMAGE_READ_METHODS:
+        response = json_no_store(
+            {"code": "method_not_allowed", "message": "Method not allowed."},
+            status=405,
+        )
+        response["Allow"] = ", ".join(ALLOWED_IMAGE_READ_METHODS)
+        return response
+
+    if not SAFE_STORAGE_KEY_RE.fullmatch(filename):
+        return _image_not_found_response()
+
+    img_row = (
+        CommentImage.objects.annotate(
+            parent_comment_exists=Exists(
+                Comment.objects.filter(
+                    pk=OuterRef("comment_id"),
+                    note_slug=OuterRef("note_slug"),
+                )
+            )
+        )
+        .filter(storage_key=filename, comment_id__isnull=False)
+        .only("id", "comment_id", "note_slug", "storage_key")
+        .first()
+    )
+    if (
+        img_row is None
+        or not img_row.parent_comment_exists
+        or img_row.note_slug not in get_valid_note_slugs()
+    ):
+        return _image_not_found_response()
+
+    try:
+        fd, st = open_comment_image_fd(filename)
+    except FileNotFoundError:
+        return _image_not_found_response()
+
+    etag = f'"{filename}-{st.st_size}"'
+    raw_inm = str(request.META.get("HTTP_IF_NONE_MATCH", "") or "").strip()
+    inm_etags = parse_etags(raw_inm) if raw_inm else []
+    if "*" in inm_etags or etag in inm_etags:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        not_mod = HttpResponse(status=304)
+        not_mod["ETag"] = etag
+        not_mod["Cache-Control"] = COMMENT_IMAGE_PRIVATE_CACHE_CONTROL
+        not_mod["X-Content-Type-Options"] = "nosniff"
+        not_mod["Content-Security-Policy"] = COMMENT_IMAGE_CSP
+        not_mod._preserve_private_cache_control = True  # type: ignore[attr-defined]
+        return not_mod
+
+    if request.method == "HEAD":
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        head_resp = HttpResponse(status=200, content_type="image/webp")
+        head_resp["Content-Length"] = str(st.st_size)
+        head_resp["ETag"] = etag
+        head_resp["Cache-Control"] = COMMENT_IMAGE_PRIVATE_CACHE_CONTROL
+        head_resp["X-Content-Type-Options"] = "nosniff"
+        head_resp["Content-Security-Policy"] = COMMENT_IMAGE_CSP
+        head_resp["Content-Disposition"] = "inline"
+        head_resp._preserve_private_cache_control = True  # type: ignore[attr-defined]
+        return head_resp
+
+    try:
+        file_obj = os.fdopen(fd, "rb")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+
+    try:
+        resp = FileResponse(file_obj, content_type="image/webp")
+    except BaseException:
+        file_obj.close()
+        raise
+
+    resp["Content-Length"] = str(st.st_size)
+    resp["ETag"] = etag
+    resp["Cache-Control"] = COMMENT_IMAGE_PRIVATE_CACHE_CONTROL
+    resp["X-Content-Type-Options"] = "nosniff"
+    resp["Content-Security-Policy"] = COMMENT_IMAGE_CSP
+    resp["Content-Disposition"] = "inline"
+    resp._preserve_private_cache_control = True  # type: ignore[attr-defined]
+    return resp
