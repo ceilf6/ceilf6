@@ -39,6 +39,8 @@ const VALID_2X2_WEBP = Buffer.from(
 const KEY_ROOT = "a".repeat(32);
 const KEY_REPLY = "b".repeat(32);
 const KEY_UPLOADED = "c".repeat(32);
+const KEY_MISSING = "f".repeat(32);
+const BOUND_IMAGE_KEYS = new Set([KEY_ROOT, KEY_REPLY]);
 const TEST_SLUG = "cc-source-analysis";
 
 function createDeferred() {
@@ -177,6 +179,9 @@ function startCommentImagesVerifyServer(distDir) {
             height: 2,
           })),
         };
+        for (const tok of tokens) {
+          BOUND_IMAGE_KEYS.add(tok);
+        }
         createdComments = [created, ...createdComments];
         sendJson(201, created);
         return;
@@ -202,11 +207,45 @@ function startCommentImagesVerifyServer(distDir) {
       return;
     }
 
-    if (/^\/api\/comments\/images\/[0-9a-f]{32}\.webp$/.test(pathname)) {
+    const imageMatch = /^\/api\/comments\/images\/([0-9a-f]{32})\.webp$/.exec(
+      pathname,
+    );
+    if (imageMatch) {
+      const key = imageMatch[1];
+      if (!BOUND_IMAGE_KEYS.has(key)) {
+        res.writeHead(404, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "private, no-store, no-cache, must-revalidate",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(
+          JSON.stringify({
+            code: "image_not_found",
+            message: "未找到该图片。",
+          }),
+        );
+        return;
+      }
+      const filename = `${key}.webp`;
+      const etag = `"${filename}-${VALID_2X2_WEBP.length}"`;
+      if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, {
+          ETag: etag,
+          "Cache-Control": "private, max-age=3600",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'; sandbox",
+        });
+        res.end();
+        return;
+      }
       res.writeHead(200, {
         "Content-Type": "image/webp",
-        "Cache-Control": "public, max-age=31536000, immutable",
+        "Content-Length": String(VALID_2X2_WEBP.length),
+        ETag: etag,
+        "Cache-Control": "private, max-age=3600",
         "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Content-Disposition": "inline",
       });
       res.end(VALID_2X2_WEBP);
       return;
@@ -424,6 +463,38 @@ async function main() {
 
     // 将页面底部的评论区滚入视口，使 loading="lazy" 的评论配图进入 Chromium 视口加载区
     await evalJs(`document.querySelector(".note-comments")?.scrollIntoView({ block: "start" })`);
+
+    // 校验已绑定图片 200/304 私有缓存头（private, max-age=3600 + sandbox CSP）与未绑定/已删图片 404（private, no-store）
+    const cacheHeadersCheck = await evalJs(`(async () => {
+      const okRes = await fetch("/api/comments/images/${KEY_ROOT}.webp", { cache: "no-store" });
+      const etag = okRes.headers.get("etag") ?? "";
+      const revalRes = await fetch("/api/comments/images/${KEY_ROOT}.webp", {
+        cache: "no-store",
+        headers: { "If-None-Match": etag },
+      });
+      const missingRes = await fetch("/api/comments/images/${KEY_MISSING}.webp", { cache: "no-store" });
+      return {
+        okStatus: okRes.status,
+        okCacheControl: okRes.headers.get("cache-control"),
+        okCsp: okRes.headers.get("content-security-policy"),
+        okNosniff: okRes.headers.get("x-content-type-options"),
+        revalStatus: revalRes.status,
+        revalCacheControl: revalRes.headers.get("cache-control"),
+        missingStatus: missingRes.status,
+        missingCacheControl: missingRes.headers.get("cache-control"),
+      };
+    })()`);
+    assert.equal(cacheHeadersCheck.okStatus, 200);
+    assert.equal(cacheHeadersCheck.okCacheControl, "private, max-age=3600");
+    assert.equal(cacheHeadersCheck.okCsp, "default-src 'none'; sandbox");
+    assert.equal(cacheHeadersCheck.okNosniff, "nosniff");
+    assert.equal(cacheHeadersCheck.revalStatus, 304);
+    assert.equal(cacheHeadersCheck.revalCacheControl, "private, max-age=3600");
+    assert.equal(cacheHeadersCheck.missingStatus, 404);
+    assert.equal(
+      cacheHeadersCheck.missingCacheControl,
+      "private, no-store, no-cache, must-revalidate",
+    );
 
     // —— 场景 1：粘贴图片上传 -> 纯图发表 -> 打开灯箱并按原生 Escape 归还焦点 ——
     await evalJs(`(() => {

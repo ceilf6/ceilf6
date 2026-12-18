@@ -15,7 +15,7 @@
 | `/opt/wangjinghong/shared/.maintenance` | 瞬态维护屏障 | 含迁移发布或数据库恢复期间由脚本自动创建，Nginx 动态路由返回 `503 no-store`，验活通过后自动解除 |
 | `/opt/wangjinghong/shared/.tokensig-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/tokensig/*` 免重启秒级降级（API 返回 `503`，短链 `/u/` 对普通 UA `302` 跳转 `/workshop/tokensig`、对 `LarkUrl` 爬虫返回不含用户数据的 `200` 通用 HTML），主站 `/api/me/` 与评论零中断 |
 | `/opt/wangjinghong/shared/.creation-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/creation/*`（含缺 CSRF 的 `POST /unlock/`）由 `CreationKillSwitchMiddleware` 免重启秒级返回 `503 no-store`，受保护正文零下发、零写入，主站 `/api/me/`、评论与 `tokenSig` 零中断 |
-| `/opt/wangjinghong/shared/.comment-images-disabled` | 按需热熔断标记 | 手动 `touch` 后评论配图上传返回 `503 comment_images_disabled`、评论列表 `imagesEnabled=false` 且历史评论 `images=[]`、配图二进制端点返回 `503 no-store`，纯文字评论读写与主站登录零中断 |
+| `/opt/wangjinghong/shared/.comment-images-disabled` | 按需热熔断标记 | 手动 `touch` 后评论配图上传（`POST /api/comments/images/`）与带图发评立即返回 `503 comment_images_disabled`，评论列表返回 `imagesEnabled=false` 收起上传入口；纯文字评论读写与已发表历史评论配图读取不受影响（单条违规配图通过删评即时物理删图并转为 `404 no-store`，全站动态读写止损使用 `.maintenance`） |
 | `/opt/wangjinghong/current` | 原子软链 | 指向当前生效的 `releases/<release_id>`（维护 `.release-history` 激活栈） |
 | `/etc/wangjinghong/server.env` | `root:root` (`0600` 或 `root:www-data 0640`) | `systemd` `EnvironmentFile` 格式生产配置（严禁 `export ` 前缀或宽于 `0640` 的权限） |
 | `/var/lib/wangjinghong/db.sqlite3` | `www-data:www-data` (`0640`) | SQLite WAL 主数据库（含 `-wal`、`-shm`） |
@@ -182,7 +182,7 @@
   nginx -t && systemctl reload nginx
   ```
 
-  > **评论配图 Nginx 块前置门禁**：`remote_server.py` 发布预检会解析 `nginx -T` 生效 AST，核对 `location ^~ /api/` 之前已声明精确上传块 `location = /api/comments/images/`（`client_max_body_size` 至少 `6m` 且保留 `Cache-Control: private, no-store, no-cache, must-revalidate`）以及静态读取前缀块 `location ^~ /api/comments/images/`（反代至 `127.0.0.1:8000` 且不在 Nginx 层覆盖源站输出的 `Cache-Control` 响应头，以便正常态返回 `public, max-age=31536000, immutable`、热熔断或 `404` 返回 `private, no-store`）。
+  > **评论配图 Nginx 块前置门禁**：`remote_server.py` 发布预检会解析 `nginx -T` 生效 AST，核对 `location ^~ /api/` 之前已声明精确上传块 `location = /api/comments/images/`（`client_max_body_size` 至少 `6m` 且保留 `Cache-Control: private, no-store, no-cache, must-revalidate`）以及已绑定配图读取前缀块 `location ^~ /api/comments/images/`（反代至 `127.0.0.1:8000` 且不在 Nginx 层覆盖源站输出的 `Cache-Control` 响应头，以便 `200`/`304` 保持 `Cache-Control: private, max-age=3600` 仅供浏览器私有缓存复用、禁止共享 CDN 跨访客缓存，`404`/`405` 保持 `Cache-Control: private, no-store, no-cache, must-revalidate` 确保删评后立即全网不可读）。
 
 - **手工健康检查命令**：
 
@@ -225,23 +225,25 @@
   在生产目录布局下，未显式配置 `COMMENT_IMAGES_DISABLE_FILE` 时默认监测 `/opt/wangjinghong/shared/.comment-images-disabled`（`touch` / `rm -f` 即刻生效，无需重启 `wangjinghong-api`，纯文字评论发表与浏览零中断；若只需限制未登录访客发图而保留注册成员发图，可在 `/etc/wangjinghong/server.env` 设置 `ALLOW_GUEST_COMMENT_IMAGES=false` 并重启 `wangjinghong-api`）：
 
   ```bash
-  # 立即熔断评论配图（上传返回 503 comment_images_disabled，列表返回 imagesEnabled=false 并隐藏历史 images，图片 URL 返回 503 no-store）
+  # 立即熔断评论发图（上传与带图发评返回 503 comment_images_disabled，列表返回 imagesEnabled=false；纯文字发评与已发历史配图读取保持正常）
   touch /opt/wangjinghong/shared/.comment-images-disabled
 
   # 立即恢复
   rm -f /opt/wangjinghong/shared/.comment-images-disabled
   ```
 
-  评论删除、暂存超时或执行 `--restore-db` 快照恢复后，可在源站以 `www-data` 身份加载生产环境执行三方对账清理命令 `cleanup_comment_images`（默认清理创建超过 24 小时的未关联暂存行、其对应磁盘文件，以及磁盘上修改时间超过 24 小时且无数据库记录引用的孤立 `.webp`/`.tmp` 文件；支持 `--dry-run` 仅输出统计不删文件）：
+  评论删除、暂存超时或执行 `--restore-db` 快照恢复后，可在源站以 `www-data` 身份加载生产环境执行三方对账清理命令 `cleanup_comment_images`（自动清理超过 2 小时的未关联暂存行与悬空记录、回收磁盘上超过 `--grace-seconds` 默认 900 秒且当前库与 `/var/lib/wangjinghong/backups` 保留快照均未引用的孤立 `.webp`/`.tmp.*` 文件，并报告缺失磁盘文件的已绑定记录；需要一并清理失效已绑定记录时可加 `--prune-missing-records`）：
 
   ```bash
   set -a && . /etc/wangjinghong/server.env && set +a && \
     export DJANGO_DOTENV_PATH=/dev/null DJANGO_DEBUG=false \
       SQLITE_PATH=/var/lib/wangjinghong/db.sqlite3 \
+      SQLITE_BACKUPS_PATH=/var/lib/wangjinghong/backups \
+      COMMENT_IMAGES_PATH=/var/lib/wangjinghong/comment-images \
       DJANGO_CACHE_PATH=/var/lib/wangjinghong/cache \
       EMAIL_FILE_PATH=/var/lib/wangjinghong/mail && \
     cd /opt/wangjinghong/current/server && \
-    sudo -E -u www-data /opt/wangjinghong/shared/venv/bin/python manage.py cleanup_comment_images --dry-run
+    sudo -E -u www-data /opt/wangjinghong/shared/venv/bin/python manage.py cleanup_comment_images --json
   ```
 
 ---

@@ -343,10 +343,12 @@ function parseCommentBase(raw: unknown): ParsedCommentBase {
     throw new CommentApiError("评论字段格式异常。", 500, "invalid_comment_fields");
   }
 
+  const images = parseCommentImages(raw.images);
+
   return {
     id,
-    body: bodyIsPlaceholder === true ? "" : body,
-    images: parseCommentImages(raw.images),
+    body: bodyIsPlaceholder === true && images.length > 0 ? "" : body,
+    images,
     createdAt,
     canDelete,
     author,

@@ -803,6 +803,14 @@ describe("评论图片契约：能力协商、同源 URL 白名单、占位正�
       images: [imageItem],
     });
     expect(literalTyped.body).toBe("[图片]");
+
+    const placeholderWithoutImages = parseCommentItem({
+      ...ROOT_RAW,
+      body: "[图片]",
+      bodyIsPlaceholder: true,
+      images: [],
+    });
+    expect(placeholderWithoutImages.body).toBe("[图片]");
   });
 
   it.each([
