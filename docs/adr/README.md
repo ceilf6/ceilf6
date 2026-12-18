@@ -38,3 +38,4 @@
 | [0007](0007-page-analytics-privacy-and-collection-boundaries.md) | 页面访客量（UV/PV）统计的隐私最小化派生、采集契约、只读快照混合口径与连续前缀汇总边界 | 已采纳 | 2026-12-12 |
 | [0008](0008-private-user-tags.md) | 用户后台的私有标签 | 已采纳 | 2026-12-13 |
 | [0009](0009-comment-image-attachments.md) | 评论图片两阶段暂存绑定、重编码清洗、私有缓存与无损回滚契约 | 已采纳 | 2026-12-18 |
+| [0010](0010-large-static-assets-ecs-dir-vs-object-storage.md) | 大型静态资源托管边界（ECS 独立静态目录 vs 对象存储桶 OSS / TOS） | 已采纳 | 2026-12-18 |
