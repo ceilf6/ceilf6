@@ -35,18 +35,21 @@ export const GUEST_SESSION = {
   user: null,
   csrfToken: "csrf-guest",
   guestCommentsAllowed: true,
+  guestCommentImagesAllowed: true,
 };
 
 export const MEMBER_SESSION = {
   user: { id: 7, displayName: "成员甲", isCommentAdmin: false },
   csrfToken: "csrf-member",
   guestCommentsAllowed: true,
+  guestCommentImagesAllowed: true,
 };
 
 export function rootItem(overrides: Record<string, unknown> = {}) {
   return {
     id: 401,
     body: "根评论正文",
+    images: [],
     createdAt: "2026-12-04T08:00:00Z",
     canDelete: false,
     author: { kind: "member", id: 9, displayName: "成员乙" },
@@ -62,6 +65,7 @@ export function replyItem(id: number, overrides: Record<string, unknown> = {}) {
   return {
     id,
     body: "回复正文-" + id,
+    images: [],
     createdAt: "2026-12-04T09:00:00Z",
     canDelete: false,
     author: { kind: "guest", id: null, displayName: "访客丙" },
