@@ -13,6 +13,7 @@ import {
   type CommentItem,
   type ViewerSession,
 } from "../data/comments";
+import { LIGHTBOX_OPEN_CLASS } from "./ImageLightbox";
 import { canViewerDeleteComment, NoteCommentCard } from "./NoteCommentCard";
 import {
   CommentThreadScheduler,
@@ -827,6 +828,9 @@ export function NoteCommentThread({
     }
 
     const onKey = (event: globalThis.KeyboardEvent) => {
+      if (document.documentElement.classList.contains(LIGHTBOX_OPEN_CLASS)) {
+        return;
+      }
       if (event.key === "Escape") onCloseRef.current();
     };
     document.addEventListener("keydown", onKey);
