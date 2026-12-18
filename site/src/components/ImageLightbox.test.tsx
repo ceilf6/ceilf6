@@ -7,26 +7,30 @@ import { ImageLightbox, type ImageLightboxTarget } from "./ImageLightbox";
 describe("ImageLightbox 共享全屏无障碍灯箱", () => {
   it("打开时挂载 .note-zoom、标记 is-lightbox-open、切换原尺寸并在关闭后恢复 inert 与触发器焦点", () => {
     function Harness() {
-      const [target, setTarget] = useState<ImageLightboxTarget | null>(null);
-      const btnRef = useRef<HTMLButtonElement>(null);
+      const [state, setState] = useState<{
+        target: ImageLightboxTarget;
+        trigger: HTMLElement | null;
+      } | null>(null);
       return (
         <div>
           <button
-            ref={btnRef}
             type="button"
-            onClick={() =>
-              setTarget({
-                src: "/api/comments/images/" + "a".repeat(32) + ".webp",
-                alt: "评论截图一",
+            onClick={(event) =>
+              setState({
+                target: {
+                  src: "/api/comments/images/" + "a".repeat(32) + ".webp",
+                  alt: "评论截图一",
+                },
+                trigger: event.currentTarget,
               })
             }
           >
             打开灯箱
           </button>
           <ImageLightbox
-            target={target}
-            trigger={btnRef.current}
-            onClose={() => setTarget(null)}
+            target={state?.target ?? null}
+            trigger={state?.trigger ?? null}
+            onClose={() => setState(null)}
           />
         </div>
       );

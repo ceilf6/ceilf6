@@ -774,3 +774,83 @@ button.note-comment-attachment-thumb:focus-visible {
   color: var(--action-btn-hover-fg);
   border-color: var(--action-btn-hover-border);
 }
+
+.note-comment-images {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  max-width: 360px;
+}
+
+.note-comment-images[data-count="1"] {
+  display: block;
+  max-width: min(100%, 340px);
+}
+
+.note-comment-image-btn {
+  appearance: none;
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 1px solid var(--action-btn-border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: rgba(var(--bg-ink-rgb), 0.55);
+  cursor: zoom-in;
+  transition: border-color 0.18s ease;
+}
+
+.note-comment-images[data-count="1"] .note-comment-image-btn {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.note-comment-image-btn:hover,
+.note-comment-image-btn:focus-visible {
+  border-color: var(--action-btn-hover-border);
+}
+
+.note-comment-image-btn:focus-visible {
+  outline: 2px solid var(--accent-gold);
+  outline-offset: 2px;
+}
+
+.note-comment-image-btn img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.note-comment-images:not([data-count="1"]) .note-comment-image-btn,
+.note-comment-images:not([data-count="1"]) .note-comment-image-missing {
+  aspect-ratio: 4 / 3;
+}
+
+.note-comment-images[data-count="1"] .note-comment-image-btn img {
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: 260px;
+  object-fit: contain;
+}
+
+.note-comment-image-missing {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 84px;
+  padding: 12px;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px dashed var(--panel-border);
+  background: rgba(var(--bg-ink-rgb), 0.4);
+  color: var(--comment-meta-fg);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.note-comment-images[data-count="1"] .note-comment-image-missing {
+  max-width: min(100%, 240px);
+}

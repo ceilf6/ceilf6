@@ -32,8 +32,10 @@ export function ImageLightbox({
 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  const triggerRef = useRef<HTMLElement | null>(trigger);
-  triggerRef.current = trigger;
+  const activeTriggerRef = useRef<HTMLElement | null>(null);
+  if (target !== null) {
+    activeTriggerRef.current = trigger;
+  }
   const fallbackRef = useRef(fallbackFocus);
   fallbackRef.current = fallbackFocus;
 
@@ -66,7 +68,8 @@ export function ImageLightbox({
       background.forEach((el) => el.removeAttribute("inert"));
       document.documentElement.classList.remove(LIGHTBOX_OPEN_CLASS);
 
-      const savedTrigger = triggerRef.current;
+      const savedTrigger = activeTriggerRef.current;
+      activeTriggerRef.current = null;
       if (savedTrigger && savedTrigger.isConnected) {
         savedTrigger.focus();
         return;

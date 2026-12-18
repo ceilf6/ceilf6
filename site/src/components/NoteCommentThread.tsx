@@ -13,7 +13,10 @@ import {
   type CommentItem,
   type ViewerSession,
 } from "../data/comments";
-import { LIGHTBOX_OPEN_CLASS } from "./ImageLightbox";
+import {
+  LIGHTBOX_OPEN_CLASS,
+  type ImageLightboxTarget,
+} from "./ImageLightbox";
 import { canViewerDeleteComment, NoteCommentCard } from "./NoteCommentCard";
 import {
   CommentThreadScheduler,
@@ -69,6 +72,12 @@ export interface NoteCommentThreadProps {
   onRetryViewer: () => void;
   onRefreshViewerAfterConflict: () => Promise<ViewerSession | null>;
   onDisableGuestComments: () => void;
+  /** 服务端是否支持评论图片：null 为能力未加载，true 为开启，false 为关闭。 */
+  imagesEnabled?: boolean | null;
+  onDisableCommentImages?: () => void;
+  onDisableGuestCommentImages?: () => void;
+  onProbeCommentCapabilities?: () => Promise<void> | void;
+  onOpenImage?: (target: ImageLightboxTarget, trigger: HTMLElement) => void;
   /** 每次成功应用分页响应时，用响应里的权威根摘要回写容器。 */
   onRootSummaryUpdated?: (root: CommentItem) => void;
   /** 根评论已被他人删除（服务端 404）时通知容器移除该楼。 */
@@ -114,6 +123,11 @@ export function NoteCommentThread({
   onRetryViewer,
   onRefreshViewerAfterConflict,
   onDisableGuestComments,
+  imagesEnabled = null,
+  onDisableCommentImages,
+  onDisableGuestCommentImages,
+  onProbeCommentCapabilities,
+  onOpenImage,
   onRootSummaryUpdated,
   onRootDeleted,
   onWriteStart,
@@ -269,7 +283,9 @@ export function NoteCommentThread({
     markCommentRootTerminated(slug, rootId);
     scheduler.invalidateAll();
     syncLoadingMore();
-    closeRef.current?.focus();
+    if (!document.documentElement.classList.contains(LIGHTBOX_OPEN_CLASS)) {
+      closeRef.current?.focus();
+    }
     // 只通知容器一次：容器的回执会再广播一条终止事件，避免来回通知
     if (firstTime) {
       rootDeletedRef.current?.(rootId);
@@ -937,6 +953,7 @@ export function NoteCommentThread({
                   readOnly
                   viewerStatus={viewerStatus}
                   viewer={viewer}
+                  onOpenImage={onOpenImage}
                 />
               </ul>
 
@@ -949,6 +966,11 @@ export function NoteCommentThread({
                   textareaRef={textareaRef}
                   viewerStatus={viewerStatus}
                   viewer={viewer}
+                  imagesEnabled={imagesEnabled}
+                  onDisableCommentImages={onDisableCommentImages}
+                  onDisableGuestCommentImages={onDisableGuestCommentImages}
+                  onProbeCommentCapabilities={onProbeCommentCapabilities}
+                  onOpenImage={onOpenImage}
                   onRetryViewer={onRetryViewer}
                   onRefreshViewerAfterConflict={onRefreshViewerAfterConflict}
                   onDisableGuestComments={onDisableGuestComments}
@@ -1008,6 +1030,7 @@ export function NoteCommentThread({
                         viewerStatus={viewerStatus}
                         viewer={viewer}
                         onReply={handleReplyTarget}
+                        onOpenImage={onOpenImage}
                         onRefreshViewerAfterConflict={onRefreshViewerAfterConflict}
                         onWriteStart={onWriteStart}
                         onWriteSettled={onWriteSettled}

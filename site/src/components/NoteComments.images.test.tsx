@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { NoteCommentComposer } from "./NoteCommentComposer";
+import { NoteComments } from "./NoteComments";
+import { SessionProvider } from "../session/SessionProvider";
 import {
   resetCommentWriteStore,
   settleCommentWrite,
@@ -462,5 +464,295 @@ describe("NoteCommentComposer 评论图片三通道上传、冲突恢复与能�
       expect(textarea).toHaveValue("");
     });
     expect("imageTokens" in sentBodies[sentBodies.length - 1]).toBe(false);
+  });
+});
+
+describe("NoteComments 容器级灯箱、分页无损回退探测与根评删除终态回焦", () => {
+  beforeEach(() => {
+    resetCommentWriteStore();
+    globalThis.sessionStorage.clear();
+    let seq = 0;
+    vi.spyOn(URL, "createObjectURL").mockImplementation(
+      () => `blob:container-preview-${++seq}`,
+    );
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    resetCommentWriteStore();
+    vi.restoreAllMocks();
+  });
+
+  it("容器级运行期回退探测（上传 404 / 带图发评 400 invalid_payload）切换关闭降级态且不重置已加载分页列表", async () => {
+    const key1 = "a".repeat(32);
+    let serverRolledBack = false;
+    const tok = "b".repeat(32);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(jsonResponse(GUEST_SESSION));
+      }
+      if (url === "/api/notes/slug-probe/comments/") {
+        if (init?.method === "POST") {
+          const body = JSON.parse(String(init?.body));
+          if (serverRolledBack && body.imageTokens) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: "invalid_payload", message: "请求包含未允许的字段。" },
+                400,
+              ),
+            );
+          }
+          return Promise.resolve(
+            jsonResponse(rootItem({ id: 999, body: body.body }), 201),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            items: [
+              rootItem({
+                id: 902,
+                body: "第一页根评",
+                images: [
+                  {
+                    id: key1,
+                    url: `/api/comments/images/${key1}.webp`,
+                    width: 640,
+                    height: 480,
+                  },
+                ],
+              }),
+            ],
+            nextBefore: 902,
+            repliesEnabled: true,
+            ...(serverRolledBack ? {} : { imagesEnabled: true }),
+          }),
+        );
+      }
+      if (url === "/api/notes/slug-probe/comments/?before=902") {
+        return Promise.resolve(
+          jsonResponse({
+            items: [rootItem({ id: 901, body: "第二页已展开历史评论" })],
+            nextBefore: null,
+            repliesEnabled: true,
+            imagesEnabled: true,
+          }),
+        );
+      }
+      if (url === "/api/comments/images/") {
+        if (serverRolledBack) {
+          return Promise.resolve(
+            jsonResponse({ code: "not_found", message: "Not Found" }, 404),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse(
+            { uploadToken: tok, width: 400, height: 300, sizeBytes: 1200 },
+            201,
+          ),
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(
+      <SessionProvider>
+        <NoteComments slug="slug-probe" />
+      </SessionProvider>,
+    );
+
+    expect(await screen.findByText("第一页根评")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "读取更多评论" }));
+    expect(
+      await screen.findByText("第二页已展开历史评论"),
+    ).toBeInTheDocument();
+
+    // 先在开启态上传好 1 张图片
+    const textarea = screen.getByLabelText("评论内容");
+    fireEvent.change(textarea, { target: { value: "回退后改发纯文字" } });
+    fireEvent.paste(textarea, {
+      clipboardData: { files: [makeFile("ready.png")] },
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "发表评论" })).not.toBeDisabled();
+    });
+
+    // 模拟后端纯代码回退至旧版（不识别 imageTokens -> 400 invalid_payload，且重探列表无 imagesEnabled）
+    serverRolledBack = true;
+    fireEvent.click(screen.getByRole("button", { name: "发表评论" }));
+
+    const clearAll = await screen.findByRole("button", {
+      name: "移除全部图片",
+    });
+    // 关键断言：已展开的第二页历史评论绝不因能力重探而被重置丢失！
+    expect(screen.getByText("第二页已展开历史评论")).toBeInTheDocument();
+
+    fireEvent.click(clearAll);
+    fireEvent.click(screen.getByRole("button", { name: "发表评论" }));
+    expect(await screen.findByText("回退后改发纯文字")).toBeInTheDocument();
+  });
+
+  it("楼中楼弹层内打开图片灯箱：按一次 Esc 仅关灯箱不关弹层；灯箱打开期间根评 404 进入删除终态自动关灯箱并回焦面板关闭按钮", async () => {
+    const keyRoot = "c".repeat(32);
+    const keyReply = "d".repeat(32);
+    let repliesHold = deferred<Response>();
+    let useHeldReplies = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(jsonResponse(GUEST_SESSION));
+      }
+      if (url === "/api/notes/slug-thread/comments/") {
+        return Promise.resolve(
+          jsonResponse({
+            items: [
+              rootItem({
+                id: 801,
+                body: "带图主评",
+                replyCount: 1,
+                images: [
+                  {
+                    id: keyRoot,
+                    url: `/api/comments/images/${keyRoot}.webp`,
+                    width: 600,
+                    height: 400,
+                  },
+                ],
+                latestReply: {
+                  id: 802,
+                  body: "[图片]",
+                  bodyIsPlaceholder: true,
+                  createdAt: "2026-12-04T09:00:00Z",
+                  canDelete: false,
+                  author: { kind: "guest", id: null, displayName: "未登录用户" },
+                  parentId: 801,
+                  replyTo: null,
+                  images: [
+                    {
+                      id: keyReply,
+                      url: `/api/comments/images/${keyReply}.webp`,
+                      width: 500,
+                      height: 350,
+                    },
+                  ],
+                },
+              }),
+            ],
+            nextBefore: null,
+            repliesEnabled: true,
+            imagesEnabled: true,
+          }),
+        );
+      }
+      if (url.startsWith("/api/comments/801/replies/")) {
+        if (useHeldReplies) {
+          return repliesHold.promise;
+        }
+        return Promise.resolve(
+          jsonResponse({
+            root: rootItem({
+              id: 801,
+              body: "带图主评",
+              replyCount: 1,
+              images: [
+                {
+                  id: keyRoot,
+                  url: `/api/comments/images/${keyRoot}.webp`,
+                  width: 600,
+                  height: 400,
+                },
+              ],
+            }),
+            items: [
+              {
+                id: 802,
+                body: "[图片]",
+                bodyIsPlaceholder: true,
+                createdAt: "2026-12-04T09:00:00Z",
+                canDelete: false,
+                author: { kind: "guest", id: null, displayName: "未登录用户" },
+                parentId: 801,
+                replyTo: null,
+                images: [
+                  {
+                    id: keyReply,
+                    url: `/api/comments/images/${keyReply}.webp`,
+                    width: 500,
+                    height: 350,
+                  },
+                ],
+              },
+            ],
+            nextAfter: null,
+          }),
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(
+      <SessionProvider>
+        <NoteComments slug="slug-thread" />
+      </SessionProvider>,
+    );
+
+    expect(await screen.findByText("带图主评")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /查看全部 1 条回复/ }));
+
+    const threadDialog = await screen.findByRole("dialog", {
+      name: "评论详情",
+    });
+    await waitFor(() => {
+      expect(
+        within(threadDialog).getAllByRole("button", { name: /查看评论配图/ }),
+      ).toHaveLength(2);
+    });
+
+    // 1) 在楼中楼弹层内点开回复卡配图灯箱 -> 按一次 Escape 仅关闭灯箱，弹层保持打开且焦点回到该配图按钮！
+    const [, replyImgBtn] = within(threadDialog).getAllByRole("button", {
+      name: /查看评论配图/,
+    });
+    replyImgBtn.focus();
+    fireEvent.click(replyImgBtn);
+    expect(document.querySelector(".note-zoom")).not.toBeNull();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(document.querySelector(".note-zoom")).toBeNull();
+    expect(
+      screen.getByRole("dialog", { name: "评论详情" }),
+    ).toBeInTheDocument();
+    expect(replyImgBtn).toHaveFocus();
+
+    // 2) 关闭弹层后，拦截下一次回复读取请求（延迟返回 404 comment_not_found），重开弹层并立即点开顶部只读根卡配图灯箱
+    fireEvent.click(
+      within(threadDialog).getByRole("button", { name: "关闭评论详情" }),
+    );
+    repliesHold = deferred<Response>();
+    useHeldReplies = true;
+
+    fireEvent.click(screen.getByRole("button", { name: /查看全部 1 条回复/ }));
+    const reopenedDialog = await screen.findByRole("dialog", {
+      name: "评论详情",
+    });
+    const rootSummaryImgBtn = within(reopenedDialog).getByRole("button", {
+      name: /查看评论配图/,
+    });
+    fireEvent.click(rootSummaryImgBtn);
+    expect(document.querySelector(".note-zoom")).not.toBeNull();
+
+    // 延迟的回复接口返回 404 comment_not_found -> 根评进入删除终态 -> 灯箱自动关闭、解除 inert 并回焦面板关闭按钮！
+    repliesHold.resolve(
+      jsonResponse({ code: "comment_not_found", message: "未找到评论" }, 404),
+    );
+
+    await waitFor(() => {
+      expect(document.querySelector(".note-zoom")).toBeNull();
+    });
+    expect(await screen.findByText("该评论已被删除")).toBeInTheDocument();
+    const closePanelBtn = screen.getByRole("button", { name: "关闭评论详情" });
+    expect(closePanelBtn.closest("[inert]")).toBeNull();
+    expect(closePanelBtn).toHaveFocus();
   });
 });

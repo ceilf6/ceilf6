@@ -8,6 +8,7 @@ import {
   type CommentItem,
   type ViewerSession,
 } from "../data/comments";
+import { ImageLightbox, type ImageLightboxTarget } from "./ImageLightbox";
 import { NoteCommentCard } from "./NoteCommentCard";
 import { NoteCommentComposer, type ViewerLoadStatus } from "./NoteCommentComposer";
 import { NoteCommentThread } from "./NoteCommentThread";
@@ -82,6 +83,12 @@ export function NoteComments({
   const [items, setItems] = useState<CommentItem[]>([]);
   /** 服务端是否支持楼中楼回复；旧后端缺失该能力标记时为 false。 */
   const [repliesEnabled, setRepliesEnabled] = useState(false);
+  /** 服务端是否支持评论图片；未加载为 null，旧后端或熔断关闭为 false。 */
+  const [imagesEnabled, setImagesEnabled] = useState<boolean | null>(null);
+  const [lightbox, setLightbox] = useState<{
+    target: ImageLightboxTarget;
+    trigger: HTMLElement | null;
+  } | null>(null);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
@@ -105,6 +112,7 @@ export function NoteComments({
   const [threadFocus, setThreadFocus] = useState<"close" | "composer">("close");
 
   const loadMoreCtrlRef = useRef<AbortController | null>(null);
+  const probeCtrlRef = useRef<AbortController | null>(null);
   const conflictCtrlRef = useRef<AbortController | null>(null);
   const conflictPromiseRef = useRef<Promise<ViewerSession | null> | null>(null);
   /** 会话读取（首屏加载、手动重试、冲突恢复）共用请求代次与控制器，防止旧首屏覆盖新令牌。 */
@@ -172,6 +180,8 @@ export function NoteComments({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      probeCtrlRef.current?.abort();
+      probeCtrlRef.current = null;
     };
   }, []);
 
@@ -196,8 +206,12 @@ export function NoteComments({
     deletedRootIdsRef.current.clear();
     containerEventBaselineRef.current = null;
     containerEventSeqRef.current = 0;
+    probeCtrlRef.current?.abort();
+    probeCtrlRef.current = null;
     setItems([]);
     setRepliesEnabled(false);
+    setImagesEnabled(null);
+    setLightbox(null);
     setThreadRootId(null);
     setThreadRoot(null);
     setThreadTrigger(null);
@@ -342,6 +356,61 @@ export function NoteComments({
     );
   }, []);
 
+  const handleDisableCommentImages = useCallback(() => {
+    setImagesEnabled(false);
+  }, []);
+
+  const handleDisableGuestCommentImages = useCallback(() => {
+    setViewer((prev) =>
+      prev ? { ...prev, guestCommentImagesAllowed: false } : prev,
+    );
+  }, []);
+
+  const handleProbeCommentCapabilities = useCallback(async () => {
+    if (!mountedRef.current) return;
+    if (probeCtrlRef.current && !probeCtrlRef.current.signal.aborted) {
+      return;
+    }
+    const ctrl = new AbortController();
+    probeCtrlRef.current = ctrl;
+    const requestSlugSeq = slugSeqRef.current;
+    try {
+      const page = await fetchNoteComments(slug, { signal: ctrl.signal });
+      if (
+        ctrl.signal.aborted ||
+        !mountedRef.current ||
+        slugSeqRef.current !== requestSlugSeq
+      ) {
+        return;
+      }
+      setImagesEnabled(page.imagesEnabled === true);
+    } catch {
+      // 网络抖动或临时故障时保持当前能力态，避免误关上传入口
+    } finally {
+      if (probeCtrlRef.current === ctrl) {
+        probeCtrlRef.current = null;
+      }
+    }
+  }, [slug]);
+
+  const handleOpenImage = useCallback(
+    (target: ImageLightboxTarget, trigger: HTMLElement) => {
+      setLightbox({ target, trigger });
+    },
+    [],
+  );
+
+  const handleCloseLightbox = useCallback(() => {
+    setLightbox(null);
+  }, []);
+
+  const handleLightboxFallbackFocus = useCallback((): HTMLElement | null => {
+    return (
+      document.querySelector<HTMLElement>(".note-comment-thread-close") ??
+      document.getElementById("note-comments-heading")
+    );
+  }, []);
+
   /** 提交列表项：同步更新镜像与 state，避免同 tick 内读到过期值。 */
   const commitItems = useCallback(
     (next: CommentItem[] | ((prev: CommentItem[]) => CommentItem[])) => {
@@ -395,6 +464,9 @@ export function NoteComments({
         activeRefreshesRef.current.delete(rootId);
       }
       handleCommentDeleted(rootId);
+      setLightbox((prev) =>
+        prev?.target.sourceRootId === rootId ? null : prev,
+      );
     },
     [handleCommentDeleted, slug],
   );
@@ -770,6 +842,7 @@ export function NoteComments({
         if (ctrl.signal.aborted) return;
         applyListPage(page);
         setRepliesEnabled(page.repliesEnabled);
+        setImagesEnabled(page.imagesEnabled === true);
         setStatus("ready");
       })
       .catch((error: unknown) => {
@@ -844,6 +917,11 @@ export function NoteComments({
         slug={slug}
         viewerStatus={viewerStatus}
         viewer={viewer}
+        imagesEnabled={imagesEnabled}
+        onDisableCommentImages={handleDisableCommentImages}
+        onDisableGuestCommentImages={handleDisableGuestCommentImages}
+        onProbeCommentCapabilities={handleProbeCommentCapabilities}
+        onOpenImage={handleOpenImage}
         onRetryViewer={() => setViewerReloadSeq((n) => n + 1)}
         onRefreshViewerAfterConflict={handleRefreshViewerAfterConflict}
         onDisableGuestComments={handleDisableGuestComments}
@@ -871,6 +949,7 @@ export function NoteComments({
               onRootSummaryGuard={handleRootSummaryGuard}
               onOpenThread={handleOpenThread}
               onReply={handleReply}
+              onOpenImage={handleOpenImage}
               onWriteStart={handleWriteStart}
               onWriteSettled={handleWriteSettled}
             />
@@ -886,6 +965,11 @@ export function NoteComments({
           focus={threadFocus}
           viewerStatus={viewerStatus}
           viewer={viewer}
+          imagesEnabled={imagesEnabled}
+          onDisableCommentImages={handleDisableCommentImages}
+          onDisableGuestCommentImages={handleDisableGuestCommentImages}
+          onProbeCommentCapabilities={handleProbeCommentCapabilities}
+          onOpenImage={handleOpenImage}
           onClose={() => {
             setThreadRootId(null);
             setThreadFocus("close");
@@ -900,6 +984,13 @@ export function NoteComments({
           returnPath={returnPath}
         />
       ) : null}
+
+      <ImageLightbox
+        target={lightbox?.target ?? null}
+        trigger={lightbox?.trigger ?? null}
+        fallbackFocus={handleLightboxFallbackFocus}
+        onClose={handleCloseLightbox}
+      />
 
       {status === "loading" ? (
         <p className="note-comments-state" role="status">

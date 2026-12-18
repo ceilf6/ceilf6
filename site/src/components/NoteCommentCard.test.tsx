@@ -163,4 +163,156 @@ describe("NoteCommentCard 操作行布局", () => {
       /\.note-comment-reply-btn,\s*\.note-comment-delete-trigger,\s*\.note-comment-cancel-btn,\s*\.note-comment-danger-btn\s*\{[^}]*display:\s*inline-flex\b[^}]*align-items:\s*center\b[^}]*font:\s*inherit\b[^}]*line-height:\s*1\.4\b/s,
     );
   });
+
+  it("渲染单图/多图网格、纯图省去空正文段落、onError 原地降级「图片已失效」、以及最新回复 [图片] 预览与灯箱触发", () => {
+    const key1 = "1".repeat(32);
+    const key2 = "2".repeat(32);
+    const onOpenImage = vi.fn();
+
+    const pureRoot = makeItem({
+      id: 301,
+      body: "",
+      images: [
+        {
+          id: key1,
+          url: `/api/comments/images/${key1}.webp`,
+          width: 1200,
+          height: 800,
+        },
+        {
+          id: key2,
+          url: `/api/comments/images/${key2}.webp`,
+          width: 800,
+          height: 800,
+        },
+      ],
+      replyCount: 2,
+      latestReply: makeItem({
+        id: 302,
+        parentId: 301,
+        body: "",
+        author: { kind: "member", id: 8, displayName: "回复者乙" },
+        images: [
+          {
+            id: key1,
+            url: `/api/comments/images/${key1}.webp`,
+            width: 600,
+            height: 400,
+          },
+        ],
+      }),
+    });
+
+    const { container, rerender } = render(
+      <ul>
+        <NoteCommentCard
+          variant="root"
+          item={pureRoot}
+          viewerStatus="ready"
+          viewer={GUEST_VIEWER}
+          repliesEnabled
+          onRefreshViewerAfterConflict={vi.fn(async () => GUEST_VIEWER)}
+          onCommentDeleted={vi.fn()}
+          onOpenThread={vi.fn()}
+          onOpenImage={onOpenImage}
+        />
+      </ul>,
+    );
+
+    // 纯图根评论不渲染空 <p class="note-comment-body">
+    expect(container.querySelector(".note-comment-body")).toBeNull();
+    const grid = container.querySelector(".note-comment-images") as HTMLElement;
+    expect(grid).not.toBeNull();
+    expect(grid.getAttribute("data-count")).toBe("2");
+
+    const imgs = grid.querySelectorAll("img");
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0]).toHaveAttribute("width", "1200");
+    expect(imgs[0]).toHaveAttribute("height", "800");
+    expect(imgs[0]).toHaveAttribute("loading", "lazy");
+
+    // 最新回复纯图时显示「回复者乙：[图片]」
+    expect(
+      container.querySelector(".note-comment-preview-latest")?.textContent,
+    ).toBe("回复者乙：[图片]");
+
+    // 点击第 1 张图触发灯箱，携带 sourceRootId=301
+    const imgBtns = grid.querySelectorAll("button.note-comment-image-btn");
+    fireEvent.click(imgBtns[0]);
+    expect(onOpenImage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        src: `/api/comments/images/${key1}.webp`,
+        sourceRootId: 301,
+      }),
+      imgBtns[0],
+    );
+
+    // 第 2 张图触发 onError（如 --restore-db 后物理文件已删）-> 原地降级为「图片已失效」占位块
+    fireEvent.error(imgs[1]);
+    expect(container.textContent).toContain("图片已失效");
+    expect(grid.querySelectorAll("button.note-comment-image-btn")).toHaveLength(1);
+
+    // 纯图 @ 回复某人时仍渲染「回复 某某」前缀；图文混排 latestReply 显示「正文 [图片]」
+    rerender(
+      <ul>
+        <NoteCommentCard
+          variant="reply"
+          item={makeItem({
+            id: 305,
+            parentId: 301,
+            body: "",
+            replyTo: {
+              id: 302,
+              author: { kind: "member", id: 8, displayName: "回复者乙" },
+            },
+            images: [
+              {
+                id: key1,
+                url: `/api/comments/images/${key1}.webp`,
+                width: 400,
+                height: 300,
+              },
+            ],
+          })}
+          viewerStatus="ready"
+          viewer={GUEST_VIEWER}
+          onOpenImage={onOpenImage}
+        />
+        <NoteCommentCard
+          variant="root"
+          item={makeItem({
+            id: 306,
+            body: "主评",
+            replyCount: 1,
+            latestReply: makeItem({
+              id: 307,
+              parentId: 306,
+              body: "看这张图",
+              author: { kind: "member", id: 8, displayName: "回复者乙" },
+              images: [
+                {
+                  id: key1,
+                  url: `/api/comments/images/${key1}.webp`,
+                  width: 400,
+                  height: 300,
+                },
+              ],
+            }),
+          })}
+          viewerStatus="ready"
+          viewer={GUEST_VIEWER}
+          repliesEnabled
+          onRefreshViewerAfterConflict={vi.fn(async () => GUEST_VIEWER)}
+          onCommentDeleted={vi.fn()}
+          onOpenThread={vi.fn()}
+        />
+      </ul>,
+    );
+    expect(container.querySelector(".note-comment-reply-prefix")?.textContent).toContain(
+      "回复 回复者乙",
+    );
+    expect(
+      container.querySelector(".note-comment-preview-latest")?.textContent,
+    ).toBe("回复者乙：看这张图 [图片]");
+  });
 });
