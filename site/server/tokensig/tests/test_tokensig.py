@@ -1491,6 +1491,92 @@ class TokenSigChatCardAndCrawlerTests(TestCase):
             payload["inline"]["title"],
         )
 
+    def test_render_preview_text_date_placeholders_and_boundaries(self) -> None:
+        from zoneinfo import ZoneInfo
+
+        totals = {"all": 1_000, "today": 0, "week": 0, "month": 0, "byTool": {}}
+        shanghai = ZoneInfo("Asia/Shanghai")
+        utc = ZoneInfo("UTC")
+
+        # Same day, elapsed past day, and future countdown on 2026-12-18 Asia/Shanghai
+        now_dec18 = datetime(2026, 12, 18, 10, 30, tzinfo=shanghai)
+        self.assertEqual(
+            render_preview_text(
+                "第 {day:2026-12-02} 天 · 已过 {days:2026-12-02} 天 · 当天 {day:2026-12-18}/{days:2026-12-18} · 倒计时 {until:2026-12-25}",
+                "en",
+                totals,
+                now=now_dec18,
+            ),
+            "第 17 天 · 已过 16 天 · 当天 1/0 · 倒计时 7",
+        )
+
+        # Future start clamps day/days to 0; past/same-day target clamps until to 0
+        self.assertEqual(
+            render_preview_text(
+                "{day:2026-12-19} {days:2026-12-19} {until:2026-12-18} {until:2026-12-01}",
+                "en",
+                totals,
+                now=now_dec18,
+            ),
+            "0 0 0 0",
+        )
+
+        # Leap year crossing (2024 is leap, 1900 is not)
+        now_mar1 = datetime(2024, 3, 1, 0, 0, tzinfo=shanghai)
+        self.assertEqual(
+            render_preview_text(
+                "{day:2024-02-28} {days:2024-02-28} {day:2024-02-29}",
+                "en",
+                totals,
+                now=now_mar1,
+            ),
+            "3 2 2",
+        )
+
+        # Shanghai midnight rollover must use Asia/Shanghai even if Django TIME_ZONE is UTC
+        before_midnight_utc = datetime(2026, 12, 17, 15, 59, 59, tzinfo=utc)
+        at_midnight_utc = datetime(2026, 12, 17, 16, 0, 0, tzinfo=utc)
+        with override_settings(TIME_ZONE="UTC"):
+            self.assertEqual(
+                render_preview_text("第 {day:2026-12-02} 天 ({updated})", "en", totals, now=before_midnight_utc),
+                "第 16 天 (23:59)",
+            )
+            self.assertEqual(
+                render_preview_text("第 {day:2026-12-02} 天 ({updated})", "en", totals, now=at_midnight_utc),
+                "第 17 天 (00:00)",
+            )
+
+        # Case-insensitivity & spaces around key/colon/date
+        self.assertEqual(
+            render_preview_text("{ DAY : 2026-12-02 } / { Until: 2026-12-20 }", "en", totals, now=now_dec18),
+            "17 / 2",
+        )
+
+        # Invalid dates, out-of-range years, missing date arg, or colon on non-date keys stay untouched
+        untouched = (
+            "{day:2026-02-30} {day:1900-02-29} {day:1899-12-31} {day:2101-01-01} "
+            "{day} {days} {until} {all:2026-12-02} {unknown:2026-12-02}"
+        )
+        self.assertEqual(
+            render_preview_text(untouched, "en", totals, now=now_dec18),
+            untouched,
+        )
+
+        # End-to-end Feishu im_message card header + inline title reuse render_preview_text
+        self.profile.template = "tokens: {all} · 第 {day:2026-12-02} 天"
+        self.profile.save(update_fields=["template"])
+        payload = build_feishu_inline_payload(
+            self.profile,
+            list(self.profile.devices.all()),
+            host="im_message",
+            now=now_dec18,
+        )
+        self.assertEqual(payload["inline"]["title"], "tokens: 2.52B · 第 17 天")
+        self.assertEqual(
+            payload["card"]["data"]["header"]["title"]["content"],
+            "tokens: 2.52B · 第 17 天",
+        )
+
     def test_im_message_callback_attaches_raw_card_while_other_hosts_stay_inline_only(self) -> None:
         # 1) im_message host -> inline + raw card with exactly 2 read-only SELECT queries
         cb_body = json.dumps(

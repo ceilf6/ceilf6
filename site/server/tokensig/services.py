@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -53,6 +54,9 @@ MAX_BY_TOOL_JSON_BYTES = 2048
 MAX_SQLITE_INT64 = (1 << 63) - 1
 CLOCK_SKEW_TOLERANCE_MS = 300_000
 EXPECTED_DAY_TZ = "Asia/Shanghai"
+SHANGHAI_TZ = ZoneInfo(EXPECTED_DAY_TZ)
+MIN_PLACEHOLDER_YEAR = 1900
+MAX_PLACEHOLDER_YEAR = 2100
 FALLBACK_PREVIEW_TITLE = "tokenSig · 飞书 AI Token 实时签名"
 FALLBACK_CRAWLER_DESCRIPTION = "实时展示多设备 AI Coding Token 消耗统计。"
 FEISHU_CHAT_HOST = "im_message"
@@ -64,7 +68,10 @@ DATE_KEY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MONTH_KEY_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
 PUBLIC_ID_RE = re.compile(r"^u_[a-f0-9]{10}$")
 PUBLIC_ID_PATH_RE = re.compile(r"^/api/tokensig/u/(u_[a-f0-9]{10})/?$")
-PLACEHOLDER_RE = re.compile(r"\{\s*([a-z0-9_]+)\s*\}", re.IGNORECASE)
+PLACEHOLDER_RE = re.compile(
+    r"\{\s*([a-z0-9_]+)(?:\s*:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}))?\s*\}",
+    re.IGNORECASE,
+)
 SITE_SIGNATURE_HOSTS = frozenset({"wangjinghong.com", "www.wangjinghong.com"})
 
 ALLOWED_EXACT_REDIRECT_HOSTS = frozenset(
@@ -765,6 +772,29 @@ def format_tools_summary(
     )
 
 
+def _parse_placeholder_date(raw_date: str) -> date | None:
+    try:
+        parsed = date.fromisoformat(raw_date)
+    except ValueError:
+        return None
+    if parsed.year < MIN_PLACEHOLDER_YEAR or parsed.year > MAX_PLACEHOLDER_YEAR:
+        return None
+    return parsed
+
+
+def _resolve_date_placeholder(key: str, raw_date: str, today: date) -> str | None:
+    target = _parse_placeholder_date(raw_date)
+    if target is None:
+        return None
+    if key == "day":
+        return str(max(0, (today - target).days + 1))
+    if key == "days":
+        return str(max(0, (today - target).days))
+    if key == "until":
+        return str(max(0, (target - today).days))
+    return None
+
+
 def render_preview_text(
     template: str,
     unit: str,
@@ -775,7 +805,13 @@ def render_preview_text(
     """Render signature preview text with placeholders capped at 200 characters."""
     effective_template = (template or DEFAULT_TEMPLATE).strip() or DEFAULT_TEMPLATE
     effective_unit = UNIT_ZH if unit == UNIT_ZH else UNIT_EN
-    local_now = timezone.localtime(now) if now is not None else timezone.localtime()
+    if now is None:
+        local_now = timezone.now().astimezone(SHANGHAI_TZ)
+    elif timezone.is_aware(now):
+        local_now = now.astimezone(SHANGHAI_TZ)
+    else:
+        local_now = now.replace(tzinfo=SHANGHAI_TZ)
+    today = local_now.date()
 
     tools_summary = format_tools_summary(totals.get("byTool"), effective_unit, limit=None)
 
@@ -801,6 +837,10 @@ def render_preview_text(
 
     def _replace(match: re.Match[str]) -> str:
         key = match.group(1).lower()
+        raw_date = match.group(2)
+        if raw_date is not None:
+            resolved = _resolve_date_placeholder(key, raw_date, today)
+            return resolved if resolved is not None else match.group(0)
         return replacements.get(key, match.group(0))
 
     rendered = " ".join(PLACEHOLDER_RE.sub(_replace, effective_template).split())

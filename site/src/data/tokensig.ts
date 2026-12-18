@@ -63,6 +63,8 @@ export interface UpdateTokenSigInput {
 export interface TemplateVariableOption {
   token: string;
   label: string;
+  title?: string;
+  insertToken?: (now?: Date) => string;
 }
 
 export interface TemplatePreset {
@@ -104,6 +106,24 @@ export const TEMPLATE_VARIABLES: readonly TemplateVariableOption[] = [
   { token: "{week}", label: "7天" },
   { token: "{tools}", label: "工具" },
   { token: "{updated}", label: "时间" },
+  {
+    token: "{day:YYYY-MM-DD}",
+    label: "第N天",
+    title: "含起始日第 N 天（起始日当天为 1，按上海时区每日递增）",
+    insertToken: (now) => `{day:${formatShanghaiDate(now)}}`,
+  },
+  {
+    token: "{days:YYYY-MM-DD}",
+    label: "已过天",
+    title: "距起始日已过整天数（起始日当天为 0，按上海时区计算）",
+    insertToken: (now) => `{days:${formatShanghaiDate(now)}}`,
+  },
+  {
+    token: "{until:YYYY-MM-DD}",
+    label: "倒计时",
+    title: "距目标日期剩余天数（目标日当天及之后为 0，按上海时区计算）",
+    insertToken: (now) => `{until:${formatShanghaiDate(now)}}`,
+  },
 ];
 
 export const TEMPLATE_PRESETS: readonly TemplatePreset[] = [
@@ -126,6 +146,10 @@ export const TEMPLATE_PRESETS: readonly TemplatePreset[] = [
   {
     label: "多工具晒单",
     template: "🤖 {tools} · 今日 {today}",
+  },
+  {
+    label: "打卡第N天 + 累计",
+    template: "tokens: {all} · 打卡第 {day:2026-01-01} 天",
   },
   {
     label: "带更新时间",
@@ -217,6 +241,83 @@ export function formatTokens(count: number, unit: TokenSigUnit = "en"): string {
   return String(n);
 }
 
+const MIN_PLACEHOLDER_YEAR = 1900;
+const MAX_PLACEHOLDER_YEAR = 2100;
+const MS_PER_DAY = 86_400_000;
+const SHANGHAI_OFFSET_MS = 8 * 3_600_000;
+const PLACEHOLDER_PATTERN =
+  /\{\s*([a-z0-9_]+)(?:\s*:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}))?\s*\}/gi;
+
+function getShanghaiDateParts(now: Date = new Date()): [number, number, number] {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(now);
+    const year = Number(parts.find((p) => p.type === "year")?.value);
+    const month = Number(parts.find((p) => p.type === "month")?.value);
+    const day = Number(parts.find((p) => p.type === "day")?.value);
+    if (Number.isInteger(year) && Number.isInteger(month) && Number.isInteger(day)) {
+      return [year, month, day];
+    }
+  } catch {
+    // 某些精简运行环境缺少 IANA 时区数据时退回到 UTC+8 固定偏移（上海无夏令时）
+  }
+  const shifted = new Date(now.getTime() + SHANGHAI_OFFSET_MS);
+  return [
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth() + 1,
+    shifted.getUTCDate(),
+  ];
+}
+
+export function formatShanghaiDate(now: Date = new Date()): string {
+  const [year, month, day] = getShanghaiDateParts(now);
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function parsePlaceholderDateDayIndex(rawDate: string): number | null {
+  const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(rawDate);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < MIN_PLACEHOLDER_YEAR || year > MAX_PLACEHOLDER_YEAR) {
+    return null;
+  }
+  const utcMs = Date.UTC(year, month - 1, day);
+  const check = new Date(utcMs);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return Math.floor(utcMs / MS_PER_DAY);
+}
+
+function resolveDatePlaceholder(
+  key: string,
+  rawDate: string,
+  todayDayIndex: number,
+): string | null {
+  const targetDayIndex = parsePlaceholderDateDayIndex(rawDate);
+  if (targetDayIndex === null) return null;
+  if (key === "day") {
+    return String(Math.max(0, todayDayIndex - targetDayIndex + 1));
+  }
+  if (key === "days") {
+    return String(Math.max(0, todayDayIndex - targetDayIndex));
+  }
+  if (key === "until") {
+    return String(Math.max(0, targetDayIndex - todayDayIndex));
+  }
+  return null;
+}
+
 function currentHHMM(now: Date = new Date()): string {
   try {
     return new Intl.DateTimeFormat("en-GB", {
@@ -226,8 +327,9 @@ function currentHHMM(now: Date = new Date()): string {
       hour12: false,
     }).format(now);
   } catch {
-    const hh = String(now.getHours()).padStart(2, "0");
-    const mm = String(now.getMinutes()).padStart(2, "0");
+    const shifted = new Date(now.getTime() + SHANGHAI_OFFSET_MS);
+    const hh = String(shifted.getUTCHours()).padStart(2, "0");
+    const mm = String(shifted.getUTCMinutes()).padStart(2, "0");
     return `${hh}:${mm}`;
   }
 }
@@ -237,9 +339,14 @@ export function renderSignaturePreview(
   unit: TokenSigUnit,
   totals: TokenSigTotals,
   updatedLabel?: string | Date,
+  now?: Date,
 ): string {
   const raw = template.trim() || DEFAULT_TEMPLATE;
   const effectiveUnit: TokenSigUnit = unit === "zh" ? "zh" : "en";
+  const referenceNow =
+    updatedLabel instanceof Date ? updatedLabel : (now ?? new Date());
+  const [shYear, shMonth, shDay] = getShanghaiDateParts(referenceNow);
+  const todayDayIndex = Math.floor(Date.UTC(shYear, shMonth - 1, shDay) / MS_PER_DAY);
 
   const toolParts = Object.entries(totals.byTool || {})
     .filter(([, val]) => typeof val === "number" && Number.isFinite(val) && val > 0)
@@ -269,13 +376,16 @@ export function renderSignaturePreview(
     updated:
       typeof updatedLabel === "string"
         ? updatedLabel
-        : currentHHMM(updatedLabel instanceof Date ? updatedLabel : undefined),
+        : currentHHMM(referenceNow),
   };
 
   const replaced = raw.replace(
-    /\{\s*([a-z0-9_]+)\s*\}/gi,
-    (match, key: string) => {
+    PLACEHOLDER_PATTERN,
+    (match, key: string, rawDate?: string) => {
       const normalized = key.toLowerCase();
+      if (rawDate !== undefined) {
+        return resolveDatePlaceholder(normalized, rawDate, todayDayIndex) ?? match;
+      }
       return Object.prototype.hasOwnProperty.call(values, normalized)
         ? values[normalized]
         : match;

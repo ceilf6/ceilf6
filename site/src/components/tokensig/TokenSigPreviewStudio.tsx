@@ -171,7 +171,10 @@ export function TokenSigPreviewStudio({
                 key={v.token}
                 type="button"
                 className="tokensig-var-pill"
-                onClick={() => onAppendVariable(v.token)}
+                title={v.title}
+                onClick={() =>
+                  onAppendVariable(v.insertToken ? v.insertToken() : v.token)
+                }
               >
                 + {v.label} {v.token}
               </button>

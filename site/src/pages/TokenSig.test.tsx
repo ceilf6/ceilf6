@@ -9,6 +9,7 @@ import { useToast } from "../components/ToastProvider";
 import { SessionProvider } from "../session/SessionProvider";
 import {
   extractRedirectHost,
+  formatShanghaiDate,
   formatTokens,
   inspectRedirectUrl,
   renderSignaturePreview,
@@ -91,22 +92,78 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(formatTokens(12_500, "zh")).toBe("1.2万");
 
     // 后端同组数据与模板对齐（含 byTool 去 CLI 后缀、{total} 别名、空白折叠与固定时间）
+    const baseTotals = {
+      todayDate: "2026-12-08",
+      all: 1_000,
+      today: 1_000,
+      week: 1_000,
+      month: 1_000,
+      byTool: { "Claude Code": 1_000, "Codex CLI": 500 },
+      deviceCount: 1,
+    };
     expect(
       renderSignaturePreview(
         "All  { total } · Tools {tools} · {updated}",
         "en",
-        {
-          todayDate: "2026-12-08",
-          all: 1_000,
-          today: 1_000,
-          week: 1_000,
-          month: 1_000,
-          byTool: { "Claude Code": 1_000, "Codex CLI": 500 },
-          deviceCount: 1,
-        },
+        baseTotals,
         new Date("2026-12-08T01:05:00Z"),
       ),
     ).toBe("All 1K · Tools Claude Code 1K / Codex 500 · 09:05");
+
+    // 日期天计占位符：{day:...} / {days:...} / {until:...} 按上海时区计算且与后端边界逐项一致
+    const shanghaiDec18 = new Date("2026-12-18T02:30:00Z"); // 2026-12-18 10:30 Asia/Shanghai
+    expect(formatShanghaiDate(shanghaiDec18)).toBe("2026-12-18");
+    expect(
+      renderSignaturePreview(
+        "第 {day:2026-12-02} 天 · 已过 {days:2026-12-02} 天 · 当天 {day:2026-12-18}/{days:2026-12-18} · 倒计时 {until:2026-12-25}",
+        "en",
+        baseTotals,
+        shanghaiDec18,
+      ),
+    ).toBe("第 17 天 · 已过 16 天 · 当天 1/0 · 倒计时 7");
+
+    // 未来起始日与已过期倒计时钳位为 0；大小写与冒号空白兼容
+    expect(
+      renderSignaturePreview(
+        "{day:2026-12-19} {days:2026-12-19} {until:2026-12-18} {until:2026-12-01} { DAY : 2026-12-02 }",
+        "en",
+        baseTotals,
+        shanghaiDec18,
+      ),
+    ).toBe("0 0 0 0 17");
+
+    // 闰年跨月与上海 0 点跨日边界（UTC 15:59:59 vs 16:00:00）
+    expect(
+      renderSignaturePreview(
+        "{day:2024-02-28} {days:2024-02-28} {day:2024-02-29}",
+        "en",
+        baseTotals,
+        new Date("2024-02-29T16:00:00Z"), // 2024-03-01 00:00 Asia/Shanghai
+      ),
+    ).toBe("3 2 2");
+    expect(
+      renderSignaturePreview(
+        "第 {day:2026-12-02} 天 ({updated})",
+        "en",
+        baseTotals,
+        new Date("2026-12-17T15:59:59Z"), // 2026-12-17 23:59 Asia/Shanghai
+      ),
+    ).toBe("第 16 天 (23:59)");
+    expect(
+      renderSignaturePreview(
+        "第 {day:2026-12-02} 天 ({updated})",
+        "en",
+        baseTotals,
+        new Date("2026-12-17T16:00:00Z"), // 2026-12-18 00:00 Asia/Shanghai
+      ),
+    ).toBe("第 17 天 (00:00)");
+
+    // 非法公历日、越界年份、缺日期参数或非日期键带冒号保持原样不替换
+    const untouchedDateTpl =
+      "{day:2026-02-30} {day:1900-02-29} {day:1899-12-31} {day:2101-01-01} {day} {days} {until} {all:2026-12-02} {unknown:2026-12-02}";
+    expect(
+      renderSignaturePreview(untouchedDateTpl, "en", baseTotals, shanghaiDec18),
+    ).toBe(untouchedDateTpl);
 
     // 超长截断补省略号
     const longRendered = renderSignaturePreview(
@@ -203,6 +260,14 @@ describe("TokenSig 飞书签名工坊页", () => {
     await user.click(screen.getByRole("tab", { name: "文案预设" }));
     await user.click(screen.getByRole("button", { name: /烧 Token 风/ }));
     expect(preview).toHaveTextContent("🔥 今日已烧 4860万 · 本月 9.85亿");
+
+    // 点击「+ 第N天」变量胶囊会自动填入当天上海日期并在预览区立刻算出 1
+    await user.click(screen.getByRole("button", { name: /\+ 第N天 \{day:YYYY-MM-DD\}/ }));
+    const todayShanghai = formatShanghaiDate();
+    expect(screen.getByLabelText("签名文案")).toHaveValue(
+      `🔥 今日已烧 {today} · 本月 {month} {day:${todayShanghai}}`,
+    );
+    expect(preview).toHaveTextContent("🔥 今日已烧 4860万 · 本月 9.85亿 1");
 
     // 任意企业接入指引直接平铺展示，无折叠开关或 details 容器，且步骤 5 展示无末尾斜杠规范短链
     const guideHeading = screen.getByText("任意企业飞书租户 3 分钟自助接入指引");
