@@ -2945,7 +2945,10 @@ class TokenSigMonotonicTotalsTests(TestCase):
                     clear_map = clear_dir / "tokensig-icon-map.json"
                     clear_marker = clear_dir / ".tokensig-icon-map.populated"
                     populated_text = json.dumps(
-                        {"cli_app_a": {"img_v3_02e1_preset_a": "img_v3_02187_app_a_owned"}}
+                        {
+                            "_preset_keys": ["img_v3_02zz_dynamic_extra"],
+                            "cli_app_a": {"img_v3_02e1_preset_a": "img_v3_02187_app_a_owned"},
+                        }
                     )
                     clear_map.write_text(populated_text, encoding="utf-8")
                     clear_marker.write_text("1\n", encoding="utf-8")
@@ -2957,22 +2960,27 @@ class TokenSigMonotonicTotalsTests(TestCase):
                             resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
                             "",
                         )
-                        # Hot reload after accidental overwrite with `{}`: retains last-known-good isolation & mapping!
-                        clear_map.write_text("{}\n", encoding="utf-8")
-                        self.assertEqual(
-                            resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
-                            "",
-                        )
-                        self.assertEqual(
-                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
-                            "img_v3_02187_app_a_owned",
-                        )
-                        # Cold start with `{}` + `.populated` marker: fails closed (blocks pass-through of foreign target key!)
-                        ts_services._ICON_MAP_CACHE = None
-                        self.assertEqual(
-                            resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
-                            "",
-                        )
+                        # Hot reload after accidental overwrite with `{}` OR truncated `_preset_keys`-only map (`r10-seat03-R1`):
+                        # retains last-known-good isolation & mapping!
+                        for truncated_body in ("{}\n", '{"_preset_keys":["img_v3_02zz_dynamic_extra"]}\n'):
+                            clear_map.write_text(truncated_body, encoding="utf-8")
+                            self.assertEqual(
+                                resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                                "",
+                            )
+                            self.assertEqual(
+                                resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                                "img_v3_02187_app_a_owned",
+                            )
+                        # Cold start with `{}` OR truncated `_preset_keys`-only map + `.populated` marker:
+                        # fails closed (blocks pass-through of foreign target key!)
+                        for truncated_body in ("{}\n", '{"_preset_keys":["img_v3_02zz_dynamic_extra"]}\n'):
+                            clear_map.write_text(truncated_body, encoding="utf-8")
+                            ts_services._ICON_MAP_CACHE = None
+                            self.assertEqual(
+                                resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                                "",
+                            )
                         # Restoring original map recovers immediately
                         clear_map.write_text(populated_text, encoding="utf-8")
                         self.assertEqual(

@@ -99,6 +99,9 @@ def _install_gunicorn_conf_helper(app_root: Path) -> Path:
     return dst
 
 
+_DEPLOY_ICON_KEY_RE = re.compile(r"^img_[A-Za-z0-9_-]{8,100}$")
+
+
 def _icon_map_is_populated(map_path: Path) -> bool:
     try:
         raw = json.loads(map_path.read_text(encoding="utf-8"))
@@ -110,10 +113,16 @@ def _icon_map_is_populated(map_path: Path) -> bool:
         if not isinstance(raw_k, str):
             continue
         k = raw_k.strip()
-        if k == "_preset_keys" and isinstance(raw_v, list) and raw_v:
-            return True
-        if not k.startswith("_") and isinstance(raw_v, dict) and raw_v:
-            return True
+        if not k or k.startswith("_") or not isinstance(raw_v, dict):
+            continue
+        for ek, ev in raw_v.items():
+            if (
+                isinstance(ek, str)
+                and ek.strip()
+                and isinstance(ev, str)
+                and _DEPLOY_ICON_KEY_RE.fullmatch(ev.strip())
+            ):
+                return True
     return False
 
 

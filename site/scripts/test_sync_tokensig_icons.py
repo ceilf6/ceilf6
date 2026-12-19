@@ -2110,21 +2110,28 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(RuntimeError, "prior populated history"):
-                sti.upload_missing_icons_to_feishu(
-                    out_dir=u_dir,
-                    checkpoint_dir=u_ckpt,
-                    map_file=other_only_file,
-                    app_id="cli_primary",
-                    app_secret="sec",
-                    remote_host="root@example",
-                    remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
-                    ssh_runner=lambda _h, _k, cmd: (
-                        json.dumps({"exists": False, "sha256": "", "map": {}, "populated_history": True})
-                        if "raw = p.read_bytes() if exists" in cmd
-                        else ""
-                    ),
-                )
+            for bad_remote_snapshot in (
+                {"exists": False, "sha256": "", "map": {}, "populated_history": True},
+                {
+                    "exists": True,
+                    "sha256": "a" * 64,
+                    "map": {"_preset_keys": ["img_v3_02zz_dynamic_extra"]},
+                    "populated_history": True,
+                },
+            ):
+                with self.assertRaisesRegex(RuntimeError, "prior populated history"):
+                    sti.upload_missing_icons_to_feishu(
+                        out_dir=u_dir,
+                        checkpoint_dir=u_ckpt,
+                        map_file=other_only_file,
+                        app_id="cli_primary",
+                        app_secret="sec",
+                        remote_host="root@example",
+                        remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                        ssh_runner=lambda _h, _k, cmd, snap=bad_remote_snapshot: (
+                            json.dumps(snap) if "raw = p.read_bytes() if exists" in cmd else ""
+                        ),
+                    )
 
             disappear_step = {"n": 0}
 

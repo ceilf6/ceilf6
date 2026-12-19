@@ -1622,10 +1622,16 @@ def _map_dict_has_populated_entries(raw_map: Mapping[str, Any]) -> bool:
         if not isinstance(raw_k, str):
             continue
         k = raw_k.strip()
-        if k == "_preset_keys" and isinstance(raw_v, list) and raw_v:
-            return True
-        if not k.startswith("_") and isinstance(raw_v, dict) and raw_v:
-            return True
+        if not k or k.startswith("_") or not isinstance(raw_v, dict):
+            continue
+        for ek, ev in raw_v.items():
+            if (
+                isinstance(ek, str)
+                and ek.strip()
+                and isinstance(ev, str)
+                and ICON_KEY_RE.fullmatch(ev.strip())
+            ):
+                return True
     return False
 
 
@@ -1758,7 +1764,8 @@ def _build_remote_map_cas_py(
     marker_str = _icon_map_populated_marker_for(remote_map_path)
     return "\n".join(
         [
-            "import hashlib, json, pathlib, sys",
+            "import hashlib, json, pathlib, re, sys",
+            "_KEY_RE = re.compile(r'^img_[A-Za-z0-9_-]{8,100}$')",
             f"p = pathlib.Path({remote_map_path!r})",
             f"marker = pathlib.Path({marker_str!r})",
             f"cand = pathlib.Path({remote_tmp!r})",
@@ -1777,8 +1784,10 @@ def _build_remote_map_cas_py(
             "    if not cur_exists:",
             "        sys.exit(49)",
             "    cur_obj = json.loads(cur_bytes.decode('utf-8'))",
-            "    has_entries = isinstance(cur_obj, dict) and (",
-            "        bool(cur_obj.get('_preset_keys')) or any(not str(k).strip().startswith('_') and bool(v) for k, v in cur_obj.items())",
+            "    has_entries = isinstance(cur_obj, dict) and any(",
+            "        isinstance(k, str) and k.strip() and not k.strip().startswith('_') and isinstance(v, dict)",
+            "        and any(isinstance(ek, str) and ek.strip() and isinstance(ev, str) and _KEY_RE.fullmatch(ev.strip()) for ek, ev in v.items())",
+            "        for k, v in cur_obj.items()",
             "    )",
             "    if not has_entries:",
             "        sys.exit(49)",
@@ -1858,7 +1867,8 @@ def _build_remote_map_swap_inner_bash(
     marker_str = _icon_map_populated_marker_for(remote_map_path)
     post_verify_backup_py = "\n".join(
         [
-            "import hashlib, json, os, pathlib, shutil, sys",
+            "import hashlib, json, os, pathlib, re, shutil, sys",
+            "_KEY_RE = re.compile(r'^img_[A-Za-z0-9_-]{8,100}$')",
             f"p = pathlib.Path({remote_map_path!r})",
             f"pre_bak = pathlib.Path({remote_bak!r})",
             f"exp_cand = {candidate_sha256!r}",
@@ -1868,8 +1878,10 @@ def _build_remote_map_swap_inner_bash(
             "if pre_bak.is_file():",
             "    try:",
             "        pre_obj = json.loads(pre_bak.read_text(encoding='utf-8'))",
-            "        pre_has = isinstance(pre_obj, dict) and (",
-            "            bool(pre_obj.get('_preset_keys')) or any(not str(k).strip().startswith('_') and bool(v) for k, v in pre_obj.items())",
+            "        pre_has = isinstance(pre_obj, dict) and any(",
+            "            isinstance(k, str) and k.strip() and not k.strip().startswith('_') and isinstance(v, dict)",
+            "            and any(isinstance(ek, str) and ek.strip() and isinstance(ev, str) and _KEY_RE.fullmatch(ev.strip()) for ek, ev in v.items())",
+            "            for k, v in pre_obj.items()",
             "        )",
             "    except Exception:",
             "        pre_has = False",

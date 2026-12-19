@@ -1040,9 +1040,9 @@ def _load_icon_map_state() -> tuple[
             parsed[app_id] = clean_map
     frozen_dynamic = frozenset(dynamic_presets)
     frozen_all_mapped = frozenset(all_mapped)
-    if not parsed and not frozen_dynamic and _has_on_disk_populated_icon_map_history(path):
+    if not parsed and _has_on_disk_populated_icon_map_history(path):
         logger.error(
-            "Refusing unexpectedly empty TOKENSIG_ICON_MAP_FILE at %s despite on-disk populated history",
+            "Refusing unexpectedly empty or app-truncated TOKENSIG_ICON_MAP_FILE at %s despite on-disk populated history",
             path_str,
         )
         if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
