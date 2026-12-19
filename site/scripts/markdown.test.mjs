@@ -28,9 +28,46 @@ test("无 frontmatter 时 meta 为空、正文原样", () => {
   assert.equal(body, "裸正文");
 });
 
-test("标题降一级:# → h2", () => {
-  assert.equal(mdToHtml("# 标题"), "<h2>标题</h2>");
-  assert.equal(mdToHtml("### 小节"), "<h4>小节</h4>");
+test("标题降一级并生成确定性锚点 id:# → h2", () => {
+  assert.equal(mdToHtml("# 标题"), '<h2 id="标题">标题</h2>');
+  assert.equal(mdToHtml("### 小节"), '<h4 id="小节">小节</h4>');
+});
+
+test("标题锚点 id 规范化:中英混排、数字开头、行内语法/图片剥离、单次实体解码、重复防碰撞与代码块忽略", () => {
+  assert.equal(
+    mdToHtml("## 二、第一步：是否附带 Cookie — ShouldAddCookieHeader"),
+    '<h3 id="二-第一步-是否附带-cookie-shouldaddcookieheader">二、第一步：是否附带 Cookie — ShouldAddCookieHeader</h3>',
+  );
+  assert.equal(
+    mdToHtml("### 1. 运行外壳、获取输入"),
+    '<h4 id="1-运行外壳-获取输入">1. 运行外壳、获取输入</h4>',
+  );
+  // 严格对齐浏览器 heading.textContent:<img> 不拼接 alt,单次实体解码不把 &amp;lt; 二次还原为 <
+  assert.equal(
+    mdToHtml("# **粗体** `code_1` 与 [链接](https://a.b) & ![图示](x.png)"),
+    '<h2 id="粗体-code-1-与-链接"><strong>粗体</strong> <code>code_1</code> 与 <a href="https://a.b" target="_blank" rel="noopener noreferrer">链接</a> &amp; <img alt="图示" src="x.png" loading="lazy"></h2>',
+  );
+  assert.equal(
+    mdToHtml("# a &lt;b&gt; c\n# A & B"),
+    '<h2 id="a-lt-b-gt-c">a &amp;lt;b&amp;gt; c</h2>\n<h2 id="a-b">A &amp; B</h2>',
+  );
+  // 重复标题与二次碰撞防护 + 围栏代码块内 # 不干扰计数 + 纯图片/纯符号回退 section
+  const collided = mdToHtml(
+    [
+      "# 概览",
+      "```sh",
+      "# 概览",
+      "```",
+      "# 概览",
+      "# 概览-2",
+      "# ![图示](x.png)",
+      "# ---",
+    ].join("\n\n"),
+  );
+  assert.deepEqual(
+    [...collided.matchAll(/<h2 id="([^"]+)">/g)].map((m) => m[1]),
+    ["概览", "概览-2", "概览-2-2", "section", "section-2"],
+  );
 });
 
 test("段落与行内语法", () => {
@@ -170,7 +207,7 @@ test("HTML 注入被转义", () => {
 test("compileNote = frontmatter + html", () => {
   const { meta, html } = compileNote("---\ntitle: 甲\n---\n# 见");
   assert.equal(meta.title, "甲");
-  assert.equal(html, "<h2>见</h2>");
+  assert.equal(html, '<h2 id="见">见</h2>');
 });
 
 test("尺寸为 0 视为未知:不写宽高与 --r(防 Infinity/NaN),多图组也不并排", () => {

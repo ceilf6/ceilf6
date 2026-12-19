@@ -1,0 +1,317 @@
+/* NoteToc.css —— 札记详情页自适应目录（桌面右侧吸附导轨 + 紧凑视口顶部吸附胶囊）
+   严守 tokens.css 语义变量：零硬编码色值、零 [data-theme] 选择器、零未注册行内自定义属性。 */
+
+:root {
+  --note-toc-mobile-h: 44px;
+}
+
+.note-toc-rail {
+  min-width: 0;
+}
+
+.note-toc-card {
+  position: sticky;
+  top: calc(var(--site-header-h) + 28px);
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - var(--site-header-h) - 56px);
+  max-height: calc(100dvh - var(--site-header-h) - 56px);
+  padding: 12px 10px 12px 12px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 14px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--card-shadow);
+  box-sizing: border-box;
+}
+
+.note-toc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--panel-border);
+  flex-shrink: 0;
+}
+
+.note-toc-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.note-toc-kicker {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--text-main);
+}
+
+.note-toc-count {
+  font-family: "Azeret Mono", monospace;
+  font-size: 11px;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+
+.note-toc-top-btn,
+.note-toc-mobile-top-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--action-btn-border);
+  background: var(--action-btn-bg);
+  color: var(--action-btn-fg);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    color 0.18s ease;
+}
+
+.note-toc-top-btn:hover,
+.note-toc-top-btn:focus-visible,
+.note-toc-mobile-top-btn:hover,
+.note-toc-mobile-top-btn:focus-visible {
+  background: var(--action-btn-hover-bg);
+  border-color: var(--action-btn-hover-border);
+  color: var(--action-btn-hover-fg);
+}
+
+.note-toc-top-btn:focus-visible,
+.note-toc-mobile-top-btn:focus-visible,
+.note-toc-mobile-toggle:focus-visible,
+.note-toc-link:focus-visible {
+  outline: 2px solid var(--accent-gold);
+  outline-offset: 2px;
+}
+
+.note-toc-list {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.note-toc-list::-webkit-scrollbar {
+  width: 4px;
+}
+
+.note-toc-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.note-toc-list::-webkit-scrollbar-thumb {
+  background: rgba(var(--accent-gold-rgb), 0.28);
+  border-radius: 999px;
+}
+
+.note-toc-list::-webkit-scrollbar-thumb:hover {
+  background: rgba(var(--accent-gold-rgb), 0.48);
+}
+
+.note-toc-track-wrap {
+  position: relative;
+  padding-left: 10px;
+}
+
+.note-toc-track {
+  position: absolute;
+  left: 2px;
+  top: 4px;
+  bottom: 4px;
+  width: 1.5px;
+  background: var(--panel-border);
+  border-radius: 999px;
+  pointer-events: none;
+}
+
+.note-toc-indicator {
+  position: absolute;
+  left: 1.5px;
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--accent-gold);
+  box-shadow: 0 0 8px rgba(var(--accent-gold-rgb), 0.45);
+  pointer-events: none;
+  transition:
+    top 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    height 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.16s ease;
+}
+
+.note-toc-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.note-toc-entry {
+  margin: 0;
+  padding: 0;
+}
+
+.note-toc-link {
+  display: block;
+  padding: 5px 8px;
+  border-radius: 7px;
+  color: var(--text-muted);
+  text-decoration: none;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  transition:
+    color 0.16s ease,
+    background-color 0.16s ease;
+}
+
+.note-toc-link.is-depth-0 {
+  font-size: 12.8px;
+  font-weight: 500;
+}
+
+.note-toc-link.is-depth-1 {
+  padding-left: 18px;
+  font-size: 12.2px;
+}
+
+.note-toc-link.is-depth-2 {
+  padding-left: 28px;
+  font-size: 11.8px;
+}
+
+.note-toc-link:hover,
+.note-toc-link:focus-visible {
+  color: var(--text-main);
+  background: rgba(var(--accent-gold-rgb), 0.08);
+}
+
+.note-toc-link.is-active {
+  color: var(--action-btn-fg);
+  font-weight: 600;
+  background: rgba(var(--accent-gold-rgb), 0.12);
+}
+
+/* ---------- 紧凑视口 (< 1200px) 顶部吸附章节胶囊栏 ---------- */
+
+.note-toc-mobile {
+  position: sticky;
+  top: calc(var(--site-header-h) + 8px);
+  z-index: 18;
+  width: min(440px, calc(100vw - 188px));
+  margin: 0 auto 22px;
+}
+
+@media (max-width: 400px) {
+  .note-toc-mobile {
+    width: 100%;
+  }
+}
+
+.note-toc-mobile-bar {
+  height: var(--note-toc-mobile-h, 44px);
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 0 6px 0 10px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 999px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--card-shadow);
+  box-sizing: border-box;
+}
+
+.note-toc-mobile-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.note-toc-mobile-badge {
+  flex-shrink: 0;
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  color: var(--action-btn-fg);
+}
+
+.note-toc-mobile-current {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-main);
+  font-weight: 500;
+}
+
+.note-toc-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 0.18s ease;
+}
+
+.note-toc-mobile.is-open .note-toc-chevron {
+  transform: rotate(180deg);
+}
+
+.note-toc-mobile-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(360px, 92vw);
+  display: flex;
+  flex-direction: column;
+  max-height: min(60vh, calc(100vh - var(--site-header-h) - var(--note-toc-mobile-h, 44px) - 24px));
+  max-height: min(60dvh, calc(100dvh - var(--site-header-h) - var(--note-toc-mobile-h, 44px) - 24px));
+  padding: 12px 10px 12px 12px;
+  background: rgba(var(--panel-rgb), 0.92);
+  border: 1px solid var(--panel-border);
+  border-radius: 14px;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--card-shadow);
+  box-sizing: border-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .note-toc-top-btn,
+  .note-toc-mobile-top-btn,
+  .note-toc-indicator,
+  .note-toc-link,
+  .note-toc-chevron {
+    transition: none;
+  }
+}

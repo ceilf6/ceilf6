@@ -44,6 +44,7 @@ import {
   runSeamPaintPixelCheck,
   runSingleSeamCondition,
 } from "./theme-decor-special-checks.mjs";
+import { runBlogTocStickyAndGeometryChecks } from "./theme-decor-toc-checks.mjs";
 
 export {
   ALL_THEMES,
@@ -799,9 +800,15 @@ export async function runThemeDecorVerification({
       liteSceneOpacity: lowFpsAutoDowngrade.downgraded.sceneOpacity,
     });
 
-    // ---------- 专项 7：S3 宽矮视口降级与同心光芯 + 430×932 左上海鸥滚动穿透 ----------
+    // ---------- 专项 7 & 8：S3 宽矮视口/海鸥穿透 + 札记目录 14 视口吸附与装饰正间隙 ----------
     const { wideShortAndConcentricCheck, shoreGullsScrollAt430 } =
       await runS3ViewportAndGullsChecks(cdp, server.origin, pageOps, deliveredThemes);
+    const blogTocGeometryAndSticky = await runBlogTocStickyAndGeometryChecks(
+      cdp,
+      server.origin,
+      pageOps,
+      deliveredThemes,
+    );
 
     await cdp.send("Page.removeScriptToEvaluateOnNewDocument", {
       identifier: skipSplashScript.identifier,
@@ -838,6 +845,7 @@ export async function runThemeDecorVerification({
         lightboxAndOpacity,
         wideShortAndConcentricCheck,
         shoreGullsScrollAt430,
+        blogTocGeometryAndSticky,
       },
     };
   } finally {
