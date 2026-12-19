@@ -1291,6 +1291,175 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             self.assertEqual(r_pub_ok.returncode, 0, r_pub_ok.stderr)
             self.assertEqual(live_cat.read_bytes(), cand_cat_bytes)
 
+            # 4) Failing owner check MUST trigger non-zero exit (45) even under `set -e`!
+            cand_cat.write_bytes(cand_cat_bytes)
+            pub_bad_owner_sh = sti._build_catalog_publish_inner_bash(
+                remote_dir=str(rdir),
+                remote_tmp=str(cand_cat),
+                remote_final=str(live_cat),
+                catalog_sha256=cand_cat_sha,
+                chown_cmd="true",
+                owner_check_cmd="false",
+                reader_check_cmd="true",
+            )
+            r_bad_owner = subprocess.run(["bash", "-c", pub_bad_owner_sh], capture_output=True, text=True)
+            self.assertEqual(r_bad_owner.returncode, 45)
+
+    def test_11_standalone_rsync_map_sha_single_catalog_read_padded_app_id_and_fresh_bootstrap(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "out"
+            ckpt_dir = root / "ckpt"
+            out_dir.mkdir()
+            ckpt_dir.mkdir()
+            k1 = "img_v3_02e1_11111111-2222-3333-4444-55555555555g"
+            k2 = "img_v3_02h9_22222222-3333-4444-5555-66666666666g"
+            (out_dir / f"{k1}.png").write_bytes(FAKE_PNG)
+            (out_dir / f"{k2}.png").write_bytes(FAKE_PNG)
+            presets_file = root / "presets.json"
+            pbytes = json.dumps(
+                {"result": [{"name": "组", "images": [{"key": k1, "description": "1"}, {"key": k2, "description": "2"}]}]}
+            ).encode("utf-8")
+            presets_file.write_bytes(pbytes)
+            pkeys_file = root / "pkeys.json"
+            pkbytes = json.dumps(sorted([k1, k2])).encode("utf-8")
+            pkeys_file.write_bytes(pkbytes)
+            pk_sha = hashlib.sha256(pkbytes).hexdigest()
+            lock_file = root / "lock.json"
+            lock_file.write_text(
+                json.dumps({"presetsSha256": hashlib.sha256(pbytes).hexdigest(), "totalGroups": 1, "totalItems": 2, "uniqueIcons": 2}),
+                encoding="utf-8",
+            )
+
+            # 1) Fresh bootstrap without --icon-map-file omits primaryAppMappedKeys & primaryAppMapSha256,
+            #    so standalone rsync_to_ecs does NOT require remote tokensig-icon-map.json yet!
+            fresh_cat = sti.build_catalog(
+                out_dir=out_dir,
+                presets_file=presets_file,
+                lock_file=lock_file,
+                preset_keys_file=pkeys_file,
+                min_groups=1,
+                min_unique=2,
+            )
+            self.assertNotIn("primaryAppMappedKeys", fresh_cat)
+            fresh_ssh_cmds: list[str] = []
+            sti.rsync_to_ecs(
+                out_dir=out_dir,
+                preset_keys_file=pkeys_file,
+                remote_host="root@example",
+                ssh_key=None,
+                ssh_runner=lambda _h, _k, cmd: (fresh_ssh_cmds.append(cmd), pk_sha if "sha256sum " in cmd else "ok")[1],
+                cmd_runner=lambda *a, **kw: None,
+            )
+            self.assertFalse(any("exp_map_sha" in c for c in fresh_ssh_cmds))
+
+            # 2) Build with padded `" cli_app "` in icon_map_file embeds `primaryAppMapSha256`,
+            #    AND standalone `rsync_to_ecs` automatically binds `exp_map_sha` in the remote lock script!
+            padded_map_file = root / "padded-map.json"
+            padded_map_bytes = json.dumps({" cli_app ": {f" {k1} ": "img_v3_02187_existing"}}).encode("utf-8")
+            padded_map_file.write_bytes(padded_map_bytes)
+            padded_map_sha = hashlib.sha256(padded_map_bytes).hexdigest()
+
+            mapped_cat = sti.build_catalog(
+                out_dir=out_dir,
+                presets_file=presets_file,
+                lock_file=lock_file,
+                preset_keys_file=pkeys_file,
+                icon_map_file=padded_map_file,
+                primary_app_id="cli_app",
+                min_groups=1,
+                min_unique=2,
+            )
+            self.assertEqual(mapped_cat["primaryAppMappedKeys"], [k1])
+            self.assertEqual(mapped_cat["primaryAppMapSha256"], padded_map_sha)
+
+            # Also verify single-read atomicity in `rsync_to_ecs`: mutating `out_dir/catalog.json` inside
+            # `collect_whitelisted_public_files` / `cmd_runner` cannot desync whitelist from uploaded catalog!
+            orig_collect = sti.collect_whitelisted_public_files
+            uploaded_cat_payloads: list[dict[str, object]] = []
+            whitelist_files_seen: list[list[str]] = []
+            mapped_ssh_cmds: list[str] = []
+
+            def intercept_collect(od: Path, **kw: object) -> list[Path]:
+                # Clobber out_dir/catalog.json on disk right before whitelist extraction runs!
+                (od / "catalog.json").write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "totalGroups": 1,
+                            "totalItems": 1,
+                            "uniqueIcons": 1,
+                            "groups": [{"name": "被篡改", "images": [{"k": k2, "d": "2", "e": "png"}]}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                res = orig_collect(od, **kw)
+                whitelist_files_seen.append([p.name for p in res])
+                return res
+
+            def fake_rsync_cmd(argv: list[str], **kw: object) -> None:
+                if any(".catalog.json" in a for a in argv):
+                    local_cat_arg = argv[-2]
+                    uploaded_cat_payloads.append(json.loads(Path(local_cat_arg).read_text(encoding="utf-8")))
+
+            with mock.patch.object(sti, "collect_whitelisted_public_files", side_effect=intercept_collect):
+                sti.rsync_to_ecs(
+                    out_dir=out_dir,
+                    preset_keys_file=pkeys_file,
+                    remote_host="root@example",
+                    ssh_key=None,
+                    ssh_runner=lambda _h, _k, cmd: (
+                        mapped_ssh_cmds.append(cmd),
+                        pk_sha if "sha256sum " in cmd else "ok",
+                    )[1],
+                    cmd_runner=fake_rsync_cmd,
+                )
+
+            self.assertEqual(whitelist_files_seen, [[f"{k1}.png", f"{k2}.png"]])
+            self.assertEqual(len(uploaded_cat_payloads), 1)
+            self.assertEqual(uploaded_cat_payloads[0]["primaryAppMapSha256"], padded_map_sha)
+            self.assertTrue(any(padded_map_sha in c and "exp_map_sha" in c for c in mapped_ssh_cmds))
+
+            # 3) Whitespace-padded `" cli_app "` on remote initial map skips already-mapped `k1` (0 duplicate uploads for k1)
+            #    AND if `" cli_app "` is concurrently deleted (`latest_remote == {}`), aborts instead of recreating `"cli_app"`!
+            upload_seen: list[str] = []
+            snap_step = {"n": 0}
+            init_padded = {" cli_app ": {k1: "img_v3_02187_existing"}}
+
+            def padded_del_ssh(_h: str, _k: str | None, cmd: str) -> str:
+                if "raw = p.read_bytes() if exists" in cmd:
+                    snap_step["n"] += 1
+                    obj = init_padded if snap_step["n"] == 1 else {}
+                    raw = json.dumps(obj).encode("utf-8")
+                    return json.dumps({"exists": True, "sha256": hashlib.sha256(raw).hexdigest(), "map": obj})
+                return "ok"
+
+            with self.assertRaisesRegex(RuntimeError, "concurrently removed"):
+                sti.upload_missing_icons_to_feishu(
+                    out_dir=out_dir,
+                    checkpoint_dir=ckpt_dir,
+                    map_file=padded_map_file,
+                    app_id="cli_app",
+                    app_secret="sec",
+                    concurrency=1,
+                    interval_sec=0.0,
+                    sleep_fn=lambda _: None,
+                    token_fetcher=lambda *_: "tok",
+                    image_uploader=lambda _t, k, _p: (
+                        upload_seen.append(k),
+                        (200, {"code": 0, "data": {"image_key": "img_v3_02187_k2"}}),
+                    )[1],
+                    remote_host="root@example",
+                    remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                    ssh_runner=padded_del_ssh,
+                    scp_writer=lambda *a, **kw: None,
+                )
+            # Only k2 was uploaded (k1 was recognized under `" cli_app "`!), and deletion aborted publish!
+            self.assertEqual(upload_seen, [k2])
+
     def test_08_upload_fail_fast_persists_completed_progress_and_resumes_only_delta(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

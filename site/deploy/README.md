@@ -92,6 +92,11 @@
 
    ```bash
    install -d -m 0755 /opt/wangjinghong/shared
+   if [ ! -f /opt/wangjinghong/shared/tokensig-icon-map.json ]; then
+     printf '{}\n' > /opt/wangjinghong/shared/tokensig-icon-map.json
+     chown root:root /opt/wangjinghong/shared/tokensig-icon-map.json
+     chmod 0644 /opt/wangjinghong/shared/tokensig-icon-map.json
+   fi
    install -m 0644 gunicorn_conf.py /opt/wangjinghong/shared/gunicorn_conf.py
    install -m 0644 wangjinghong-api.service /etc/systemd/system/wangjinghong-api.service
    systemctl daemon-reload
@@ -399,7 +404,7 @@ ssh root@<ECS_HOST> '
 
 ```bash
 # 0. 前置准备：先发布最新主线后端（确保源站 /opt/wangjinghong/current/server/tokensig/preset_icon_keys.json SHA-256 与仓内一致），
-#    首次离线拉取并按锁文件校验冻结上游原始清单与 1,397 张图标，并拉取源站既有映射快照
+#    首次离线拉取并按锁文件校验冻结上游原始清单与 1,397 张图标
 DEPLOY_HOST=<ECS_HOST> DEPLOY_KEY=<SSH_KEY_PATH> bash site/deploy/publish-server.sh deploy
 mkdir -p ~/.cache/wangjinghong-tokensig-meta
 python3 site/scripts/sync_tokensig_icons.py build-catalog \
@@ -408,10 +413,17 @@ python3 site/scripts/sync_tokensig_icons.py build-catalog \
   --lock-file site/scripts/tokensig_catalog_lock.json \
   --preset-keys-file site/server/tokensig/preset_icon_keys.json \
   --legacy-manifest site/scripts/tokensig_legacy_icons.json
+
+# 1A. 【全新源站 / 尚未为默认飞书应用上传过映射】：无需 --icon-map-file，直接将步骤 0 构建的基础 catalog.json 与 1,397 张图标同步至独立目录
+python3 site/scripts/sync_tokensig_icons.py rsync-ecs \
+  --out-dir ~/.cache/wangjinghong-tokensig-icons \
+  --ssh-key <SSH_KEY_PATH> \
+  --remote-host root@<ECS_HOST>
+
+# 1B. 【存量源站已包含 <PRIMARY_FEISHU_APP_ID> 映射】：先拉取线上映射快照（禁止对传输失败静默忽略），
+#     构建绑定映射 SHA-256（primaryAppMapSha256）的 catalog.json 并同步（rsync-ecs 会在远端锁内核验线上映射未被更新任务推进）
 scp -i <SSH_KEY_PATH> root@<ECS_HOST>:/opt/wangjinghong/shared/tokensig-icon-map.json \
   ~/.cache/wangjinghong-tokensig-meta/tokensig-icon-map.snapshot.json
-
-# 1. 基于入库锁文件与线上映射快照构建 catalog.json 并按白名单同步至 /var/www/wangjinghong-icons/
 python3 site/scripts/sync_tokensig_icons.py build-catalog \
   --out-dir ~/.cache/wangjinghong-tokensig-icons \
   --presets-file ~/.cache/wangjinghong-tokensig-meta/presets-raw.json \
@@ -423,7 +435,8 @@ python3 site/scripts/sync_tokensig_icons.py build-catalog \
 python3 site/scripts/sync_tokensig_icons.py rsync-ecs \
   --out-dir ~/.cache/wangjinghong-tokensig-icons \
   --ssh-key <SSH_KEY_PATH> \
-  --remote-host root@<ECS_HOST>
+  --remote-host root@<ECS_HOST> \
+  --remote-map /opt/wangjinghong/shared/tokensig-icon-map.json
 
 # 2. 幂等备份并增量更新 /etc/nginx/snippets/wangjinghong-api.conf 内的 # BEGIN/END tokensig-icons 标记块（内置源站直连全量验活与失败自动回滚）
 python3 site/scripts/sync_tokensig_icons.py patch-nginx-snippet \
