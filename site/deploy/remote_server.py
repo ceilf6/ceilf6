@@ -98,6 +98,40 @@ def _install_gunicorn_conf_helper(app_root: Path) -> Path:
     return dst
 
 
+def _ensure_tokensig_icon_map_file(
+    app_root: Path, *, staged_server: Path
+) -> Path | None:
+    """Idempotently initialize `<app_root>/shared/tokensig-icon-map.json` (`0644`) when deploying `tokensig`."""
+    if not (staged_server / "tokensig").is_dir():
+        return None
+    shared_dir = app_root / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(app_root, 0o755)
+    os.chmod(shared_dir, 0o755)
+    dst = shared_dir / "tokensig-icon-map.json"
+    if dst.is_symlink():
+        raise DeployError(f"Refusing symlink at TOKENSIG_ICON_MAP_FILE: {dst}")
+    if dst.exists():
+        if not dst.is_file():
+            raise DeployError(f"Expected regular file at TOKENSIG_ICON_MAP_FILE: {dst}")
+        return dst
+    tmp = shared_dir / f".tokensig-icon-map.json.tmp.{os.getpid()}"
+    tmp.unlink(missing_ok=True)
+    try:
+        tmp.write_text("{}\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        try:
+            os.link(tmp, dst)
+        except FileExistsError:
+            if dst.is_symlink() or not dst.is_file():
+                raise DeployError(
+                    f"Unsafe concurrent entry at TOKENSIG_ICON_MAP_FILE: {dst}"
+                ) from None
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dst
+
+
 def _render_analytics_manage_script(cfg: DeployConfig) -> str:
     try:
         return analytics_manage.render_bound_script(
@@ -1328,6 +1362,7 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
         _install_gunicorn_conf_helper(cfg.app_root)
+        _ensure_tokensig_icon_map_file(cfg.app_root, staged_server=staged_server)
         current_link = cfg.app_root / "current"
         previous_target = _hist.current_release_target(current_link)
         prior_history = _hist.read_release_history(cfg.app_root)
@@ -1539,6 +1574,7 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
         bound_analytics_manage = _render_analytics_manage_script(cfg)
         prior_analytics_manage = _snapshot_analytics_manage_bytes(cfg.app_root)
         _install_gunicorn_conf_helper(cfg.app_root)
+        _ensure_tokensig_icon_map_file(cfg.app_root, staged_server=target_dir / "server")
 
         target_venv = ensure_release_venv(cfg.app_root, target_dir / "server" / "requirements.txt")
         py_bin = str(target_venv / "bin" / "python")

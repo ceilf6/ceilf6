@@ -7,6 +7,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -113,6 +114,22 @@ def atomic_write_json(path: Path, obj: Any, mode: int = 0o644) -> None:
 
 def _make_unique_nonce() -> str:
     return f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{os.getpid()}-{secrets.token_hex(6)}"
+
+
+def _validate_origin_https_target(base_url: str, origin_ip: str) -> str:
+    clean_ip = (origin_ip or "").strip()
+    if not clean_ip:
+        raise ValueError("Non-empty valid origin_ip (--origin-ip) is required")
+    try:
+        ipaddress.ip_address(clean_ip)
+    except ValueError as exc:
+        raise ValueError(f"Invalid origin_ip {origin_ip!r}; expected IPv4 or IPv6 literal") from exc
+    parsed = urllib.parse.urlsplit(base_url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError(
+            f"Origin-pinned probe requires an https:// base_url with valid hostname and no credentials, got {base_url!r}"
+        )
+    return clean_ip
 
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -485,28 +502,62 @@ def _build_catalog_publish_inner_bash(
     remote_final: str,
     catalog_sha256: str,
     reader_user: str = "www-data",
+    is_mapped_catalog: bool = False,
     expected_remote_map_path: str | None = None,
     expected_remote_map_sha256: str | None = None,
     chown_cmd: str | None = None,
     owner_check_cmd: str | None = None,
     reader_check_cmd: str | None = None,
 ) -> str:
+    clean_map_path = (expected_remote_map_path or "").strip()
+    clean_map_sha = (expected_remote_map_sha256 or "").strip()
+    eff_is_mapped = is_mapped_catalog or bool(clean_map_sha)
     check_lines = [
-        "import hashlib, pathlib, sys",
+        "import hashlib, json, pathlib, sys",
         f"cand = pathlib.Path({remote_tmp!r})",
         f"exp_cat_sha = {catalog_sha256!r}",
         "if not cand.is_file() or hashlib.sha256(cand.read_bytes()).hexdigest() != exp_cat_sha:",
         "    sys.exit(43)",
     ]
-    if expected_remote_map_path and expected_remote_map_sha256:
+    if eff_is_mapped:
+        if not clean_map_path or not re.fullmatch(r"[0-9a-f]{64}", clean_map_sha):
+            raise ValueError(
+                "Mapped catalog publish requires non-empty remote map path and 64-hex expected_remote_map_sha256"
+            )
         check_lines.extend(
             [
-                f"mp = pathlib.Path({expected_remote_map_path!r})",
-                f"exp_map_sha = {expected_remote_map_sha256!r}",
+                f"mp = pathlib.Path({clean_map_path!r})",
+                f"exp_map_sha = {clean_map_sha!r}",
                 "if not mp.is_file() or hashlib.sha256(mp.read_bytes()).hexdigest() != exp_map_sha:",
                 "    sys.exit(42)",
             ]
         )
+    else:
+        check_lines.extend(
+            [
+                f"cur_cat = pathlib.Path({remote_final!r})",
+                "if cur_cat.is_file():",
+                "    try:",
+                "        cur_obj = json.loads(cur_cat.read_text(encoding='utf-8'))",
+                "    except Exception:",
+                "        sys.exit(46)",
+                "    if not isinstance(cur_obj, dict) or any(k in cur_obj for k in ('primaryAppMappedKeys', 'primaryAppId', 'primaryAppMapSha256')):",
+                "        sys.exit(46)",
+            ]
+        )
+        if clean_map_path:
+            check_lines.extend(
+                [
+                    f"mp = pathlib.Path({clean_map_path!r})",
+                    "if mp.is_file():",
+                    "    try:",
+                    "        mp_obj = json.loads(mp.read_text(encoding='utf-8'))",
+                    "    except Exception:",
+                    "        sys.exit(46)",
+                    "    if not isinstance(mp_obj, dict) or any(not str(k).strip().startswith('_') and bool(v) for k, v in mp_obj.items()):",
+                    "        sys.exit(46)",
+                ]
+            )
     check_lines.append("sys.exit(0)")
     check_py = "\n".join(check_lines)
 
@@ -580,22 +631,49 @@ def rsync_to_ecs(
     if not isinstance(catalog_obj, dict):
         raise ValueError(f"Invalid non-object catalog JSON in {catalog_src}")
 
-    eff_expected_map_path = expected_remote_map_path
-    eff_expected_map_sha = expected_remote_map_sha256
-    if "primaryAppMappedKeys" in catalog_obj:
+    clean_remote_map_path = (remote_map_path or "").strip()
+    clean_expected_map_path = (
+        expected_remote_map_path.strip()
+        if expected_remote_map_path is not None
+        else None
+    )
+    eff_expected_map_path = (
+        clean_expected_map_path
+        if clean_expected_map_path is not None
+        else clean_remote_map_path
+    )
+    if not eff_expected_map_path:
+        raise ValueError("Non-empty remote_map_path (--remote-map) is required")
+
+    has_mapping_meta = any(
+        k in catalog_obj
+        for k in ("primaryAppMappedKeys", "primaryAppId", "primaryAppMapSha256")
+    )
+    eff_expected_map_sha: str | None = None
+    if has_mapping_meta:
+        if not isinstance(catalog_obj.get("primaryAppMappedKeys"), list) or not (
+            isinstance(catalog_obj.get("primaryAppId"), str)
+            and catalog_obj["primaryAppId"].strip()
+        ):
+            raise ValueError(
+                "Catalog contains incomplete primary-app mapping metadata; rebuild catalog with build-catalog"
+            )
         embedded_sha = str(catalog_obj.get("primaryAppMapSha256") or "").strip()
         if not re.fullmatch(r"[0-9a-f]{64}", embedded_sha):
             raise ValueError(
                 "Catalog contains primaryAppMappedKeys without valid 64-hex primaryAppMapSha256; rebuild catalog with build-catalog"
             )
-        if not eff_expected_map_sha:
-            eff_expected_map_sha = embedded_sha
-        elif eff_expected_map_sha != embedded_sha:
-            raise ValueError(
-                f"Catalog primaryAppMapSha256 ({embedded_sha}) != expected_remote_map_sha256 ({eff_expected_map_sha})"
-            )
-        if not eff_expected_map_path:
-            eff_expected_map_path = remote_map_path
+        if expected_remote_map_sha256 is not None:
+            clean_exp_sha = expected_remote_map_sha256.strip()
+            if not clean_exp_sha or clean_exp_sha != embedded_sha:
+                raise ValueError(
+                    f"Catalog primaryAppMapSha256 ({embedded_sha}) != expected_remote_map_sha256 ({expected_remote_map_sha256})"
+                )
+        eff_expected_map_sha = embedded_sha
+    elif expected_remote_map_sha256 is not None and expected_remote_map_sha256.strip():
+        raise ValueError(
+            "Unmapped base catalog must not specify expected_remote_map_sha256"
+        )
 
     icon_files = collect_whitelisted_public_files(out_dir, catalog_data=catalog_obj)
     catalog_keys = {p.stem for p in icon_files}
@@ -671,6 +749,7 @@ def rsync_to_ecs(
             remote_final=remote_final,
             catalog_sha256=catalog_sha256,
             reader_user=reader_user,
+            is_mapped_catalog=has_mapping_meta,
             expected_remote_map_path=eff_expected_map_path,
             expected_remote_map_sha256=eff_expected_map_sha,
         )
@@ -867,6 +946,10 @@ def transactional_patch_nginx_snippet(
     scp_writer: Callable[[Path, str, str | None, str], None] = _default_scp_writer,
     verifier: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    if not remote_host or not remote_host.strip():
+        raise ValueError("remote_host is required")
+    clean_origin_ip = _validate_origin_https_target(base_url, origin_ip)
+
     # 1) Pre-check www-data readability on remote static directory before touching Nginx
     ssh_runner(
         remote_host,
@@ -912,7 +995,7 @@ def transactional_patch_nginx_snippet(
             if verifier is None or readiness_prober is not None:
                 _wait_for_origin_catalog_ready(
                     base_url=base_url,
-                    origin_ip=origin_ip,
+                    origin_ip=clean_origin_ip,
                     timeout_sec=reload_wait_timeout_sec,
                     poll_interval_sec=reload_poll_interval_sec,
                     sleep_fn=sleep_fn,
@@ -920,7 +1003,7 @@ def transactional_patch_nginx_snippet(
                 )
             summary = verify_fn(
                 base_url=base_url,
-                origin_ip=origin_ip,
+                origin_ip=clean_origin_ip,
                 legacy_items=legacy_manifest,
                 strict_headers=True,
                 check_all_icons=True,
@@ -976,8 +1059,9 @@ def _probe_url(
     hostname = parsed.hostname or ""
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
-    if origin_ip and parsed.scheme == "https":
-        conn = _OriginPinnedHTTPSConnection(origin_ip, hostname, port=port, timeout=timeout)
+    if origin_ip is not None:
+        clean_origin_ip = _validate_origin_https_target(base_url, origin_ip)
+        conn = _OriginPinnedHTTPSConnection(clean_origin_ip, hostname, port=port, timeout=timeout)
         try:
             conn.request(
                 "GET",
@@ -1018,6 +1102,7 @@ def verify_public_catalog(
     min_groups: int = 71,
     min_unique: int = 1397,
     expect_primary_mapped_count: int | None = None,
+    expect_primary_app_id: str | None = None,
 ) -> dict[str, Any]:
     warnings: list[str] = []
     warn_lock = threading.Lock()
@@ -1031,27 +1116,57 @@ def verify_public_catalog(
         warnings.append(f"CDN catalog.json Cache-Control transitional value: {cc!r}")
 
     catalog = json.loads(body.decode("utf-8"))
+    if not isinstance(catalog, dict):
+        raise ValueError("catalog.json root must be a JSON object")
     groups = catalog.get("groups")
     if not isinstance(groups, list) or len(groups) < min_groups:
         raise ValueError(f"catalog.json groups count {len(groups) if isinstance(groups, list) else 'invalid'} < {min_groups}")
     unique_in_catalog: dict[str, str] = {}
     for g in groups:
-        for item in g.get("images", []):
-            if isinstance(item, dict) and isinstance(item.get("k"), str):
-                k = item["k"]
-                ext = str(item.get("e") or "png")
-                if k in unique_in_catalog and unique_in_catalog[k] != ext:
-                    raise ValueError(f"Conflicting extensions for {k} in catalog.json: {unique_in_catalog[k]} vs {ext}")
-                unique_in_catalog[k] = ext
+        if not isinstance(g, dict) or not isinstance(g.get("images"), list):
+            raise ValueError("Malformed group entry in catalog.json")
+        for item in g["images"]:
+            if not isinstance(item, dict) or not isinstance(item.get("k"), str):
+                raise ValueError("Malformed image entry in catalog.json")
+            k = item["k"]
+            if k != k.strip() or not ICON_KEY_RE.fullmatch(k):
+                raise ValueError(f"Invalid icon key in catalog.json: {k!r}")
+            ext = str(item.get("e") or "png")
+            if ext not in ("png", "gif"):
+                raise ValueError(f"Invalid icon extension for {k} in catalog.json: {ext!r}")
+            if k in unique_in_catalog and unique_in_catalog[k] != ext:
+                raise ValueError(f"Conflicting extensions for {k} in catalog.json: {unique_in_catalog[k]} vs {ext}")
+            unique_in_catalog[k] = ext
     if len(unique_in_catalog) < min_unique:
         raise ValueError(f"catalog.json unique icons {len(unique_in_catalog)} < {min_unique}")
 
-    if expect_primary_mapped_count is not None:
-        mapped = catalog.get("primaryAppMappedKeys")
-        actual_mapped = len(mapped) if isinstance(mapped, list) else -1
-        if actual_mapped != expect_primary_mapped_count:
+    clean_expect_app = (expect_primary_app_id or "").strip()
+    has_primary_meta = any(
+        k in catalog for k in ("primaryAppMappedKeys", "primaryAppId", "primaryAppMapSha256")
+    )
+    if has_primary_meta or expect_primary_mapped_count is not None or bool(clean_expect_app):
+        primary_app_id = catalog.get("primaryAppId")
+        if not isinstance(primary_app_id, str) or not primary_app_id.strip():
+            raise ValueError("catalog.json missing non-empty primaryAppId")
+        if clean_expect_app and primary_app_id.strip() != clean_expect_app:
             raise ValueError(
-                f"catalog.json primaryAppMappedKeys count {actual_mapped} != expected {expect_primary_mapped_count}"
+                f"catalog.json primaryAppId {primary_app_id!r} != expected {clean_expect_app!r}"
+            )
+        mapped = catalog.get("primaryAppMappedKeys")
+        if not isinstance(mapped, list):
+            raise ValueError("catalog.json primaryAppMappedKeys must be a list")
+        seen_mapped: set[str] = set()
+        for mk in mapped:
+            if not isinstance(mk, str) or mk != mk.strip() or not ICON_KEY_RE.fullmatch(mk):
+                raise ValueError(f"catalog.json primaryAppMappedKeys contains invalid key: {mk!r}")
+            if mk in seen_mapped:
+                raise ValueError(f"catalog.json primaryAppMappedKeys contains duplicate key: {mk!r}")
+            if mk not in unique_in_catalog:
+                raise ValueError(f"catalog.json primaryAppMappedKeys contains key outside catalog: {mk!r}")
+            seen_mapped.add(mk)
+        if expect_primary_mapped_count is not None and len(mapped) != expect_primary_mapped_count:
+            raise ValueError(
+                f"catalog.json primaryAppMappedKeys count {len(mapped)} != expected {expect_primary_mapped_count}"
             )
 
     def _check_icon(k: str, expected_ext: str) -> None:
@@ -1406,16 +1521,33 @@ def _build_remote_map_swap_inner_bash(
     return "\n".join(lines)
 
 
-def _load_pending_checkpoint(ckpt_path: Path) -> dict[str, str]:
+def _load_pending_checkpoint(
+    ckpt_path: Path,
+    *,
+    expected_app_id: str | None = None,
+    allowed_keys: set[str] | frozenset[str] | None = None,
+) -> dict[str, str]:
     if not ckpt_path.is_file():
         return {}
     raw = json.loads(ckpt_path.read_text(encoding="utf-8"))
-    source = raw.get("pending_uploaded") if isinstance(raw, dict) and "pending_uploaded" in raw else raw
+    if isinstance(raw, dict) and "pending_uploaded" in raw:
+        ckpt_app = raw.get("app_id")
+        if expected_app_id and ckpt_app is not None:
+            if not isinstance(ckpt_app, str) or ckpt_app.strip() != expected_app_id.strip():
+                raise ValueError(
+                    f"Checkpoint {ckpt_path} app_id {ckpt_app!r} != target app_id {expected_app_id!r}"
+                )
+        source = raw.get("pending_uploaded")
+    else:
+        source = raw
     out: dict[str, str] = {}
     if isinstance(source, dict):
         for k, v in source.items():
             if isinstance(k, str) and k.strip() and isinstance(v, str) and ICON_KEY_RE.fullmatch(v.strip()):
-                out[k.strip()] = v.strip()
+                ck = k.strip()
+                if allowed_keys is not None and ck not in allowed_keys:
+                    continue
+                out[ck] = v.strip()
     return out
 
 
@@ -1495,6 +1627,10 @@ def upload_missing_icons_to_feishu(
 
     icon_files = collect_whitelisted_public_files(out_dir)
     file_by_key = {p.stem: p for p in icon_files}
+    allowed_catalog_keys = frozenset(file_by_key)
+    catalog_keys_sha256 = hashlib.sha256(
+        "\n".join(sorted(allowed_catalog_keys)).encode("utf-8")
+    ).hexdigest()
 
     local_initial_map: dict[str, Any] = {}
     if map_file.is_file():
@@ -1513,7 +1649,11 @@ def upload_missing_icons_to_feishu(
 
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = checkpoint_dir / f"feishu-upload-{clean_app}.checkpoint.json"
-    pending_uploaded: dict[str, str] = _load_pending_checkpoint(ckpt_path)
+    pending_uploaded: dict[str, str] = _load_pending_checkpoint(
+        ckpt_path,
+        expected_app_id=clean_app,
+        allowed_keys=allowed_catalog_keys,
+    )
 
     # In remote mode, use live remote_initial_map (NOT stale local_initial_map!) as authoritative base
     base_for_diff = remote_initial_map if is_remote_mode else local_initial_map
@@ -1583,7 +1723,14 @@ def upload_missing_icons_to_feishu(
         raise RuntimeError(f"Exhausted {max_attempts} upload attempts for {icon_k}")
 
     def _flush_progress() -> dict[str, Any]:
-        atomic_write_json(ckpt_path, {"pending_uploaded": dict(sorted(pending_uploaded.items()))})
+        atomic_write_json(
+            ckpt_path,
+            {
+                "app_id": clean_app,
+                "catalog_keys_sha256": catalog_keys_sha256,
+                "pending_uploaded": dict(sorted(pending_uploaded.items())),
+            },
+        )
         merged = _build_authoritative_icon_map(
             base_for_diff,
             target_app_id=clean_app,
@@ -1850,6 +1997,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_vp.add_argument("--min-groups", type=int, default=71)
     p_vp.add_argument("--min-unique", type=int, default=1397)
     p_vp.add_argument("--expect-primary-mapped-count", type=int)
+    p_vp.add_argument("--expect-primary-app-id", default="")
 
     p_up = sub.add_parser("upload-feishu")
     p_up.add_argument("--out-dir", type=Path, required=True)
@@ -1981,6 +2129,7 @@ def main(argv: list[str] | None = None) -> int:
             min_groups=args.min_groups,
             min_unique=args.min_unique,
             expect_primary_mapped_count=args.expect_primary_mapped_count,
+            expect_primary_app_id=args.expect_primary_app_id.strip() or None,
         )
         print(json.dumps(summary, ensure_ascii=False))
         return 0

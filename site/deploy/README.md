@@ -13,6 +13,7 @@
 | `/opt/wangjinghong/releases/<release_id>/server` | `root:root` (`0755` / `0644`) | 不可变后端历史版本目录（含 `staticfiles/` 与激活标记 `.activated`） |
 | `/opt/wangjinghong/shared/venvs/<req_sha>` | `root:root` (`0755`) | 按 `requirements.txt` 哈希隔离的 Python >= 3.12 虚拟环境 |
 | `/opt/wangjinghong/shared/venv` | 原子软链 | 指向当前生效版本对应的 `venvs/<req_sha>`（发布与回退同步原子切换） |
+| `/opt/wangjinghong/shared/tokensig-icon-map.json` | `root:root` (`0644`) | `tokenSig` 各飞书应用自有 `image_key` 隔离映射文件（`remote_server.py` 发布含 `tokensig` 版本时若缺失会自动幂等初始化为 `{}`，绝不覆盖既有映射；增量上传由 `sync_tokensig_icons.py upload-feishu` 原子更新） |
 | `/opt/wangjinghong/shared/.maintenance` | 瞬态维护屏障 | 含迁移发布或数据库恢复期间由脚本自动创建，Nginx 动态路由返回 `503 no-store`，验活通过后自动解除 |
 | `/opt/wangjinghong/shared/.tokensig-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/tokensig/*` 免重启秒级降级（API 返回 `503`，短链 `/u/` 对普通 UA `302` 跳转 `/workshop/tokensig`、对 `LarkUrl` 爬虫返回不含用户数据的 `200` 通用 HTML），主站 `/api/me/` 与评论零中断 |
 | `/opt/wangjinghong/shared/.creation-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/creation/*`（含缺 CSRF 的 `POST /unlock/`）由 `CreationKillSwitchMiddleware` 免重启秒级返回 `503 no-store`，受保护正文零下发、零写入，主站 `/api/me/`、评论与 `tokenSig` 零中断 |
@@ -184,7 +185,8 @@
   install -m 0644 gunicorn_conf.py /opt/wangjinghong/shared/gunicorn_conf.py
   install -m 0644 wangjinghong-api.service /etc/systemd/system/wangjinghong-api.service
   systemctl daemon-reload
-  # 将 nginx-wangjinghong.conf 中 `/api/analytics/collect` 精确 location 块与 `/api/comments/images/` 两段 location 块同步至 /etc/nginx/snippets/wangjinghong-api.conf 后校验重载：
+  # 将 nginx-wangjinghong.conf 中 `/api/analytics/collect` 精确 location 块与 `/api/comments/images/` 两段 location 块同步至 /etc/nginx/snippets/wangjinghong-api.conf 后校验重载
+  # （注意：若源站此前已启用 `/tokensig-icons/` 独立目录块，整份覆盖 snippet 后必须立即重新执行 §7 第 2 步幂等的 `patch-nginx-snippet` 恢复 `# BEGIN/END tokensig-icons` 标记块！）：
   nginx -t && systemctl reload nginx
   ```
 
@@ -403,7 +405,8 @@ ssh root@<ECS_HOST> '
 架构选型详见 [`docs/adr/0010-large-static-assets-ecs-dir-vs-object-storage.md`](../../docs/adr/0010-large-static-assets-ecs-dir-vs-object-storage.md)。`site/scripts/sync_tokensig_icons.py` 提供零第三方依赖的离线同步、白名单发布、事务型 Nginx 增量补丁（reload 后源站直连验活失败自动回滚备份并重载）与飞书差集限速上传：
 
 ```bash
-# 0. 前置准备：先发布最新主线后端（确保源站 /opt/wangjinghong/current/server/tokensig/preset_icon_keys.json SHA-256 与仓内一致），
+# 0. 前置准备：先发布最新主线后端（确保源站 /opt/wangjinghong/current/server/tokensig/preset_icon_keys.json SHA-256 与仓内一致；
+#    remote_server.py 若发现 /opt/wangjinghong/shared/tokensig-icon-map.json 尚未创建会自动幂等初始化为 0644 `{}`，保留既有映射不变），
 #    首次离线拉取并按锁文件校验冻结上游原始清单与 1,397 张图标
 DEPLOY_HOST=<ECS_HOST> DEPLOY_KEY=<SSH_KEY_PATH> bash site/deploy/publish-server.sh deploy
 mkdir -p ~/.cache/wangjinghong-tokensig-meta
@@ -457,16 +460,19 @@ FEISHU_APP_ID=<PRIMARY_FEISHU_APP_ID> FEISHU_APP_SECRET=<APP_SECRET> \
   --remote-map /opt/wangjinghong/shared/tokensig-icon-map.json \
   --refresh-remote-catalog
 
-# 4. 核验源站与公网公开清单的 primaryAppMappedKeys 已完整更新为 1,397 项且全部图标可达
+# 4. 核验源站与公网公开清单的 primaryAppId、primaryAppMappedKeys 已完整唯一覆盖 1,397 项且全部 1,397 张图标均可达
 python3 site/scripts/sync_tokensig_icons.py verify-public \
   --base-url https://www.wangjinghong.com \
   --origin-ip <ECS_HOST> \
   --legacy-manifest site/scripts/tokensig_legacy_icons.json \
   --all-icons \
+  --expect-primary-app-id <PRIMARY_FEISHU_APP_ID> \
   --expect-primary-mapped-count 1397
 python3 site/scripts/sync_tokensig_icons.py verify-public \
   --base-url https://www.wangjinghong.com \
   --legacy-manifest site/scripts/tokensig_legacy_icons.json \
+  --all-icons \
+  --expect-primary-app-id <PRIMARY_FEISHU_APP_ID> \
   --expect-primary-mapped-count 1397
 ```
 

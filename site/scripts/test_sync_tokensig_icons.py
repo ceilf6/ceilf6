@@ -619,6 +619,92 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                         min_groups=1,
                         min_unique=3,
                     )
+
+                # Empty/invalid origin_ip or HTTP base_url MUST be rejected BEFORE any remote SSH/SCP!
+                precheck_calls: list[str] = []
+                for bad_ip, bad_url in (
+                    ("", "https://www.wangjinghong.com"),
+                    ("   ", "https://www.wangjinghong.com"),
+                    ("not-an-ip", "https://www.wangjinghong.com"),
+                    ("127.0.0.1", base_url),
+                ):
+                    with self.assertRaises(ValueError):
+                        sti.transactional_patch_nginx_snippet(
+                            remote_host="root@example",
+                            ssh_key=None,
+                            origin_ip=bad_ip,
+                            legacy_manifest=legacy,
+                            base_url=bad_url,
+                            ssh_runner=lambda *a: (precheck_calls.append("ssh"), "ok")[1],
+                            scp_writer=lambda *a, **kw: precheck_calls.append("scp"),
+                        )
+                self.assertEqual(precheck_calls, [])
+
+                # _probe_url with origin_ip MUST reject http:// or empty origin_ip without falling back to opener!
+                with mock.patch.object(sti, "_build_direct_opener") as m_opener:
+                    with self.assertRaises(ValueError):
+                        sti._probe_url("http://example.invalid", "/tokensig-icons/catalog.json", origin_ip="127.0.0.1")
+                    with self.assertRaises(ValueError):
+                        sti._probe_url("https://www.wangjinghong.com", "/tokensig-icons/catalog.json", origin_ip="  ")
+                    m_opener.assert_not_called()
+
+                # _OriginPinnedHTTPSConnection MUST bind TCP strictly to (origin_ip, port) and TLS SNI + Host to base_url!
+                captured_tcp: list[tuple[str, int]] = []
+                captured_sni: list[str | None] = []
+                captured_req_headers: list[dict[str, str]] = []
+
+                class _FakeWrappedSock:
+                    def close(self) -> None:
+                        return
+
+                class _FakeSSLContext:
+                    def wrap_socket(self, sock: object, server_hostname: str | None = None) -> _FakeWrappedSock:
+                        captured_sni.append(server_hostname)
+                        return _FakeWrappedSock()
+
+                class _FakeHTTPResp:
+                    status = 200
+
+                    def getheaders(self) -> list[tuple[str, str]]:
+                        return [("Cache-Control", "public, max-age=300")]
+
+                    def read(self) -> bytes:
+                        return b'{"ok":true}'
+
+                with (
+                    mock.patch.object(
+                        sti.socket,
+                        "create_connection",
+                        side_effect=lambda addr, *_a: (captured_tcp.append(addr), object())[1],
+                    ),
+                    mock.patch.object(sti, "_build_ssl_context", return_value=_FakeSSLContext()),
+                    mock.patch.object(
+                        sti._OriginPinnedHTTPSConnection,
+                        "request",
+                        autospec=True,
+                        side_effect=lambda self_conn, _m, _p, headers=None: (
+                            self_conn.connect(),
+                            captured_req_headers.append(dict(headers or {})),
+                        )[0],
+                    ),
+                    mock.patch.object(
+                        sti._OriginPinnedHTTPSConnection,
+                        "getresponse",
+                        return_value=_FakeHTTPResp(),
+                    ),
+                ):
+                    st_pin, hdr_pin, raw_pin = sti._probe_url(
+                        "https://www.wangjinghong.com:8443",
+                        "/tokensig-icons/catalog.json",
+                        origin_ip="127.0.0.1",
+                    )
+                self.assertEqual(st_pin, 200)
+                self.assertEqual(raw_pin, b'{"ok":true}')
+                self.assertIn("max-age=300", hdr_pin.get("cache-control", ""))
+                self.assertEqual(captured_tcp, [("127.0.0.1", 8443)])
+                self.assertEqual(captured_sni, ["www.wangjinghong.com"])
+                self.assertEqual(captured_req_headers[0]["Host"], "www.wangjinghong.com:8443")
+
                 rb_calls: list[str] = []
                 snip_sample = "location ^~ /api/ {}\n"
                 snip_sample_json = json.dumps(
@@ -631,13 +717,16 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                     sti.transactional_patch_nginx_snippet(
                         remote_host="root@example",
                         ssh_key=None,
-                        origin_ip="",
+                        origin_ip="127.0.0.1",
                         legacy_manifest=legacy,
-                        base_url=base_url,
+                        base_url="https://www.wangjinghong.com",
                         min_groups=1,
                         min_unique=3,
                         sleep_fn=lambda _: None,
                         readiness_prober=lambda: True,
+                        verifier=lambda **kw: sti.verify_public_catalog(
+                            **{**kw, "base_url": base_url, "origin_ip": None}
+                        ),
                         ssh_runner=lambda _h, _k, cmd: (
                             rb_calls.append(cmd),
                             snip_sample_json if "raw = p.read_bytes()" in cmd else "ok",
@@ -646,6 +735,59 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                     )
                 self.assertTrue(any(".rollback-" in c for c in rb_calls))
                 fail_tail_icon["enabled"] = False
+
+                # verify_public_catalog MUST check primaryAppId, duplicate mapped keys, and out-of-catalog mapped keys!
+                summary_app = sti.verify_public_catalog(
+                    base_url=base_url,
+                    legacy_items=legacy,
+                    strict_headers=True,
+                    min_groups=1,
+                    min_unique=3,
+                    expect_primary_mapped_count=3,
+                    expect_primary_app_id="cli_primary",
+                )
+                self.assertEqual(summary_app["unique_icons"], 3)
+
+                with self.assertRaisesRegex(ValueError, "primaryAppId"):
+                    sti.verify_public_catalog(
+                        base_url=base_url,
+                        legacy_items=legacy,
+                        strict_headers=True,
+                        min_groups=1,
+                        min_unique=3,
+                        expect_primary_app_id="cli_wrong_app",
+                    )
+
+                orig_mapped = list(catalog_payload["primaryAppMappedKeys"])  # type: ignore[arg-type]
+                try:
+                    # Duplicate keys totaling 3 MUST be rejected even when count == 3!
+                    catalog_payload["primaryAppMappedKeys"] = [k_png, k_png, k_png]
+                    with self.assertRaisesRegex(ValueError, "duplicate"):
+                        sti.verify_public_catalog(
+                            base_url=base_url,
+                            legacy_items=legacy,
+                            strict_headers=True,
+                            min_groups=1,
+                            min_unique=3,
+                            expect_primary_mapped_count=3,
+                        )
+                    # Key outside catalog groups MUST be rejected!
+                    catalog_payload["primaryAppMappedKeys"] = [
+                        k_png,
+                        k_gif,
+                        "img_v3_02e1_outside_catalog_key_99",
+                    ]
+                    with self.assertRaisesRegex(ValueError, "outside catalog"):
+                        sti.verify_public_catalog(
+                            base_url=base_url,
+                            legacy_items=legacy,
+                            strict_headers=True,
+                            min_groups=1,
+                            min_unique=3,
+                            expect_primary_mapped_count=3,
+                        )
+                finally:
+                    catalog_payload["primaryAppMappedKeys"] = orig_mapped
 
                 # Expect mapped count mismatch fails
                 with self.assertRaises(ValueError):
@@ -1423,8 +1565,73 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             self.assertEqual(uploaded_cat_payloads[0]["primaryAppMapSha256"], padded_map_sha)
             self.assertTrue(any(padded_map_sha in c and "exp_map_sha" in c for c in mapped_ssh_cmds))
 
-            # 3) Whitespace-padded `" cli_app "` on remote initial map skips already-mapped `k1` (0 duplicate uploads for k1)
-            #    AND if `" cli_app "` is concurrently deleted (`latest_remote == {}`), aborts instead of recreating `"cli_app"`!
+            # Empty remote_map_path or expected_remote_map_path MUST fail fast before any SSH/rsync!
+            sti.atomic_write_json(out_dir / "catalog.json", mapped_cat)
+            for empty_kw in ({"remote_map_path": ""}, {"remote_map_path": "  "}, {"expected_remote_map_path": ""}):
+                with self.assertRaisesRegex(ValueError, "remote_map_path"):
+                    sti.rsync_to_ecs(
+                        out_dir=out_dir,
+                        preset_keys_file=pkeys_file,
+                        remote_host="root@example",
+                        ssh_key=None,
+                        ssh_runner=lambda *a: self.fail("SSH must not run on empty remote_map_path"),
+                        cmd_runner=lambda *a, **kw: self.fail("rsync must not run on empty remote_map_path"),
+                        **empty_kw,
+                    )
+
+            # Real bash execution: delayed/replayed unmapped base catalog MUST NOT overwrite an already-mapped catalog
+            # OR publish when remote tokensig-icon-map.json already contains app mappings!
+            import subprocess
+
+            b_rdir = root / "bootstrap_guard_icons"
+            b_rdir.mkdir()
+            b_live_cat = b_rdir / "catalog.json"
+            b_cand_cat = b_rdir / ".catalog.json.tmp-boot"
+            b_base_bytes = (json.dumps(fresh_cat) + "\n").encode("utf-8")
+            b_base_sha = hashlib.sha256(b_base_bytes).hexdigest()
+            b_mapped_bytes = (json.dumps(mapped_cat) + "\n").encode("utf-8")
+            b_remote_map = root / "bootstrap-guard-map.json"
+            b_remote_map.write_text("{}\n", encoding="utf-8")
+
+            # (a) Fresh directory + `{}` empty map -> bootstrap base catalog succeeds (`rc == 0`)
+            b_cand_cat.write_bytes(b_base_bytes)
+            boot_ok_sh = sti._build_catalog_publish_inner_bash(
+                remote_dir=str(b_rdir),
+                remote_tmp=str(b_cand_cat),
+                remote_final=str(b_live_cat),
+                catalog_sha256=b_base_sha,
+                is_mapped_catalog=False,
+                expected_remote_map_path=str(b_remote_map),
+                chown_cmd="true",
+                owner_check_cmd="true",
+                reader_check_cmd="true",
+            )
+            r_boot_ok = subprocess.run(["bash", "-c", boot_ok_sh], capture_output=True, text=True)
+            self.assertEqual(r_boot_ok.returncode, 0, r_boot_ok.stderr)
+            self.assertEqual(b_live_cat.read_bytes(), b_base_bytes)
+
+            # (b) After Step 3 publishes a mapped catalog, delayed base catalog MUST be rejected (`rc == 46`)!
+            b_live_cat.write_bytes(b_mapped_bytes)
+            b_cand_cat.write_bytes(b_base_bytes)
+            r_boot_after_cat = subprocess.run(["bash", "-c", boot_ok_sh], capture_output=True, text=True)
+            self.assertEqual(r_boot_after_cat.returncode, 46)
+            self.assertEqual(b_live_cat.read_bytes(), b_mapped_bytes)
+
+            # (c) Even if catalog.json does not exist yet, non-empty app mappings in remote map reject unmapped base catalog!
+            b_live_cat.unlink()
+            b_remote_map.write_bytes(padded_map_bytes)
+            b_cand_cat.write_bytes(b_base_bytes)
+            r_boot_existing_map = subprocess.run(["bash", "-c", boot_ok_sh], capture_output=True, text=True)
+            self.assertEqual(r_boot_existing_map.returncode, 46)
+            self.assertFalse(b_live_cat.exists())
+
+            # 3) Restore 2-icon catalog (`k1` + `k2`) first! Whitespace-padded `" cli_app "` on remote initial map
+            #    skips already-mapped `k1` (0 duplicate uploads for k1) AND aborts if `" cli_app "` is concurrently deleted!
+            sti.atomic_write_json(out_dir / "catalog.json", mapped_cat)
+            self.assertEqual(
+                [p.name for p in sti.collect_whitelisted_public_files(out_dir)],
+                [f"{k1}.png", f"{k2}.png"],
+            )
             upload_seen: list[str] = []
             snap_step = {"n": 0}
             init_padded = {" cli_app ": {k1: "img_v3_02187_existing"}}
@@ -1533,6 +1740,93 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             )
             self.assertEqual(sorted(calls_run2), keys[3:])
             self.assertEqual(len(res_final["cli_resume"]), 10)
+
+            # Run 3: Cross-catalog-version checkpoint containing a retired key outside current catalog.json
+            # MUST skip the retired key (never writing it to local/remote map!) and reject mismatched app_id!
+            k_retired = "img_v3_02h9_retired_old_batch_9999"
+            ckpt_cross = ckpt_dir / "feishu-upload-cli_cross.checkpoint.json"
+            ckpt_cross.write_text(
+                json.dumps(
+                    {
+                        "app_id": "cli_wrong",
+                        "pending_uploaded": {
+                            keys[0]: "img_v3_02187_ckpt_valid_0000",
+                            k_retired: "img_v3_02187_ckpt_retired_9999",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "app_id"):
+                sti.upload_missing_icons_to_feishu(
+                    out_dir=out_dir,
+                    checkpoint_dir=ckpt_dir,
+                    map_file=map_file,
+                    app_id="cli_cross",
+                    app_secret="sec",
+                    concurrency=1,
+                    interval_sec=0.0,
+                    sleep_fn=lambda _: None,
+                    token_fetcher=lambda *_: "tok",
+                    image_uploader=lambda *_: (200, {"code": 0, "data": {"image_key": "img_v3_02187_unused"}}),
+                )
+
+            # Fix app_id in checkpoint and shrink current catalog to ONLY keys[0] (already mapped on remote):
+            # zero uploads should run, and retired key k_retired MUST NOT appear in resulting map!
+            (out_dir / "catalog.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "totalGroups": 1,
+                        "totalItems": 1,
+                        "uniqueIcons": 1,
+                        "groups": [{"name": "组", "images": [{"k": keys[0], "d": keys[0], "e": "png"}]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ckpt_cross.write_text(
+                json.dumps(
+                    {
+                        "app_id": "cli_cross",
+                        "pending_uploaded": {
+                            keys[0]: "img_v3_02187_ckpt_valid_0000",
+                            k_retired: "img_v3_02187_ckpt_retired_9999",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            remote_cross_init = {"cli_cross": {keys[0]: "img_v3_02187_remote_live_0000"}}
+            remote_cross_raw = json.dumps(remote_cross_init).encode("utf-8")
+            remote_cross_sha = hashlib.sha256(remote_cross_raw).hexdigest()
+            calls_cross: list[str] = []
+            res_cross = sti.upload_missing_icons_to_feishu(
+                out_dir=out_dir,
+                checkpoint_dir=ckpt_dir,
+                map_file=map_file,
+                app_id="cli_cross",
+                app_secret="sec",
+                concurrency=1,
+                interval_sec=0.0,
+                sleep_fn=lambda _: None,
+                token_fetcher=lambda *_: "tok",
+                image_uploader=lambda _t, icon_k, _p: (
+                    calls_cross.append(icon_k),
+                    (200, {"code": 0, "data": {"image_key": "img_v3_02187_unexpected"}}),
+                )[1],
+                remote_host="root@example",
+                remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                ssh_runner=lambda _h, _k, cmd: (
+                    json.dumps({"exists": True, "sha256": remote_cross_sha, "map": remote_cross_init})
+                    if "raw = p.read_bytes() if exists" in cmd
+                    else "ok"
+                ),
+                scp_writer=lambda *a, **kw: None,
+            )
+            self.assertEqual(calls_cross, [])
+            self.assertEqual(res_cross["cli_cross"], {keys[0]: "img_v3_02187_remote_live_0000"})
+            self.assertNotIn(k_retired, res_cross["cli_cross"])
 
 
 if __name__ == "__main__":

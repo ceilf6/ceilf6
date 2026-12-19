@@ -2886,6 +2886,57 @@ class TokenSigMonotonicTotalsTests(TestCase):
                             resolve_feishu_image_key("img_v3_02h9_preset_b", app_id="cli_app_b"),
                             "img_v3_02187_app_b_owned",
                         )
+
+                    # 13) Interleaved stat() -> atomic candidate replace -> read -> cp -p rollback (preserving mtime_ns & size):
+                    #     fd-bound os.fstat + st_ino cache key MUST invalidate withdrawn candidate after rollback!
+                    import os
+                    import shutil
+                    from unittest import mock
+
+                    race_map = root / "race_icon_map.json"
+                    old_bytes = (
+                        json.dumps({"cli_app_a": {"img_v3_02e1_preset_a": "img_v3_02187_old_target_01"}}) + "\n"
+                    ).encode("utf-8")
+                    cand_bytes = (
+                        json.dumps({"cli_app_a": {"img_v3_02e1_preset_a": "img_v3_02187_cnd_target_02"}}) + "\n"
+                    ).encode("utf-8")
+                    self.assertEqual(len(old_bytes), len(cand_bytes))
+                    race_map.write_bytes(old_bytes)
+                    fixed_ns = 1_766_000_000_123_456_789
+                    os.utime(race_map, ns=(fixed_ns, fixed_ns))
+
+                    # Create cp -p style backup preserving exact mtime_ns & byte size on a distinct inode
+                    race_bak = root / "race_icon_map.json.bak"
+                    shutil.copy2(race_map, race_bak)
+                    os.utime(race_bak, ns=(fixed_ns, fixed_ns))
+
+                    race_cand = root / "race_icon_map.json.tmp"
+                    race_cand.write_bytes(cand_bytes)
+                    os.utime(race_cand, ns=(fixed_ns, fixed_ns))
+
+                    orig_path_open = Path.open
+                    swapped_once = {"done": False}
+
+                    def interleaved_open(self_path: Path, *args, **kwargs):
+                        if self_path == race_map and not swapped_once["done"]:
+                            swapped_once["done"] = True
+                            # Atomic swap happens AFTER path.stat() saw old inode, right before open()!
+                            os.replace(race_cand, race_map)
+                        return orig_path_open(self_path, *args, **kwargs)
+
+                    ts_services._ICON_MAP_CACHE = None
+                    with override_settings(TOKENSIG_ICON_MAP_FILE=race_map):
+                        with mock.patch.object(Path, "open", autospec=True, side_effect=interleaved_open):
+                            first_val = resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a")
+                        self.assertTrue(swapped_once["done"])
+                        self.assertEqual(first_val, "img_v3_02187_cnd_target_02")
+
+                        # Roll back to cp -p backup (identical mtime_ns & size as both old and candidate, distinct inode!)
+                        os.replace(race_bak, race_map)
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                            "img_v3_02187_old_target_01",
+                        )
         finally:
             ts_services._BUNDLED_PRESET_CACHE = old_preset_cache
             ts_services._ICON_MAP_CACHE = old_map_cache

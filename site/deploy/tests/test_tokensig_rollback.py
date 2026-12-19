@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import stat
 import unittest
 
 from deploy import remote_server
@@ -55,10 +56,17 @@ class TokenSigRollbackTests(unittest.TestCase):
         staged_v1 = sbx.clone_staged_server("v1-no-tokensig")
         _strip_tokensig_from_server(staged_v1)
         remote_server.deploy_release(cfg, staged_server=staged_v1, release_id="v1-no-tokensig")
+        icon_map_path = sbx.app_root / "shared" / "tokensig-icon-map.json"
+        self.assertFalse(icon_map_path.exists())
 
         # 2. Deploy current release with tokensig (db_constraint=False on TokenSigProfile.user)
+        #    Must idempotently create shared/tokensig-icon-map.json (`{}` 0644) on legacy hosts!
         staged_v2 = sbx.clone_staged_server("v2-with-tokensig")
         remote_server.deploy_release(cfg, staged_server=staged_v2, release_id="v2-with-tokensig")
+        self.assertTrue(icon_map_path.is_file())
+        self.assertFalse(icon_map_path.is_symlink())
+        self.assertEqual(icon_map_path.read_text(encoding="utf-8"), "{}\n")
+        self.assertEqual(stat.S_IMODE(icon_map_path.stat().st_mode), 0o644)
 
         # Code-only rollback to v1 MUST succeed without --restore-db!
         remote_server.rollback_release(cfg, to_release="v1-no-tokensig")
@@ -163,8 +171,13 @@ class TokenSigRollbackTests(unittest.TestCase):
         remote_server.deploy_release(cfg, staged_server=staged_v2, release_id="v2-0001-only")
 
         # 2. Deploy current release with 0002_tokensigprofile_archived_devices_json
+        #    Pre-populate live icon mappings and verify subsequent deploys never overwrite them!
+        icon_map_path = sbx.app_root / "shared" / "tokensig-icon-map.json"
+        existing_map_payload = '{"cli_existing":{"img_v3_02e1_11111111":"img_v3_02187_22222222"}}\n'
+        icon_map_path.write_text(existing_map_payload, encoding="utf-8")
         staged_v3 = sbx.clone_staged_server("v3-with-0002")
         remote_server.deploy_release(cfg, staged_server=staged_v3, release_id="v3-with-0002")
+        self.assertEqual(icon_map_path.read_text(encoding="utf-8"), existing_map_payload)
 
         # 3. Pure code-only rollback back to v2-0001-only MUST succeed without --restore-db
         remote_server.rollback_release(cfg, to_release="v2-0001-only")
