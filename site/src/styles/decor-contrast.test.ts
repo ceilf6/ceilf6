@@ -6,7 +6,9 @@ import {
   DECOR_CSS_PATH,
   DECOR_REGIONS,
   FOOTER_LAYERS,
+  ICP_FOOTER_CSS_PATH,
   THEMES,
+  TOKENS_PATH,
   buildReport,
   compositeGroup,
   contrast,
@@ -19,6 +21,8 @@ import {
 } from "../../scripts/decor-contrast.mjs";
 
 const decorCss = readFileSync(DECOR_CSS_PATH, "utf8");
+const tokensCss = readFileSync(TOKENS_PATH, "utf8");
+const footerCss = readFileSync(ICP_FOOTER_CSS_PATH, "utf8");
 const decorTsx = readFileSync(resolve(__dirname, "../components/ThemeDecor.tsx"), "utf8");
 
 /** 提取指定场景组件函数体文本，并扫描其中实际使用的 surface 通道编号（decor-fill/stroke/stop-[1-4]） */
@@ -140,8 +144,118 @@ describe("主题装饰对比度门禁（decor-contrast）", () => {
     // 门禁确实覆盖了三主题与页脚，避免构图表被误删后恒真
     for (const theme of ["midnight", "forest", "shore"]) {
       expect(rows.some((r) => r.theme === theme && r.region === "页脚")).toBe(true);
-      expect(rows.filter((r) => r.theme === theme && r.region !== "页脚").length).toBeGreaterThanOrEqual(8);
+      expect(rows.filter((r) => r.theme === theme && !r.region.startsWith("页脚")).length).toBeGreaterThanOrEqual(8);
     }
+  });
+
+  it("三套主题的页脚备案链接在静止态与悬浮态下的无装饰基线与加装饰最差情况均满足 WCAG AA（>= 4.5:1）且 pass 为 true", () => {
+    const rows = buildReport();
+    const violations: string[] = [];
+    for (const theme of THEMES) {
+      for (const region of ["页脚", "页脚悬浮"] as const) {
+        const row = rows.find((r) => r.theme === theme && r.region === region);
+        if (!row) {
+          violations.push(`${theme}: 缺少 ${region} 行`);
+          continue;
+        }
+        if (!row.pass || row.baseline < AA || row.after < AA) {
+          violations.push(
+            `${theme} ${region}: pass=${row.pass}, 基线 ${row.baseline.toFixed(2)}，加装饰最差 ${row.after.toFixed(2)}`,
+          );
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("反例：--footer-fg 引用 var(--text-soft) 但 :root 缺失 --text-soft 派生定义（仅存 --text-soft-rgb）时必须报错", () => {
+    const withoutDerivedDef = tokensCss
+      .replace(/(--footer-fg:\s*)var\(--text-[a-z]+\);/, "$1var(--text-soft);")
+      .replace(/^\s*--text-soft\s*:\s*[^;]+;\r?\n?/gm, "");
+    expect(withoutDerivedDef).toMatch(/--text-soft-rgb\s*:/);
+    expect(withoutDerivedDef).toMatch(/--footer-fg:\s*var\(--text-soft\);/);
+    expect(withoutDerivedDef).not.toMatch(/--text-soft\s*:/);
+    expect(() => buildReport({ tokensCss: withoutDerivedDef })).toThrow(/未定义.*--text-soft/);
+  });
+
+  it("反例：--footer-fg 引用的派生变量不是同通道不透明 rgb(var(--*-rgb))（如半透明 rgba 或错通道）时必须报错", () => {
+    const withRgbaDerived = tokensCss.replace(
+      /--text-soft:\s*rgb\(var\(--text-soft-rgb\)\);/,
+      "--text-soft: rgba(var(--text-soft-rgb), 0.2);",
+    );
+    expect(withRgbaDerived).toContain("--text-soft: rgba(var(--text-soft-rgb), 0.2);");
+    expect(() => buildReport({ tokensCss: withRgbaDerived })).toThrow(
+      /--text-soft 必须为同通道不透明 rgb\(var\(--text-soft-rgb\)\)/,
+    );
+
+    const withWrongChannel = tokensCss.replace(
+      /--text-soft:\s*rgb\(var\(--text-soft-rgb\)\);/,
+      "--text-soft: rgb(var(--text-faint-rgb));",
+    );
+    expect(withWrongChannel).toContain("--text-soft: rgb(var(--text-faint-rgb));");
+    expect(() => buildReport({ tokensCss: withWrongChannel })).toThrow(
+      /--text-soft 必须为同通道不透明 rgb\(var\(--text-soft-rgb\)\)/,
+    );
+  });
+
+  it("反例：--footer-opacity 为空串、0、超出 1（如 1.5）时必须报错；合法但跌破 AA（如 0.70）时 pass 必须为 false", () => {
+    const withEmptyOpacity = tokensCss.replace(/--footer-opacity:\s*0\.78;/, "--footer-opacity: ;");
+    expect(withEmptyOpacity).toContain("--footer-opacity: ;");
+    expect(() => buildReport({ tokensCss: withEmptyOpacity })).toThrow(/--footer-opacity 不是数值/);
+
+    const withZeroOpacity = tokensCss.replace(/--footer-opacity:\s*0\.78;/, "--footer-opacity: 0;");
+    expect(withZeroOpacity).toContain("--footer-opacity: 0;");
+    expect(() => buildReport({ tokensCss: withZeroOpacity })).toThrow(/0 < --footer-opacity <= 1/);
+
+    const withOverOneOpacity = tokensCss.replace(/--footer-opacity:\s*0\.78;/, "--footer-opacity: 1.5;");
+    expect(withOverOneOpacity).toContain("--footer-opacity: 1.5;");
+    expect(() => buildReport({ tokensCss: withOverOneOpacity })).toThrow(/0 < --footer-opacity <= 1/);
+
+    const withSubAaOpacity = tokensCss.replace(/--footer-opacity:\s*0\.78;/, "--footer-opacity: 0.70;");
+    expect(withSubAaOpacity).toContain("--footer-opacity: 0.70;");
+    const midnightResting = buildReport({ tokensCss: withSubAaOpacity }).find(
+      (r) => r.theme === "midnight" && r.region === "页脚",
+    );
+    expect(midnightResting?.baseline).toBeLessThan(AA);
+    expect(midnightResting?.pass).toBe(false);
+  });
+
+  it("反例：.icp-footer-link 或 .icp-footer-sep 静止态脱离 --footer-fg / --footer-opacity 令牌（如硬编码低透明度）时必须报错", () => {
+    const detachedLinkOpacity = footerCss.replace(
+      /(\.icp-footer-link\s*\{[\s\S]*?opacity:\s*)var\(--footer-opacity\)/,
+      "$10.2",
+    );
+    expect(detachedLinkOpacity).not.toBe(footerCss);
+    expect(() => buildReport({ footerCss: detachedLinkOpacity })).toThrow(
+      /\.icp-footer-link 必须声明 opacity:\s*var\(--footer-opacity\)/,
+    );
+
+    const detachedSepColor = footerCss.replace(
+      /(\.icp-footer-sep\s*\{[\s\S]*?color:\s*)var\(--footer-fg\)/,
+      "$1var(--text-faint)",
+    );
+    expect(detachedSepColor).not.toBe(footerCss);
+    expect(() => buildReport({ footerCss: detachedSepColor })).toThrow(
+      /\.icp-footer-sep 必须声明 color:\s*var\(--footer-fg\)/,
+    );
+  });
+
+  it("反例：.icp-footer-link:hover 退回低对比度颜色/透明度（如 --accent-gold × 0.9）时 pass 必须为 false，缺失规则时必须报错", () => {
+    const legacyHoverCss = footerCss.replace(
+      /\.icp-footer-link:hover\s*\{[^}]*\}/,
+      ".icp-footer-link:hover { color: var(--accent-gold); opacity: 0.9; }",
+    );
+    const legacyHoverRows = buildReport({ footerCss: legacyHoverCss }).filter(
+      (r) => r.region === "页脚悬浮",
+    );
+    expect(legacyHoverRows).toHaveLength(3);
+    for (const row of legacyHoverRows) {
+      expect(row.baseline).toBeLessThan(AA);
+      expect(row.pass).toBe(false);
+    }
+
+    const withoutHoverRule = footerCss.replace(/\.icp-footer-link:hover\s*\{[^}]*\}/, "");
+    expect(() => buildReport({ footerCss: withoutHoverRule })).toThrow(/\.icp-footer-link:hover/);
   });
 
   it("通道 α 上限从 ThemeDecor.css 的 .theme-decor 读取，与契约一致", () => {

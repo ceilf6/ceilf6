@@ -22,6 +22,7 @@ export interface ContrastRow {
 
 export const TOKENS_PATH: string;
 export const DECOR_CSS_PATH: string;
+export const ICP_FOOTER_CSS_PATH: string;
 export const THEMES: readonly string[];
 export const AA: number;
 export const DECOR_REGIONS: Readonly<Record<string, ReadonlyArray<{ id: string; x: number; y: number; layers: number[] }>>>;
@@ -52,5 +53,10 @@ export function evaluate(args: {
   fg: Foreground;
   layerRgbs: DecorLayer[];
   groupOpacity: number;
+  requireBaselineAA?: boolean;
 }): { baseline: number; after: number; pass: boolean };
-export function buildReport(args?: { tokensCss?: string; decorCss?: string }): ContrastRow[];
+export function buildReport(args?: {
+  tokensCss?: string;
+  decorCss?: string;
+  footerCss?: string;
+}): ContrastRow[];
