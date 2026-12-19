@@ -934,6 +934,19 @@ def _get_icon_map_populated_marker_path(map_path: Path) -> Path:
     return map_path.parent / marker_name
 
 
+def _has_on_disk_populated_icon_map_history(map_path: Path) -> bool:
+    marker_path = _get_icon_map_populated_marker_path(map_path)
+    try:
+        if marker_path.exists() or marker_path.is_symlink():
+            return True
+        parent = map_path.parent
+        if parent.is_dir() and any(parent.glob(f"{map_path.name}.bak-*")):
+            return True
+    except OSError:
+        return True
+    return False
+
+
 def _load_icon_map_state() -> tuple[
     dict[str, dict[str, str]], frozenset[str], frozenset[str], bool
 ]:
@@ -941,7 +954,8 @@ def _load_icon_map_state() -> tuple[
 
     Uses `os.fstat(fh.fileno())` on the opened file descriptor and includes `(st_dev, st_ino, st_mtime_ns, st_size)`
     in the cache key so atomic `mv` swaps and timestamp-preserving (`cp -p`) rollbacks never retain a stale candidate.
-    Refuses unexpectedly cleared `{}` files when prior populated history exists (in-memory cache or `.populated` marker).
+    Refuses unexpectedly cleared `{}` files when on-disk populated history (`.populated` marker or `.bak-*`) exists,
+    while allowing explicit operator reset once `.populated` and `.bak-*` are removed under the map lock.
     """
     global _ICON_MAP_CACHE
     raw_path = getattr(settings, "TOKENSIG_ICON_MAP_FILE", None)
@@ -949,12 +963,6 @@ def _load_icon_map_state() -> tuple[
         return {}, frozenset(), frozenset(), True
     path = Path(raw_path)
     path_str = str(path)
-    marker_path = _get_icon_map_populated_marker_path(path)
-    prev_had_entries = (
-        _ICON_MAP_CACHE is not None
-        and _ICON_MAP_CACHE[0] == path_str
-        and (bool(_ICON_MAP_CACHE[5]) or bool(_ICON_MAP_CACHE[6]))
-    )
     try:
         st = path.stat()
     except OSError as exc:
@@ -1032,19 +1040,14 @@ def _load_icon_map_state() -> tuple[
             parsed[app_id] = clean_map
     frozen_dynamic = frozenset(dynamic_presets)
     frozen_all_mapped = frozenset(all_mapped)
-    if not parsed and not frozen_dynamic:
-        try:
-            has_populated_marker = marker_path.exists() or marker_path.is_symlink()
-        except OSError:
-            has_populated_marker = True
-        if prev_had_entries or has_populated_marker:
-            logger.error(
-                "Refusing unexpectedly empty TOKENSIG_ICON_MAP_FILE at %s despite prior populated history",
-                path_str,
-            )
-            if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
-                return _ICON_MAP_CACHE[5], _ICON_MAP_CACHE[6], _ICON_MAP_CACHE[7], True
-            return {}, frozenset(), frozenset(), False
+    if not parsed and not frozen_dynamic and _has_on_disk_populated_icon_map_history(path):
+        logger.error(
+            "Refusing unexpectedly empty TOKENSIG_ICON_MAP_FILE at %s despite on-disk populated history",
+            path_str,
+        )
+        if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
+            return _ICON_MAP_CACHE[5], _ICON_MAP_CACHE[6], _ICON_MAP_CACHE[7], True
+        return {}, frozenset(), frozenset(), False
     _ICON_MAP_CACHE = (
         path_str,
         f_st.st_dev,

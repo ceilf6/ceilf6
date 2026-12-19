@@ -719,15 +719,19 @@ def _build_catalog_publish_inner_bash(
             ]
         )
         if clean_map_path:
+            marker_str = _icon_map_populated_marker_for(clean_map_path)
             check_lines.extend(
                 [
                     f"mp = pathlib.Path({clean_map_path!r})",
+                    f"mp_marker = pathlib.Path({marker_str!r})",
+                    "if mp_marker.exists() or mp_marker.is_symlink() or (mp.parent.is_dir() and any(mp.parent.glob(mp.name + '.bak-*'))):",
+                    "    sys.exit(46)",
                     "if mp.is_file():",
                     "    try:",
                     "        mp_obj = json.loads(mp.read_text(encoding='utf-8'))",
                     "    except Exception:",
                     "        sys.exit(46)",
-                    "    if not isinstance(mp_obj, dict) or any(not str(k).strip().startswith('_') and bool(v) for k, v in mp_obj.items()):",
+                    "    if not isinstance(mp_obj, dict) or bool(mp_obj.get('_preset_keys')) or any(not str(k).strip().startswith('_') and bool(v) for k, v in mp_obj.items()):",
                     "        sys.exit(46)",
                 ]
             )
@@ -1044,10 +1048,11 @@ def _build_nginx_apply_inner_bash(
                 "    if tx_obj.get('state') == 'verifying':",
                 "        if float(tx_obj.get('expires_at') or 0.0) > time.time():",
                 "            sys.exit(47)",
-                "        base_bak = pathlib.Path(str(tx_obj.get('baseline_backup_path') or ''))",
-                "        base_sha = str(tx_obj.get('baseline_sha256') or '')",
-                "        if not base_bak.is_file() or hashlib.sha256(base_bak.read_bytes()).hexdigest() != base_sha:",
-                "            sys.exit(44)",
+                "        if str(tx_obj.get('patched_sha256') or '') == exp_orig:",
+                "            base_bak = pathlib.Path(str(tx_obj.get('baseline_backup_path') or ''))",
+                "            base_sha = str(tx_obj.get('baseline_sha256') or '')",
+                "            if not base_bak.is_file() or hashlib.sha256(base_bak.read_bytes()).hexdigest() != base_sha:",
+                "                sys.exit(44)",
             ]
         )
     cas_lines.append("sys.exit(0)")
@@ -1071,7 +1076,7 @@ def _build_nginx_apply_inner_bash(
                 "if txp.is_file():",
                 "    shutil.copy2(txp, tx_prev)",
                 "    prev_obj = json.loads(tx_prev.read_text(encoding='utf-8'))",
-                "    if isinstance(prev_obj, dict) and prev_obj.get('state') == 'verifying':",
+                f"    if isinstance(prev_obj, dict) and prev_obj.get('state') == 'verifying' and str(prev_obj.get('patched_sha256') or '') == {orig_sha256!r}:",
                 "        baseline_src = pathlib.Path(str(prev_obj['baseline_backup_path']))",
                 "        baseline_sha = str(prev_obj['baseline_sha256'])",
             ]
@@ -1851,10 +1856,30 @@ def _build_remote_map_swap_inner_bash(
             ]
         )
     marker_str = _icon_map_populated_marker_for(remote_map_path)
-    prune_baks_py = "\n".join(
+    post_verify_backup_py = "\n".join(
         [
-            "import pathlib",
+            "import hashlib, json, os, pathlib, shutil, sys",
             f"p = pathlib.Path({remote_map_path!r})",
+            f"pre_bak = pathlib.Path({remote_bak!r})",
+            f"exp_cand = {candidate_sha256!r}",
+            "raw = p.read_bytes()",
+            "if hashlib.sha256(raw).hexdigest() != exp_cand:",
+            "    sys.exit(43)",
+            "if pre_bak.is_file():",
+            "    try:",
+            "        pre_obj = json.loads(pre_bak.read_text(encoding='utf-8'))",
+            "        pre_has = isinstance(pre_obj, dict) and (",
+            "            bool(pre_obj.get('_preset_keys')) or any(not str(k).strip().startswith('_') and bool(v) for k, v in pre_obj.items())",
+            "        )",
+            "    except Exception:",
+            "        pre_has = False",
+            "    if not pre_has:",
+            "        pre_bak.unlink(missing_ok=True)",
+            "ver_bak = pathlib.Path(str(pre_bak) + '-verified') if str(pre_bak).startswith(str(p) + '.bak-') else p.parent / (p.name + '.bak-verified')",
+            "ver_tmp = ver_bak.parent / ('.' + ver_bak.name + '.tmp')",
+            "shutil.copyfile(p, ver_tmp)",
+            "os.chmod(ver_tmp, 0o644)",
+            "os.replace(ver_tmp, ver_bak)",
             "if p.parent.is_dir():",
             "    baks = sorted(p.parent.glob(p.name + '.bak-*'), key=lambda b: b.stat().st_mtime_ns, reverse=True)",
             "    for old_b in baks[3:]:",
@@ -1875,9 +1900,9 @@ def _build_remote_map_swap_inner_bash(
             ),
             "  exit 1",
             "fi",
+            f"python3 -c {shlex.quote(post_verify_backup_py)}",
             f"marker={shlex.quote(marker_str)}",
             'printf \'1\\n\' > "$marker.tmp.$$" && chmod 0644 "$marker.tmp.$$" && mv -f "$marker.tmp.$$" "$marker"',
-            f"python3 -c {shlex.quote(prune_baks_py)}",
         ]
     )
     return "\n".join(lines)

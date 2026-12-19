@@ -2983,6 +2983,20 @@ class TokenSigMonotonicTotalsTests(TestCase):
                             resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
                             "img_v3_02187_app_a_owned",
                         )
+                        # Explicit operator reset per README (remove `.populated` + `.bak-*` and atomically write `{}`)
+                        # MUST take effect immediately in running workers without requiring process restart (`r09-seat03-R3`)!
+                        clear_marker.unlink()
+                        reset_tmp = clear_dir / "tokensig-icon-map.json.reset"
+                        reset_tmp.write_text("{}\n", encoding="utf-8")
+                        os.replace(reset_tmp, clear_map)
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                            "",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                            "img_v3_02h9_tenant_own_custom_01",
+                        )
         finally:
             ts_services._BUNDLED_PRESET_CACHE = old_preset_cache
             ts_services._ICON_MAP_CACHE = old_map_cache

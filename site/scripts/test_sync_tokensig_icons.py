@@ -2285,7 +2285,114 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             self.assertEqual(r_stale_rb.returncode, 42)
             self.assertEqual(snip.read_text(encoding="utf-8"), patched_text)
 
-            # 4) r07-seat02-R6: CLI `verify-public --origin-ip ""` or `"   "` MUST raise ValueError without public fallback!
+            # r09-seat03-R1: Task A expired -> Admin edits snippet to new valid config X -> Task C applies & fails verify ->
+            # MUST roll back to Admin's config X (NOT old baseline orig_text O)!
+            snip.write_text(orig_text, encoding="utf-8")
+            tx_file.unlink(missing_ok=True)
+            cand_a.write_text(patched_text, encoding="utf-8")
+            self.assertEqual(subprocess.run(["bash", "-c", sh_apply_a]).returncode, 0)
+            exp_tx = json.loads(tx_file.read_text(encoding="utf-8"))
+            exp_tx["expires_at"] = 0.0
+            tx_file.write_text(json.dumps(exp_tx), encoding="utf-8")
+
+            admin_x = "location ^~ /api/ { client_max_body_size 128k; }\n"
+            admin_x_patched = sti.patch_nginx_snippet_text(admin_x)
+            admin_x_sha = hashlib.sha256(admin_x.encode("utf-8")).hexdigest()
+            admin_x_patched_sha = hashlib.sha256(admin_x_patched.encode("utf-8")).hexdigest()
+            snip.write_text(admin_x, encoding="utf-8")
+            cand_c = n_dir / "cand.c"
+            bak_c = n_dir / "bak.c"
+            rb_c = n_dir / "rb.c"
+            cand_c.write_text(admin_x_patched, encoding="utf-8")
+            sh_apply_c = sti._build_nginx_apply_inner_bash(
+                snippet_path=str(snip),
+                remote_tmp=str(cand_c),
+                backup_path=str(bak_c),
+                rollback_tmp=str(rb_c),
+                orig_sha256=admin_x_sha,
+                patched_sha256=admin_x_patched_sha,
+                nginx_reload_cmd="true",
+                tx_id="tx-C",
+                tx_state_path=str(tx_file),
+                tx_ttl_sec=120.0,
+            )
+            self.assertEqual(subprocess.run(["bash", "-c", sh_apply_c]).returncode, 0)
+            sh_rb_c = sti._build_nginx_rollback_inner_bash(
+                snippet_path=str(snip),
+                remote_tmp=str(cand_c),
+                backup_path=str(bak_c),
+                rollback_tmp=str(rb_c),
+                orig_sha256=admin_x_sha,
+                patched_sha256=admin_x_patched_sha,
+                nginx_reload_cmd="true",
+                tx_id="tx-C",
+                tx_state_path=str(tx_file),
+            )
+            self.assertEqual(subprocess.run(["bash", "-c", sh_rb_c]).returncode, 0)
+            self.assertEqual(snip.read_text(encoding="utf-8"), admin_x)
+
+            # 4) r09-seat03-R2 + r09-seat03-R5: First swap on fresh `{}` host creates non-empty `.bak-*-verified`,
+            #    prunes empty `{}` pre-swap backup, allows full README recovery if map is lost, and blocks base catalog!
+            first_dir = root / "first_swap_shared"
+            first_dir.mkdir()
+            first_map = first_dir / "tokensig-icon-map.json"
+            empty_init = b"{}\n"
+            first_map.write_bytes(empty_init)
+            first_cand = first_dir / "tokensig-icon-map.json.tmp-first"
+            first_bak = first_dir / "tokensig-icon-map.json.bak-first"
+            first_nonempty = (json.dumps({"cli_primary": {k_b: "img_v3_02187_primary_kb"}}) + "\n").encode("utf-8")
+            first_cand.write_bytes(first_nonempty)
+            sh_first_swap = sti._build_remote_map_swap_inner_bash(
+                remote_map_path=str(first_map),
+                remote_tmp=str(first_cand),
+                remote_bak=str(first_bak),
+                clean_app="cli_primary",
+                latest_exists=True,
+                latest_sha=hashlib.sha256(empty_init).hexdigest(),
+                candidate_sha256=hashlib.sha256(first_nonempty).hexdigest(),
+                verify_cmd="true",
+                chown_cmd="true",
+                reader_check_cmd="true",
+            )
+            r_first = subprocess.run(["bash", "-c", sh_first_swap], capture_output=True, text=True)
+            self.assertEqual(r_first.returncode, 0, r_first.stderr)
+            baks_after_first = list(first_dir.glob("tokensig-icon-map.json.bak-*"))
+            self.assertEqual(len(baks_after_first), 1)
+            self.assertEqual(baks_after_first[0].read_bytes(), first_nonempty)
+
+            # Simulate accidental deletion of tokensig-icon-map.json after 1st upload:
+            first_map.unlink()
+            # r09-seat03-R5: Unmapped bootstrap catalog MUST fail (`rc == 46`) when `.populated`/`.bak-*` exists!
+            b_rdir = root / "r9_boot_icons"
+            b_rdir.mkdir()
+            b_cand = b_rdir / ".catalog.tmp"
+            b_raw = b'{"version":1,"groups":[{"name":"g","images":[{"k":"' + k_b.encode() + b'","d":"1","e":"png"}]}]}\n'
+            b_cand.write_bytes(b_raw)
+            sh_boot_pop = sti._build_catalog_publish_inner_bash(
+                remote_dir=str(b_rdir),
+                remote_tmp=str(b_cand),
+                remote_final=str(b_rdir / "catalog.json"),
+                catalog_sha256=hashlib.sha256(b_raw).hexdigest(),
+                is_mapped_catalog=False,
+                expected_remote_map_path=str(first_map),
+                chown_cmd="true",
+                owner_check_cmd="true",
+                reader_check_cmd="true",
+            )
+            self.assertEqual(subprocess.run(["bash", "-c", sh_boot_pop]).returncode, 46)
+
+            # Recovering latest `.bak-*` per README restores exact verified non-empty map!
+            import shlex
+
+            restore_sh = (
+                f"latest=$(ls -1t {shlex.quote(str(first_dir))}/tokensig-icon-map.json.bak-* | head -n 1) && "
+                f'test -n "$latest" && cp -p "$latest" {shlex.quote(str(first_map))}.restore && '
+                f"mv -f {shlex.quote(str(first_map))}.restore {shlex.quote(str(first_map))}"
+            )
+            self.assertEqual(subprocess.run(["bash", "-c", restore_sh]).returncode, 0)
+            self.assertEqual(first_map.read_bytes(), first_nonempty)
+
+            # 5) r07-seat02-R6: CLI `verify-public --origin-ip ""` or `"   "` MUST raise ValueError without public fallback!
             with (
                 mock.patch.object(sti, "verify_public_catalog", return_value={"ok": True}) as m_vp,
                 mock.patch("sys.stdout", new=io.StringIO()),
