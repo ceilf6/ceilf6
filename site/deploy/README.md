@@ -13,7 +13,7 @@
 | `/opt/wangjinghong/releases/<release_id>/server` | `root:root` (`0755` / `0644`) | 不可变后端历史版本目录（含 `staticfiles/` 与激活标记 `.activated`） |
 | `/opt/wangjinghong/shared/venvs/<req_sha>` | `root:root` (`0755`) | 按 `requirements.txt` 哈希隔离的 Python >= 3.12 虚拟环境 |
 | `/opt/wangjinghong/shared/venv` | 原子软链 | 指向当前生效版本对应的 `venvs/<req_sha>`（发布与回退同步原子切换） |
-| `/opt/wangjinghong/shared/tokensig-icon-map.json` | `root:root` (`0644`) | `tokenSig` 各飞书应用自有 `image_key` 隔离映射文件（`remote_server.py` 发布含 `tokensig` 版本时若缺失会自动幂等初始化为 `{}`，绝不覆盖既有映射；增量上传由 `sync_tokensig_icons.py upload-feishu` 原子更新） |
+| `/opt/wangjinghong/shared/tokensig-icon-map.json` | `root:root` (`0644`) | `tokenSig` 各飞书应用自有 `image_key` 隔离映射文件（`remote_server.py` 首次发布含 `tokensig` 版本时若从未写入过非空映射会幂等初始化为 `{}`；一旦曾经存在非空映射则会记录 `/opt/wangjinghong/shared/.tokensig-icon-map.populated` 历史标记，后续若映射文件意外丢失或被清空将直接拒绝部署并提示从备份恢复，防止重新放开跨应用目标键透传） |
 | `/opt/wangjinghong/shared/.maintenance` | 瞬态维护屏障 | 含迁移发布或数据库恢复期间由脚本自动创建，Nginx 动态路由返回 `503 no-store`，验活通过后自动解除 |
 | `/opt/wangjinghong/shared/.tokensig-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/tokensig/*` 免重启秒级降级（API 返回 `503`，短链 `/u/` 对普通 UA `302` 跳转 `/workshop/tokensig`、对 `LarkUrl` 爬虫返回不含用户数据的 `200` 通用 HTML），主站 `/api/me/` 与评论零中断 |
 | `/opt/wangjinghong/shared/.creation-disabled` | 按需热熔断标记 | 手动 `touch` 后 `/api/creation/*`（含缺 CSRF 的 `POST /unlock/`）由 `CreationKillSwitchMiddleware` 免重启秒级返回 `503 no-store`，受保护正文零下发、零写入，主站 `/api/me/`、评论与 `tokenSig` 零中断 |
@@ -417,7 +417,7 @@ python3 site/scripts/sync_tokensig_icons.py build-catalog \
   --preset-keys-file site/server/tokensig/preset_icon_keys.json \
   --legacy-manifest site/scripts/tokensig_legacy_icons.json
 
-# 1A. 【全新源站 / 尚未为默认飞书应用上传过映射】：无需 --icon-map-file，直接将步骤 0 构建的基础 catalog.json 与 1,397 张图标同步至独立目录
+# 1A. 【全新空映射源站（tokensig-icon-map.json 为空 `{}`）】：无需 --icon-map-file，直接将步骤 0 构建的基础 catalog.json 与 1,397 张图标同步至独立目录
 python3 site/scripts/sync_tokensig_icons.py rsync-ecs \
   --out-dir ~/.cache/wangjinghong-tokensig-icons \
   --ssh-key <SSH_KEY_PATH> \
@@ -440,6 +440,10 @@ python3 site/scripts/sync_tokensig_icons.py rsync-ecs \
   --ssh-key <SSH_KEY_PATH> \
   --remote-host root@<ECS_HOST> \
   --remote-map /opt/wangjinghong/shared/tokensig-icon-map.json
+
+# 1C. 【存量多应用源站仅包含其他企业应用映射，尚未为 <PRIMARY_FEISHU_APP_ID> 上传映射】：
+#     若已具备 <APP_SECRET>，可直接先执行第 3 步（upload-feishu --refresh-remote-catalog 会一并上传映射并同步 1,397 张图标与带映射的 catalog.json），再执行第 2 步启用 Nginx；
+#     若暂未提供 <APP_SECRET> 但需先行托管静态图标，可在 1B 的 build-catalog 命令中追加 --allow-missing-primary-app（生成绑定远端映射 SHA-256 且 primaryAppMappedKeys=[] 的清单）后再执行 rsync-ecs。
 
 # 2. 幂等备份并增量更新 /etc/nginx/snippets/wangjinghong-api.conf 内的 # BEGIN/END tokensig-icons 标记块（内置源站直连全量验活与失败自动回滚）
 python3 site/scripts/sync_tokensig_icons.py patch-nginx-snippet \

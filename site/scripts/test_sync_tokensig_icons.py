@@ -1828,6 +1828,312 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             self.assertEqual(res_cross["cli_cross"], {keys[0]: "img_v3_02187_remote_live_0000"})
             self.assertNotIn(k_retired, res_cross["cli_cross"])
 
+    def test_12_round7_catalog_preflight_validation_nginx_tx_multiapp_and_cli_origin_ip(
+        self,
+    ) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) r07-seat02-R3: Empty catalog `{}` and conflicting-extension catalog MUST be rejected
+            #    by validate_catalog_data, collect_whitelisted_public_files, and rsync_to_ecs BEFORE any SSH/rsync!
+            c_dir = root / "bad_cat_dir"
+            c_dir.mkdir()
+            k_a = "img_v3_02e1_aaaaaaaa-1111-2222-3333-44444444444g"
+            k_b = "img_v3_02h9_bbbbbbbb-1111-2222-3333-44444444444g"
+            (c_dir / f"{k_a}.png").write_bytes(FAKE_PNG)
+            (c_dir / f"{k_a}.gif").write_bytes(FAKE_GIF)
+            pkeys = root / "pkeys.json"
+            pkeys.write_text(json.dumps([k_a, k_b]), encoding="utf-8")
+
+            for bad_cat in (
+                {},
+                {"version": 1, "groups": []},
+                {
+                    "version": 1,
+                    "totalGroups": 2,
+                    "totalItems": 2,
+                    "uniqueIcons": 1,
+                    "groups": [
+                        {"name": "组1", "images": [{"k": k_a, "d": "1", "e": "gif"}]},
+                        {"name": "组2", "images": [{"k": k_a, "d": "2", "e": "png"}]},
+                    ],
+                },
+            ):
+                (c_dir / "catalog.json").write_text(json.dumps(bad_cat), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    sti.collect_whitelisted_public_files(c_dir)
+                with self.assertRaises(ValueError):
+                    sti.rsync_to_ecs(
+                        out_dir=c_dir,
+                        preset_keys_file=pkeys,
+                        remote_host="root@example",
+                        ssh_key=None,
+                        ssh_runner=lambda *a: self.fail("SSH must not run on invalid catalog"),
+                        cmd_runner=lambda *a, **kw: self.fail("rsync must not run on invalid catalog"),
+                    )
+
+            # 2) r07-seat02-R2 + r07-seat01-R1 + r07-seat02-R5:
+            #    - Stale out_dir/catalog.json only has retired k_a, while frozen presets-raw.json only has k_b;
+            #    - Remote tokensig-icon-map.json initially only has cli_other_enterprise (no cli_primary yet!);
+            #    - Secondary app is blocked from clobbering existing primaryAppId on remote catalog.json;
+            #    - Primary app preflights frozen presets-raw.json FIRST, uploads ONLY k_b (never k_a!),
+            #      preserves cli_other_enterprise, marks .tokensig-icon-map.populated, and publishes catalog with [k_b]!
+            u_dir = root / "upload_preflight_dir"
+            u_ckpt = root / "upload_preflight_ckpt"
+            u_dir.mkdir()
+            u_ckpt.mkdir()
+            (u_dir / f"{k_a}.png").write_bytes(FAKE_PNG)
+            (u_dir / f"{k_b}.png").write_bytes(FAKE_PNG)
+            # Stale cached catalog.json on disk ONLY lists k_a!
+            (u_dir / "catalog.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "totalGroups": 1,
+                        "totalItems": 1,
+                        "uniqueIcons": 1,
+                        "groups": [{"name": "旧组", "images": [{"k": k_a, "d": "A", "e": "png"}]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            frozen_presets = root / "frozen-b.json"
+            frozen_bytes = json.dumps(
+                {"result": [{"name": "新组", "images": [{"key": k_b, "description": "B"}]}]}
+            ).encode("utf-8")
+            frozen_presets.write_bytes(frozen_bytes)
+            frozen_lock = root / "frozen-b.lock.json"
+            frozen_lock.write_text(
+                json.dumps(
+                    {
+                        "presetsSha256": hashlib.sha256(frozen_bytes).hexdigest(),
+                        "totalGroups": 1,
+                        "totalItems": 1,
+                        "uniqueIcons": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pk_bytes = json.dumps([k_a, k_b]).encode("utf-8")
+            pkeys.write_bytes(pk_bytes)
+            pk_sha = hashlib.sha256(pk_bytes).hexdigest()
+
+            other_only_map = {"cli_other_enterprise": {k_a: "img_v3_02187_other_owned"}}
+            other_only_file = root / "other-only-map.json"
+            other_only_raw = json.dumps(other_only_map).encode("utf-8")
+            other_only_file.write_bytes(other_only_raw)
+            other_only_sha = hashlib.sha256(other_only_raw).hexdigest()
+
+            # r07-seat02-R5 (1C without secret): --allow-missing-primary-app emits primaryAppMappedKeys=[] + map SHA!
+            cat_1c = sti.build_catalog(
+                out_dir=u_dir,
+                presets_file=frozen_presets,
+                lock_file=frozen_lock,
+                preset_keys_file=pkeys,
+                icon_map_file=other_only_file,
+                primary_app_id="cli_primary",
+                allow_missing_primary_app=True,
+                min_groups=1,
+                min_unique=1,
+            )
+            self.assertEqual(cat_1c["primaryAppId"], "cli_primary")
+            self.assertEqual(cat_1c["primaryAppMappedKeys"], [])
+            self.assertEqual(cat_1c["primaryAppMapSha256"], other_only_sha)
+
+            # Restore stale k_a catalog on disk to test r07-seat02-R2 preflight override!
+            (u_dir / "catalog.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "totalGroups": 1,
+                        "totalItems": 1,
+                        "uniqueIcons": 1,
+                        "groups": [{"name": "旧组", "images": [{"k": k_a, "d": "A", "e": "png"}]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Corrupt lock file MUST fail BEFORE requesting Feishu token or mutating remote!
+            bad_lock = root / "bad.lock.json"
+            bad_lock.write_text(
+                json.dumps({"presetsSha256": "f" * 64, "totalGroups": 1, "totalItems": 1, "uniqueIcons": 1}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                sti.upload_missing_icons_to_feishu(
+                    out_dir=u_dir,
+                    checkpoint_dir=u_ckpt,
+                    map_file=other_only_file,
+                    app_id="cli_primary",
+                    app_secret="sec",
+                    token_fetcher=lambda *_: self.fail("Token fetcher must not run before preflight passes"),
+                    remote_host="root@example",
+                    remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                    refresh_catalog_presets_file=frozen_presets,
+                    refresh_catalog_lock_file=bad_lock,
+                    refresh_catalog_preset_keys_file=pkeys,
+                    refresh_min_groups=1,
+                    refresh_min_unique=1,
+                    ssh_runner=lambda *_: "",
+                )
+
+            # Secondary app trying to --refresh-remote-catalog over cli_primary MUST fail before uploading!
+            with self.assertRaisesRegex(ValueError, "primaryAppId"):
+                sti.upload_missing_icons_to_feishu(
+                    out_dir=u_dir,
+                    checkpoint_dir=u_ckpt,
+                    map_file=other_only_file,
+                    app_id="cli_secondary",
+                    app_secret="sec",
+                    token_fetcher=lambda *_: self.fail("Token fetcher must not run when primaryAppId conflicts"),
+                    remote_host="root@example",
+                    remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                    refresh_catalog_presets_file=frozen_presets,
+                    refresh_catalog_lock_file=frozen_lock,
+                    refresh_catalog_preset_keys_file=pkeys,
+                    refresh_min_groups=1,
+                    refresh_min_unique=1,
+                    ssh_runner=lambda _h, _k, cmd: "PRIMARY_APP:cli_primary" if "PRIMARY_APP:" in cmd else "",
+                )
+
+            uploaded_keys_seen: list[str] = []
+            published_catalogs: list[dict[str, object]] = []
+
+            def preflight_ssh(_h: str, _k: str | None, cmd: str) -> str:
+                if "sha256sum " in cmd:
+                    return pk_sha
+                if "raw = p.read_bytes() if exists" in cmd:
+                    return json.dumps({"exists": True, "sha256": other_only_sha, "map": other_only_map})
+                return ""
+
+            def capture_rsync(argv: list[str], **kw: object) -> None:
+                if any(".catalog.json" in a for a in argv):
+                    published_catalogs.append(json.loads(Path(argv[-2]).read_text(encoding="utf-8")))
+
+            res_multi = sti.upload_missing_icons_to_feishu(
+                out_dir=u_dir,
+                checkpoint_dir=u_ckpt,
+                map_file=other_only_file,
+                app_id="cli_primary",
+                app_secret="sec",
+                concurrency=1,
+                interval_sec=0.0,
+                sleep_fn=lambda _: None,
+                token_fetcher=lambda *_: "tok",
+                image_uploader=lambda _t, k, _p: (
+                    uploaded_keys_seen.append(k),
+                    (200, {"code": 0, "data": {"image_key": "img_v3_02187_primary_kb"}}),
+                )[1],
+                remote_host="root@example",
+                remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                refresh_catalog_presets_file=frozen_presets,
+                refresh_catalog_lock_file=frozen_lock,
+                refresh_catalog_preset_keys_file=pkeys,
+                refresh_min_groups=1,
+                refresh_min_unique=1,
+                ssh_runner=preflight_ssh,
+                scp_writer=lambda *a, **kw: None,
+                cmd_runner=capture_rsync,
+            )
+            self.assertEqual(uploaded_keys_seen, [k_b])
+            self.assertEqual(res_multi["cli_other_enterprise"], other_only_map["cli_other_enterprise"])
+            self.assertEqual(res_multi["cli_primary"], {k_b: "img_v3_02187_primary_kb"})
+            self.assertEqual(len(published_catalogs), 1)
+            self.assertEqual(published_catalogs[0]["primaryAppMappedKeys"], [k_b])
+
+            # 3) r07-seat02-R4: Real bash test of concurrent identical Nginx snippet cutover!
+            n_dir = root / "nginx_tx"
+            n_dir.mkdir()
+            snip = n_dir / "wangjinghong-api.conf"
+            tx_file = n_dir / ".wangjinghong-api.conf.tx.json"
+            orig_text = "location ^~ /api/ {}\n"
+            patched_text = sti.patch_nginx_snippet_text(orig_text)
+            orig_sha = hashlib.sha256(orig_text.encode("utf-8")).hexdigest()
+            patched_sha = hashlib.sha256(patched_text.encode("utf-8")).hexdigest()
+            snip.write_text(orig_text, encoding="utf-8")
+
+            cand_a = n_dir / "cand.a"
+            bak_a = n_dir / "bak.a"
+            rb_a = n_dir / "rb.a"
+            cand_a.write_text(patched_text, encoding="utf-8")
+
+            # Task A applies patch (`tx-A`, `verifying` with active TTL)
+            sh_apply_a = sti._build_nginx_apply_inner_bash(
+                snippet_path=str(snip),
+                remote_tmp=str(cand_a),
+                backup_path=str(bak_a),
+                rollback_tmp=str(rb_a),
+                orig_sha256=orig_sha,
+                patched_sha256=patched_sha,
+                nginx_reload_cmd="true",
+                tx_id="tx-A",
+                tx_state_path=str(tx_file),
+                tx_ttl_sec=120.0,
+            )
+            ra = subprocess.run(["bash", "-c", sh_apply_a], capture_output=True, text=True)
+            self.assertEqual(ra.returncode, 0, ra.stderr)
+
+            # Overlapping Task B while Task A is actively verifying MUST exit 47 without touching snippet!
+            cand_b = n_dir / "cand.b"
+            bak_b = n_dir / "bak.b"
+            rb_b = n_dir / "rb.b"
+            cand_b.write_text(patched_text, encoding="utf-8")
+            sh_apply_b_active = sti._build_nginx_apply_inner_bash(
+                snippet_path=str(snip),
+                remote_tmp=str(cand_b),
+                backup_path=str(bak_b),
+                rollback_tmp=str(rb_b),
+                orig_sha256=patched_sha,
+                patched_sha256=patched_sha,
+                nginx_reload_cmd="true",
+                tx_id="tx-B",
+                tx_state_path=str(tx_file),
+                tx_ttl_sec=120.0,
+            )
+            rb_overlap = subprocess.run(["bash", "-c", sh_apply_b_active], capture_output=True, text=True)
+            self.assertEqual(rb_overlap.returncode, 47)
+
+            # Suppose Task A's lease expired, Task B applied identical `patched_text` and committed (`tx-B`),
+            # and then stale Task A attempts to roll back -> MUST exit 42 and keep Task B's committed snippet!
+            tx_file.write_text(json.dumps({"tx_id": "tx-A", "state": "verifying", "expires_at": 0.0}), encoding="utf-8")
+            cand_b.write_text(patched_text, encoding="utf-8")
+            rb_takeover = subprocess.run(["bash", "-c", sh_apply_b_active], capture_output=True, text=True)
+            self.assertEqual(rb_takeover.returncode, 0, rb_takeover.stderr)
+            sh_commit_b = sti._build_nginx_commit_inner_bash(tx_id="tx-B", tx_state_path=str(tx_file))
+            self.assertEqual(subprocess.run(["bash", "-c", sh_commit_b]).returncode, 0)
+
+            sh_rb_a = sti._build_nginx_rollback_inner_bash(
+                snippet_path=str(snip),
+                remote_tmp=str(cand_a),
+                backup_path=str(bak_a),
+                rollback_tmp=str(rb_a),
+                orig_sha256=orig_sha,
+                patched_sha256=patched_sha,
+                nginx_reload_cmd="true",
+                tx_id="tx-A",
+                tx_state_path=str(tx_file),
+            )
+            r_stale_rb = subprocess.run(["bash", "-c", sh_rb_a], capture_output=True, text=True)
+            self.assertEqual(r_stale_rb.returncode, 42)
+            self.assertEqual(snip.read_text(encoding="utf-8"), patched_text)
+
+            # 4) r07-seat02-R6: CLI `verify-public --origin-ip ""` or `"   "` MUST raise ValueError without public fallback!
+            with (
+                mock.patch.object(sti, "verify_public_catalog", return_value={"ok": True}) as m_vp,
+                mock.patch("sys.stdout", new=io.StringIO()),
+            ):
+                for bad_cli_ip in ("", "   ", "not-an-ip"):
+                    with self.assertRaises(ValueError):
+                        sti.main(["verify-public", "--origin-ip", bad_cli_ip])
+                m_vp.assert_not_called()
+
+                sti.main(["verify-public", "--base-url", "https://www.wangjinghong.com"])
+                m_vp.assert_called_once()
+                self.assertIsNone(m_vp.call_args.kwargs["origin_ip"])
+                self.assertFalse(m_vp.call_args.kwargs["strict_headers"])
+
 
 if __name__ == "__main__":
     unittest.main()

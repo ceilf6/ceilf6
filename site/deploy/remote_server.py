@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import fnmatch
+import json
 import os
 import re
 import shlex
@@ -98,10 +99,52 @@ def _install_gunicorn_conf_helper(app_root: Path) -> Path:
     return dst
 
 
+def _icon_map_is_populated(map_path: Path) -> bool:
+    try:
+        raw = json.loads(map_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        raise DeployError(f"Invalid JSON in TOKENSIG_ICON_MAP_FILE at {map_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise DeployError(f"Expected JSON object in TOKENSIG_ICON_MAP_FILE at {map_path}")
+    for raw_k, raw_v in raw.items():
+        if not isinstance(raw_k, str):
+            continue
+        k = raw_k.strip()
+        if k == "_preset_keys" and isinstance(raw_v, list) and raw_v:
+            return True
+        if not k.startswith("_") and isinstance(raw_v, dict) and raw_v:
+            return True
+    return False
+
+
+def _write_populated_icon_map_marker(marker: Path) -> None:
+    if marker.is_symlink():
+        raise DeployError(f"Refusing symlink at icon-map populated marker: {marker}")
+    if marker.exists():
+        if not marker.is_file():
+            raise DeployError(f"Expected regular file at icon-map populated marker: {marker}")
+        return
+    tmp = marker.parent / f".tokensig-icon-map.populated.tmp.{os.getpid()}"
+    tmp.unlink(missing_ok=True)
+    try:
+        tmp.write_text("1\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        try:
+            os.link(tmp, marker)
+        except FileExistsError:
+            if marker.is_symlink() or not marker.is_file():
+                raise DeployError(
+                    f"Unsafe concurrent entry at icon-map populated marker: {marker}"
+                ) from None
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _ensure_tokensig_icon_map_file(
     app_root: Path, *, staged_server: Path
 ) -> Path | None:
-    """Idempotently initialize `<app_root>/shared/tokensig-icon-map.json` (`0644`) when deploying `tokensig`."""
+    """Idempotently initialize `<app_root>/shared/tokensig-icon-map.json` (`0644`) on first deploy,
+    while failing closed if a previously populated icon map was accidentally lost or cleared."""
     if not (staged_server / "tokensig").is_dir():
         return None
     shared_dir = app_root / "shared"
@@ -109,12 +152,30 @@ def _ensure_tokensig_icon_map_file(
     os.chmod(app_root, 0o755)
     os.chmod(shared_dir, 0o755)
     dst = shared_dir / "tokensig-icon-map.json"
+    marker = shared_dir / ".tokensig-icon-map.populated"
     if dst.is_symlink():
         raise DeployError(f"Refusing symlink at TOKENSIG_ICON_MAP_FILE: {dst}")
+    if marker.is_symlink():
+        raise DeployError(f"Refusing symlink at icon-map populated marker: {marker}")
+    has_prior_history = marker.exists() or any(
+        shared_dir.glob("tokensig-icon-map.json.bak-*")
+    )
     if dst.exists():
         if not dst.is_file():
             raise DeployError(f"Expected regular file at TOKENSIG_ICON_MAP_FILE: {dst}")
+        if _icon_map_is_populated(dst):
+            _write_populated_icon_map_marker(marker)
+        elif has_prior_history:
+            raise DeployError(
+                f"TOKENSIG_ICON_MAP_FILE at {dst} is empty on a host with prior populated icon mappings; "
+                "restore from backup instead of clearing cross-app isolation."
+            )
         return dst
+    if has_prior_history:
+        raise DeployError(
+            f"TOKENSIG_ICON_MAP_FILE missing at {dst} on an already-populated host; "
+            "restore from backup instead of auto-initializing {} and reopening cross-app key pass-through."
+        )
     tmp = shared_dir / f".tokensig-icon-map.json.tmp.{os.getpid()}"
     tmp.unlink(missing_ok=True)
     try:
