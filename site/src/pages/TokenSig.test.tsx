@@ -1154,8 +1154,9 @@ describe("TokenSig 飞书签名工坊页", () => {
       { ...baseValid, primaryAppMappedKeys: [validKeyA, validKeyA] },
       // primaryAppMappedKeys 含不在 catalog groups 内的 Key
       { ...baseValid, primaryAppMappedKeys: [outsideKey] },
-      // primaryAppMapSha256 非 64 位小写十六进制
+      // primaryAppMapSha256 非 64 位小写十六进制或为 null
       { ...baseValid, primaryAppMapSha256: "invalid-sha" },
+      { ...baseValid, primaryAppMapSha256: null },
     ];
 
     for (const badPayload of malformedPayloads) {
@@ -1229,8 +1230,9 @@ describe("TokenSig 飞书签名工坊页", () => {
 
     let resolveCatalog!: (res: Response) => void;
     let catalogCallCount = 0;
+    const catalogCacheModes: Array<RequestCache | undefined> = [];
 
-    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
       const url = String(input);
       if (url === "/api/me/") {
         return Promise.resolve(
@@ -1251,6 +1253,7 @@ describe("TokenSig 飞书签名工坊页", () => {
       }
       if (url === "/tokensig-icons/catalog.json") {
         catalogCallCount += 1;
+        catalogCacheModes.push(init?.cache);
         if (catalogCallCount === 1) {
           return new Promise<Response>((res) => {
             resolveCatalog = res;
@@ -1337,8 +1340,19 @@ describe("TokenSig 飞书签名工坊页", () => {
     await user.click(screen.getByRole("button", { name: /加载更多（剩余 100 项）/ }));
     expect(gallery.querySelectorAll("img.tokensig-feishu-tint").length).toBe(220);
 
-    // 7) 清空检索回到「本月热门」，选中已映射旧图标时不展示未同步警告；输入真实企业自有自定义 Key 时回落至 open.feishu.cn
+    //    c) 在跨组检索中点选「扩展分组1」图标后清空检索：自动切到「扩展分组1」使已选图标保持可见；并校验重试走 cache: no-store
+    expect(catalogCacheModes).toEqual([undefined, "no-store"]);
+    await user.click(
+      screen.getByRole("button", { name: "动图图标 扩展描述1（扩展分组1）" }),
+    );
     fireEvent.change(filterInput, { target: { value: "" } });
+    expect(screen.getByRole("button", { name: "扩展分组1" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    // 7) 切回「本月热门」选中已映射旧图标时不展示未同步警告；输入真实企业自有自定义 Key 时回落至 open.feishu.cn
+    await user.click(screen.getByRole("button", { name: /^本月热门/ }));
     await user.click(screen.getByRole("button", { name: /动图图标 TOP 1/ }));
     expect(screen.queryByTestId("tokensig-icon-sync-notice")).toBeNull();
 
@@ -1350,9 +1364,11 @@ describe("TokenSig 飞书签名工坊页", () => {
       previewCard.querySelector("img.tokensig-feishu-tint")?.getAttribute("src"),
     ).toBe(`https://open.feishu.cn/open-apis/block-kit/image/${customTenantKey}`);
 
-    // 8) 补充：在 catalog.json 尚处于 loading 挂起期间，若用户主动手工输入企业自定义 Key，也应立即渲染外链预览
+    // 8) 补充：在 catalog.json 尚处于 loading 挂起期间手工输入企业自定义 Key 立即渲染外链预览；
+    //    且当全新源站发布不含 primaryAppMappedKeys 的基础 catalog.json（部署手册 1A）时，选中预设图标必须展示未同步提示！
     unmount();
     resetTokenSigIconCatalogForTests();
+    let resolveUnmappedCatalog!: (res: Response) => void;
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = String(input);
       if (url === "/api/me/") {
@@ -1361,7 +1377,9 @@ describe("TokenSig 飞书签名工坊页", () => {
         );
       }
       if (url === "/tokensig-icons/catalog.json") {
-        return new Promise<Response>(() => {});
+        return new Promise<Response>((res) => {
+          resolveUnmappedCatalog = res;
+        });
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -1382,5 +1400,26 @@ describe("TokenSig 飞书签名工坊页", () => {
         .querySelector("img.tokensig-feishu-tint")
         ?.getAttribute("src"),
     ).toBe(`https://open.feishu.cn/open-apis/block-kit/image/${customTenantKey}`);
+
+    await act(async () => {
+      resolveUnmappedCatalog(
+        jsonResponse({
+          version: 1,
+          totalGroups: 1,
+          totalItems: 1,
+          uniqueIcons: 1,
+          groups: [
+            {
+              name: "本月热门",
+              images: [{ k: mappedLegacyKey, d: "TOP 1", e: "png" }],
+            },
+          ],
+        }),
+      );
+    });
+    await user.click(await screen.findByRole("button", { name: /动图图标 TOP 1/ }));
+    expect(screen.getByTestId("tokensig-icon-sync-notice")).toHaveTextContent(
+      "本站默认飞书应用尚未同步此图标映射",
+    );
   });
 });

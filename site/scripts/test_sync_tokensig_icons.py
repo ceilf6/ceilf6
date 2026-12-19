@@ -2547,22 +2547,23 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                     }
                 )
 
-            with self.assertRaisesRegex(ValueError, "primaryAppMapSha256"):
-                sti.validate_catalog_data(
-                    {
-                        "version": 1,
-                        "totalGroups": 1,
-                        "totalItems": 1,
-                        "uniqueIcons": 1,
-                        "primaryAppId": "cli_ab9d1f88e2381d07",
-                        "primaryAppMappedKeys": [k_dup_1],
-                        "primaryAppMapSha256": "not-64-lowercase-hex",
-                        "groups": [
-                            {"name": "单组", "images": [{"k": k_dup_1, "d": "1", "e": "png"}]},
-                        ],
-                    },
-                    require_map_sha_when_mapped=False,
-                )
+            for bad_sha in ("not-64-lowercase-hex", None):
+                with self.assertRaisesRegex(ValueError, "primaryAppMapSha256"):
+                    sti.validate_catalog_data(
+                        {
+                            "version": 1,
+                            "totalGroups": 1,
+                            "totalItems": 1,
+                            "uniqueIcons": 1,
+                            "primaryAppId": "cli_ab9d1f88e2381d07",
+                            "primaryAppMappedKeys": [k_dup_1],
+                            "primaryAppMapSha256": bad_sha,
+                            "groups": [
+                                {"name": "单组", "images": [{"k": k_dup_1, "d": "1", "e": "png"}]},
+                            ],
+                        },
+                        require_map_sha_when_mapped=False,
+                    )
 
 
 if __name__ == "__main__":

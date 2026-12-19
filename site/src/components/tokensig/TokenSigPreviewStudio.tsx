@@ -141,14 +141,14 @@ export function TokenSigPreviewStudio({
 
   const trimmedIconKey = iconKey.trim();
   const activeGroups = catalog ? catalog.groups : FALLBACK_ICON_GROUPS;
-  const matchedSavedGroup =
-    !pickedGroupName && trimmedIconKey
-      ? activeGroups.find((g) => g.images.some((i) => i.k === trimmedIconKey))
-      : undefined;
+  const matchedSavedGroup = trimmedIconKey
+    ? activeGroups.find((g) => g.images.some((i) => i.k === trimmedIconKey))
+    : undefined;
   const activeSelectedGroup =
     (pickedGroupName
       ? activeGroups.find((g) => g.name === pickedGroupName)
-      : matchedSavedGroup) ??
+      : undefined) ??
+    matchedSavedGroup ??
     activeGroups.find((g) => g.name === "本月热门") ??
     activeGroups[0] ??
     null;
@@ -197,13 +197,13 @@ export function TokenSigPreviewStudio({
       catalogState === "ready" ||
       manualIconKey === trimmedIconKey);
 
+  // 若 catalog 未携带 primaryAppMappedKeys（如全新空映射源站 1A 基础清单），同样视为默认应用尚未同步映射
   const showPrimaryAppSyncNotice =
     catalogState === "ready" &&
-    primaryAppMappedSet !== null &&
     Boolean(trimmedIconKey) &&
     iconKeyValid &&
     isKnownHostedIcon(trimmedIconKey) &&
-    !primaryAppMappedSet.has(trimmedIconKey);
+    (primaryAppMappedSet === null || !primaryAppMappedSet.has(trimmedIconKey));
 
   const handleQueryChange = (nextQuery: string) => {
     setIconQuery(nextQuery);
@@ -221,8 +221,9 @@ export function TokenSigPreviewStudio({
     }
   };
 
-  const handlePickPresetIcon = (nextKey: string) => {
+  const handlePickPresetIcon = (nextKey: string, groupName?: string) => {
     setManualIconKey(null);
+    setPickedGroupName(groupName ?? null);
     onChangeIconKey(nextKey);
   };
 
@@ -236,6 +237,7 @@ export function TokenSigPreviewStudio({
     reactKey: string,
     ariaLabel: string,
     title: string,
+    groupName?: string,
   ) => {
     const selected = trimmedIconKey === itemKey;
     return (
@@ -246,7 +248,7 @@ export function TokenSigPreviewStudio({
         className={`tokensig-icon-cell ${selected ? "is-selected" : ""}`}
         title={title}
         aria-label={ariaLabel}
-        onClick={() => handlePickPresetIcon(itemKey)}
+        onClick={() => handlePickPresetIcon(itemKey, groupName)}
       >
         <img
           className="tokensig-feishu-tint"
@@ -448,7 +450,7 @@ export function TokenSigPreviewStudio({
                       onClick={() => handleSelectGroup(group.name)}
                     >
                       <span>{group.name}</span>
-                      <span className="tokensig-group-chip-count">
+                      <span className="tokensig-group-chip-count" aria-hidden="true">
                         {group.images.length}
                       </span>
                     </button>
@@ -484,6 +486,7 @@ export function TokenSigPreviewStudio({
                             `search-${item.k}`,
                             `动图图标 ${item.d}（${item.groupName}）`,
                             `${item.groupName} · ${item.d}`,
+                            item.groupName,
                           ),
                         )}
                       </div>
@@ -515,6 +518,7 @@ export function TokenSigPreviewStudio({
                             `${activeSelectedGroup.name}-${item.k}-${idx}`,
                             `动图图标 ${item.d}`,
                             item.d,
+                            activeSelectedGroup.name,
                           ),
                         )}
                       </div>
@@ -554,6 +558,7 @@ export function TokenSigPreviewStudio({
               value={iconKey}
               onChange={(e) => {
                 setManualIconKey(e.target.value.trim());
+                setPickedGroupName(null);
                 onChangeIconKey(e.target.value);
               }}
               placeholder="点选上方动图自动填入，留空则使用默认链接图标，也可粘贴自定义 img_v3_*"

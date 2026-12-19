@@ -210,7 +210,8 @@ export async function loadTokenSigIconCatalog(options?: {
   timeoutMs?: number;
 }): Promise<TokenSigIconCatalog | null> {
   const base = resolveTokenSigIconsBaseUrl(options?.baseUrl);
-  if (!options?.forceReload) {
+  const forceReload = Boolean(options?.forceReload);
+  if (!forceReload) {
     const cached = cachedCatalogByBase.get(base);
     if (cached) return cached;
     const inflight = inflightCatalogByBase.get(base);
@@ -230,6 +231,7 @@ export async function loadTokenSigIconCatalog(options?: {
     try {
       const safeFetchPromise = fetch(`${base}/catalog.json`, {
         signal: ctrl.signal,
+        ...(forceReload ? { cache: "no-store" } : {}),
       }).catch(() => null);
       const { resolveCatalogResponse } = await import(
         "./tokensigCatalogParser"

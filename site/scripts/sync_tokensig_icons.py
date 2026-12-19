@@ -607,7 +607,7 @@ def validate_catalog_data(
             if mk not in unique_in_catalog:
                 raise ValueError(f"catalog.json primaryAppMappedKeys contains key outside catalog: {mk!r}")
             seen_mapped.add(mk)
-        has_sha_field = "primaryAppMapSha256" in catalog and catalog["primaryAppMapSha256"] is not None
+        has_sha_field = "primaryAppMapSha256" in catalog
         if has_sha_field or require_map_sha_when_mapped:
             raw_sha = catalog.get("primaryAppMapSha256")
             embedded_sha = raw_sha.strip() if isinstance(raw_sha, str) else ""
