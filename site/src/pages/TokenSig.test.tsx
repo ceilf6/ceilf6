@@ -1262,7 +1262,7 @@ describe("TokenSig 飞书签名工坊页", () => {
     });
 
     const user = userEvent.setup();
-    render(
+    const { unmount } = render(
       <MemoryRouter initialEntries={["/workshop/tokensig"]}>
         <SessionProvider>
           <TokenSig />
@@ -1348,6 +1348,39 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(screen.queryByTestId("tokensig-icon-sync-notice")).toBeNull();
     expect(
       previewCard.querySelector("img.tokensig-feishu-tint")?.getAttribute("src"),
+    ).toBe(`https://open.feishu.cn/open-apis/block-kit/image/${customTenantKey}`);
+
+    // 8) 补充：在 catalog.json 尚处于 loading 挂起期间，若用户主动手工输入企业自定义 Key，也应立即渲染外链预览
+    unmount();
+    resetTokenSigIconCatalogForTests();
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          jsonResponse({ user: null, csrfToken: "csrf-guest", guestCommentsAllowed: true }),
+        );
+      }
+      if (url === "/tokensig-icons/catalog.json") {
+        return new Promise<Response>(() => {});
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    render(
+      <MemoryRouter initialEntries={["/workshop/tokensig"]}>
+        <SessionProvider>
+          <TokenSig />
+        </SessionProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole("link", { name: "登录以开通服务" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("当前图标 Key"), {
+      target: { value: customTenantKey },
+    });
+    expect(
+      screen
+        .getByTestId("tokensig-preview-card")
+        .querySelector("img.tokensig-feishu-tint")
+        ?.getAttribute("src"),
     ).toBe(`https://open.feishu.cn/open-apis/block-kit/image/${customTenantKey}`);
   });
 });

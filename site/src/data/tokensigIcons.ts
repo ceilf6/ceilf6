@@ -228,13 +228,13 @@ export async function loadTokenSigIconCatalog(options?: {
     const ctrl = new AbortController();
     const timer = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const fetchPromise = fetch(`${base}/catalog.json`, {
+      const safeFetchPromise = fetch(`${base}/catalog.json`, {
         signal: ctrl.signal,
-      });
+      }).catch(() => null);
       const { resolveCatalogResponse } = await import(
         "./tokensigCatalogParser"
       );
-      const parsed = await resolveCatalogResponse(fetchPromise);
+      const parsed = await resolveCatalogResponse(safeFetchPromise);
       if (!parsed) return null;
       if (requestSeqByBase.get(base) === seq) {
         registerHostedIconGroups(parsed.groups);

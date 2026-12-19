@@ -188,13 +188,14 @@ export function TokenSigPreviewStudio({
     [catalog],
   );
 
-  // catalog 未就绪（loading 或 fallback）时，未知的已保存 Key 继续以默认图标占位，避免误请求 open.feishu.cn
+  // catalog 未就绪（loading 或 fallback）时，未知的已保存 Key 继续以默认图标占位，避免误请求 open.feishu.cn；
+  // 用户在输入框手工填入的企业自定义 Key 则在任意加载态立即渲染预览。
   const canRenderPreviewImage =
     Boolean(trimmedIconKey) &&
     iconKeyValid &&
     (isKnownHostedIcon(trimmedIconKey) ||
       catalogState === "ready" ||
-      (catalogState === "fallback" && manualIconKey === trimmedIconKey));
+      manualIconKey === trimmedIconKey);
 
   const showPrimaryAppSyncNotice =
     catalogState === "ready" &&

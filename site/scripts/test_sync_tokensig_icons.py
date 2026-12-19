@@ -2502,6 +2502,68 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             # Only catalog.json + at most a tiny bounded window (<< 60 icons!) were probed before aborting!
             self.assertLessEqual(len(probed_paths), 12)
 
+            # 7) r02-seat03-R1: Producer/consumer alignment between S1 validate_catalog_data/build_catalog
+            #    and S2a frontend parseTokenSigIconCatalog:
+            #    - build_catalog merges upstream groups whose names normalize to the same name;
+            #    - validate_catalog_data rejects duplicate group names and any malformed primaryAppMapSha256.
+            dup_presets = root / "dup-group-presets.json"
+            k_dup_1 = "img_v3_02h9_merge_group_0001"
+            k_dup_2 = "img_v3_02h9_merge_group_0002"
+            dup_presets.write_text(
+                json.dumps(
+                    {
+                        "result": [
+                            {"name": "蜡 笔 小 新", "images": [{"key": k_dup_1, "description": "A"}]},
+                            {"name": "蜡笔小新", "images": [{"key": k_dup_2, "description": "B"}]},
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            merged_cat = sti.build_catalog(
+                out_dir=root / "merged-out",
+                presets_file=dup_presets,
+                min_groups=1,
+                min_unique=2,
+                downloader=lambda _k: FAKE_PNG,
+            )
+            self.assertEqual(merged_cat["totalGroups"], 1)
+            self.assertEqual(len(merged_cat["groups"]), 1)
+            self.assertEqual(merged_cat["groups"][0]["name"], "蜡笔小新")
+            self.assertEqual([x["k"] for x in merged_cat["groups"][0]["images"]], [k_dup_1, k_dup_2])
+
+            with self.assertRaisesRegex(ValueError, "Duplicate group name"):
+                sti.validate_catalog_data(
+                    {
+                        "version": 1,
+                        "totalGroups": 2,
+                        "totalItems": 2,
+                        "uniqueIcons": 2,
+                        "groups": [
+                            {"name": "重复组", "images": [{"k": k_dup_1, "d": "1", "e": "png"}]},
+                            {"name": "重复组", "images": [{"k": k_dup_2, "d": "2", "e": "png"}]},
+                        ],
+                    }
+                )
+
+            with self.assertRaisesRegex(ValueError, "primaryAppMapSha256"):
+                sti.validate_catalog_data(
+                    {
+                        "version": 1,
+                        "totalGroups": 1,
+                        "totalItems": 1,
+                        "uniqueIcons": 1,
+                        "primaryAppId": "cli_ab9d1f88e2381d07",
+                        "primaryAppMappedKeys": [k_dup_1],
+                        "primaryAppMapSha256": "not-64-lowercase-hex",
+                        "groups": [
+                            {"name": "单组", "images": [{"k": k_dup_1, "d": "1", "e": "png"}]},
+                        ],
+                    },
+                    require_map_sha_when_mapped=False,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

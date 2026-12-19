@@ -329,8 +329,10 @@ def build_catalog(
             if not dest.exists():
                 atomic_write_bytes(dest, p.read_bytes())
 
-    # 3) Normalize groups and collect cross-group semantic descriptions
+    # 3) Normalize groups (merging any upstream groups that normalize to the same name)
+    #    and collect cross-group semantic descriptions
     normalized_raw_groups: list[tuple[str, list[tuple[str, str]]]] = []
+    group_index_by_name: dict[str, int] = {}
     semantic_by_key: dict[str, list[str]] = {}
     unique_keys: set[str] = set()
     total_items = 0
@@ -359,7 +361,12 @@ def build_catalog(
                 if label not in bucket:
                     bucket.append(label)
         if parsed_imgs:
-            normalized_raw_groups.append((g_name, parsed_imgs))
+            existing_idx = group_index_by_name.get(g_name)
+            if existing_idx is not None:
+                normalized_raw_groups[existing_idx][1].extend(parsed_imgs)
+            else:
+                group_index_by_name[g_name] = len(normalized_raw_groups)
+                normalized_raw_groups.append((g_name, parsed_imgs))
 
     if len(normalized_raw_groups) < min_groups:
         raise ValueError(
@@ -533,10 +540,15 @@ def validate_catalog_data(
             f"catalog.json groups count {len(groups) if isinstance(groups, list) else 'invalid'} < {eff_min_groups}"
         )
     unique_in_catalog: dict[str, str] = {}
+    seen_group_names: set[str] = set()
     total_items = 0
     for g in groups:
         if not isinstance(g, dict) or not isinstance(g.get("name"), str) or not g["name"].strip():
             raise ValueError("Malformed group entry in catalog.json")
+        g_name = g["name"].strip()
+        if g_name in seen_group_names:
+            raise ValueError(f"Duplicate group name in catalog.json: {g_name!r}")
+        seen_group_names.add(g_name)
         imgs = g.get("images")
         if not isinstance(imgs, list) or not imgs:
             raise ValueError(f"Empty or malformed images list in group {g.get('name')!r}")
@@ -595,11 +607,13 @@ def validate_catalog_data(
             if mk not in unique_in_catalog:
                 raise ValueError(f"catalog.json primaryAppMappedKeys contains key outside catalog: {mk!r}")
             seen_mapped.add(mk)
-        if require_map_sha_when_mapped:
-            embedded_sha = str(catalog.get("primaryAppMapSha256") or "").strip()
+        has_sha_field = "primaryAppMapSha256" in catalog and catalog["primaryAppMapSha256"] is not None
+        if has_sha_field or require_map_sha_when_mapped:
+            raw_sha = catalog.get("primaryAppMapSha256")
+            embedded_sha = raw_sha.strip() if isinstance(raw_sha, str) else ""
             if not re.fullmatch(r"[0-9a-f]{64}", embedded_sha):
                 raise ValueError(
-                    "Catalog contains primaryAppMappedKeys without valid 64-hex primaryAppMapSha256; rebuild catalog with build-catalog"
+                    "Catalog contains invalid or missing 64-hex primaryAppMapSha256; rebuild catalog with build-catalog"
                 )
         if expect_primary_mapped_count is not None and len(mapped) != expect_primary_mapped_count:
             raise ValueError(

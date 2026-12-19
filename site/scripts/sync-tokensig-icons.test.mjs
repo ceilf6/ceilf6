@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -8,8 +8,8 @@ import { fileURLToPath } from "node:url";
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = resolve(SCRIPTS_DIR, "..");
 
-/** S1 合入后的主线 dist/static/index-*.js 体积基线（字节）：禁止全量动图描述打入首页入口包。 */
-export const TOKENSIG_ENTRY_INDEX_JS_BASELINE_BYTES = 567_358;
+/** 全站首页主入口 dist/static/index-*.js 预算上限（字节，较 S1 基线 567,358 B 预留约 8.6 KiB 常规业务余量，拦截几十 KB 动图清单回退打入主包）。 */
+export const SITE_ENTRY_INDEX_JS_BUDGET_BYTES = 576_000;
 
 test("sync_tokensig_icons.py Python 单元测试套件全绿", () => {
   execFileSync(
@@ -19,7 +19,7 @@ test("sync_tokensig_icons.py Python 单元测试套件全绿", () => {
   );
 });
 
-test("tokensigIcons.ts 保持紧凑且构建产物主入口 index-*.js 体积不超过基线上限", () => {
+test("tokensigIcons.ts 保持紧凑、目录解析器独立分包且全量 71 组清单未打入全站主入口包", () => {
   const iconsModulePath = resolve(SITE_DIR, "src", "data", "tokensigIcons.ts");
   const iconsModuleBytes = statSync(iconsModulePath).size;
   assert.ok(
@@ -29,18 +29,36 @@ test("tokensigIcons.ts 保持紧凑且构建产物主入口 index-*.js 体积不
 
   const distStaticDir = resolve(SITE_DIR, "dist", "static");
   if (existsSync(distStaticDir)) {
-    const indexChunks = readdirSync(distStaticDir).filter((name) =>
-      /^index-[A-Za-z0-9_-]+\.js$/.test(name),
-    );
+    const files = readdirSync(distStaticDir);
+    const indexChunks = files.filter((name) => /^index-[A-Za-z0-9_-]+\.js$/.test(name));
     assert.equal(
       indexChunks.length,
       1,
       `期望 dist/static/ 下存在唯一主入口 index-*.js，实际发现: ${indexChunks.join(", ") || "无"}`,
     );
-    const actualBytes = statSync(resolve(distStaticDir, indexChunks[0])).size;
-    assert.ok(
-      actualBytes <= TOKENSIG_ENTRY_INDEX_JS_BASELINE_BYTES,
-      `主入口 ${indexChunks[0]} 体积 (${actualBytes} B) 超出 S2 基线上限 (${TOKENSIG_ENTRY_INDEX_JS_BASELINE_BYTES} B)`,
+    const parserChunks = files.filter((name) =>
+      /^tokensigCatalogParser-[A-Za-z0-9_-]+\.js$/.test(name),
     );
+    assert.equal(
+      parserChunks.length,
+      1,
+      `期望 tokensigCatalogParser 独立按需拆包，实际发现: ${parserChunks.join(", ") || "无"}`,
+    );
+
+    const indexPath = resolve(distStaticDir, indexChunks[0]);
+    const actualBytes = statSync(indexPath).size;
+    assert.ok(
+      actualBytes <= SITE_ENTRY_INDEX_JS_BUDGET_BYTES,
+      `全站主入口 ${indexChunks[0]} 体积 (${actualBytes} B) 超出全站入口预算上限 (${SITE_ENTRY_INDEX_JS_BUDGET_BYTES} B)`,
+    );
+
+    const indexContent = readFileSync(indexPath, "utf8");
+    for (const expandedGroupMarker of ["Chiikawa", "黑神话", "猫猫虫咖波"]) {
+      assert.equal(
+        indexContent.includes(expandedGroupMarker),
+        false,
+        `主入口 ${indexChunks[0]} 不应内联扩展分组清单标记 "${expandedGroupMarker}"`,
+      );
+    }
   }
 });

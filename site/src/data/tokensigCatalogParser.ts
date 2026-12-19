@@ -147,7 +147,7 @@ export function parseTokenSigIconCatalog(
 }
 
 export async function resolveCatalogResponse(
-  resPromise: Promise<Response>,
+  resPromise: Promise<Response | null>,
 ): Promise<TokenSigIconCatalog | null> {
   const res = await resPromise;
   if (!res || typeof res.ok !== "boolean" || !res.ok) return null;
