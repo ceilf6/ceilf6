@@ -24,9 +24,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+T = TypeVar("T")
+R = TypeVar("R")
+
+DEFAULT_TOKENSIG_MAP_LOCK_PATH = "/var/lock/wangjinghong-tokensig-map.lock"
 
 ICON_KEY_RE = re.compile(r"^img_[A-Za-z0-9_-]{8,100}$")
 PUBLIC_ICON_FILENAME_RE = re.compile(r"^(img_[A-Za-z0-9_-]{8,100})\.(png|gif)$")
@@ -114,6 +119,54 @@ def atomic_write_json(path: Path, obj: Any, mode: int = 0o644) -> None:
 
 def _make_unique_nonce() -> str:
     return f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{os.getpid()}-{secrets.token_hex(6)}"
+
+
+def _run_bounded_fail_fast_pool(
+    items: Sequence[T],
+    worker_fn: Callable[[T], R],
+    *,
+    max_workers: int,
+) -> list[R]:
+    """Execute `worker_fn` across `items` with a bounded in-flight window (`<= max_workers`).
+
+    On the first raised exception, immediately cancels unstarted futures without waiting for
+    hundreds of queued items or blocking on `shutdown(wait=True)`.
+    """
+    if not items:
+        return []
+    workers = max(1, min(max_workers, len(items)))
+    if workers == 1 or len(items) == 1:
+        return [worker_fn(item) for item in items]
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    results: list[R] = []
+    it = iter(items)
+    in_flight: set[concurrent.futures.Future[R]] = set()
+    try:
+        for _ in range(workers):
+            nxt = next(it, None)
+            if nxt is None:
+                break
+            in_flight.add(pool.submit(worker_fn, nxt))
+
+        while in_flight:
+            done, in_flight = concurrent.futures.wait(
+                in_flight, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            for fut in done:
+                exc = fut.exception()
+                if exc is not None:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise exc
+                results.append(fut.result())
+                nxt = next(it, None)
+                if nxt is not None:
+                    in_flight.add(pool.submit(worker_fn, nxt))
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
+    return results
 
 
 def _validate_origin_https_target(base_url: str, origin_ip: str) -> str:
@@ -366,11 +419,12 @@ def build_catalog(
             atomic_write_bytes(out_dir / f"{icon_k}.{ext}", data)
             return icon_k, ext
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, download_workers)) as pool:
-            futures = {pool.submit(_download_one, k): k for k in missing_keys}
-            for fut in concurrent.futures.as_completed(futures):
-                icon_k, ext = fut.result()
-                ext_by_key[icon_k] = ext
+        for icon_k, ext in _run_bounded_fail_fast_pool(
+            missing_keys,
+            _download_one,
+            max_workers=max(1, download_workers),
+        ):
+            ext_by_key[icon_k] = ext
 
     # 6) Validate 100% legacy manifest coverage & extension identity
     if legacy_manifest_file is not None:
@@ -794,7 +848,7 @@ def rsync_to_ecs(
     expected_remote_map_path: str | None = None,
     expected_remote_map_sha256: str | None = None,
     allow_replace_primary_app: bool = False,
-    lock_path: str = "/var/lock/wangjinghong-tokensig-map.lock",
+    lock_path: str = DEFAULT_TOKENSIG_MAP_LOCK_PATH,
     ssh_runner: Callable[[str, str | None, str], str] = _default_ssh_runner,
     cmd_runner: Callable[..., Any] = subprocess.run,
 ) -> None:
@@ -1521,14 +1575,11 @@ def verify_public_catalog(
                     checked_keys.add(k)
 
     all_to_probe = legacy_pairs + extra_pairs
-    if len(all_to_probe) <= 4 or verify_workers <= 1:
-        for k, ext in all_to_probe:
-            _check_icon(k, ext)
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, verify_workers)) as pool:
-            futs = [pool.submit(_check_icon, k, ext) for k, ext in all_to_probe]
-            for fut in concurrent.futures.as_completed(futs):
-                fut.result()
+    _run_bounded_fail_fast_pool(
+        all_to_probe,
+        lambda pair: _check_icon(pair[0], pair[1]),
+        max_workers=max(1, verify_workers),
+    )
 
     # Verify 404 response does NOT carry immutable / 1-year Cache-Control
     st_404, hdrs_404, _ = _probe_url(
@@ -1924,6 +1975,7 @@ def _load_pending_checkpoint(
     ckpt_path: Path,
     *,
     expected_app_id: str | None = None,
+    expected_catalog_keys_sha256: str | None = None,
     allowed_keys: set[str] | frozenset[str] | None = None,
 ) -> dict[str, str]:
     if not ckpt_path.is_file():
@@ -1936,6 +1988,13 @@ def _load_pending_checkpoint(
                 raise ValueError(
                     f"Checkpoint {ckpt_path} app_id {ckpt_app!r} != target app_id {expected_app_id!r}"
                 )
+        ckpt_cat_sha = raw.get("catalog_keys_sha256")
+        if (
+            expected_catalog_keys_sha256
+            and ckpt_cat_sha is not None
+            and (not isinstance(ckpt_cat_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", ckpt_cat_sha.strip()))
+        ):
+            raise ValueError(f"Checkpoint {ckpt_path} has malformed catalog_keys_sha256: {ckpt_cat_sha!r}")
         source = raw.get("pending_uploaded")
     else:
         source = raw
@@ -2013,6 +2072,7 @@ def upload_missing_icons_to_feishu(
     refresh_min_unique: int = 1397,
     remote_icons_dir: str = "/var/www/wangjinghong-icons",
     allow_replace_primary_app: bool = False,
+    map_lock_path: str = DEFAULT_TOKENSIG_MAP_LOCK_PATH,
     ssh_runner: Callable[[str, str | None, str], str] = _default_ssh_runner,
     scp_writer: Callable[[Path, str, str | None, str], None] = _default_scp_writer,
     cmd_runner: Callable[..., Any] = subprocess.run,
@@ -2108,6 +2168,7 @@ def upload_missing_icons_to_feishu(
     pending_uploaded: dict[str, str] = _load_pending_checkpoint(
         ckpt_path,
         expected_app_id=clean_app,
+        expected_catalog_keys_sha256=catalog_keys_sha256,
         allowed_keys=allowed_catalog_keys,
     )
 
@@ -2343,7 +2404,7 @@ def upload_missing_icons_to_feishu(
                 reader_check_cmd=f"runuser -u {shlex.quote(reader_user)} -- python3 -c {shlex.quote(read_py)}",
             )
             remote_script = (
-                f"flock -w 30 /var/lock/wangjinghong-tokensig-map.lock bash -c {shlex.quote(locked_inner)}"
+                f"flock -w 30 {shlex.quote(map_lock_path)} bash -c {shlex.quote(locked_inner)}"
             )
             ssh_runner(remote_host, ssh_key, remote_script)
             # Clear pending checkpoint once published to remote and refresh local snapshot file!
@@ -2374,6 +2435,7 @@ def upload_missing_icons_to_feishu(
                     expected_remote_map_path=remote_map_path,
                     expected_remote_map_sha256=candidate_sha256,
                     allow_replace_primary_app=allow_replace_primary_app,
+                    lock_path=map_lock_path,
                     ssh_runner=ssh_runner,
                     cmd_runner=cmd_runner,
                 )
@@ -2381,14 +2443,17 @@ def upload_missing_icons_to_feishu(
             cand_local_tmp.unlink(missing_ok=True)
             if cand_catalog_tmp is not None:
                 cand_catalog_tmp.unlink(missing_ok=True)
-    elif refresh_catalog_presets_file is not None:
-        assert preflight_catalog_obj is not None
-        enriched_local_catalog = _attach_primary_app_mapping_to_catalog(
-            preflight_catalog_obj,
-            icon_map_bytes=map_file.read_bytes(),
-            primary_app_id=clean_app,
-        )
-        atomic_write_json(out_dir / "catalog.json", enriched_local_catalog)
+    else:
+        if refresh_catalog_presets_file is not None:
+            assert preflight_catalog_obj is not None
+            enriched_local_catalog = _attach_primary_app_mapping_to_catalog(
+                preflight_catalog_obj,
+                icon_map_bytes=map_file.read_bytes(),
+                primary_app_id=clean_app,
+            )
+            atomic_write_json(out_dir / "catalog.json", enriched_local_catalog)
+        # Clear pending checkpoint once local map_file (and optional local catalog) is committed!
+        ckpt_path.unlink(missing_ok=True)
 
     return full_map
 

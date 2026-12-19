@@ -1775,6 +1775,28 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             )
             self.assertEqual(sorted(calls_run2), keys[3:])
             self.assertEqual(len(res_final["cli_resume"]), 10)
+            # Local-mode success MUST delete checkpoint so resetting map_file re-uploads instead of resurrecting (`r11-seat04-R2`)!
+            ckpt_local = ckpt_dir / "feishu-upload-cli_resume.checkpoint.json"
+            self.assertFalse(ckpt_local.exists())
+            map_file.write_text("{}", encoding="utf-8")
+            calls_after_reset: list[str] = []
+            res_after_reset = sti.upload_missing_icons_to_feishu(
+                out_dir=out_dir,
+                checkpoint_dir=ckpt_dir,
+                map_file=map_file,
+                app_id="cli_resume",
+                app_secret="sec",
+                concurrency=2,
+                interval_sec=0.0,
+                sleep_fn=lambda _: None,
+                token_fetcher=lambda *_: "tok",
+                image_uploader=lambda _t, icon_k, _p: (
+                    calls_after_reset.append(icon_k),
+                    (200, {"code": 0, "data": {"image_key": f"img_v3_02187_reup_{icon_k[-4:]}"}}),
+                )[1],
+            )
+            self.assertEqual(sorted(calls_after_reset), keys)
+            self.assertEqual(len(res_after_reset["cli_resume"]), 10)
 
             # Run 3: Cross-catalog-version checkpoint containing a retired key outside current catalog.json
             # MUST skip the retired key (never writing it to local/remote map!) and reject mismatched app_id!
@@ -2413,6 +2435,38 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 m_vp.assert_called_once()
                 self.assertIsNone(m_vp.call_args.kwargs["origin_ip"])
                 self.assertFalse(m_vp.call_args.kwargs["strict_headers"])
+
+            # 6) r11-seat04-R3: Bounded fail-fast pool in verify_public_catalog & build_catalog MUST stop
+            #    submitting remaining ~1,380 queued items immediately on the first probe/download failure!
+            many_keys = [f"img_v3_02e1_failfast_probe_{i:04d}" for i in range(60)]
+            many_cat = {
+                "version": 1,
+                "totalGroups": 1,
+                "totalItems": 60,
+                "uniqueIcons": 60,
+                "groups": [{"name": "批量组", "images": [{"k": k, "d": str(i), "e": "png"} for i, k in enumerate(many_keys)]}],
+            }
+            probed_paths: list[str] = []
+
+            def fast_fail_probe(_base: str, path_q: str, **_kw: object) -> tuple[int, dict[str, str], bytes]:
+                probed_paths.append(path_q)
+                if path_q == "/tokensig-icons/catalog.json":
+                    return 200, {"cache-control": "public, max-age=300"}, json.dumps(many_cat).encode("utf-8")
+                if path_q.endswith(f"{many_keys[1]}.png"):
+                    return 404, {}, b"not found"
+                return 200, {"cache-control": "public, max-age=31536000, immutable"}, FAKE_PNG
+
+            with mock.patch.object(sti, "_probe_url", side_effect=fast_fail_probe):
+                with self.assertRaisesRegex(ValueError, "returned HTTP 404"):
+                    sti.verify_public_catalog(
+                        base_url="https://www.wangjinghong.com",
+                        check_all_icons=True,
+                        verify_workers=4,
+                        min_groups=1,
+                        min_unique=60,
+                    )
+            # Only catalog.json + at most a tiny bounded window (<< 60 icons!) were probed before aborting!
+            self.assertLessEqual(len(probed_paths), 12)
 
 
 if __name__ == "__main__":
