@@ -2813,6 +2813,53 @@ class TokenSigMonotonicTotalsTests(TestCase):
                             resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
                             "img_v3_02h9_tenant_own_custom_01",
                         )
+
+                    # 10) Production release-layout default path (`<app>/releases/<id>/server` -> `<app>/shared/tokensig-icon-map.json`)
+                    #     without explicit env var MUST ALSO fail closed when missing on cold start!
+                    from config.env import resolve_runtime_settings
+
+                    fake_app_root = root / "prod_app"
+                    fake_base_dir = fake_app_root / "releases" / "20261219T000000Z" / "server"
+                    fake_base_dir.mkdir(parents=True)
+                    rt = resolve_runtime_settings({"DJANGO_DEBUG": "true"}, base_dir=fake_base_dir)
+                    self.assertEqual(
+                        rt.tokensig_icon_map_file,
+                        fake_app_root / "shared" / "tokensig-icon-map.json",
+                    )
+                    ts_services._ICON_MAP_CACHE = None
+                    with override_settings(
+                        BASE_DIR=fake_base_dir,
+                        TOKENSIG_ICON_MAP_FILE=rt.tokensig_icon_map_file,
+                    ):
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                            "",
+                        )
+
+                    # 11) Single malformed value in one entry logs error and skips that entry
+                    #     without taking down valid sibling entries or leaking valid keys across apps
+                    partial_bad_map = root / "partial_bad_map.json"
+                    partial_bad_map.write_text(
+                        json.dumps(
+                            {
+                                "cli_app_a": {
+                                    "img_v3_02e1_preset_a": "img_v3_02187_app_a_owned",
+                                    "img_v3_0299_orphan_src": "not_a_valid_key",
+                                }
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    ts_services._ICON_MAP_CACHE = None
+                    with override_settings(TOKENSIG_ICON_MAP_FILE=partial_bad_map):
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                            "img_v3_02187_app_a_owned",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_0299_orphan_src", app_id="cli_app_b"),
+                            "",
+                        )
         finally:
             ts_services._BUNDLED_PRESET_CACHE = old_preset_cache
             ts_services._ICON_MAP_CACHE = old_map_cache

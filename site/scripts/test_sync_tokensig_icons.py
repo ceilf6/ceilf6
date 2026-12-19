@@ -342,20 +342,64 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
 
             # Matching SHA succeeds and only transfers whitelisted icon files + catalog.json
             transferred_cmds: list[list[str]] = []
+            ssh_cmds: list[str] = []
+
+            def fake_rsync_ssh(_h: str, _k: str | None, cmd: str) -> str:
+                ssh_cmds.append(cmd)
+                return expected_sha if "sha256sum " in cmd else "ok"
+
             sti.rsync_to_ecs(
                 out_dir=out_dir,
                 preset_keys_file=preset_file,
                 remote_host="root@example",
                 ssh_key=None,
-                ssh_runner=lambda *a: expected_sha,
+                ssh_runner=fake_rsync_ssh,
                 cmd_runner=lambda argv, **kw: transferred_cmds.append(list(argv)),
             )
             self.assertTrue(len(transferred_cmds) >= 2)
             for cmd in transferred_cmds:
-                self.assertIn("--chown=root:root", cmd)
+                self.assertIn("-rlptz", cmd)
+                self.assertNotIn("--chown=root:root", cmd)
+            self.assertTrue(any("chown -R root:root" in c for c in ssh_cmds))
             flat = " ".join(" ".join(c) for c in transferred_cmds)
             self.assertNotIn("presets-raw.json", flat)
             self.assertNotIn("upload-checkpoint.json", flat)
+
+            # Execute the REAL system `rsync` binary locally with the exact flags used by `rsync_to_ecs`
+            # so macOS openrsync (protocol 29) & GNU rsync compatibility is verified in CI and dev!
+            import shutil
+            import subprocess
+
+            rsync_bin = shutil.which("rsync")
+            self.assertIsNotNone(rsync_bin, "System rsync binary must exist")
+            local_dst = root / "real_rsync_dst"
+            local_dst.mkdir()
+            list_file = root / "files.lst"
+            list_file.write_text(f"{k1}.png\n", encoding="utf-8")
+            subprocess.run(
+                [
+                    "rsync",
+                    "-rlptz",
+                    "--chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r",
+                    f"--files-from={list_file}",
+                    f"{out_dir}/",
+                    f"{local_dst}/",
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "rsync",
+                    "-rlptz",
+                    "--chmod=Fu=rw,Fgo=r",
+                    str(out_dir / "catalog.json"),
+                    str(local_dst / ".catalog.json.tmp"),
+                ],
+                check=True,
+            )
+            self.assertTrue((local_dst / f"{k1}.png").is_file())
+            self.assertTrue((local_dst / ".catalog.json.tmp").is_file())
+            self.assertFalse((local_dst / "presets-raw.json").exists())
 
     def test_06_verify_public_catalog_all_icons_and_404_no_immutable_cache(self) -> None:
         k_png = "img_v3_02e1_11111111-2222-3333-4444-55555555555g"
@@ -450,6 +494,26 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 self.assertEqual(summary["legacy_gif_checked"], 1)
                 self.assertEqual(summary["total_icons_checked"], 3)
                 self.assertTrue(summary["not_found_cache_clean"])
+
+                # Legacy manifest extension conflict or missing key vs public catalog.json MUST fail immediately!
+                with self.assertRaisesRegex(ValueError, "extension mismatch"):
+                    sti.verify_public_catalog(
+                        base_url=base_url,
+                        legacy_items=[{"k": k_gif, "e": "png"}],
+                        strict_headers=True,
+                        check_all_icons=True,
+                        min_groups=1,
+                        min_unique=3,
+                    )
+                with self.assertRaisesRegex(ValueError, "missing from public catalog"):
+                    sti.verify_public_catalog(
+                        base_url=base_url,
+                        legacy_items=[{"k": "img_v3_02e1_missing_legacy_key_001", "e": "png"}],
+                        strict_headers=True,
+                        check_all_icons=True,
+                        min_groups=1,
+                        min_unique=3,
+                    )
 
                 # Non-first non-legacy icon returning 404 MUST fail check_all_icons=True (and trigger Nginx rollback!)
                 fail_tail_icon["enabled"] = True
@@ -554,10 +618,23 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             legacy_file = root / "legacy.json"
             legacy_file.write_text(json.dumps([{"k": k_done, "e": "png"}]), encoding="utf-8")
 
-            # Initial catalog built from stale map (only 1 mapped key)
+            # Initial catalog built from stale local map that ALSO contains long-deleted apps,
+            # revoked keys, and deleted _preset_keys that MUST NOT be resurrected on remote!
+            k_revoked = "img_v3_02e1_revoked_old_key_0001"
             stale_map_file = root / "map.json"
             stale_map_file.write_text(
-                json.dumps({"cli_app": {k_done: "img_v3_02187_existing"}}),
+                json.dumps(
+                    {
+                        "_preset_keys": ["img_v3_02zz_stale_local_deleted"],
+                        "cli_app": {
+                            k_done: "img_v3_02187_existing",
+                            k_revoked: "img_v3_02187_revoked_val",
+                        },
+                        "cli_stale_deleted_app": {
+                            "img_v3_02e1_stale_src": "img_v3_02777_stale_dst",
+                        },
+                    }
+                ),
                 encoding="utf-8",
             )
             initial_cat = sti.build_catalog(
@@ -573,15 +650,17 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             )
             self.assertEqual(initial_cat["primaryAppMappedKeys"], [k_done])
 
-            # Remote live map ALSO has another tenant app (`cli_other_app`) + `_preset_keys`,
-            # AND during upload another operator concurrently adds `cli_third_concurrent`!
+            # Remote initial map had `cli_deleted_midflight` and `_preset_keys`,
+            # AND during upload an admin DELETES `cli_deleted_midflight`, CLEARS `_preset_keys`,
+            # AND concurrently adds `cli_third_concurrent`!
             remote_initial_obj = {
-                "_preset_keys": ["img_v3_02zz_remote_dynamic"],
+                "_preset_keys": ["img_v3_02zz_deleted_midflight"],
                 "cli_app": {k_done: "img_v3_02187_existing"},
                 "cli_other_app": {"img_v3_02e1_other_src01": "img_v3_02999_other_target01"},
+                "cli_deleted_midflight": {"img_v3_02e1_del_src01": "img_v3_02666_del_target01"},
             }
             remote_concurrent_obj = {
-                "_preset_keys": ["img_v3_02zz_remote_dynamic"],
+                "_preset_keys": [],
                 "cli_app": {k_done: "img_v3_02187_existing"},
                 "cli_other_app": {"img_v3_02e1_other_src01": "img_v3_02999_other_target01"},
                 "cli_third_concurrent": {"img_v3_02e1_third_src01": "img_v3_02888_third_target01"},
@@ -605,7 +684,10 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 return 200, {"code": 0, "data": {"image_key": f"img_v3_02187_owned_{icon_key[-4:]}"}}
 
             remote_cmds: list[str] = []
+            scp_targets: list[str] = []
             rsync_cmds: list[list[str]] = []
+
+            live_remote_after_swap: dict[str, object] | None = None
 
             def fake_ssh(_h: str, _k: str | None, cmd: str) -> str:
                 remote_cmds.append(cmd)
@@ -613,7 +695,10 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                     return preset_sha
                 if "hashlib.sha256(raw).hexdigest()" in cmd and "print(json.dumps(" in cmd:
                     snapshot_fetches["n"] += 1
-                    obj = remote_initial_obj if snapshot_fetches["n"] == 1 else remote_concurrent_obj
+                    if live_remote_after_swap is not None:
+                        obj = live_remote_after_swap
+                    else:
+                        obj = remote_initial_obj if snapshot_fetches["n"] == 1 else remote_concurrent_obj
                     raw = json.dumps(obj).encode("utf-8")
                     return json.dumps(
                         {
@@ -624,49 +709,108 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                     )
                 return "ok"
 
-            result_map = sti.upload_missing_icons_to_feishu(
-                out_dir=out_dir,
-                checkpoint_dir=ckpt_dir,
-                map_file=stale_map_file,
-                app_id="cli_app",
-                app_secret="sec_test",
-                concurrency=1,
-                interval_sec=0.0,
-                checkpoint_every=1,
-                sleep_fn=lambda _: None,
-                token_fetcher=fake_token_fetcher,
-                image_uploader=fake_image_uploader,
-                remote_host="root@example",
-                ssh_key=None,
-                remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
-                refresh_catalog_presets_file=presets_file,
-                refresh_catalog_lock_file=lock_file,
-                refresh_catalog_preset_keys_file=preset_keys_file,
-                refresh_catalog_legacy_manifest=legacy_file,
-                refresh_min_groups=1,
-                refresh_min_unique=3,
-                ssh_runner=fake_ssh,
-                scp_writer=lambda *a, **kw: remote_cmds.append("scp_map_tmp"),
-                cmd_runner=lambda argv, **kw: rsync_cmds.append(list(argv)),
-            )
+            with mock.patch("time.strftime", return_value="20261219190000"):
+                result_map = sti.upload_missing_icons_to_feishu(
+                    out_dir=out_dir,
+                    checkpoint_dir=ckpt_dir,
+                    map_file=stale_map_file,
+                    app_id="cli_app",
+                    app_secret="sec_test",
+                    concurrency=1,
+                    interval_sec=0.0,
+                    checkpoint_every=1,
+                    sleep_fn=lambda _: None,
+                    token_fetcher=fake_token_fetcher,
+                    image_uploader=fake_image_uploader,
+                    remote_host="root@example",
+                    ssh_key=None,
+                    remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                    refresh_catalog_presets_file=presets_file,
+                    refresh_catalog_lock_file=lock_file,
+                    refresh_catalog_preset_keys_file=preset_keys_file,
+                    refresh_catalog_legacy_manifest=legacy_file,
+                    refresh_min_groups=1,
+                    refresh_min_unique=3,
+                    ssh_runner=fake_ssh,
+                    scp_writer=lambda _src, _h, _k, dst: scp_targets.append(dst),
+                    cmd_runner=lambda argv, **kw: rsync_cmds.append(list(argv)),
+                )
+                live_remote_after_swap = result_map
+                # Second call in the exact same mocked second MUST still generate a distinct candidate temp path!
+                sti.upload_missing_icons_to_feishu(
+                    out_dir=out_dir,
+                    checkpoint_dir=ckpt_dir,
+                    map_file=stale_map_file,
+                    app_id="cli_app",
+                    app_secret="sec_test",
+                    concurrency=1,
+                    interval_sec=0.0,
+                    checkpoint_every=1,
+                    sleep_fn=lambda _: None,
+                    token_fetcher=fake_token_fetcher,
+                    image_uploader=fake_image_uploader,
+                    remote_host="root@example",
+                    ssh_key=None,
+                    remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                    ssh_runner=fake_ssh,
+                    scp_writer=lambda _src, _h, _k, dst: scp_targets.append(dst),
+                )
+
+            self.assertEqual(len(scp_targets), 2)
+            self.assertNotEqual(scp_targets[0], scp_targets[1])
 
             self.assertNotIn(k_done, upload_attempts)
             self.assertEqual(upload_attempts[k_new1], 2)
             self.assertEqual(upload_attempts[k_new2], 2)
             self.assertGreaterEqual(token_calls["count"], 2)
-            # Preserved remote other apps, _preset_keys, AND concurrent addition!
-            self.assertEqual(len(result_map["cli_app"]), 3)
+            # Preserved live remote apps + concurrent addition, AND NEVER resurrected deleted apps/keys!
+            self.assertEqual(sorted(result_map["cli_app"].keys()), sorted([k_done, k_new1, k_new2]))
+            self.assertNotIn(k_revoked, result_map["cli_app"])
             self.assertIn("cli_other_app", result_map)
             self.assertIn("cli_third_concurrent", result_map)
-            self.assertEqual(result_map["_preset_keys"], ["img_v3_02zz_remote_dynamic"])
+            self.assertNotIn("cli_stale_deleted_app", result_map)
+            self.assertNotIn("cli_deleted_midflight", result_map)
+            self.assertEqual(result_map["_preset_keys"], [])
 
             # Refreshed catalog.json MUST now list all 3 primaryAppMappedKeys and be rsynced!
             refreshed_catalog = json.loads((out_dir / "catalog.json").read_text(encoding="utf-8"))
             self.assertEqual(len(refreshed_catalog["primaryAppMappedKeys"]), 3)
             self.assertGreaterEqual(len(rsync_cmds), 2)
 
-            # Remote Django verification MUST use systemd-run EnvironmentFile= and NEVER shell-source server.env
+            # --refresh-remote-catalog without --remote-map MUST be rejected before uploading or publishing!
+            with (
+                mock.patch.dict("os.environ", {"FEISHU_APP_ID": "cli_app", "FEISHU_APP_SECRET": "sec"}),
+                self.assertRaisesRegex(ValueError, "--remote-map"),
+            ):
+                sti.main(
+                    [
+                        "upload-feishu",
+                        "--out-dir",
+                        str(out_dir),
+                        "--checkpoint-dir",
+                        str(ckpt_dir),
+                        "--map-file",
+                        str(stale_map_file),
+                        "--remote-host",
+                        "root@example",
+                        "--refresh-remote-catalog",
+                    ]
+                )
+            with self.assertRaisesRegex(ValueError, "remote_map_path"):
+                sti.upload_missing_icons_to_feishu(
+                    out_dir=out_dir,
+                    checkpoint_dir=ckpt_dir,
+                    map_file=stale_map_file,
+                    app_id="cli_app",
+                    app_secret="sec_test",
+                    remote_host="root@example",
+                    remote_map_path=None,
+                    refresh_catalog_presets_file=presets_file,
+                )
+
+            # Remote Django verification MUST verify candidate SHA-256 inside flock and use systemd-run
             joined_remote = "\n".join(remote_cmds)
+            self.assertIn("exp_cand_sha", joined_remote)
             self.assertIn("systemd-run", joined_remote)
             self.assertIn("EnvironmentFile=/etc/wangjinghong/server.env", joined_remote)
             self.assertNotIn(". /etc/wangjinghong/server.env", joined_remote)

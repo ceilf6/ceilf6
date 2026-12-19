@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import html
 import json
 import logging
-import os
 import re
 import secrets
 import time
@@ -915,27 +913,14 @@ def _load_bundled_preset_icon_keys() -> frozenset[str] | None:
     return frozen
 
 
-def _is_implicit_optional_icon_map_path(path: Path) -> bool:
-    """Return True only when `TOKENSIG_ICON_MAP_FILE` came from release-layout auto-default without explicit env override."""
-    if os.environ.get("TOKENSIG_ICON_MAP_FILE", "").strip():
-        return False
-    base_dir = getattr(settings, "BASE_DIR", None)
-    if not base_dir:
-        return False
-    base = Path(base_dir)
-    if base.parent.parent.name != "releases":
-        return False
-    expected = base.parent.parent.parent / "shared" / "tokensig-icon-map.json"
-    return path == expected
-
-
 def _load_icon_map_state() -> tuple[
     dict[str, dict[str, str]], frozenset[str], frozenset[str], bool
 ]:
     """Load `(app_maps, dynamic_preset_keys, all_mapped_keys_and_values, map_state_ok)` from `TOKENSIG_ICON_MAP_FILE`.
 
-    Distinguishes unconfigured icon map (`map_state_ok=True` with empty sets) from a configured
-    map file that failed to stat/read/parse:
+    Distinguishes unconfigured icon map (`TOKENSIG_ICON_MAP_FILE is None` -> `map_state_ok=True` with empty sets)
+    from any configured map file (including production release-layout `/opt/wangjinghong/shared/tokensig-icon-map.json`)
+    that fails to stat, read, or parse top-level JSON structure:
     - If a valid state was previously cached for the same path, logs `logger.error` and retains
       the last-known-good state so transient corruption/unreadable windows never break isolation.
     - On cold-start failure without prior cache, logs `logger.error`, avoids caching empty sets,
@@ -950,16 +935,9 @@ def _load_icon_map_state() -> tuple[
     try:
         st = path.stat()
     except OSError as exc:
-        if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
-            logger.error(
-                "Failed to stat TOKENSIG_ICON_MAP_FILE at %s (%s); retaining last-known-good map",
-                path_str,
-                exc,
-            )
-            return _ICON_MAP_CACHE[3], _ICON_MAP_CACHE[4], _ICON_MAP_CACHE[5], True
-        if exc.errno == errno.ENOENT and _is_implicit_optional_icon_map_path(path):
-            return {}, frozenset(), frozenset(), True
         logger.error("Failed to stat configured TOKENSIG_ICON_MAP_FILE at %s: %s", path_str, exc)
+        if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
+            return _ICON_MAP_CACHE[3], _ICON_MAP_CACHE[4], _ICON_MAP_CACHE[5], True
         return {}, frozenset(), frozenset(), False
 
     if (
@@ -989,23 +967,19 @@ def _load_icon_map_state() -> tuple[
     all_mapped: set[str] = set()
     for raw_key, mapping in raw.items():
         if not isinstance(raw_key, str) or not raw_key.strip():
-            logger.error("Invalid empty/non-string key in TOKENSIG_ICON_MAP_FILE at %s", path_str)
-            if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
-                return _ICON_MAP_CACHE[3], _ICON_MAP_CACHE[4], _ICON_MAP_CACHE[5], True
-            return {}, frozenset(), frozenset(), False
+            logger.error("Skipping empty/non-string top-level key in TOKENSIG_ICON_MAP_FILE at %s", path_str)
+            continue
         app_id = raw_key.strip()
         if app_id == "_preset_keys":
             if not isinstance(mapping, list):
-                logger.error("Malformed _preset_keys in TOKENSIG_ICON_MAP_FILE at %s", path_str)
+                logger.error("Malformed non-list _preset_keys in TOKENSIG_ICON_MAP_FILE at %s", path_str)
                 if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
                     return _ICON_MAP_CACHE[3], _ICON_MAP_CACHE[4], _ICON_MAP_CACHE[5], True
                 return {}, frozenset(), frozenset(), False
             for item in mapping:
                 if not isinstance(item, str) or not ICON_KEY_RE.fullmatch(item.strip()):
-                    logger.error("Malformed entry in _preset_keys at %s", path_str)
-                    if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
-                        return _ICON_MAP_CACHE[3], _ICON_MAP_CACHE[4], _ICON_MAP_CACHE[5], True
-                    return {}, frozenset(), frozenset(), False
+                    logger.error("Skipping malformed entry in _preset_keys at %s", path_str)
+                    continue
                 dynamic_presets.add(item.strip())
             continue
         if app_id.startswith("_"):
@@ -1017,21 +991,16 @@ def _load_icon_map_state() -> tuple[
             return {}, frozenset(), frozenset(), False
         clean_map: dict[str, str] = {}
         for k, v in mapping.items():
-            if (
-                not isinstance(k, str)
-                or not k.strip()
-                or not isinstance(v, str)
-                or not ICON_KEY_RE.fullmatch(v.strip())
-            ):
-                logger.error("Malformed icon mapping entry under %s in %s", app_id, path_str)
-                if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
-                    return _ICON_MAP_CACHE[3], _ICON_MAP_CACHE[4], _ICON_MAP_CACHE[5], True
-                return {}, frozenset(), frozenset(), False
-            ck = k.strip()
-            cv = v.strip()
+            ck = k.strip() if isinstance(k, str) else ""
+            cv = v.strip() if isinstance(v, str) else ""
+            if ck and ICON_KEY_RE.fullmatch(ck):
+                all_mapped.add(ck)
+            if cv and ICON_KEY_RE.fullmatch(cv):
+                all_mapped.add(cv)
+            if not ck or not ICON_KEY_RE.fullmatch(cv):
+                logger.error("Skipping malformed icon mapping entry under %s in %s", app_id, path_str)
+                continue
             clean_map[ck] = cv
-            all_mapped.add(ck)
-            all_mapped.add(cv)
         if clean_map:
             parsed[app_id] = clean_map
     frozen_dynamic = frozenset(dynamic_presets)

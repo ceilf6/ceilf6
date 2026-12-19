@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -108,6 +109,10 @@ def atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o644) -> None:
 def atomic_write_json(path: Path, obj: Any, mode: int = 0o644) -> None:
     text = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
     atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+
+
+def _make_unique_nonce() -> str:
+    return f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{os.getpid()}-{secrets.token_hex(6)}"
 
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -507,8 +512,7 @@ def rsync_to_ecs(
         cmd_runner(
             [
                 "rsync",
-                "-az",
-                "--chown=root:root",
+                "-rlptz",
                 "--chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r",
                 f"--files-from={list_file}",
                 "-e",
@@ -518,14 +522,14 @@ def rsync_to_ecs(
             ],
             check=True,
         )
-        # Upload catalog.json atomically last
-        remote_tmp = f"{remote_dir.rstrip('/')}/.catalog.json.tmp"
+        # Upload catalog.json atomically last with unique temp suffix
+        nonce = _make_unique_nonce()
+        remote_tmp = f"{remote_dir.rstrip('/')}/.catalog.json.tmp-{nonce}"
         remote_final = f"{remote_dir.rstrip('/')}/catalog.json"
         cmd_runner(
             [
                 "rsync",
-                "-az",
-                "--chown=root:root",
+                "-rlptz",
                 "--chmod=Fu=rw,Fgo=r",
                 "-e",
                 rsh,
@@ -537,7 +541,10 @@ def rsync_to_ecs(
         ssh_runner(
             remote_host,
             ssh_key,
-            f"chmod 0644 {shlex.quote(remote_tmp)} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_final)} "
+            f"chown -R root:root {shlex.quote(remote_dir)} "
+            f"&& chmod 0755 {shlex.quote(remote_dir)} "
+            f"&& chmod 0644 {shlex.quote(remote_tmp)} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_final)} "
+            f"&& ! find {shlex.quote(remote_dir)} \\( ! -user root -o ! -group root \\) -print -quit | grep -q . "
             f"&& runuser -u {shlex.quote(reader_user)} -- test -r {shlex.quote(remote_final)}",
         )
     finally:
@@ -613,10 +620,11 @@ def transactional_patch_nginx_snippet(
         f"runuser -u {shlex.quote(reader_user)} -- test -r {shlex.quote(icons_dir.rstrip('/') + '/catalog.json')}",
     )
 
-    # 2) Read live snippet and create timestamped backup
-    ts = time.strftime("%Y%m%d%H%M%S", time.gmtime())
-    backup_path = f"{backup_dir.rstrip('/')}/wangjinghong-api.conf.bak-{ts}"
-    remote_tmp = f"{snippet_path}.tmp-{ts}"
+    # 2) Read live snippet and create unique timestamped+random backup
+    nonce = _make_unique_nonce()
+    backup_path = f"{backup_dir.rstrip('/')}/wangjinghong-api.conf.bak-{nonce}"
+    remote_tmp = f"{snippet_path}.tmp-{nonce}"
+    rollback_tmp = f"{snippet_path}.rollback-{nonce}"
     live_text = ssh_runner(remote_host, ssh_key, f"cat {shlex.quote(snippet_path)}")
     ssh_runner(
         remote_host,
@@ -664,8 +672,8 @@ def transactional_patch_nginx_snippet(
             ssh_runner(
                 remote_host,
                 ssh_key,
-                f"rm -f {shlex.quote(remote_tmp)} && cp -p {shlex.quote(backup_path)} {shlex.quote(snippet_path + '.rollback')} "
-                f"&& mv -f {shlex.quote(snippet_path + '.rollback')} {shlex.quote(snippet_path)} "
+                f"rm -f {shlex.quote(remote_tmp)} && cp -p {shlex.quote(backup_path)} {shlex.quote(rollback_tmp)} "
+                f"&& mv -f {shlex.quote(rollback_tmp)} {shlex.quote(snippet_path)} "
                 f"&& nginx -t && systemctl reload nginx",
             )
             raise RuntimeError(
@@ -796,9 +804,17 @@ def verify_public_catalog(
     legacy_pairs: list[tuple[str, str]] = []
     legacy_gif_checked = 0
     for item in legacy_items or []:
-        legacy_pairs.append((item["k"], item["e"]))
-        checked_keys.add(item["k"])
-        if item["e"] == "gif":
+        lk = item["k"]
+        le = item["e"]
+        if lk not in unique_in_catalog:
+            raise ValueError(f"Legacy icon {lk} missing from public catalog.json")
+        if unique_in_catalog[lk] != le:
+            raise ValueError(
+                f"Legacy icon {lk} extension mismatch vs public catalog.json: legacy={le!r} vs catalog={unique_in_catalog[lk]!r}"
+            )
+        legacy_pairs.append((lk, le))
+        checked_keys.add(lk)
+        if le == "gif":
             legacy_gif_checked += 1
 
     extra_pairs: list[tuple[str, str]] = []
@@ -938,38 +954,40 @@ def _fetch_remote_icon_map_snapshot(
     return bool(payload.get("exists")), str(payload.get("sha256") or ""), dict(payload["map"])
 
 
-def _merge_icon_map_layers(
-    *layers: dict[str, Any],
+def _build_authoritative_icon_map(
+    authoritative_base: dict[str, Any],
+    *,
     target_app_id: str,
-    target_base_map: dict[str, str],
-    uploaded_delta: dict[str, str],
+    pending_uploaded: dict[str, str],
 ) -> dict[str, Any]:
-    """Merge icon map layers in ascending precedence (later layers win), preserving all apps & metadata."""
-    merged: dict[str, Any] = {}
-    preset_union: list[str] = []
-    preset_seen: set[str] = set()
+    """Build icon map strictly from `authoritative_base`, adding ONLY `pending_uploaded` keys to `target_app_id`.
 
-    for layer in layers:
-        if not isinstance(layer, dict):
-            continue
-        for raw_k, raw_v in layer.items():
+    Never unions stale snapshots into non-target apps, `_preset_keys`, or revoked entries on `target_app_id`,
+    so administrative deletions or revocations on the server are never resurrected.
+    """
+    result: dict[str, Any] = {}
+    if isinstance(authoritative_base, dict):
+        for raw_k, raw_v in authoritative_base.items():
             if not isinstance(raw_k, str) or not raw_k.strip():
                 continue
             k = raw_k.strip()
             if k == "_preset_keys":
                 if isinstance(raw_v, list):
+                    clean_list: list[str] = []
+                    seen_p: set[str] = set()
                     for item in raw_v:
                         if isinstance(item, str) and ICON_KEY_RE.fullmatch(item.strip()):
                             ck = item.strip()
-                            if ck not in preset_seen:
-                                preset_seen.add(ck)
-                                preset_union.append(ck)
+                            if ck not in seen_p:
+                                seen_p.add(ck)
+                                clean_list.append(ck)
+                    result["_preset_keys"] = clean_list
                 continue
             if k.startswith("_"):
-                merged[k] = raw_v
+                result[k] = raw_v
                 continue
             if isinstance(raw_v, dict):
-                app_dict = dict(merged.get(k) or {})
+                app_dict: dict[str, str] = {}
                 for ik, iv in raw_v.items():
                     if (
                         isinstance(ik, str)
@@ -978,28 +996,33 @@ def _merge_icon_map_layers(
                         and ICON_KEY_RE.fullmatch(iv.strip())
                     ):
                         app_dict[ik.strip()] = iv.strip()
-                merged[k] = dict(sorted(app_dict.items()))
+                result[k] = dict(sorted(app_dict.items()))
 
-    if preset_union:
-        merged["_preset_keys"] = preset_union
+    target_dict = dict(result.get(target_app_id) or {})
+    for ik, iv in pending_uploaded.items():
+        if (
+            isinstance(ik, str)
+            and ik.strip()
+            and isinstance(iv, str)
+            and ICON_KEY_RE.fullmatch(iv.strip())
+            and ik.strip() not in target_dict
+        ):
+            target_dict[ik.strip()] = iv.strip()
+    result[target_app_id] = dict(sorted(target_dict.items()))
+    return result
 
-    # Build target_app_id mapping: target_base_map -> latest layer's target_app_id -> newly uploaded delta (for missing keys)
-    target_combined = dict(target_base_map)
-    for layer in layers:
-        if isinstance(layer, dict) and isinstance(layer.get(target_app_id), dict):
-            for ik, iv in layer[target_app_id].items():
-                if (
-                    isinstance(ik, str)
-                    and ik.strip()
-                    and isinstance(iv, str)
-                    and ICON_KEY_RE.fullmatch(iv.strip())
-                ):
-                    target_combined[ik.strip()] = iv.strip()
-    for ik, iv in uploaded_delta.items():
-        if ik not in target_combined:
-            target_combined[ik] = iv
-    merged[target_app_id] = dict(sorted(target_combined.items()))
-    return merged
+
+def _load_pending_checkpoint(ckpt_path: Path) -> dict[str, str]:
+    if not ckpt_path.is_file():
+        return {}
+    raw = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    source = raw.get("pending_uploaded") if isinstance(raw, dict) and "pending_uploaded" in raw else raw
+    out: dict[str, str] = {}
+    if isinstance(source, dict):
+        for k, v in source.items():
+            if isinstance(k, str) and k.strip() and isinstance(v, str) and ICON_KEY_RE.fullmatch(v.strip()):
+                out[k.strip()] = v.strip()
+    return out
 
 
 def _build_systemd_run_django_verify_cmd(
@@ -1071,6 +1094,10 @@ def upload_missing_icons_to_feishu(
     clean_app = app_id.strip()
     if not clean_app or not app_secret.strip():
         raise ValueError("Both FEISHU_APP_ID and FEISHU_APP_SECRET are required")
+    if refresh_catalog_presets_file is not None and remote_host and not (remote_map_path and remote_map_path.strip()):
+        raise ValueError(
+            "Refreshing remote catalog requires remote_map_path (--remote-map) so remote Django icon map is updated first"
+        )
 
     icon_files = collect_whitelisted_public_files(out_dir)
     file_by_key = {p.stem: p for p in icon_files}
@@ -1082,27 +1109,34 @@ def upload_missing_icons_to_feishu(
             raise ValueError(f"Local map_file {map_file} must contain a JSON object")
         local_initial_map = loaded_local
 
+    is_remote_mode = bool(remote_host and remote_map_path)
     remote_initial_map: dict[str, Any] = {}
-    if remote_host and remote_map_path:
+    if is_remote_mode:
+        assert remote_host is not None and remote_map_path is not None
         _, _, remote_initial_map = _fetch_remote_icon_map_snapshot(
             remote_host, ssh_key, remote_map_path, ssh_runner
         )
 
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = checkpoint_dir / f"feishu-upload-{clean_app}.checkpoint.json"
-    app_map: dict[str, str] = {}
-    for src_dict in (
-        local_initial_map.get(clean_app),
-        json.loads(ckpt_path.read_text(encoding="utf-8")) if ckpt_path.is_file() else None,
-        remote_initial_map.get(clean_app),
-    ):
-        if isinstance(src_dict, dict):
-            for k, v in src_dict.items():
-                if isinstance(k, str) and k.strip() and isinstance(v, str) and ICON_KEY_RE.fullmatch(v.strip()):
-                    app_map[k.strip()] = v.strip()
+    pending_uploaded: dict[str, str] = _load_pending_checkpoint(ckpt_path)
 
-    todo_keys = [k for k in sorted(file_by_key) if k not in app_map]
-    uploaded_delta: dict[str, str] = {}
+    # In remote mode, use live remote_initial_map (NOT stale local_initial_map!) as authoritative base
+    base_for_diff = remote_initial_map if is_remote_mode else local_initial_map
+    known_app_keys: dict[str, str] = {}
+    raw_base_app = base_for_diff.get(clean_app)
+    if isinstance(raw_base_app, dict):
+        for k, v in raw_base_app.items():
+            if isinstance(k, str) and k.strip() and isinstance(v, str) and ICON_KEY_RE.fullmatch(v.strip()):
+                known_app_keys[k.strip()] = v.strip()
+    # Prune any checkpoint entries already present in authoritative base so concurrent remote deletions are never resurrected
+    for k in list(pending_uploaded):
+        if k in known_app_keys:
+            del pending_uploaded[k]
+    for k, v in pending_uploaded.items():
+        known_app_keys[k] = v
+
+    todo_keys = [k for k in sorted(file_by_key) if k not in known_app_keys]
 
     token_lock = threading.Lock()
     state = {"token": token_fetcher(clean_app, app_secret) if todo_keys else ""}
@@ -1155,14 +1189,11 @@ def upload_missing_icons_to_feishu(
         raise RuntimeError(f"Exhausted {max_attempts} upload attempts for {icon_k}")
 
     def _flush_progress() -> dict[str, Any]:
-        sorted_app = dict(sorted(app_map.items()))
-        atomic_write_json(ckpt_path, sorted_app)
-        merged = _merge_icon_map_layers(
-            local_initial_map,
-            remote_initial_map,
+        atomic_write_json(ckpt_path, {"pending_uploaded": dict(sorted(pending_uploaded.items()))})
+        merged = _build_authoritative_icon_map(
+            base_for_diff,
             target_app_id=clean_app,
-            target_base_map=sorted_app,
-            uploaded_delta=uploaded_delta,
+            pending_uploaded=pending_uploaded,
         )
         atomic_write_json(map_file, merged)
         return merged
@@ -1189,8 +1220,7 @@ def upload_missing_icons_to_feishu(
                     exc = fut.exception()
                     if exc is None:
                         icon_k, owned_key = fut.result()
-                        app_map[icon_k] = owned_key
-                        uploaded_delta[icon_k] = owned_key
+                        pending_uploaded[icon_k] = owned_key
                         completed_since_flush += 1
                     elif first_exc is None:
                         first_exc = exc
@@ -1202,8 +1232,7 @@ def upload_missing_icons_to_feishu(
                         for rfut in rem_done:
                             if rfut.exception() is None:
                                 rk, rown = rfut.result()
-                                app_map[rk] = rown
-                                uploaded_delta[rk] = rown
+                                pending_uploaded[rk] = rown
                         in_flight.clear()
                     _flush_progress()
                     raise first_exc
@@ -1220,50 +1249,51 @@ def upload_missing_icons_to_feishu(
 
     full_map = _flush_progress()
 
-    if remote_host and remote_map_path:
-        # Re-read live remote map immediately before swap to merge any concurrent changes
+    if is_remote_mode:
+        assert remote_host is not None and remote_map_path is not None
+        # Re-read live remote map immediately before swap: latest_remote_map is the SOLE baseline
+        # for non-target apps, _preset_keys, and administrative deletions!
         latest_exists, latest_sha, latest_remote_map = _fetch_remote_icon_map_snapshot(
             remote_host, ssh_key, remote_map_path, ssh_runner
         )
-        full_map = _merge_icon_map_layers(
-            local_initial_map,
-            remote_initial_map,
+        if clean_app in remote_initial_map and clean_app not in latest_remote_map:
+            raise RuntimeError(
+                f"Target app {clean_app!r} was concurrently removed from remote {remote_map_path}; aborting publish"
+            )
+        full_map = _build_authoritative_icon_map(
             latest_remote_map,
             target_app_id=clean_app,
-            target_base_map=dict(sorted(app_map.items())),
-            uploaded_delta=uploaded_delta,
+            pending_uploaded=pending_uploaded,
         )
-        atomic_write_json(ckpt_path, full_map[clean_app])
         atomic_write_json(map_file, full_map)
+        candidate_sha256 = hashlib.sha256(map_file.read_bytes()).hexdigest()
 
-        ts = time.strftime("%Y%m%d%H%M%S", time.gmtime())
-        remote_tmp = f"{remote_map_path}.tmp-{ts}"
-        remote_bak = f"{remote_map_path}.bak-{ts}"
+        nonce = _make_unique_nonce()
+        remote_tmp = f"{remote_map_path}.tmp-{nonce}"
+        remote_bak = f"{remote_map_path}.bak-{nonce}"
         scp_writer(map_file, remote_host, ssh_key, remote_tmp)
 
-        expected_app_counts = {
-            k: len(v)
-            for k, v in full_map.items()
-            if isinstance(k, str) and not k.startswith("_") and isinstance(v, dict)
-        }
-        expected_counts_json = json.dumps(expected_app_counts)
-        cas_check_py = (
+        cas_and_cand_py = (
             "import hashlib, pathlib, sys; "
             f"p = pathlib.Path({remote_map_path!r}); "
+            f"cand = pathlib.Path({remote_tmp!r}); "
             f"exp_exists = {latest_exists!r}; "
             f"exp_sha = {latest_sha!r}; "
+            f"exp_cand_sha = {candidate_sha256!r}; "
             "cur_exists = p.is_file(); "
             "cur_sha = hashlib.sha256(p.read_bytes()).hexdigest() if cur_exists else ''; "
+            "cand_ok = cand.is_file() and hashlib.sha256(cand.read_bytes()).hexdigest() == exp_cand_sha; "
+            "if not cand_ok: sys.exit(43)\n"
             "sys.exit(0 if (cur_exists == exp_exists and cur_sha == exp_sha) else 42)"
         )
         verify_py = (
-            "import json, os, pathlib, django; "
+            "import hashlib, json, os, pathlib, django; "
             "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings'); "
             "django.setup(); "
             "from tokensig.services import resolve_feishu_image_key; "
-            f"disk = json.loads(pathlib.Path({remote_map_path!r}).read_text(encoding='utf-8')); "
-            f"exp_counts = json.loads({expected_counts_json!r}); "
-            "assert all(isinstance(disk.get(a), dict) and len(disk[a]) == c for a, c in exp_counts.items()), 'App map count mismatch'; "
+            f"raw_bytes = pathlib.Path({remote_map_path!r}).read_bytes(); "
+            f"assert hashlib.sha256(raw_bytes).hexdigest() == {candidate_sha256!r}, 'Swapped map SHA-256 mismatch'; "
+            "disk = json.loads(raw_bytes.decode('utf-8')); "
             f"app_entries = disk.get({clean_app!r}) or {{}}; "
             f"bad = [k for k, v in app_entries.items() if resolve_feishu_image_key(k, app_id={clean_app!r}) != v]; "
             "assert not bad, f'Unresolved or mismatched keys after swap: {bad[:5]}'"
@@ -1274,12 +1304,13 @@ def upload_missing_icons_to_feishu(
             service_group=reader_user,
         )
         rollback_branch = (
+            f"rm -f {shlex.quote(remote_tmp)}; "
             f"if [ -f {shlex.quote(remote_bak)} ]; then mv -f {shlex.quote(remote_bak)} {shlex.quote(remote_map_path)}; "
             + ("" if latest_exists else f"else rm -f {shlex.quote(remote_map_path)}; ")
             + "fi; exit 1"
         )
         locked_inner = (
-            f"python3 -c {shlex.quote(cas_check_py)} || {{ rm -f {shlex.quote(remote_tmp)}; echo 'CONCURRENT_REMOTE_MAP_CHANGE' >&2; exit 42; }}; "
+            f"python3 -c {shlex.quote(cas_and_cand_py)} || {{ rc=$?; rm -f {shlex.quote(remote_tmp)}; echo \"CAS_OR_CANDIDATE_MISMATCH:$rc\" >&2; exit $rc; }}; "
             f"chown root:root {shlex.quote(remote_tmp)} && chmod 0644 {shlex.quote(remote_tmp)} "
             f"&& runuser -u {shlex.quote(reader_user)} -- python3 -c "
             f"{shlex.quote(f'import json; d=json.load(open({remote_tmp!r})); assert isinstance(d.get({clean_app!r}), dict)')} "
@@ -1292,6 +1323,8 @@ def upload_missing_icons_to_feishu(
             f"flock -w 30 /var/lock/wangjinghong-tokensig-map.lock bash -c {shlex.quote(locked_inner)}"
         )
         ssh_runner(remote_host, ssh_key, remote_script)
+        # Clear pending checkpoint once published to remote!
+        ckpt_path.unlink(missing_ok=True)
 
     if refresh_catalog_presets_file is not None:
         preset_keys_path = (
@@ -1515,9 +1548,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "upload-feishu":
+        if args.refresh_remote_catalog and not args.remote_map.strip():
+            raise ValueError("--refresh-remote-catalog requires --remote-map")
         app_id = os.environ.get("FEISHU_APP_ID", "").strip()
         app_secret = os.environ.get("FEISHU_APP_SECRET", "").strip()
-        remote_host = _resolve_remote_host(args.remote_host) if (args.remote_map or args.refresh_remote_catalog) else None
+        remote_host = _resolve_remote_host(args.remote_host) if args.remote_map.strip() else None
         res_map = upload_missing_icons_to_feishu(
             out_dir=args.out_dir,
             checkpoint_dir=args.checkpoint_dir,

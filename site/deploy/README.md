@@ -398,6 +398,19 @@ ssh root@<ECS_HOST> '
 架构选型详见 [`docs/adr/0010-large-static-assets-ecs-dir-vs-object-storage.md`](../../docs/adr/0010-large-static-assets-ecs-dir-vs-object-storage.md)。`site/scripts/sync_tokensig_icons.py` 提供零第三方依赖的离线同步、白名单发布、事务型 Nginx 增量补丁（reload 后源站直连验活失败自动回滚备份并重载）与飞书差集限速上传：
 
 ```bash
+# 0. 前置准备：先发布最新主线后端（确保源站 /opt/wangjinghong/current/server/tokensig/preset_icon_keys.json SHA-256 与仓内一致），
+#    首次离线拉取并按锁文件校验冻结上游原始清单与 1,397 张图标，并拉取源站既有映射快照
+DEPLOY_HOST=<ECS_HOST> DEPLOY_KEY=<SSH_KEY_PATH> bash site/deploy/publish-server.sh deploy
+mkdir -p ~/.cache/wangjinghong-tokensig-meta
+python3 site/scripts/sync_tokensig_icons.py build-catalog \
+  --out-dir ~/.cache/wangjinghong-tokensig-icons \
+  --write-presets-file ~/.cache/wangjinghong-tokensig-meta/presets-raw.json \
+  --lock-file site/scripts/tokensig_catalog_lock.json \
+  --preset-keys-file site/server/tokensig/preset_icon_keys.json \
+  --legacy-manifest site/scripts/tokensig_legacy_icons.json
+scp -i <SSH_KEY_PATH> root@<ECS_HOST>:/opt/wangjinghong/shared/tokensig-icon-map.json \
+  ~/.cache/wangjinghong-tokensig-meta/tokensig-icon-map.snapshot.json
+
 # 1. 基于入库锁文件与线上映射快照构建 catalog.json 并按白名单同步至 /var/www/wangjinghong-icons/
 python3 site/scripts/sync_tokensig_icons.py build-catalog \
   --out-dir ~/.cache/wangjinghong-tokensig-icons \
