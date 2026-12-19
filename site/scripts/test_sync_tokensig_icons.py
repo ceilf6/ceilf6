@@ -2090,10 +2090,42 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 )
                 return 200, {"code": 0, "data": {"image_key": "img_v3_02187_primary_kb"}}
 
+            # Corrupt local map_file (interrupted scp / invalid JSON) MUST NOT block remote mode (`r12-seat05-R1`),
+            # AND preflight build_catalog MUST NOT clobber local out_dir/catalog.json if upload/swap fails (`r12-seat05-R3`)!
+            corrupt_local_map = root / "corrupt-local-snapshot.json"
+            corrupt_local_map.write_text("{corrupt-scp-residue", encoding="utf-8")
+            prior_local_cat_bytes = (u_dir / "catalog.json").read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "simulated upload failure"):
+                sti.upload_missing_icons_to_feishu(
+                    out_dir=u_dir,
+                    checkpoint_dir=u_ckpt,
+                    map_file=corrupt_local_map,
+                    app_id="cli_primary",
+                    app_secret="sec",
+                    concurrency=1,
+                    interval_sec=0.0,
+                    sleep_fn=lambda _: None,
+                    token_fetcher=lambda *_: "tok",
+                    image_uploader=lambda *_: (_ for _ in ()).throw(RuntimeError("simulated upload failure")),
+                    remote_host="root@example",
+                    remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                    refresh_catalog_presets_file=frozen_presets,
+                    refresh_catalog_lock_file=frozen_lock,
+                    refresh_catalog_preset_keys_file=pkeys,
+                    refresh_min_groups=1,
+                    refresh_min_unique=1,
+                    ssh_runner=preflight_ssh,
+                )
+            # Local catalog.json was NOT prematurely overwritten during preflight!
+            self.assertEqual((u_dir / "catalog.json").read_bytes(), prior_local_cat_bytes)
+            # Clean checkpoint created by the aborted upload above before next sub-case
+            for cp in u_ckpt.glob("*.checkpoint.json"):
+                cp.unlink()
+
             res_multi = sti.upload_missing_icons_to_feishu(
                 out_dir=u_dir,
                 checkpoint_dir=u_ckpt,
-                map_file=other_only_file,
+                map_file=corrupt_local_map,
                 app_id="cli_primary",
                 app_secret="sec",
                 concurrency=1,
@@ -2112,6 +2144,8 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 scp_writer=lambda *a, **kw: None,
                 cmd_runner=capture_rsync,
             )
+            # Corrupt local snapshot was overwritten cleanly with verified remote candidate after remote publish!
+            self.assertEqual(json.loads(corrupt_local_map.read_text(encoding="utf-8"))["cli_primary"], {k_b: "img_v3_02187_primary_kb"})
             self.assertEqual(uploaded_keys_seen, [k_b])
             self.assertEqual(res_multi["cli_other_enterprise"], other_only_map["cli_other_enterprise"])
             self.assertEqual(res_multi["cli_primary"], {k_b: "img_v3_02187_primary_kb"})

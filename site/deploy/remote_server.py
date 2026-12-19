@@ -154,7 +154,7 @@ def _write_populated_icon_map_marker(marker: Path) -> None:
 
 def _resolve_tokensig_icon_map_target(
     app_root: Path, parsed_env: Mapping[str, str] | None = None
-) -> tuple[Path, Path]:
+) -> tuple[Path, Path, Path]:
     raw_override = (parsed_env or {}).get("TOKENSIG_ICON_MAP_FILE", "").strip()
     if raw_override:
         dst = Path(raw_override)
@@ -164,12 +164,13 @@ def _resolve_tokensig_icon_map_target(
             )
     else:
         dst = app_root / "shared" / "tokensig-icon-map.json"
-    marker_name = (
-        ".tokensig-icon-map.populated"
-        if dst.name == "tokensig-icon-map.json"
-        else f".{dst.name}.populated"
-    )
-    return dst, dst.parent / marker_name
+    if dst.name == "tokensig-icon-map.json":
+        marker_name = ".tokensig-icon-map.populated"
+        lock_name = ".tokensig-icon-map.lock"
+    else:
+        marker_name = f".{dst.name}.populated"
+        lock_name = f".{dst.name}.lock"
+    return dst, dst.parent / marker_name, dst.parent / lock_name
 
 
 @contextlib.contextmanager
@@ -210,21 +211,21 @@ def _ensure_tokensig_icon_map_file(
     map_lock_file: Path | None = None,
     lock_timeout_sec: float = 30.0,
 ) -> Path | None:
-    """Idempotently initialize `TOKENSIG_ICON_MAP_FILE` (`0644`) on first deploy under the map lock,
+    """Idempotently initialize `TOKENSIG_ICON_MAP_FILE` (`0644`) on first deploy under the co-located map lock,
     while failing closed if a previously populated icon map was accidentally lost or cleared."""
     if not (staged_server / "tokensig").is_dir():
         return None
-    eff_map_lock = map_lock_file or Path("/var/lock/wangjinghong-tokensig-map.lock")
+    shared_dir = app_root / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(app_root, 0o755)
+    os.chmod(shared_dir, 0o755)
+    dst, marker, default_map_lock = _resolve_tokensig_icon_map_target(app_root, parsed_env)
+    parent_dir = dst.parent
+    if parent_dir.is_symlink():
+        raise DeployError(f"Refusing symlink parent directory for TOKENSIG_ICON_MAP_FILE: {parent_dir}")
+    parent_dir.mkdir(parents=True, exist_ok=True)
+    eff_map_lock = map_lock_file or default_map_lock
     with _exclusive_lock_with_timeout(eff_map_lock, timeout_sec=lock_timeout_sec):
-        shared_dir = app_root / "shared"
-        shared_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(app_root, 0o755)
-        os.chmod(shared_dir, 0o755)
-        dst, marker = _resolve_tokensig_icon_map_target(app_root, parsed_env)
-        parent_dir = dst.parent
-        if parent_dir.is_symlink():
-            raise DeployError(f"Refusing symlink parent directory for TOKENSIG_ICON_MAP_FILE: {parent_dir}")
-        parent_dir.mkdir(parents=True, exist_ok=True)
         if dst.is_symlink():
             raise DeployError(f"Refusing symlink at TOKENSIG_ICON_MAP_FILE: {dst}")
         if marker.is_symlink():
@@ -1499,7 +1500,6 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
             cfg.app_root,
             staged_server=staged_server,
             parsed_env=parsed_env,
-            map_lock_file=cfg.lock_file.parent / "wangjinghong-tokensig-map.lock",
         )
         current_link = cfg.app_root / "current"
         previous_target = _hist.current_release_target(current_link)
@@ -1716,7 +1716,6 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
             cfg.app_root,
             staged_server=target_dir / "server",
             parsed_env=parsed_env,
-            map_lock_file=cfg.lock_file.parent / "wangjinghong-tokensig-map.lock",
         )
 
         target_venv = ensure_release_venv(cfg.app_root, target_dir / "server" / "requirements.txt")

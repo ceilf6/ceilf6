@@ -31,7 +31,7 @@ from typing import Any, TypeVar
 T = TypeVar("T")
 R = TypeVar("R")
 
-DEFAULT_TOKENSIG_MAP_LOCK_PATH = "/var/lock/wangjinghong-tokensig-map.lock"
+DEFAULT_TOKENSIG_MAP_LOCK_PATH = "/opt/wangjinghong/shared/.tokensig-icon-map.lock"
 
 ICON_KEY_RE = re.compile(r"^img_[A-Za-z0-9_-]{8,100}$")
 PUBLIC_ICON_FILENAME_RE = re.compile(r"^(img_[A-Za-z0-9_-]{8,100})\.(png|gif)$")
@@ -503,9 +503,8 @@ def build_catalog(
 
     if presets_file is None and write_presets_file is not None:
         atomic_write_bytes(write_presets_file, raw_presets_bytes)
-    atomic_write_json(out_dir / "catalog.json", catalog)
-    if catalog_out_file is not None and catalog_out_file.resolve() != (out_dir / "catalog.json").resolve():
-        atomic_write_json(catalog_out_file, catalog)
+    target_catalog_path = catalog_out_file if catalog_out_file is not None else (out_dir / "catalog.json")
+    atomic_write_json(target_catalog_path, catalog)
     if write_preset_keys and preset_keys_file is not None:
         atomic_write_json(preset_keys_file, sorted_unique_keys)
     if write_lock_file and lock_file is not None:
@@ -848,7 +847,7 @@ def rsync_to_ecs(
     expected_remote_map_path: str | None = None,
     expected_remote_map_sha256: str | None = None,
     allow_replace_primary_app: bool = False,
-    lock_path: str = DEFAULT_TOKENSIG_MAP_LOCK_PATH,
+    lock_path: str | None = None,
     ssh_runner: Callable[[str, str | None, str], str] = _default_ssh_runner,
     cmd_runner: Callable[..., Any] = subprocess.run,
 ) -> None:
@@ -989,10 +988,11 @@ def rsync_to_ecs(
             expected_primary_app_id=eff_primary_app_id,
             allow_replace_primary_app=allow_replace_primary_app,
         )
+        eff_lock_path = lock_path or _icon_map_lock_for(eff_expected_map_path)
         ssh_runner(
             remote_host,
             ssh_key,
-            f"flock -w 30 {shlex.quote(lock_path)} bash -c {shlex.quote(publish_inner)}",
+            f"flock -w 30 {shlex.quote(eff_lock_path)} bash -c {shlex.quote(publish_inner)}",
         )
     finally:
         list_file.unlink(missing_ok=True)
@@ -1696,6 +1696,16 @@ def _icon_map_populated_marker_for(remote_map_path: str) -> str:
     return str(mp.parent / marker_name)
 
 
+def _icon_map_lock_for(remote_map_path: str) -> str:
+    mp = Path(remote_map_path)
+    lock_name = (
+        ".tokensig-icon-map.lock"
+        if mp.name == "tokensig-icon-map.json"
+        else f".{mp.name}.lock"
+    )
+    return str(mp.parent / lock_name)
+
+
 def _fetch_remote_icon_map_snapshot(
     remote_host: str,
     ssh_key: str | None,
@@ -2072,7 +2082,7 @@ def upload_missing_icons_to_feishu(
     refresh_min_unique: int = 1397,
     remote_icons_dir: str = "/var/www/wangjinghong-icons",
     allow_replace_primary_app: bool = False,
-    map_lock_path: str = DEFAULT_TOKENSIG_MAP_LOCK_PATH,
+    map_lock_path: str | None = None,
     ssh_runner: Callable[[str, str | None, str], str] = _default_ssh_runner,
     scp_writer: Callable[[Path, str, str | None, str], None] = _default_scp_writer,
     cmd_runner: Callable[..., Any] = subprocess.run,
@@ -2102,7 +2112,10 @@ def upload_missing_icons_to_feishu(
                         "import json, pathlib",
                         f"p = pathlib.Path({remote_cat_path!r})",
                         "if p.is_file():",
-                        "    d = json.loads(p.read_text(encoding='utf-8'))",
+                        "    try:",
+                        "        d = json.loads(p.read_text(encoding='utf-8'))",
+                        "    except Exception:",
+                        "        d = None",
                         "    app = str(d.get('primaryAppId') or '').strip() if isinstance(d, dict) else ''",
                         "    if app:",
                         "        print('PRIMARY_APP:' + app)",
@@ -2149,7 +2162,7 @@ def upload_missing_icons_to_feishu(
     ).hexdigest()
 
     local_initial_map: dict[str, Any] = {}
-    if map_file.is_file():
+    if not is_remote_mode and map_file.is_file():
         local_initial_map = _normalize_icon_map_structure(
             json.loads(map_file.read_text(encoding="utf-8"))
         )
@@ -2403,8 +2416,9 @@ def upload_missing_icons_to_feishu(
                 verify_cmd=systemd_verify_cmd,
                 reader_check_cmd=f"runuser -u {shlex.quote(reader_user)} -- python3 -c {shlex.quote(read_py)}",
             )
+            eff_map_lock_path = map_lock_path or _icon_map_lock_for(remote_map_path)
             remote_script = (
-                f"flock -w 30 {shlex.quote(map_lock_path)} bash -c {shlex.quote(locked_inner)}"
+                f"flock -w 30 {shlex.quote(eff_map_lock_path)} bash -c {shlex.quote(locked_inner)}"
             )
             ssh_runner(remote_host, ssh_key, remote_script)
             # Clear pending checkpoint once published to remote and refresh local snapshot file!
@@ -2435,7 +2449,7 @@ def upload_missing_icons_to_feishu(
                     expected_remote_map_path=remote_map_path,
                     expected_remote_map_sha256=candidate_sha256,
                     allow_replace_primary_app=allow_replace_primary_app,
-                    lock_path=map_lock_path,
+                    lock_path=eff_map_lock_path,
                     ssh_runner=ssh_runner,
                     cmd_runner=cmd_runner,
                 )

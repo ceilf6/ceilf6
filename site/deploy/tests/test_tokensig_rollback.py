@@ -211,14 +211,44 @@ class TokenSigRollbackTests(unittest.TestCase):
         self.assertTrue(custom_map.is_file())
         self.assertEqual(custom_map.read_text(encoding="utf-8"), "{}\n")
 
-        # 6. Concurrent upload lock exclusion (`r11-seat04-R1`): while an in-flight upload swap holds
-        #    `wangjinghong-tokensig-map.lock` (before verification/rollback finishes), `_ensure_tokensig_icon_map_file`
-        #    blocks on the same lock instead of marking an unverified candidate as `.populated`!
+        # 6. Concurrent upload lock exclusion (`r11-seat04-R1` & `r12-seat05-R2`):
+        #    Even when `cfg.lock_file` (`REMOTE_LOCK_FILE`) is in a completely separate custom directory,
+        #    `_ensure_tokensig_icon_map_file` and `sync_tokensig_icons._icon_map_lock_for` MUST resolve
+        #    to the EXACT SAME co-located map lock path (`<map_dir>/.<map_name>.lock`)!
         import fcntl
         import os
+        import sys
         import threading
+        from pathlib import Path
 
-        map_lock_path = cfg.lock_file.parent / "wangjinghong-tokensig-map.lock"
+        scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import sync_tokensig_icons as sti
+
+        custom_deploy_lock_dir = sbx.var_dir / "custom_remote_lock_dir"
+        custom_deploy_lock_dir.mkdir(parents=True, exist_ok=True)
+        cfg_custom_lock = DeployConfig(
+            app_root=sbx.app_root,
+            etc_env=sbx.etc_env,
+            var_dir=sbx.var_dir,
+            lock_file=custom_deploy_lock_dir / "custom-deploy.lock",
+            systemctl_bin=str(sbx.systemctl_bin),
+            health_url=sbx.health_url,
+            keep_releases=10,
+            health_retries=10,
+            health_interval=0.1,
+            health_timeout=2.0,
+        )
+        _, _, deploy_resolved_lock = remote_server._resolve_tokensig_icon_map_target(
+            cfg_custom_lock.app_root,
+            {"TOKENSIG_ICON_MAP_FILE": str(custom_map)},
+        )
+        uploader_resolved_lock = Path(sti._icon_map_lock_for(str(custom_map)))
+        self.assertEqual(deploy_resolved_lock, uploader_resolved_lock)
+        self.assertNotEqual(deploy_resolved_lock.parent, cfg_custom_lock.lock_file.parent)
+
+        map_lock_path = uploader_resolved_lock
         custom_marker = sbx.app_root / "shared" / ".custom-tokensig-map.json.populated"
         lock_fd = os.open(str(map_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -227,10 +257,9 @@ class TokenSigRollbackTests(unittest.TestCase):
             custom_map.write_text(existing_map_payload, encoding="utf-8")
             with self.assertRaisesRegex(DeployError, "Timed out"):
                 remote_server._ensure_tokensig_icon_map_file(
-                    cfg.app_root,
+                    cfg_custom_lock.app_root,
                     staged_server=staged_v5,
                     parsed_env={"TOKENSIG_ICON_MAP_FILE": str(custom_map)},
-                    map_lock_file=map_lock_path,
                     lock_timeout_sec=0.1,
                 )
             self.assertFalse(custom_marker.exists())
@@ -246,10 +275,9 @@ class TokenSigRollbackTests(unittest.TestCase):
             timer = threading.Timer(0.1, _rollback_and_unlock)
             timer.start()
             remote_server._ensure_tokensig_icon_map_file(
-                cfg.app_root,
+                cfg_custom_lock.app_root,
                 staged_server=staged_v5,
                 parsed_env={"TOKENSIG_ICON_MAP_FILE": str(custom_map)},
-                map_lock_file=map_lock_path,
                 lock_timeout_sec=5.0,
             )
             timer.join(2.0)
