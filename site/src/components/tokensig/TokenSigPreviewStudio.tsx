@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   DEFAULT_REDIRECT_URL,
   DEFAULT_TEMPLATE,
@@ -12,12 +12,25 @@ import {
   type TokenSigUnit,
 } from "../../data/tokensig";
 import {
-  FEISHU_ICON_GROUPS,
+  FALLBACK_ICON_COUNT,
+  FALLBACK_ICON_GROUPS,
+  SEARCH_BATCH_SIZE,
   buildFeishuIconUrl,
+  getCachedTokenSigIconCatalog,
+  isKnownHostedIcon,
+  loadTokenSigIconCatalog,
+  normalizeIconSearchText,
+  type FeishuIconItem,
+  type TokenSigIconCatalog,
 } from "../../data/tokensigIcons";
 import type { SessionUser } from "../../data/comments";
 
 type StudioTab = "icons" | "presets";
+type CatalogLoadState = "loading" | "ready" | "fallback";
+
+interface SearchMatchItem extends FeishuIconItem {
+  readonly groupName: string;
+}
 
 function DefaultLinkIcon() {
   return (
@@ -30,11 +43,7 @@ function DefaultLinkIcon() {
       className="tokensig-default-link-svg"
     >
       <path
-        d="M18.85 2.7a5.04 5.04 0 0 0-7.1.97L8.97 7.37a4.78 4.78 0 0 0 .96 6.7l.97.73a1 1 0 0 0 1.2-1.6l-.97-.73a2.78 2.78 0 0 1-.56-3.9l2.78-3.7a3.04 3.04 0 1 1 4.8 3.72l-1.43 1.79a1 1 0 1 0 1.56 1.25l1.43-1.79a5.04 5.04 0 0 0-.86-7.14Z"
-        fill="currentColor"
-      />
-      <path
-        d="M5.15 21.3a5.04 5.04 0 0 0 7.1-.97l2.78-3.7a4.78 4.78 0 0 0-.96-6.7L13.1 9.2a1 1 0 0 0-1.2 1.6l.97.73a2.78 2.78 0 0 1 .56 3.9l-2.78 3.7a3.04 3.04 0 1 1-4.8-3.72l1.43-1.79a1 1 0 0 0-1.56-1.25l-1.43 1.79a5.04 5.04 0 0 0 .86 7.14Z"
+        d="M18.85 2.7a5.04 5.04 0 0 0-7.1.97L8.97 7.37a4.78 4.78 0 0 0 .96 6.7l.97.73a1 1 0 0 0 1.2-1.6l-.97-.73a2.78 2.78 0 0 1-.56-3.9l2.78-3.7a3.04 3.04 0 1 1 4.8 3.72l-1.43 1.79a1 1 0 1 0 1.56 1.25l1.43-1.79a5.04 5.04 0 0 0-.86-7.14ZM5.15 21.3a5.04 5.04 0 0 0 7.1-.97l2.78-3.7a4.78 4.78 0 0 0-.96-6.7L13.1 9.2a1 1 0 0 0-1.2 1.6l.97.73a2.78 2.78 0 0 1 .56 3.9l-2.78 3.7a3.04 3.04 0 1 1-4.8-3.72l1.43-1.79a1 1 0 0 0-1.56-1.25l-1.43 1.79a5.04 5.04 0 0 0 .86 7.14Z"
         fill="currentColor"
       />
     </svg>
@@ -88,20 +97,151 @@ export function TokenSigPreviewStudio({
 }: TokenSigPreviewStudioProps) {
   const [activeTab, setActiveTab] = useState<StudioTab>("icons");
   const [iconQuery, setIconQuery] = useState("");
+  const [searchLimit, setSearchLimit] = useState<number>(SEARCH_BATCH_SIZE);
+  const [catalog, setCatalog] = useState<TokenSigIconCatalog | null>(() =>
+    getCachedTokenSigIconCatalog(),
+  );
+  const [catalogState, setCatalogState] = useState<CatalogLoadState>(() =>
+    getCachedTokenSigIconCatalog() ? "ready" : "loading",
+  );
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [selectedGroupName, setSelectedGroupName] = useState<string>("本月热门");
 
-  const filteredGroups = useMemo(() => {
-    const q = iconQuery.trim().toLowerCase();
-    if (!q) return FEISHU_ICON_GROUPS;
-    return FEISHU_ICON_GROUPS.map((group) => ({
-      name: group.name,
-      images: group.images.filter(
-        (item) =>
-          item.d.toLowerCase().includes(q) || item.k.toLowerCase().includes(q),
-      ),
-    })).filter((group) => group.images.length > 0);
-  }, [iconQuery]);
+  useEffect(() => {
+    const forceReload = reloadNonce > 0;
+    if (!forceReload) {
+      const existing = getCachedTokenSigIconCatalog();
+      if (existing) {
+        setCatalog(existing);
+        setCatalogState("ready");
+        return;
+      }
+    }
+
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setCatalogState("loading");
+      void loadTokenSigIconCatalog({ forceReload }).then((loaded) => {
+        if (cancelled) return;
+        if (loaded) {
+          setCatalog(loaded);
+          setCatalogState("ready");
+        } else {
+          setCatalogState("fallback");
+        }
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadNonce]);
+
+  const activeGroups = catalog ? catalog.groups : FALLBACK_ICON_GROUPS;
+  const activeSelectedGroup =
+    activeGroups.find((g) => g.name === selectedGroupName) ??
+    activeGroups[0] ??
+    null;
+  const normalizedQuery = normalizeIconSearchText(iconQuery);
+
+  const searchMatches = useMemo<readonly SearchMatchItem[]>(() => {
+    if (!normalizedQuery) return [];
+    const seen = new Set<string>();
+    const results: SearchMatchItem[] = [];
+    for (const group of activeGroups) {
+      const groupMatched = normalizeIconSearchText(group.name).includes(
+        normalizedQuery,
+      );
+      for (const item of group.images) {
+        if (
+          !seen.has(item.k) &&
+          (groupMatched ||
+            normalizeIconSearchText(item.d).includes(normalizedQuery) ||
+            item.k.toLowerCase().includes(normalizedQuery))
+        ) {
+          seen.add(item.k);
+          results.push({ ...item, groupName: group.name });
+        }
+      }
+    }
+    return results;
+  }, [activeGroups, normalizedQuery]);
+
+  const visibleSearchMatches = searchMatches.slice(0, searchLimit);
+  const remainingSearchCount = searchMatches.length - visibleSearchMatches.length;
+
+  const primaryAppMappedSet = useMemo(
+    () =>
+      catalog?.primaryAppMappedKeys
+        ? new Set<string>(catalog.primaryAppMappedKeys)
+        : null,
+    [catalog],
+  );
 
   const trimmedIconKey = iconKey.trim();
+
+  // 当已保存新增分组图标且 catalog.json 尚在加载时，暂以默认链接图标占位，避免误请求 open.feishu.cn
+  const canRenderPreviewImage =
+    Boolean(trimmedIconKey) &&
+    iconKeyValid &&
+    (isKnownHostedIcon(trimmedIconKey) || catalogState !== "loading");
+
+  const showPrimaryAppSyncNotice =
+    catalogState === "ready" &&
+    primaryAppMappedSet !== null &&
+    Boolean(trimmedIconKey) &&
+    iconKeyValid &&
+    isKnownHostedIcon(trimmedIconKey) &&
+    !primaryAppMappedSet.has(trimmedIconKey);
+
+  const handleQueryChange = (nextQuery: string) => {
+    setIconQuery(nextQuery);
+    setSearchLimit(SEARCH_BATCH_SIZE);
+    if (activeTab !== "icons") {
+      setActiveTab("icons");
+    }
+  };
+
+  const handleSelectGroup = (groupName: string) => {
+    setSelectedGroupName(groupName);
+    if (iconQuery) {
+      setIconQuery("");
+      setSearchLimit(SEARCH_BATCH_SIZE);
+    }
+  };
+
+  const handleRetryCatalog = () => {
+    setCatalogState("loading");
+    setReloadNonce((n) => n + 1);
+  };
+
+  const renderIconCell = (
+    itemKey: string,
+    reactKey: string,
+    ariaLabel: string,
+    title: string,
+  ) => {
+    const selected = trimmedIconKey === itemKey;
+    return (
+      <button
+        key={reactKey}
+        type="button"
+        aria-pressed={selected}
+        className={`tokensig-icon-cell ${selected ? "is-selected" : ""}`}
+        title={title}
+        aria-label={ariaLabel}
+        onClick={() => onChangeIconKey(itemKey)}
+      >
+        <img
+          className="tokensig-feishu-tint"
+          loading="lazy"
+          src={buildFeishuIconUrl(itemKey)}
+          alt=""
+        />
+      </button>
+    );
+  };
 
   return (
     <form
@@ -110,7 +250,7 @@ export function TokenSigPreviewStudio({
       aria-label="飞书签名实时预览与编辑"
     >
       <div className="tokensig-studio-grid">
-        {/* 左栏：原版双栏控制区（跳转目标、文案+变量胶囊、单位、动图搜索与分类面板 / 预设 Tab） */}
+        {/* 左栏：原版双栏控制区（跳转目标、文案+变量胶囊、单位、动图搜索与 71 分组面板 / 预设 Tab） */}
         <div className="tokensig-controls-col">
           <div className="tokensig-row">
             <label htmlFor="tokensig-redirect-url" className="tokensig-row-label">
@@ -215,18 +355,15 @@ export function TokenSigPreviewStudio({
                 type="text"
                 className="tokensig-input tokensig-input-with-clear"
                 value={iconQuery}
-                onChange={(e) => {
-                  setIconQuery(e.target.value);
-                  if (activeTab !== "icons") setActiveTab("icons");
-                }}
-                placeholder="搜索图标（如：奥特曼 / 666 / 牛 / 啤酒 / 加油）"
+                onChange={(e) => handleQueryChange(e.target.value)}
+                placeholder="搜索分组或图标（如：蜡笔小新 / 奥特曼 / 666 / 牛 / 加油）"
               />
               {iconQuery && (
                 <button
                   type="button"
                   className="tokensig-clear-btn"
                   aria-label="清空图标搜索"
-                  onClick={() => setIconQuery("")}
+                  onClick={() => handleQueryChange("")}
                 >
                   ×
                 </button>
@@ -242,7 +379,9 @@ export function TokenSigPreviewStudio({
               className={`tokensig-tab-btn ${activeTab === "icons" ? "is-active" : ""}`}
               onClick={() => setActiveTab("icons")}
             >
-              动图图标（96+）
+              {catalog
+                ? `动图图标（${catalog.uniqueIcons.toLocaleString("en-US")}）`
+                : "动图图标（精选）"}
             </button>
             <button
               type="button"
@@ -255,52 +394,120 @@ export function TokenSigPreviewStudio({
             </button>
           </div>
 
+          {catalogState === "fallback" && (
+            <div
+              className="tokensig-catalog-fallback"
+              data-testid="tokensig-catalog-fallback"
+              role="status"
+            >
+              <span>
+                完整动图目录暂未就绪，已回退展示内置精选（{FALLBACK_ICON_COUNT}{" "}
+                款）。
+              </span>
+              <button
+                type="button"
+                className="tokensig-inline-retry-btn"
+                onClick={handleRetryCatalog}
+              >
+                重试加载
+              </button>
+            </div>
+          )}
+
           {activeTab === "icons" ? (
-            <div className="tokensig-scroll-box" data-testid="tokensig-icon-gallery">
-              <div className="tokensig-group-tag">基础图标</div>
-              <div className="tokensig-icon-grid">
-                <button
-                  type="button"
-                  className={`tokensig-icon-cell ${trimmedIconKey === "" ? "is-selected" : ""}`}
-                  title="默认飞书链接图标（不传 image_key）"
-                  aria-label="默认飞书链接图标"
-                  onClick={() => onChangeIconKey("")}
-                >
-                  <DefaultLinkIcon />
-                </button>
+            <>
+              <div
+                className="tokensig-group-bar"
+                role="group"
+                aria-label="动图图标分组"
+              >
+                {activeGroups.map((group) => {
+                  const isActive =
+                    !normalizedQuery && activeSelectedGroup?.name === group.name;
+                  return (
+                    <button
+                      key={group.name}
+                      type="button"
+                      aria-pressed={isActive}
+                      className={`tokensig-group-chip ${isActive ? "is-active" : ""}`}
+                      onClick={() => handleSelectGroup(group.name)}
+                    >
+                      <span>{group.name}</span>
+                      <span className="tokensig-group-chip-count">
+                        {group.images.length}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
 
-              {filteredGroups.map((group) => (
-                <div key={group.name}>
-                  <div className="tokensig-group-tag">{group.name}</div>
-                  <div className="tokensig-icon-grid">
-                    {group.images.map((item) => (
-                      <button
-                        key={`${group.name}-${item.k}`}
-                        type="button"
-                        className={`tokensig-icon-cell ${
-                          trimmedIconKey === item.k ? "is-selected" : ""
-                        }`}
-                        title={item.d}
-                        aria-label={`动图图标 ${item.d}`}
-                        onClick={() => onChangeIconKey(item.k)}
-                      >
-                        <img
-                          className="tokensig-feishu-tint"
-                          loading="lazy"
-                          src={buildFeishuIconUrl(item.k)}
-                          alt=""
-                        />
-                      </button>
-                    ))}
-                  </div>
+              <div className="tokensig-scroll-box" data-testid="tokensig-icon-gallery">
+                <div className="tokensig-group-tag">基础图标</div>
+                <div className="tokensig-icon-grid">
+                  <button
+                    type="button"
+                    aria-pressed={trimmedIconKey === ""}
+                    className={`tokensig-icon-cell ${trimmedIconKey === "" ? "is-selected" : ""}`}
+                    title="默认飞书链接图标（不传 image_key）"
+                    aria-label="默认飞书链接图标"
+                    onClick={() => onChangeIconKey("")}
+                  >
+                    <DefaultLinkIcon />
+                  </button>
                 </div>
-              ))}
 
-              {filteredGroups.length === 0 && (
-                <p className="tokensig-hint">未找到匹配的动图，换个关键词试试。</p>
-              )}
-            </div>
+                {normalizedQuery ? (
+                  searchMatches.length > 0 ? (
+                    <div>
+                      <div className="tokensig-group-tag">
+                        检索结果（{visibleSearchMatches.length}/{searchMatches.length}）
+                      </div>
+                      <div className="tokensig-icon-grid">
+                        {visibleSearchMatches.map((item) =>
+                          renderIconCell(
+                            item.k,
+                            `search-${item.k}`,
+                            `动图图标 ${item.d}（${item.groupName}）`,
+                            `${item.groupName} · ${item.d}`,
+                          ),
+                        )}
+                      </div>
+                      {remainingSearchCount > 0 && (
+                        <button
+                          type="button"
+                          className="tokensig-load-more-btn"
+                          onClick={() =>
+                            setSearchLimit((prev) => prev + SEARCH_BATCH_SIZE)
+                          }
+                        >
+                          加载更多（剩余 {remainingSearchCount} 项）
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="tokensig-hint">未找到匹配的动图，换个关键词试试。</p>
+                  )
+                ) : (
+                  activeSelectedGroup && (
+                    <div>
+                      <div className="tokensig-group-tag">
+                        {activeSelectedGroup.name}
+                      </div>
+                      <div className="tokensig-icon-grid">
+                        {activeSelectedGroup.images.map((item, idx) =>
+                          renderIconCell(
+                            item.k,
+                            `${activeSelectedGroup.name}-${item.k}-${idx}`,
+                            `动图图标 ${item.d}`,
+                            item.d,
+                          ),
+                        )}
+                      </div>
+                    </div>
+                  )
+                )}
+              </div>
+            </>
           ) : (
             <div className="tokensig-scroll-box" data-testid="tokensig-preset-list">
               <div className="tokensig-preset-stack">
@@ -343,6 +550,21 @@ export function TokenSigPreviewStudio({
               图标 Key 格式无效，请留空或填入合法的 img_* 标识。
             </p>
           )}
+          {showPrimaryAppSyncNotice && (
+            <p
+              className="tokensig-sync-notice"
+              data-testid="tokensig-icon-sync-notice"
+              role="status"
+            >
+              本站默认飞书应用尚未同步此图标映射：网页可正常预览，默认应用暂回退链接图标；企业自建应用请填自有{" "}
+              <code>image_key</code>。
+            </p>
+          )}
+          <p className="tokensig-hint" data-testid="tokensig-app-isolation-note">
+            飞书 <code>image_key</code> 按 <code>app_id</code>{" "}
+            隔离：预设供本站默认应用映射；企业自建应用可将自有{" "}
+            <code>img_*</code> 填入上方输入框。
+          </p>
 
           <p className="tokensig-hint">
             跳转白名单：支持 <code>wangjinghong.com</code>、<code>github.com</code> 与飞书官方云文档域名（
@@ -391,7 +613,7 @@ export function TokenSigPreviewStudio({
 
               <div className="tokensig-sig-line">
                 <span className="tokensig-sig-icon-slot" aria-hidden="true">
-                  {trimmedIconKey && iconKeyValid ? (
+                  {canRenderPreviewImage ? (
                     <img
                       className="tokensig-feishu-tint"
                       src={buildFeishuIconUrl(trimmedIconKey)}
