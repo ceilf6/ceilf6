@@ -431,8 +431,8 @@
   gap: 5px;
   padding: 4px 9px;
   border-radius: 999px;
-  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.2);
-  background: rgba(var(--panel-rgb), 0.6);
+  border: 1px solid rgba(var(--accent-gold-rgb), 0.3);
+  background: rgba(var(--panel-rgb), 0.65);
   color: var(--text-main);
   font-family: "Noto Sans SC", sans-serif;
   font-size: 0.75rem;
@@ -452,16 +452,16 @@
 }
 
 .tokensig-group-chip.is-active {
-  color: var(--accent-cyan);
-  border-color: rgba(var(--accent-cyan-rgb), 0.55);
-  background: rgba(var(--accent-cyan-rgb), 0.14);
+  color: var(--action-btn-hover-fg);
+  border-color: var(--action-btn-hover-border);
+  background: var(--action-btn-hover-bg);
   font-weight: 600;
 }
 
 .tokensig-group-chip-count {
   font-family: "Azeret Mono", monospace;
   font-size: 0.68rem;
-  opacity: 0.76;
+  color: inherit;
 }
 
 .tokensig-scroll-box {

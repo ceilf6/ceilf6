@@ -15,15 +15,24 @@ import {
   renderSignaturePreview,
 } from "../data/tokensig";
 import {
+  CATALOG_CACHE_TTL_MS,
   FALLBACK_ICON_GROUPS,
   LEGACY_ICON_EXT_ENTRIES,
   SEARCH_BATCH_SIZE,
   buildFeishuIconUrl,
+  getCachedTokenSigIconCatalog,
   isKnownHostedIcon,
   loadTokenSigIconCatalog,
   resetTokenSigIconCatalogForTests,
   resolveTokenSigIconsBaseUrl,
 } from "../data/tokensigIcons";
+import { PUBLISHED_THEMES } from "../theme/theme";
+import {
+  contrast,
+  loadThemeVars,
+  over,
+  rgbOf,
+} from "../../scripts/decor-contrast.mjs";
 import TokenSig from "./TokenSig";
 
 const tokenSigCss = readFileSync(
@@ -1066,6 +1075,61 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(tokenSigCss).toContain(".tokensig-banner-mist");
     expect(tokenSigCss).toContain("var(--action-btn-bg)");
     expect(tokenSigCss).toContain("var(--status-ok-bg)");
+    expect(tokenSigCss).not.toMatch(/\.tokensig-group-chip-count\s*\{[^}]*opacity\s*:/);
+
+    // r04-seat02-R3：校验 .tokensig-group-chip 及其子计数文字在三套主题（尤以 shore 浅色底）
+    // 静止、悬浮与选中三态叠加页面底 -> 面板 -> 分组栏 -> 胶囊背景后的实际 WCAG AA 对比度 >= 4.5:1
+    const themeVars = loadThemeVars();
+    const parseTokenColor = (
+      vars: Map<string, string>,
+      expr: string,
+    ): { rgb: number[]; alpha: number } => {
+      const t = expr.trim();
+      const vMatch = /^var\(\s*(--[a-z0-9-]+)\s*\)$/i.exec(t);
+      if (vMatch) return parseTokenColor(vars, vars.get(vMatch[1])!);
+      const rgbMatch = /^rgb\(\s*var\(\s*--([a-z0-9-]+)-rgb\s*\)\s*\)$/i.exec(t);
+      if (rgbMatch) return { rgb: rgbOf(vars, rgbMatch[1]), alpha: 1 };
+      const rgbaMatch =
+        /^rgba\(\s*var\(\s*--([a-z0-9-]+)-rgb\s*\)\s*,\s*([0-9.]+)\s*\)$/i.exec(t);
+      if (rgbaMatch) return { rgb: rgbOf(vars, rgbaMatch[1]), alpha: Number(rgbaMatch[2]) };
+      throw new Error(`Unsupported color expr: ${expr}`);
+    };
+
+    for (const theme of PUBLISHED_THEMES) {
+      const vars = themeVars[theme];
+      const panelLayer = parseTokenColor(vars, vars.get("--panel-bg")!);
+      const scrollBoxBg = { rgb: rgbOf(vars, "bg-ink"), alpha: 0.28 };
+      const states = [
+        {
+          name: "rest",
+          fg: parseTokenColor(vars, "var(--text-main)"),
+          bg: { rgb: rgbOf(vars, "panel"), alpha: 0.65 },
+        },
+        {
+          name: "hover",
+          fg: parseTokenColor(vars, vars.get("--action-btn-fg")!),
+          bg: parseTokenColor(vars, vars.get("--action-btn-bg")!),
+        },
+        {
+          name: "active",
+          fg: parseTokenColor(vars, vars.get("--action-btn-hover-fg")!),
+          bg: parseTokenColor(vars, vars.get("--action-btn-hover-bg")!),
+        },
+      ];
+      for (const pageStop of ["bg-void", "bg-deep", "bg-midnight"] as const) {
+        const pageBg = rgbOf(vars, pageStop);
+        const overPanel = over(pageBg, panelLayer.rgb, panelLayer.alpha);
+        const overBar = over(overPanel, scrollBoxBg.rgb, scrollBoxBg.alpha);
+        for (const st of states) {
+          const chipBg = over(overBar, st.bg.rgb, st.bg.alpha);
+          const chipFg = over(chipBg, st.fg.rgb, st.fg.alpha);
+          expect(
+            contrast(chipFg, chipBg),
+            `${theme} (${pageStop}) group-chip (${st.name}) contrast < 4.5`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
   });
 
   it("LEGACY_ICON_EXT_ENTRIES 与 tokensig_legacy_icons.json 95 项逐一一致，且 resolveTokenSigIconsBaseUrl 严格校验协议与前缀", () => {
@@ -1097,7 +1161,10 @@ describe("TokenSig 飞书签名工坊页", () => {
       "https://user:pass@cdn.wangjinghong.com/icons",
       "https://cdn.wangjinghong.com/icons?token=1",
       "https://cdn.wangjinghong.com/icons#frag",
+      "https://cdn.wangjinghong.com/icons/../secret",
+      "https://cdn.wangjinghong.com/icons/%2e%2e/secret",
       "/tokensig-icons/../secret",
+      "/tokensig-icons/%2e%2e/secret",
       "tokensig-icons",
     ]) {
       expect(resolveTokenSigIconsBaseUrl(invalid)).toBe("/tokensig-icons");
@@ -1172,6 +1239,71 @@ describe("TokenSig 飞书签名工坊页", () => {
     const okCatalog = await loadTokenSigIconCatalog({ forceReload: true });
     expect(okCatalog?.uniqueIcons).toBe(2);
     expect(isKnownHostedIcon(validKeyB)).toBe(true);
+
+    // r04-seat02-R1：当动态导入解析器分包长期挂起时，timeoutMs 必须覆盖整个异步链路返回 null、清理 inflight 且迟到结果不写缓存
+    resetTokenSigIconCatalogForTests();
+    let resolveHungParser!: (mod: {
+      resolveCatalogResponse: (p: Promise<Response | null>) => Promise<typeof okCatalog>;
+    }) => void;
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("Unavailable", { status: 503 }));
+    const hungResult = await loadTokenSigIconCatalog({
+      timeoutMs: 15,
+      importParser: () =>
+        new Promise((res) => {
+          resolveHungParser = res;
+        }),
+    });
+    expect(hungResult).toBeNull();
+    expect(getCachedTokenSigIconCatalog()).toBeNull();
+    // 迟到的解析器返回亦绝不污染缓存，后续正常重试可成功恢复
+    resolveHungParser({
+      resolveCatalogResponse: async () => okCatalog,
+    });
+    await Promise.resolve();
+    expect(getCachedTokenSigIconCatalog()).toBeNull();
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse(baseValid));
+    const recovered = await loadTokenSigIconCatalog();
+    expect(recovered?.uniqueIcons).toBe(2);
+
+    // r04-seat02-R2：成功缓存具备与 Nginx max-age=300 对齐的 TTL，过期后再次进入页面会自动重拉最新映射
+    vi.restoreAllMocks();
+    let fakeNow = 1_800_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    resetTokenSigIconCatalogForTests();
+    const unmappedV1 = {
+      version: 1,
+      totalGroups: 1,
+      totalItems: 1,
+      uniqueIcons: 1,
+      groups: [{ name: "本月热门", images: [{ k: validKeyA, d: "TOP 1", e: "png" }] }],
+    };
+    const mappedV2 = {
+      ...unmappedV1,
+      primaryAppId: "cli_ab9d1f88e2381d07",
+      primaryAppMappedKeys: [validKeyA],
+    };
+    const ttlFetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse(unmappedV1))
+      .mockResolvedValueOnce(jsonResponse(mappedV2));
+
+    const firstLoad = await loadTokenSigIconCatalog();
+    expect(firstLoad?.primaryAppMappedKeys).toBeUndefined();
+    expect(ttlFetchSpy).toHaveBeenCalledTimes(1);
+
+    // TTL 窗口内复用内存缓存，不重复请求
+    fakeNow += CATALOG_CACHE_TTL_MS - 1_000;
+    const withinTtl = await loadTokenSigIconCatalog();
+    expect(withinTtl?.primaryAppMappedKeys).toBeUndefined();
+    expect(ttlFetchSpy).toHaveBeenCalledTimes(1);
+
+    // 越过 300s TTL 后自动重新请求并拿到最新 primaryAppMappedKeys
+    fakeNow += 2_000;
+    expect(getCachedTokenSigIconCatalog()).toBeNull();
+    const afterTtl = await loadTokenSigIconCatalog();
+    expect(afterTtl?.primaryAppMappedKeys).toEqual([validKeyA]);
+    expect(ttlFetchSpy).toHaveBeenCalledTimes(2);
   });
 
   it("异步加载 71 组 catalog.json：加载期与 503 回退态均防外链抖动、自动定位已存图标分组、真正跨组检索去重分批与失败重试恢复", async () => {

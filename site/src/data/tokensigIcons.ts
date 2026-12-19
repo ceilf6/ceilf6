@@ -24,6 +24,7 @@ export interface TokenSigIconCatalog {
 export const DEFAULT_TOKENSIG_ICONS_BASE_URL = "/tokensig-icons";
 export const SEARCH_BATCH_SIZE = 120;
 export const CATALOG_FETCH_TIMEOUT_MS = 10_000;
+export const CATALOG_CACHE_TTL_MS = 300_000;
 
 const ICON_KEY_RE = /^img_[A-Za-z0-9_-]{8,100}$/;
 const UNSAFE_CHAR_RE = /[\s\u0000-\u001f\u007f\\]/;
@@ -103,8 +104,13 @@ export const FALLBACK_ICON_GROUPS: readonly FeishuIconGroup[] = [
 export const FEISHU_ICON_GROUPS = FALLBACK_ICON_GROUPS;
 export const FALLBACK_ICON_COUNT = 24;
 
+interface CachedCatalogEntry {
+  readonly catalog: TokenSigIconCatalog;
+  readonly expiresAt: number;
+}
+
 const hostedIconExtMap = new Map<string, FeishuIconExt>(LEGACY_ICON_EXT_ENTRIES);
-const cachedCatalogByBase = new Map<string, TokenSigIconCatalog>();
+const cachedCatalogByBase = new Map<string, CachedCatalogEntry>();
 const inflightCatalogByBase = new Map<string, Promise<TokenSigIconCatalog | null>>();
 const requestSeqByBase = new Map<string, number>();
 
@@ -142,6 +148,10 @@ export function resolveTokenSigIconsBaseUrl(raw?: string): string {
   }
 
   if (/^https:\/\//i.test(trimmed)) {
+    const rawAfterAuthority = trimmed.replace(/^https:\/\/[^/?#]*/i, "");
+    if (hasDotSegment(rawAfterAuthority)) {
+      return DEFAULT_TOKENSIG_ICONS_BASE_URL;
+    }
     try {
       const u = new URL(trimmed);
       if (
@@ -201,18 +211,35 @@ export function normalizeIconSearchText(text: string): string {
 export function getCachedTokenSigIconCatalog(
   rawBase?: string,
 ): TokenSigIconCatalog | null {
-  return cachedCatalogByBase.get(resolveTokenSigIconsBaseUrl(rawBase)) ?? null;
+  const base = resolveTokenSigIconsBaseUrl(rawBase);
+  const entry = cachedCatalogByBase.get(base);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    cachedCatalogByBase.delete(base);
+    return null;
+  }
+  return entry.catalog;
 }
+
+export interface CatalogParserModule {
+  resolveCatalogResponse: (
+    resPromise: Promise<Response | null>,
+  ) => Promise<TokenSigIconCatalog | null>;
+}
+
+const defaultImportParser = (): Promise<CatalogParserModule> =>
+  import("./tokensigCatalogParser");
 
 export async function loadTokenSigIconCatalog(options?: {
   baseUrl?: string;
   forceReload?: boolean;
   timeoutMs?: number;
+  importParser?: () => Promise<CatalogParserModule>;
 }): Promise<TokenSigIconCatalog | null> {
   const base = resolveTokenSigIconsBaseUrl(options?.baseUrl);
   const forceReload = Boolean(options?.forceReload);
   if (!forceReload) {
-    const cached = cachedCatalogByBase.get(base);
+    const cached = getCachedTokenSigIconCatalog(base);
     if (cached) return cached;
     const inflight = inflightCatalogByBase.get(base);
     if (inflight) return inflight;
@@ -224,29 +251,50 @@ export async function loadTokenSigIconCatalog(options?: {
     typeof options?.timeoutMs === "number" && options.timeoutMs > 0
       ? options.timeoutMs
       : CATALOG_FETCH_TIMEOUT_MS;
+  const loadParser = options?.importParser ?? defaultImportParser;
 
   const task = (async (): Promise<TokenSigIconCatalog | null> => {
     const ctrl = new AbortController();
-    const timer = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
-      const safeFetchPromise = fetch(`${base}/catalog.json`, {
-        signal: ctrl.signal,
-        ...(forceReload ? { cache: "no-store" } : {}),
-      }).catch(() => null);
-      const { resolveCatalogResponse } = await import(
-        "./tokensigCatalogParser"
-      );
-      const parsed = await resolveCatalogResponse(safeFetchPromise);
-      if (!parsed) return null;
-      if (requestSeqByBase.get(base) === seq) {
-        registerHostedIconGroups(parsed.groups);
-        cachedCatalogByBase.set(base, parsed);
+    let timedOut = false;
+    let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = globalThis.setTimeout(() => {
+        timedOut = true;
+        ctrl.abort();
+        resolve(null);
+      }, timeoutMs);
+    });
+
+    const workPromise = (async (): Promise<TokenSigIconCatalog | null> => {
+      try {
+        const safeFetchPromise = fetch(`${base}/catalog.json`, {
+          signal: ctrl.signal,
+          ...(forceReload ? { cache: "no-store" } : {}),
+        }).catch(() => null);
+        const parserMod = await loadParser();
+        if (timedOut) return null;
+        const parsed = await parserMod.resolveCatalogResponse(safeFetchPromise);
+        if (!parsed || timedOut) return null;
+        if (requestSeqByBase.get(base) === seq) {
+          registerHostedIconGroups(parsed.groups);
+          cachedCatalogByBase.set(base, {
+            catalog: parsed,
+            expiresAt: Date.now() + CATALOG_CACHE_TTL_MS,
+          });
+        }
+        return parsed;
+      } catch {
+        return null;
       }
-      return parsed;
-    } catch {
-      return null;
+    })();
+
+    try {
+      return await Promise.race([workPromise, timeoutPromise]);
     } finally {
-      globalThis.clearTimeout(timer);
+      if (timer !== undefined) {
+        globalThis.clearTimeout(timer);
+      }
       if (requestSeqByBase.get(base) === seq) {
         inflightCatalogByBase.delete(base);
       }
