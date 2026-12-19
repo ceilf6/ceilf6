@@ -191,6 +191,35 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                     downloader=fake_download,
                 )
 
+            # Upstream corrupt JSON or lock mismatch MUST NOT overwrite an existing frozen write_presets_file!
+            frozen_copy = root / "frozen-presets.json"
+            orig_frozen_bytes = presets_file.read_bytes()
+            frozen_copy.write_bytes(orig_frozen_bytes)
+            with mock.patch.object(sti, "_http_get_bytes", return_value=b"{corrupt-upstream-json"):
+                with self.assertRaises(ValueError):
+                    sti.build_catalog(
+                        out_dir=out_dir,
+                        write_presets_file=frozen_copy,
+                        lock_file=lock_file,
+                        min_groups=2,
+                        min_unique=3,
+                        downloader=fake_download,
+                    )
+            self.assertEqual(frozen_copy.read_bytes(), orig_frozen_bytes)
+
+            drifted_upstream = json.dumps({"result": presets["result"][:1]}).encode("utf-8")
+            with mock.patch.object(sti, "_http_get_bytes", return_value=drifted_upstream):
+                with self.assertRaises(ValueError):
+                    sti.build_catalog(
+                        out_dir=out_dir,
+                        write_presets_file=frozen_copy,
+                        lock_file=lock_file,
+                        min_groups=1,
+                        min_unique=1,
+                        downloader=fake_download,
+                    )
+            self.assertEqual(frozen_copy.read_bytes(), orig_frozen_bytes)
+
     def test_03_committed_manifests_consistency(self) -> None:
         legacy_path = SCRIPT_DIR / "tokensig_legacy_icons.json"
         lock_path = SCRIPT_DIR / "tokensig_catalog_lock.json"
@@ -254,10 +283,14 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             probe_attempts["n"] += 1
             return probe_attempts["n"] >= 3
 
+        def _snippet_probe_json(text: str) -> str:
+            raw = text.encode("utf-8")
+            return json.dumps({"sha256": hashlib.sha256(raw).hexdigest(), "text": text})
+
         def ok_ssh(remote_host: str, ssh_key: str | None, remote_cmd: str) -> str:
             ok_calls.append(remote_cmd)
-            if "cat /etc/nginx/snippets/wangjinghong-api.conf" in remote_cmd:
-                return original
+            if "raw = p.read_bytes()" in remote_cmd:
+                return _snippet_probe_json(original)
             return "ok"
 
         res = sti.transactional_patch_nginx_snippet(
@@ -275,15 +308,15 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
         self.assertEqual(probe_attempts["n"], 3)
         self.assertTrue(verify_kwargs_seen.get("check_all_icons"))
         self.assertTrue(verify_kwargs_seen.get("check_api_health"))
-        self.assertFalse(any(".rollback" in c for c in ok_calls))
+        self.assertFalse(any(".rollback-" in c for c in ok_calls if "NGINX_ROLLBACK_SKIPPED" in c))
 
-        # Transactional rollback test when post-reload origin verification fails (e.g. non-first new icon 404)
+        # Transactional rollback test + real bash execution of Nginx CAS apply & rollback scripts!
         calls: list[str] = []
 
         def fake_ssh(remote_host: str, ssh_key: str | None, remote_cmd: str) -> str:
             calls.append(remote_cmd)
-            if "cat /etc/nginx/snippets/wangjinghong-api.conf" in remote_cmd:
-                return original
+            if "raw = p.read_bytes()" in remote_cmd:
+                return _snippet_probe_json(original)
             return "ok"
 
         with self.assertRaises(RuntimeError):
@@ -299,9 +332,66 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 verifier=lambda **kw: (_ for _ in ()).throw(RuntimeError("origin 404 on non-first new icon")),
             )
         joined = "\n".join(calls)
+        self.assertIn("flock -w 30", joined)
         self.assertIn("cp -p", joined)
-        # Must restore backup and reload nginx on verifier failure
-        self.assertTrue(any("mv -f" in c and "nginx -t && systemctl reload nginx" in c for c in calls))
+        self.assertTrue(any("NGINX_ROLLBACK_SKIPPED_CONCURRENT_EDIT_OR_BAD_BACKUP" in c for c in calls))
+
+        # Execute generated Nginx apply & rollback bash scripts directly in a real temp directory!
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as ntd:
+            nroot = Path(ntd)
+            snip = nroot / "wangjinghong-api.conf"
+            snip.write_text(original, encoding="utf-8")
+            orig_sha = hashlib.sha256(original.encode("utf-8")).hexdigest()
+            patched_sha = hashlib.sha256(patched.encode("utf-8")).hexdigest()
+            cand = nroot / "cand.tmp"
+            bak = nroot / "snip.bak"
+            rb_tmp = nroot / "snip.rb"
+
+            # 1) Concurrent edit before apply -> exits 42 without overwriting concurrent change
+            cand.write_text(patched, encoding="utf-8")
+            snip.write_text(original + "# concurrent edit\n", encoding="utf-8")
+            apply_sh = sti._build_nginx_apply_inner_bash(
+                snippet_path=str(snip),
+                remote_tmp=str(cand),
+                backup_path=str(bak),
+                rollback_tmp=str(rb_tmp),
+                orig_sha256=orig_sha,
+                patched_sha256=patched_sha,
+                nginx_reload_cmd="true",
+            )
+            p_cas_fail = subprocess.run(["bash", "-c", apply_sh], capture_output=True, text=True)
+            self.assertEqual(p_cas_fail.returncode, 42)
+            self.assertIn("# concurrent edit", snip.read_text(encoding="utf-8"))
+
+            # 2) Clean apply succeeds, then concurrent edit during verify prevents rollback from clobbering!
+            snip.write_text(original, encoding="utf-8")
+            cand.write_text(patched, encoding="utf-8")
+            p_apply_ok = subprocess.run(["bash", "-c", apply_sh], capture_output=True, text=True)
+            self.assertEqual(p_apply_ok.returncode, 0, p_apply_ok.stderr)
+            self.assertEqual(snip.read_text(encoding="utf-8"), patched)
+
+            concurrent_during_verify = patched + "\n# admin hotfix during verify\n"
+            snip.write_text(concurrent_during_verify, encoding="utf-8")
+            rb_sh = sti._build_nginx_rollback_inner_bash(
+                snippet_path=str(snip),
+                remote_tmp=str(cand),
+                backup_path=str(bak),
+                rollback_tmp=str(rb_tmp),
+                orig_sha256=orig_sha,
+                patched_sha256=patched_sha,
+                nginx_reload_cmd="true",
+            )
+            p_rb_skip = subprocess.run(["bash", "-c", rb_sh], capture_output=True, text=True)
+            self.assertEqual(p_rb_skip.returncode, 42)
+            self.assertEqual(snip.read_text(encoding="utf-8"), concurrent_during_verify)
+
+            # 3) Normal rollback when snippet still matches patched_sha restores exact original!
+            snip.write_text(patched, encoding="utf-8")
+            p_rb_ok = subprocess.run(["bash", "-c", rb_sh], capture_output=True, text=True)
+            self.assertEqual(p_rb_ok.returncode, 0, p_rb_ok.stderr)
+            self.assertEqual(snip.read_text(encoding="utf-8"), original)
 
     def test_05_rsync_ecs_whitelist_and_remote_preset_sha_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -527,6 +617,13 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                         min_unique=3,
                     )
                 rb_calls: list[str] = []
+                snip_sample = "location ^~ /api/ {}\n"
+                snip_sample_json = json.dumps(
+                    {
+                        "sha256": hashlib.sha256(snip_sample.encode("utf-8")).hexdigest(),
+                        "text": snip_sample,
+                    }
+                )
                 with self.assertRaises(RuntimeError):
                     sti.transactional_patch_nginx_snippet(
                         remote_host="root@example",
@@ -540,11 +637,11 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                         readiness_prober=lambda: True,
                         ssh_runner=lambda _h, _k, cmd: (
                             rb_calls.append(cmd),
-                            "location ^~ /api/ {}\n" if "cat " in cmd else "ok",
+                            snip_sample_json if "raw = p.read_bytes()" in cmd else "ok",
                         )[1],
                         scp_writer=lambda *a, **kw: rb_calls.append("scp"),
                     )
-                self.assertTrue(any(".rollback" in c for c in rb_calls))
+                self.assertTrue(any(".rollback-" in c for c in rb_calls))
                 fail_tail_icon["enabled"] = False
 
                 # Expect mapped count mismatch fails
@@ -816,6 +913,232 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             self.assertNotIn(". /etc/wangjinghong/server.env", joined_remote)
             self.assertIn("flock -w 30", joined_remote)
             self.assertIn("resolve_feishu_image_key", joined_remote)
+
+            # Compile EVERY `python3 -c <code>` snippet embedded inside remote SSH commands (including inside `bash -c`)
+            # so inline Python syntax errors can NEVER slip past unit tests!
+            import shlex
+
+            def _extract_python_c_snippets(shell_cmd: str) -> list[str]:
+                found: list[str] = []
+                tokens = shlex.split(shell_cmd)
+                for i, tok in enumerate(tokens):
+                    if tok in ("python3", "python") or tok.endswith("/python") or tok.endswith("/python3"):
+                        if i + 2 < len(tokens) and tokens[i + 1] == "-c":
+                            found.append(tokens[i + 2])
+                    elif tok == "bash" and i + 2 < len(tokens) and tokens[i + 1] == "-c":
+                        found.extend(_extract_python_c_snippets(tokens[i + 2]))
+                return found
+
+            compiled_count = 0
+            for cmd in remote_cmds:
+                for py_src in _extract_python_c_snippets(cmd):
+                    compile(py_src, "<remote-python-c>", "exec")
+                    compiled_count += 1
+            self.assertGreaterEqual(compiled_count, 6)
+
+    def test_09_real_shell_swap_execution_backup_failure_concurrent_local_map_and_orphan_isolation(
+        self,
+    ) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "tokensig-icon-map.json"
+            orig_payload = {
+                "cli_app": {"img_v3_02e1_11111111-2222-3333-4444-55555555555g": "img_v3_02187_old"},
+                "cli_other": {"img_v3_0299_orphan_src": "not_a_valid_key"},
+            }
+            orig_bytes = (json.dumps(orig_payload, indent=2) + "\n").encode("utf-8")
+            target.write_bytes(orig_bytes)
+            orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+            cand_payload = {
+                "cli_app": {
+                    "img_v3_02e1_11111111-2222-3333-4444-55555555555g": "img_v3_02187_old",
+                    "img_v3_02h9_22222222-3333-4444-5555-66666666666g": "img_v3_02187_new",
+                },
+                "cli_other": {"img_v3_0299_orphan_src": "not_a_valid_key"},
+            }
+            cand_bytes = (json.dumps(cand_payload, indent=2) + "\n").encode("utf-8")
+            cand_sha = hashlib.sha256(cand_bytes).hexdigest()
+
+            cand_tmp = root / "cand.tmp"
+            bak_tmp = root / "target.bak"
+
+            # 1) Candidate tampered before lock -> exits 43, target untouched
+            cand_tmp.write_bytes(b'{"cli_app": {}}\n')
+            sh_tampered = sti._build_remote_map_swap_inner_bash(
+                remote_map_path=str(target),
+                remote_tmp=str(cand_tmp),
+                remote_bak=str(bak_tmp),
+                clean_app="cli_app",
+                latest_exists=True,
+                latest_sha=orig_sha,
+                candidate_sha256=cand_sha,
+                verify_cmd="true",
+                chown_cmd="true",
+                reader_check_cmd="true",
+            )
+            r43 = subprocess.run(["bash", "-c", sh_tampered], capture_output=True, text=True)
+            self.assertEqual(r43.returncode, 43)
+            self.assertEqual(target.read_bytes(), orig_bytes)
+
+            # 2) Target modified concurrently before lock -> exits 42, concurrent target untouched
+            concurrent_bytes = b'{"cli_app": {}, "cli_concurrent": {}}\n'
+            target.write_bytes(concurrent_bytes)
+            cand_tmp.write_bytes(cand_bytes)
+            r42 = subprocess.run(["bash", "-c", sh_tampered], capture_output=True, text=True)
+            self.assertEqual(r42.returncode, 42)
+            self.assertEqual(target.read_bytes(), concurrent_bytes)
+
+            # 3) Backup `cp` leaves a partial corrupt `.bak` and exits 1 -> MUST NOT overwrite intact target with partial `.bak`!
+            target.write_bytes(orig_bytes)
+            cand_tmp.write_bytes(cand_bytes)
+            fake_partial_cp = root / "partial_cp.sh"
+            fake_partial_cp.write_text('#!/bin/sh\nprintf "{partial-corrupt" > "$2"\nexit 1\n', encoding="utf-8")
+            fake_partial_cp.chmod(0o755)
+            sh_partial_bak = sti._build_remote_map_swap_inner_bash(
+                remote_map_path=str(target),
+                remote_tmp=str(cand_tmp),
+                remote_bak=str(bak_tmp),
+                clean_app="cli_app",
+                latest_exists=True,
+                latest_sha=orig_sha,
+                candidate_sha256=cand_sha,
+                verify_cmd="true",
+                chown_cmd="true",
+                reader_check_cmd="true",
+                cp_cmd=str(fake_partial_cp),
+            )
+            r_bak_fail = subprocess.run(["bash", "-c", sh_partial_bak], capture_output=True, text=True)
+            self.assertNotEqual(r_bak_fail.returncode, 0)
+            self.assertEqual(target.read_bytes(), orig_bytes)
+            self.assertFalse(bak_tmp.exists())
+
+            # 4) Verify fails AFTER swap -> restores verified full backup cleanly!
+            cand_tmp.write_bytes(cand_bytes)
+            sh_verify_fail = sti._build_remote_map_swap_inner_bash(
+                remote_map_path=str(target),
+                remote_tmp=str(cand_tmp),
+                remote_bak=str(bak_tmp),
+                clean_app="cli_app",
+                latest_exists=True,
+                latest_sha=orig_sha,
+                candidate_sha256=cand_sha,
+                verify_cmd="false",
+                chown_cmd="true",
+                reader_check_cmd="true",
+            )
+            r_vfail = subprocess.run(["bash", "-c", sh_verify_fail], capture_output=True, text=True)
+            self.assertNotEqual(r_vfail.returncode, 0)
+            self.assertEqual(target.read_bytes(), orig_bytes)
+
+            # 5) Clean swap succeeds (`rc == 0`) and preserves non-target malformed entry verbatim!
+            cand_tmp.write_bytes(cand_bytes)
+            sh_ok = sti._build_remote_map_swap_inner_bash(
+                remote_map_path=str(target),
+                remote_tmp=str(cand_tmp),
+                remote_bak=str(bak_tmp),
+                clean_app="cli_app",
+                latest_exists=True,
+                latest_sha=orig_sha,
+                candidate_sha256=cand_sha,
+                verify_cmd="true",
+                chown_cmd="true",
+                reader_check_cmd="true",
+            )
+            r_ok = subprocess.run(["bash", "-c", sh_ok], capture_output=True, text=True)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertEqual(target.read_bytes(), cand_bytes)
+
+            # 6) Preserving non-target `{"img_v3_0299_orphan_src": "not_a_valid_key"}` verbatim AND
+            #    interleaved shared `map_file` clobber during `scp_writer` cannot corrupt SCP bytes or catalog!
+            merged = sti._build_authoritative_icon_map(
+                orig_payload,
+                target_app_id="cli_app",
+                pending_uploaded={"img_v3_02h9_22222222-3333-4444-5555-66666666666g": "img_v3_02187_new"},
+            )
+            self.assertEqual(
+                merged["cli_other"],
+                {"img_v3_0299_orphan_src": "not_a_valid_key"},
+            )
+
+            out_dir = root / "out"
+            ckpt_dir = root / "ckpt"
+            out_dir.mkdir()
+            ckpt_dir.mkdir()
+            k1 = "img_v3_02e1_11111111-2222-3333-4444-55555555555g"
+            k2 = "img_v3_02h9_22222222-3333-4444-5555-66666666666g"
+            (out_dir / f"{k1}.png").write_bytes(FAKE_PNG)
+            (out_dir / f"{k2}.png").write_bytes(FAKE_PNG)
+            presets_file = root / "presets.json"
+            pbytes = json.dumps(
+                {"result": [{"name": "组", "images": [{"key": k1, "description": "1"}, {"key": k2, "description": "2"}]}]}
+            ).encode("utf-8")
+            presets_file.write_bytes(pbytes)
+            pkeys_file = root / "pkeys.json"
+            pkbytes = json.dumps(sorted([k1, k2])).encode("utf-8")
+            pkeys_file.write_bytes(pkbytes)
+            pk_sha = hashlib.sha256(pkbytes).hexdigest()
+            lock_file = root / "lock.json"
+            lock_file.write_text(
+                json.dumps({"presetsSha256": hashlib.sha256(pbytes).hexdigest(), "totalGroups": 1, "totalItems": 2, "uniqueIcons": 2}),
+                encoding="utf-8",
+            )
+            sti.build_catalog(
+                out_dir=out_dir,
+                presets_file=presets_file,
+                lock_file=lock_file,
+                preset_keys_file=pkeys_file,
+                min_groups=1,
+                min_unique=2,
+            )
+            shared_map = root / "shared-map.json"
+            shared_map.write_text("{}", encoding="utf-8")
+            scp_copied_bytes: list[bytes] = []
+
+            def clobbering_scp(local_src: Path, _h: str, _k: str | None, _dst: str) -> None:
+                # Simulate another concurrent process clobbering `shared_map` BEFORE scp reads `local_src`!
+                shared_map.write_text('{"cli_app": {}}', encoding="utf-8")
+                scp_copied_bytes.append(local_src.read_bytes())
+
+            def race_ssh(_h: str, _k: str | None, cmd: str) -> str:
+                if "sha256sum " in cmd:
+                    return pk_sha
+                if "raw = p.read_bytes() if exists" in cmd:
+                    return json.dumps({"exists": True, "sha256": orig_sha, "map": orig_payload})
+                # Also clobber shared_map right after swap to verify catalog refresh still uses immutable candidate!
+                shared_map.write_text('{"cli_app": {}}', encoding="utf-8")
+                return "ok"
+
+            sti.upload_missing_icons_to_feishu(
+                out_dir=out_dir,
+                checkpoint_dir=ckpt_dir,
+                map_file=shared_map,
+                app_id="cli_app",
+                app_secret="sec",
+                concurrency=1,
+                interval_sec=0.0,
+                sleep_fn=lambda _: None,
+                token_fetcher=lambda *_: "tok",
+                image_uploader=lambda *_: (200, {"code": 0, "data": {"image_key": "img_v3_02187_new"}}),
+                remote_host="root@example",
+                remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                refresh_catalog_presets_file=presets_file,
+                refresh_catalog_lock_file=lock_file,
+                refresh_catalog_preset_keys_file=pkeys_file,
+                refresh_min_groups=1,
+                refresh_min_unique=2,
+                ssh_runner=race_ssh,
+                scp_writer=clobbering_scp,
+                cmd_runner=lambda *a, **kw: None,
+            )
+            self.assertEqual(len(scp_copied_bytes), 1)
+            uploaded_obj = json.loads(scp_copied_bytes[0].decode("utf-8"))
+            self.assertEqual(len(uploaded_obj["cli_app"]), 2)
+            self.assertEqual(uploaded_obj["cli_other"], {"img_v3_0299_orphan_src": "not_a_valid_key"})
+            cat_after = json.loads((out_dir / "catalog.json").read_text(encoding="utf-8"))
+            self.assertEqual(sorted(cat_after["primaryAppMappedKeys"]), sorted([k1, k2]))
 
     def test_08_upload_fail_fast_persists_completed_progress_and_resumes_only_delta(self) -> None:
         with tempfile.TemporaryDirectory() as td:

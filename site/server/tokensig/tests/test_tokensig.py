@@ -2860,6 +2860,32 @@ class TokenSigMonotonicTotalsTests(TestCase):
                             resolve_feishu_image_key("img_v3_0299_orphan_src", app_id="cli_app_b"),
                             "",
                         )
+
+                    # 12) Joint regression with sync_tokensig_icons._build_authoritative_icon_map:
+                    #     syncing another app preserves partial_bad_map entries verbatim so cross-app isolation never weakens!
+                    import sys
+
+                    scripts_dir = str(Path(__file__).resolve().parents[3] / "scripts")
+                    if scripts_dir not in sys.path:
+                        sys.path.insert(0, scripts_dir)
+                    import sync_tokensig_icons as sti
+
+                    synced_map = sti._build_authoritative_icon_map(
+                        json.loads(partial_bad_map.read_text(encoding="utf-8")),
+                        target_app_id="cli_app_b",
+                        pending_uploaded={"img_v3_02h9_preset_b": "img_v3_02187_app_b_owned"},
+                    )
+                    partial_bad_map.write_text(json.dumps(synced_map), encoding="utf-8")
+                    ts_services._ICON_MAP_CACHE = None
+                    with override_settings(TOKENSIG_ICON_MAP_FILE=partial_bad_map):
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_0299_orphan_src", app_id="cli_app_b"),
+                            "",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_preset_b", app_id="cli_app_b"),
+                            "img_v3_02187_app_b_owned",
+                        )
         finally:
             ts_services._BUNDLED_PRESET_CACHE = old_preset_cache
             ts_services._ICON_MAP_CACHE = old_map_cache
