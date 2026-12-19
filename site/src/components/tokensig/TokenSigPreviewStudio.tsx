@@ -105,7 +105,8 @@ export function TokenSigPreviewStudio({
     getCachedTokenSigIconCatalog() ? "ready" : "loading",
   );
   const [reloadNonce, setReloadNonce] = useState(0);
-  const [selectedGroupName, setSelectedGroupName] = useState<string>("本月热门");
+  const [pickedGroupName, setPickedGroupName] = useState<string | null>(null);
+  const [manualIconKey, setManualIconKey] = useState<string | null>(null);
 
   useEffect(() => {
     const forceReload = reloadNonce > 0;
@@ -138,9 +139,17 @@ export function TokenSigPreviewStudio({
     };
   }, [reloadNonce]);
 
+  const trimmedIconKey = iconKey.trim();
   const activeGroups = catalog ? catalog.groups : FALLBACK_ICON_GROUPS;
+  const matchedSavedGroup =
+    !pickedGroupName && trimmedIconKey
+      ? activeGroups.find((g) => g.images.some((i) => i.k === trimmedIconKey))
+      : undefined;
   const activeSelectedGroup =
-    activeGroups.find((g) => g.name === selectedGroupName) ??
+    (pickedGroupName
+      ? activeGroups.find((g) => g.name === pickedGroupName)
+      : matchedSavedGroup) ??
+    activeGroups.find((g) => g.name === "本月热门") ??
     activeGroups[0] ??
     null;
   const normalizedQuery = normalizeIconSearchText(iconQuery);
@@ -179,13 +188,13 @@ export function TokenSigPreviewStudio({
     [catalog],
   );
 
-  const trimmedIconKey = iconKey.trim();
-
-  // 当已保存新增分组图标且 catalog.json 尚在加载时，暂以默认链接图标占位，避免误请求 open.feishu.cn
+  // catalog 未就绪（loading 或 fallback）时，未知的已保存 Key 继续以默认图标占位，避免误请求 open.feishu.cn
   const canRenderPreviewImage =
     Boolean(trimmedIconKey) &&
     iconKeyValid &&
-    (isKnownHostedIcon(trimmedIconKey) || catalogState !== "loading");
+    (isKnownHostedIcon(trimmedIconKey) ||
+      catalogState === "ready" ||
+      (catalogState === "fallback" && manualIconKey === trimmedIconKey));
 
   const showPrimaryAppSyncNotice =
     catalogState === "ready" &&
@@ -204,11 +213,16 @@ export function TokenSigPreviewStudio({
   };
 
   const handleSelectGroup = (groupName: string) => {
-    setSelectedGroupName(groupName);
+    setPickedGroupName(groupName);
     if (iconQuery) {
       setIconQuery("");
       setSearchLimit(SEARCH_BATCH_SIZE);
     }
+  };
+
+  const handlePickPresetIcon = (nextKey: string) => {
+    setManualIconKey(null);
+    onChangeIconKey(nextKey);
   };
 
   const handleRetryCatalog = () => {
@@ -231,7 +245,7 @@ export function TokenSigPreviewStudio({
         className={`tokensig-icon-cell ${selected ? "is-selected" : ""}`}
         title={title}
         aria-label={ariaLabel}
-        onClick={() => onChangeIconKey(itemKey)}
+        onClick={() => handlePickPresetIcon(itemKey)}
       >
         <img
           className="tokensig-feishu-tint"
@@ -421,12 +435,12 @@ export function TokenSigPreviewStudio({
                 role="group"
                 aria-label="动图图标分组"
               >
-                {activeGroups.map((group) => {
+                {activeGroups.map((group, idx) => {
                   const isActive =
                     !normalizedQuery && activeSelectedGroup?.name === group.name;
                   return (
                     <button
-                      key={group.name}
+                      key={`${idx}-${group.name}`}
                       type="button"
                       aria-pressed={isActive}
                       className={`tokensig-group-chip ${isActive ? "is-active" : ""}`}
@@ -450,7 +464,7 @@ export function TokenSigPreviewStudio({
                     className={`tokensig-icon-cell ${trimmedIconKey === "" ? "is-selected" : ""}`}
                     title="默认飞书链接图标（不传 image_key）"
                     aria-label="默认飞书链接图标"
-                    onClick={() => onChangeIconKey("")}
+                    onClick={() => handlePickPresetIcon("")}
                   >
                     <DefaultLinkIcon />
                   </button>
@@ -537,7 +551,10 @@ export function TokenSigPreviewStudio({
               aria-invalid={!iconKeyValid}
               aria-describedby={!iconKeyValid ? "tokensig-icon-key-error" : undefined}
               value={iconKey}
-              onChange={(e) => onChangeIconKey(e.target.value)}
+              onChange={(e) => {
+                setManualIconKey(e.target.value.trim());
+                onChangeIconKey(e.target.value);
+              }}
               placeholder="点选上方动图自动填入，留空则使用默认链接图标，也可粘贴自定义 img_v3_*"
             />
           </div>
@@ -648,30 +665,21 @@ export function TokenSigPreviewStudio({
           </div>
 
           <div className="tokensig-metrics" aria-label="统计维度摘要">
-            <div className="tokensig-metric">
-              <span className="tokensig-metric-label">累计总计</span>
-              <strong className="tokensig-metric-val">
-                {formatTokens(activeTotals.all, unit)}
-              </strong>
-            </div>
-            <div className="tokensig-metric">
-              <span className="tokensig-metric-label">今日（上海）</span>
-              <strong className="tokensig-metric-val">
-                {formatTokens(activeTotals.today, unit)}
-              </strong>
-            </div>
-            <div className="tokensig-metric">
-              <span className="tokensig-metric-label">近 7 天</span>
-              <strong className="tokensig-metric-val">
-                {formatTokens(activeTotals.week, unit)}
-              </strong>
-            </div>
-            <div className="tokensig-metric">
-              <span className="tokensig-metric-label">本月累计</span>
-              <strong className="tokensig-metric-val">
-                {formatTokens(activeTotals.month, unit)}
-              </strong>
-            </div>
+            {(
+              [
+                ["累计总计", activeTotals.all],
+                ["今日（上海）", activeTotals.today],
+                ["近 7 天", activeTotals.week],
+                ["本月累计", activeTotals.month],
+              ] as const
+            ).map(([label, val]) => (
+              <div key={label} className="tokensig-metric">
+                <span className="tokensig-metric-label">{label}</span>
+                <strong className="tokensig-metric-val">
+                  {formatTokens(val, unit)}
+                </strong>
+              </div>
+            ))}
           </div>
 
           <div className="tokensig-form-actions">

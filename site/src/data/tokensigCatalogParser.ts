@@ -6,6 +6,7 @@ import type {
 } from "./tokensigIcons";
 
 const ICON_KEY_RE = /^img_[A-Za-z0-9_-]{8,100}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -22,13 +23,20 @@ export function parseTokenSigIconCatalog(
   }
 
   const extByKey = new Map<string, FeishuIconExt>();
+  const seenGroupNames = new Set<string>();
   const groups: FeishuIconGroup[] = [];
   let totalItems = 0;
 
   for (const rg of payload.groups) {
-    if (!isRecord(rg) || typeof rg.name !== "string" || !rg.name.trim()) {
+    if (!isRecord(rg) || typeof rg.name !== "string") {
       return null;
     }
+    const groupName = rg.name.trim();
+    if (!groupName || seenGroupNames.has(groupName)) {
+      return null;
+    }
+    seenGroupNames.add(groupName);
+
     if (!Array.isArray(rg.images) || !rg.images.length) {
       return null;
     }
@@ -48,44 +56,100 @@ export function parseTokenSigIconCatalog(
       });
       totalItems += 1;
     }
-    groups.push({ name: rg.name.trim(), images });
+    groups.push({ name: groupName, images });
   }
 
-  let primaryAppMappedKeys: readonly string[] | undefined;
   if (
-    "primaryAppMappedKeys" in payload &&
-    payload.primaryAppMappedKeys !== undefined
+    "totalGroups" in payload &&
+    payload.totalGroups !== undefined &&
+    payload.totalGroups !== groups.length
   ) {
-    if (!Array.isArray(payload.primaryAppMappedKeys)) return null;
+    return null;
+  }
+  if (
+    "totalItems" in payload &&
+    payload.totalItems !== undefined &&
+    payload.totalItems !== totalItems
+  ) {
+    return null;
+  }
+  if ("uniqueIcons" in payload && payload.uniqueIcons !== undefined) {
+    if (
+      typeof payload.uniqueIcons !== "number" ||
+      !Number.isInteger(payload.uniqueIcons) ||
+      payload.uniqueIcons !== extByKey.size
+    ) {
+      return null;
+    }
+  }
+
+  const hasPrimaryMeta =
+    ("primaryAppMappedKeys" in payload &&
+      payload.primaryAppMappedKeys !== undefined) ||
+    ("primaryAppId" in payload && payload.primaryAppId !== undefined) ||
+    ("primaryAppMapSha256" in payload &&
+      payload.primaryAppMapSha256 !== undefined);
+
+  let primaryAppId: string | undefined;
+  let primaryAppMappedKeys: readonly string[] | undefined;
+
+  if (hasPrimaryMeta) {
+    if (
+      typeof payload.primaryAppId !== "string" ||
+      !payload.primaryAppId.trim()
+    ) {
+      return null;
+    }
+    primaryAppId = payload.primaryAppId.trim();
+
+    if (!Array.isArray(payload.primaryAppMappedKeys)) {
+      return null;
+    }
+    const seenMapped = new Set<string>();
     const mapped: string[] = [];
     for (const entry of payload.primaryAppMappedKeys) {
-      if (typeof entry !== "string" || !ICON_KEY_RE.test(entry.trim())) {
+      if (
+        typeof entry !== "string" ||
+        entry !== entry.trim() ||
+        !ICON_KEY_RE.test(entry) ||
+        seenMapped.has(entry) ||
+        !extByKey.has(entry)
+      ) {
         return null;
       }
-      mapped.push(entry.trim());
+      seenMapped.add(entry);
+      mapped.push(entry);
     }
     primaryAppMappedKeys = mapped;
+
+    if (
+      "primaryAppMapSha256" in payload &&
+      payload.primaryAppMapSha256 !== undefined &&
+      (typeof payload.primaryAppMapSha256 !== "string" ||
+        !SHA256_HEX_RE.test(payload.primaryAppMapSha256.trim()))
+    ) {
+      return null;
+    }
   }
 
-  const primaryAppId =
-    typeof payload.primaryAppId === "string" && payload.primaryAppId.trim()
-      ? payload.primaryAppId.trim()
-      : undefined;
-
-  const uniqueIcons =
-    typeof payload.uniqueIcons === "number" &&
-    Number.isInteger(payload.uniqueIcons) &&
-    payload.uniqueIcons > 0
-      ? payload.uniqueIcons
-      : extByKey.size;
-
   return {
-    version: typeof payload.version === "number" ? payload.version : 1,
+    version:
+      typeof payload.version === "number" && Number.isInteger(payload.version)
+        ? payload.version
+        : 1,
     totalGroups: groups.length,
     totalItems,
-    uniqueIcons,
+    uniqueIcons: extByKey.size,
     ...(primaryAppId ? { primaryAppId } : {}),
     ...(primaryAppMappedKeys !== undefined ? { primaryAppMappedKeys } : {}),
     groups,
   };
+}
+
+export async function resolveCatalogResponse(
+  resPromise: Promise<Response>,
+): Promise<TokenSigIconCatalog | null> {
+  const res = await resPromise;
+  if (!res || typeof res.ok !== "boolean" || !res.ok) return null;
+  return parseTokenSigIconCatalog(await res.json());
 }

@@ -231,12 +231,10 @@ export async function loadTokenSigIconCatalog(options?: {
       const fetchPromise = fetch(`${base}/catalog.json`, {
         signal: ctrl.signal,
       });
-      const [res, { parseTokenSigIconCatalog }] = await Promise.all([
-        fetchPromise,
-        import("./tokensigCatalogParser"),
-      ]);
-      if (!res || typeof res.ok !== "boolean" || !res.ok) return null;
-      const parsed = parseTokenSigIconCatalog(await res.json());
+      const { resolveCatalogResponse } = await import(
+        "./tokensigCatalogParser"
+      );
+      const parsed = await resolveCatalogResponse(fetchPromise);
       if (!parsed) return null;
       if (requestSeqByBase.get(base) === seq) {
         registerHostedIconGroups(parsed.groups);

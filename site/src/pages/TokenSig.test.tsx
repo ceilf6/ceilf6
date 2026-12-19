@@ -20,6 +20,7 @@ import {
   SEARCH_BATCH_SIZE,
   buildFeishuIconUrl,
   isKnownHostedIcon,
+  loadTokenSigIconCatalog,
   resetTokenSigIconCatalogForTests,
   resolveTokenSigIconsBaseUrl,
 } from "../data/tokensigIcons";
@@ -1111,7 +1112,68 @@ describe("TokenSig 飞书签名工坊页", () => {
     );
   });
 
-  it("异步加载 71 组 catalog.json：单组按需挂载、加载期防外链抖动、纯分组名跨组 120 项分批检索、主应用未映射提示与失败重试恢复", async () => {
+  it("parseTokenSigIconCatalog 对齐 S1 validate_catalog_data fail-closed 契约：拒绝计数失配、重复分组名与非法映射元数据", async () => {
+    const validKeyA = "img_v3_02e1_cf42a888-b257-4f5a-9ad7-22317623e75g";
+    const validKeyB = "img_v3_02h9_shinchan_item_0001";
+    const outsideKey = "img_v3_02zz_not_in_catalog_9999";
+
+    const baseValid = {
+      version: 1,
+      totalGroups: 2,
+      totalItems: 2,
+      uniqueIcons: 2,
+      primaryAppId: "cli_ab9d1f88e2381d07",
+      primaryAppMappedKeys: [validKeyA],
+      primaryAppMapSha256: "a".repeat(64),
+      groups: [
+        { name: "本月热门", images: [{ k: validKeyA, d: "TOP 1", e: "png" }] },
+        { name: "蜡笔小新", images: [{ k: validKeyB, d: "#1", e: "gif" }] },
+      ],
+    };
+
+    const malformedPayloads: unknown[] = [
+      // uniqueIcons 与实际唯一图标数不一致
+      { ...baseValid, uniqueIcons: 999 },
+      // totalGroups 与 groups.length 不一致
+      { ...baseValid, totalGroups: 3 },
+      // totalItems 与总条目数不一致
+      { ...baseValid, totalItems: 5 },
+      // 重复分组名
+      {
+        ...baseValid,
+        groups: [
+          { name: "本月热门", images: [{ k: validKeyA, d: "TOP 1", e: "png" }] },
+          { name: "本月热门", images: [{ k: validKeyB, d: "#1", e: "gif" }] },
+        ],
+      },
+      // 含 primaryAppMappedKeys 但缺有效 primaryAppId
+      { ...baseValid, primaryAppId: "   " },
+      // 含 primaryAppId 但 primaryAppMappedKeys 非数组
+      { ...baseValid, primaryAppMappedKeys: undefined },
+      // primaryAppMappedKeys 含重复 Key
+      { ...baseValid, primaryAppMappedKeys: [validKeyA, validKeyA] },
+      // primaryAppMappedKeys 含不在 catalog groups 内的 Key
+      { ...baseValid, primaryAppMappedKeys: [outsideKey] },
+      // primaryAppMapSha256 非 64 位小写十六进制
+      { ...baseValid, primaryAppMapSha256: "invalid-sha" },
+    ];
+
+    for (const badPayload of malformedPayloads) {
+      resetTokenSigIconCatalogForTests();
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse(badPayload));
+      const res = await loadTokenSigIconCatalog({ forceReload: true });
+      expect(res).toBeNull();
+      vi.restoreAllMocks();
+    }
+
+    resetTokenSigIconCatalogForTests();
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse(baseValid));
+    const okCatalog = await loadTokenSigIconCatalog({ forceReload: true });
+    expect(okCatalog?.uniqueIcons).toBe(2);
+    expect(isKnownHostedIcon(validKeyB)).toBe(true);
+  });
+
+  it("异步加载 71 组 catalog.json：加载期与 503 回退态均防外链抖动、自动定位已存图标分组、真正跨组检索去重分批与失败重试恢复", async () => {
     const savedNewKey = "img_v3_02h9_shinchan_item_0001";
     const mappedLegacyKey = "img_v3_02e1_cf42a888-b257-4f5a-9ad7-22317623e75g";
     const customTenantKey = "img_v3_custom_tenant_only_99999";
@@ -1124,20 +1186,31 @@ describe("TokenSig 飞书签名工坊页", () => {
       d: `#${idx + 1}`,
       e: idx === 0 ? ("gif" as const) : ("png" as const),
     }));
+    // 扩展分组1 额外复用 mappedLegacyKey，构造跨组重复图标以检验跨组检索去重（totalItems=221, uniqueIcons=220）
     const otherGroups = Array.from({ length: 69 }, (_, idx) => ({
       name: `扩展分组${idx + 1}`,
-      images: [
-        {
-          k: `img_v3_02lk_extra_group_${String(idx + 1).padStart(4, "0")}`,
-          d: `扩展描述${idx + 1}`,
-          e: "png" as const,
-        },
-      ],
+      images:
+        idx === 0
+          ? [
+              { k: mappedLegacyKey, d: "跨组复用热门图标", e: "png" as const },
+              {
+                k: `img_v3_02lk_extra_group_${String(idx + 1).padStart(4, "0")}`,
+                d: `扩展描述${idx + 1}`,
+                e: "png" as const,
+              },
+            ]
+          : [
+              {
+                k: `img_v3_02lk_extra_group_${String(idx + 1).padStart(4, "0")}`,
+                d: `扩展描述${idx + 1}`,
+                e: "png" as const,
+              },
+            ],
     }));
     const mockCatalog = {
       version: 1,
       totalGroups: 71,
-      totalItems: 1 + 150 + 69,
+      totalItems: 1 + 150 + 70,
       uniqueIcons: 220,
       primaryAppId: "cli_ab9d1f88e2381d07",
       primaryAppMappedKeys: [mappedLegacyKey],
@@ -1205,15 +1278,19 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(previewCard.querySelector("img.tokensig-feishu-tint")).toBeNull();
     expect(previewCard.querySelector("svg.tokensig-default-link-svg")).not.toBeNull();
 
-    // 2) 首次模拟 catalog.json 加载失败（503）-> 优雅回退 24 款内置精选并展示「重试加载」按钮
+    // 2) 首次模拟 catalog.json 加载失败（503）-> 优雅回退 24 款内置精选并展示「重试加载」，
+    //    且回退态下未知的已保存 Key 仍保持 DefaultLinkIcon 占位，绝不跳去请求 open.feishu.cn！
     await act(async () => {
       resolveCatalog(new Response("Unavailable", { status: 503 }));
     });
     const fallbackBanner = await screen.findByTestId("tokensig-catalog-fallback");
     expect(fallbackBanner).toHaveTextContent("24");
+    expect(previewCard.querySelector("img.tokensig-feishu-tint")).toBeNull();
+    expect(previewCard.querySelector("svg.tokensig-default-link-svg")).not.toBeNull();
     const retryCatalogBtn = screen.getByRole("button", { name: "重试加载" });
 
-    // 3) 点击「重试加载」成功后：71 个分组就绪，预览卡片立即切换为自托管 /tokensig-icons/*.gif！
+    // 3) 点击「重试加载」成功后：71 个分组就绪，预览卡片立即切换为自托管 /tokensig-icons/*.gif，
+    //    且自动定位到已保存图标所属的「蜡笔小新」分组（挂载 150 张并高亮当前项）！
     await user.click(retryCatalogBtn);
     expect(await screen.findByRole("tab", { name: /动图图标（220）/ })).toBeInTheDocument();
     expect(screen.queryByTestId("tokensig-catalog-fallback")).toBeNull();
@@ -1221,6 +1298,12 @@ describe("TokenSig 飞书签名工坊页", () => {
     expect(loadedPreviewImg?.getAttribute("src")).toBe(
       `/tokensig-icons/${savedNewKey}.gif`,
     );
+    const gallery = screen.getByTestId("tokensig-icon-gallery");
+    expect(screen.getByRole("button", { name: /^蜡笔小新/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(gallery.querySelectorAll("img.tokensig-feishu-tint").length).toBe(150);
 
     // 4) 该新增预设图标尚未在 primaryAppMappedKeys 中 -> 显示主应用未同步提示 + 常驻企业自建应用隔离说明
     expect(screen.getByTestId("tokensig-icon-sync-notice")).toHaveTextContent(
@@ -1230,25 +1313,32 @@ describe("TokenSig 飞书签名工坊页", () => {
       "app_id",
     );
 
-    // 5) 默认仅挂载当前激活分组（「本月热门」1 张），切换到「蜡笔小新」仅挂载该分组 150 张
-    const gallery = screen.getByTestId("tokensig-icon-gallery");
+    // 5) 手动切换到仅 1 张图的「本月热门」分组后，仅按需挂载该分组的 1 张图标
+    await user.click(screen.getByRole("button", { name: /^本月热门/ }));
+    expect(screen.getByRole("button", { name: /^本月热门/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
     expect(gallery.querySelectorAll("img.tokensig-feishu-tint").length).toBe(1);
-    await user.click(screen.getByRole("button", { name: /^蜡笔小新/ }));
-    expect(gallery.querySelectorAll("img.tokensig-feishu-tint").length).toBe(150);
 
-    // 6) 搜索纯分组名「蜡笔小新」（组内条目描述仅为 #1..#150）或公共前缀「img_v3_」：
-    //    首批严格限制挂载 SEARCH_BATCH_SIZE (120) 项，点击「加载更多」展开剩余 30 项！
+    // 6) 在当前激活分组为「本月热门」（不匹配查询词）的状态下执行真正跨组检索：
+    //    a) 搜索带中文空格的纯分组名「蜡 笔 小 新」（组内条目描述仅为 #1..#150）：首批 120 项，加载更多后 150 项
     expect(SEARCH_BATCH_SIZE).toBe(120);
     const filterInput = screen.getByLabelText("图标过滤");
-    fireEvent.change(filterInput, { target: { value: "蜡笔小新" } });
+    fireEvent.change(filterInput, { target: { value: "蜡 笔 小 新" } });
     expect(gallery.querySelectorAll("img.tokensig-feishu-tint").length).toBe(120);
-    const loadMoreBtn = screen.getByRole("button", { name: /加载更多/ });
-    await user.click(loadMoreBtn);
+    await user.click(screen.getByRole("button", { name: /加载更多（剩余 30 项）/ }));
     expect(gallery.querySelectorAll("img.tokensig-feishu-tint").length).toBe(150);
 
-    // 7) 选中已映射的旧图标时不展示未同步警告；输入真实企业自有自定义 Key 时回落至 open.feishu.cn
+    //    b) 搜索公共前缀「img_v3_」（横跨全部 71 组共 221 条记录，其中 mappedLegacyKey 跨两组重复）：
+    //       去重后总计应严格为 220 项（首批 120 项，剩余 100 项，点击加载更多后挂载 220 项而非 221 项）
+    fireEvent.change(filterInput, { target: { value: "img_v3_" } });
+    expect(gallery.querySelectorAll("img.tokensig-feishu-tint").length).toBe(120);
+    await user.click(screen.getByRole("button", { name: /加载更多（剩余 100 项）/ }));
+    expect(gallery.querySelectorAll("img.tokensig-feishu-tint").length).toBe(220);
+
+    // 7) 清空检索回到「本月热门」，选中已映射旧图标时不展示未同步警告；输入真实企业自有自定义 Key 时回落至 open.feishu.cn
     fireEvent.change(filterInput, { target: { value: "" } });
-    await user.click(screen.getByRole("button", { name: /^本月热门/ }));
     await user.click(screen.getByRole("button", { name: /动图图标 TOP 1/ }));
     expect(screen.queryByTestId("tokensig-icon-sync-notice")).toBeNull();
 
