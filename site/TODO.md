@@ -6,7 +6,7 @@
 
 ## 1. tokenSig 动图图标库全量扩容与静态资源解耦
 
-- **状态**：进行中（S1 源站独立目录 `/var/www/wangjinghong-icons/` + Nginx `/tokensig-icons/` + 后端 fail-closed 应用级隔离已上线；S2a 前端 71 分组异步 `catalog.json` 工作台已接入，待 S2b 迁出 `site/public/tokensig-icons/` 历史二进制收尾；运维手册见 [`site/deploy/README.md` 第 7 节](deploy/README.md)）
+- **状态**：已完成（S1 源站独立目录 `/var/www/wangjinghong-icons/` + Nginx `/tokensig-icons/` + 后端 fail-closed 应用级隔离、S2a 前端 71 分组异步 `catalog.json` 工作台、S2b `site/public/tokensig-icons/` 95 个存量二进制迁出均已合入上线；站主后续补充主应用差集 `image_key` 增量上传运维口令见 [`site/deploy/README.md` 第 7 节](deploy/README.md)）
 - **关联决策**：[ADR-0010 大型静态资源托管边界（ECS 独立目录 vs 对象存储桶）](../docs/adr/0010-large-static-assets-ecs-dir-vs-object-storage.md)
 
 ### 背景与现状

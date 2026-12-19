@@ -19,7 +19,14 @@ test("sync_tokensig_icons.py Python 单元测试套件全绿", () => {
   );
 });
 
-test("tokensigIcons.ts 保持紧凑、目录解析器独立分包且全量 71 组清单未打入全站主入口包", () => {
+test("tokensigIcons.ts 保持紧凑、存量二进制目录已迁出 Git、目录解析器独立分包且全量 71 组清单未打入全站主入口包", () => {
+  const legacyPublicIconsDir = resolve(SITE_DIR, "public", "tokensig-icons");
+  assert.equal(
+    existsSync(legacyPublicIconsDir),
+    false,
+    "site/public/tokensig-icons 应已按 ADR-0010 迁出 Git 仓库，由源站 /var/www/wangjinghong-icons/ 与本地代理统一承接",
+  );
+
   const iconsModulePath = resolve(SITE_DIR, "src", "data", "tokensigIcons.ts");
   const iconsModuleBytes = statSync(iconsModulePath).size;
   assert.ok(
