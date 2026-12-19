@@ -237,7 +237,47 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
         # Idempotent re-application
         self.assertEqual(sti.patch_nginx_snippet_text(patched), patched)
 
-        # Transactional rollback test when post-reload origin verification fails
+        # Template file site/deploy/nginx-wangjinghong.conf marker block must match NGINX_TOKENSIG_BLOCK byte-for-byte
+        deploy_tpl = (SITE_DIR / "deploy" / "nginx-wangjinghong.conf").read_text(encoding="utf-8")
+        self.assertIn(sti.NGINX_MARKER_BEGIN, deploy_tpl)
+        self.assertIn(sti.NGINX_MARKER_END, deploy_tpl)
+        start_idx = deploy_tpl.index(sti.NGINX_MARKER_BEGIN)
+        end_idx = deploy_tpl.index(sti.NGINX_MARKER_END) + len(sti.NGINX_MARKER_END)
+        self.assertEqual(deploy_tpl[start_idx:end_idx], sti.NGINX_TOKENSIG_BLOCK)
+
+        # Readiness polling: 2 transient false probes during worker HUP reload followed by ready -> succeeds without rollback!
+        probe_attempts = {"n": 0}
+        verify_kwargs_seen: dict[str, object] = {}
+        ok_calls: list[str] = []
+
+        def flaky_prober() -> bool:
+            probe_attempts["n"] += 1
+            return probe_attempts["n"] >= 3
+
+        def ok_ssh(remote_host: str, ssh_key: str | None, remote_cmd: str) -> str:
+            ok_calls.append(remote_cmd)
+            if "cat /etc/nginx/snippets/wangjinghong-api.conf" in remote_cmd:
+                return original
+            return "ok"
+
+        res = sti.transactional_patch_nginx_snippet(
+            remote_host="root@example",
+            ssh_key="/tmp/fake_key",
+            origin_ip="203.0.113.10",
+            legacy_manifest=[],
+            sleep_fn=lambda _: None,
+            readiness_prober=flaky_prober,
+            ssh_runner=ok_ssh,
+            scp_writer=lambda *a, **kw: ok_calls.append("scp_write"),
+            verifier=lambda **kw: (verify_kwargs_seen.update(kw), {"ok": True})[1],
+        )
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(probe_attempts["n"], 3)
+        self.assertTrue(verify_kwargs_seen.get("check_all_icons"))
+        self.assertTrue(verify_kwargs_seen.get("check_api_health"))
+        self.assertFalse(any(".rollback" in c for c in ok_calls))
+
+        # Transactional rollback test when post-reload origin verification fails (e.g. non-first new icon 404)
         calls: list[str] = []
 
         def fake_ssh(remote_host: str, ssh_key: str | None, remote_cmd: str) -> str:
@@ -252,9 +292,11 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 ssh_key="/tmp/fake_key",
                 origin_ip="203.0.113.10",
                 legacy_manifest=[],
+                sleep_fn=lambda _: None,
+                readiness_prober=lambda: True,
                 ssh_runner=fake_ssh,
                 scp_writer=lambda *a, **kw: calls.append("scp_write"),
-                verifier=lambda **kw: (_ for _ in ()).throw(RuntimeError("origin 404 on legacy icon")),
+                verifier=lambda **kw: (_ for _ in ()).throw(RuntimeError("origin 404 on non-first new icon")),
             )
         joined = "\n".join(calls)
         self.assertIn("cp -p", joined)
@@ -309,31 +351,36 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 cmd_runner=lambda argv, **kw: transferred_cmds.append(list(argv)),
             )
             self.assertTrue(len(transferred_cmds) >= 2)
+            for cmd in transferred_cmds:
+                self.assertIn("--chown=root:root", cmd)
             flat = " ".join(" ".join(c) for c in transferred_cmds)
             self.assertNotIn("presets-raw.json", flat)
             self.assertNotIn("upload-checkpoint.json", flat)
 
-    def test_06_verify_public_catalog_and_404_no_immutable_cache(self) -> None:
+    def test_06_verify_public_catalog_all_icons_and_404_no_immutable_cache(self) -> None:
         k_png = "img_v3_02e1_11111111-2222-3333-4444-55555555555g"
         k_gif = "img_v3_02e1_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeeg"
+        k_tail = "img_v3_02h9_99999999-8888-7777-6666-55555555555g"
         catalog_payload = {
             "version": 1,
             "totalGroups": 1,
-            "totalItems": 2,
-            "uniqueIcons": 2,
+            "totalItems": 3,
+            "uniqueIcons": 3,
             "primaryAppId": "cli_primary",
-            "primaryAppMappedKeys": [k_png, k_gif],
+            "primaryAppMappedKeys": [k_png, k_gif, k_tail],
             "groups": [
                 {
                     "name": "本月热门",
                     "images": [
                         {"k": k_png, "d": "TOP 1", "e": "png"},
                         {"k": k_gif, "d": "TOP 2", "e": "gif"},
+                        {"k": k_tail, "d": "TOP 3", "e": "png"},
                     ],
                 }
             ],
         }
         leak_immutable_on_404 = {"enabled": False}
+        fail_tail_icon = {"enabled": False}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt: str, *args: object) -> None:
@@ -348,7 +395,20 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.end_headers()
                     self.wfile.write(body)
+                elif self.path == "/api/me/":
+                    body = json.dumps({"user": None}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
                 elif self.path == f"/tokensig-icons/{k_png}.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(FAKE_PNG)
+                elif self.path == f"/tokensig-icons/{k_tail}.png" and not fail_tail_icon["enabled"]:
                     self.send_response(200)
                     self.send_header("Content-Type", "image/png")
                     self.send_header("Cache-Control", "public, max-age=31536000, immutable")
@@ -380,13 +440,48 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                     base_url=base_url,
                     legacy_items=legacy,
                     strict_headers=True,
+                    check_all_icons=True,
+                    check_api_health=True,
                     min_groups=1,
-                    min_unique=2,
-                    expect_primary_mapped_count=2,
+                    min_unique=3,
+                    expect_primary_mapped_count=3,
                 )
                 self.assertEqual(summary["legacy_checked"], 2)
                 self.assertEqual(summary["legacy_gif_checked"], 1)
+                self.assertEqual(summary["total_icons_checked"], 3)
                 self.assertTrue(summary["not_found_cache_clean"])
+
+                # Non-first non-legacy icon returning 404 MUST fail check_all_icons=True (and trigger Nginx rollback!)
+                fail_tail_icon["enabled"] = True
+                with self.assertRaises(ValueError):
+                    sti.verify_public_catalog(
+                        base_url=base_url,
+                        legacy_items=legacy,
+                        strict_headers=True,
+                        check_all_icons=True,
+                        min_groups=1,
+                        min_unique=3,
+                    )
+                rb_calls: list[str] = []
+                with self.assertRaises(RuntimeError):
+                    sti.transactional_patch_nginx_snippet(
+                        remote_host="root@example",
+                        ssh_key=None,
+                        origin_ip="",
+                        legacy_manifest=legacy,
+                        base_url=base_url,
+                        min_groups=1,
+                        min_unique=3,
+                        sleep_fn=lambda _: None,
+                        readiness_prober=lambda: True,
+                        ssh_runner=lambda _h, _k, cmd: (
+                            rb_calls.append(cmd),
+                            "location ^~ /api/ {}\n" if "cat " in cmd else "ok",
+                        )[1],
+                        scp_writer=lambda *a, **kw: rb_calls.append("scp"),
+                    )
+                self.assertTrue(any(".rollback" in c for c in rb_calls))
+                fail_tail_icon["enabled"] = False
 
                 # Expect mapped count mismatch fails
                 with self.assertRaises(ValueError):
@@ -395,7 +490,7 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                         legacy_items=legacy,
                         strict_headers=True,
                         min_groups=1,
-                        min_unique=2,
+                        min_unique=3,
                         expect_primary_mapped_count=99,
                     )
 
@@ -407,12 +502,12 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                         legacy_items=legacy,
                         strict_headers=True,
                         min_groups=1,
-                        min_unique=2,
+                        min_unique=3,
                     )
             finally:
                 httpd.shutdown()
 
-    def test_07_feishu_incremental_upload_backoff_token_refresh_and_remote_verify(self) -> None:
+    def test_07_feishu_incremental_upload_remote_merge_systemd_run_and_catalog_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             out_dir = root / "out"
@@ -424,32 +519,74 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             k_new2 = "img_v3_02lk_33333333-4444-5555-6666-77777777777g"
             for k in (k_done, k_new1, k_new2):
                 (out_dir / f"{k}.png").write_bytes(FAKE_PNG)
-            (out_dir / "catalog.json").write_text(
+
+            presets_raw = {
+                "result": [
+                    {
+                        "name": "组",
+                        "images": [
+                            {"key": k_done, "description": "1"},
+                            {"key": k_new1, "description": "2"},
+                            {"key": k_new2, "description": "3"},
+                        ],
+                    }
+                ]
+            }
+            presets_file = root / "presets-raw.json"
+            presets_bytes = json.dumps(presets_raw, ensure_ascii=False).encode("utf-8")
+            presets_file.write_bytes(presets_bytes)
+            preset_keys_file = root / "preset_keys.json"
+            preset_keys_bytes = json.dumps(sorted([k_done, k_new1, k_new2])).encode("utf-8")
+            preset_keys_file.write_bytes(preset_keys_bytes)
+            preset_sha = hashlib.sha256(preset_keys_bytes).hexdigest()
+            lock_file = root / "lock.json"
+            lock_file.write_text(
                 json.dumps(
                     {
-                        "version": 1,
+                        "presetsSha256": hashlib.sha256(presets_bytes).hexdigest(),
                         "totalGroups": 1,
                         "totalItems": 3,
                         "uniqueIcons": 3,
-                        "groups": [
-                            {
-                                "name": "组",
-                                "images": [
-                                    {"k": k_done, "d": "1", "e": "png"},
-                                    {"k": k_new1, "d": "2", "e": "png"},
-                                    {"k": k_new2, "d": "3", "e": "png"},
-                                ],
-                            }
-                        ],
                     }
                 ),
                 encoding="utf-8",
             )
-            map_file = root / "map.json"
-            map_file.write_text(
+            legacy_file = root / "legacy.json"
+            legacy_file.write_text(json.dumps([{"k": k_done, "e": "png"}]), encoding="utf-8")
+
+            # Initial catalog built from stale map (only 1 mapped key)
+            stale_map_file = root / "map.json"
+            stale_map_file.write_text(
                 json.dumps({"cli_app": {k_done: "img_v3_02187_existing"}}),
                 encoding="utf-8",
             )
+            initial_cat = sti.build_catalog(
+                out_dir=out_dir,
+                presets_file=presets_file,
+                lock_file=lock_file,
+                preset_keys_file=preset_keys_file,
+                legacy_manifest_file=legacy_file,
+                icon_map_file=stale_map_file,
+                primary_app_id="cli_app",
+                min_groups=1,
+                min_unique=3,
+            )
+            self.assertEqual(initial_cat["primaryAppMappedKeys"], [k_done])
+
+            # Remote live map ALSO has another tenant app (`cli_other_app`) + `_preset_keys`,
+            # AND during upload another operator concurrently adds `cli_third_concurrent`!
+            remote_initial_obj = {
+                "_preset_keys": ["img_v3_02zz_remote_dynamic"],
+                "cli_app": {k_done: "img_v3_02187_existing"},
+                "cli_other_app": {"img_v3_02e1_other_src01": "img_v3_02999_other_target01"},
+            }
+            remote_concurrent_obj = {
+                "_preset_keys": ["img_v3_02zz_remote_dynamic"],
+                "cli_app": {k_done: "img_v3_02187_existing"},
+                "cli_other_app": {"img_v3_02e1_other_src01": "img_v3_02999_other_target01"},
+                "cli_third_concurrent": {"img_v3_02e1_third_src01": "img_v3_02888_third_target01"},
+            }
+            snapshot_fetches = {"n": 0}
 
             token_calls = {"count": 0}
             upload_attempts: dict[str, int] = {}
@@ -462,19 +599,35 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 cnt = upload_attempts.get(icon_key, 0) + 1
                 upload_attempts[icon_key] = cnt
                 if icon_key == k_new1 and cnt == 1:
-                    # Simulate rate-limit 429 first
                     return 429, {"code": 99991400, "msg": "rate limit"}
                 if icon_key == k_new2 and cnt == 1:
-                    # Simulate expired tenant_access_token
                     return 200, {"code": 99991663, "msg": "token expired"}
                 return 200, {"code": 0, "data": {"image_key": f"img_v3_02187_owned_{icon_key[-4:]}"}}
 
             remote_cmds: list[str] = []
+            rsync_cmds: list[list[str]] = []
+
+            def fake_ssh(_h: str, _k: str | None, cmd: str) -> str:
+                remote_cmds.append(cmd)
+                if "sha256sum " in cmd:
+                    return preset_sha
+                if "hashlib.sha256(raw).hexdigest()" in cmd and "print(json.dumps(" in cmd:
+                    snapshot_fetches["n"] += 1
+                    obj = remote_initial_obj if snapshot_fetches["n"] == 1 else remote_concurrent_obj
+                    raw = json.dumps(obj).encode("utf-8")
+                    return json.dumps(
+                        {
+                            "exists": True,
+                            "sha256": hashlib.sha256(raw).hexdigest(),
+                            "map": obj,
+                        }
+                    )
+                return "ok"
 
             result_map = sti.upload_missing_icons_to_feishu(
                 out_dir=out_dir,
                 checkpoint_dir=ckpt_dir,
-                map_file=map_file,
+                map_file=stale_map_file,
                 app_id="cli_app",
                 app_secret="sec_test",
                 concurrency=1,
@@ -486,23 +639,113 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 remote_host="root@example",
                 ssh_key=None,
                 remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
-                ssh_runner=lambda _h, _k, cmd: (remote_cmds.append(cmd), "ok")[1],
+                refresh_catalog_presets_file=presets_file,
+                refresh_catalog_lock_file=lock_file,
+                refresh_catalog_preset_keys_file=preset_keys_file,
+                refresh_catalog_legacy_manifest=legacy_file,
+                refresh_min_groups=1,
+                refresh_min_unique=3,
+                ssh_runner=fake_ssh,
                 scp_writer=lambda *a, **kw: remote_cmds.append("scp_map_tmp"),
+                cmd_runner=lambda argv, **kw: rsync_cmds.append(list(argv)),
             )
 
             self.assertNotIn(k_done, upload_attempts)
             self.assertEqual(upload_attempts[k_new1], 2)
             self.assertEqual(upload_attempts[k_new2], 2)
             self.assertGreaterEqual(token_calls["count"], 2)
+            # Preserved remote other apps, _preset_keys, AND concurrent addition!
             self.assertEqual(len(result_map["cli_app"]), 3)
-            # Local --map-file must be atomically updated too
-            saved_local = json.loads(map_file.read_text(encoding="utf-8"))
-            self.assertEqual(len(saved_local["cli_app"]), 3)
-            # Remote replacement must set 0644, test www-data read, and verify Django resolution
+            self.assertIn("cli_other_app", result_map)
+            self.assertIn("cli_third_concurrent", result_map)
+            self.assertEqual(result_map["_preset_keys"], ["img_v3_02zz_remote_dynamic"])
+
+            # Refreshed catalog.json MUST now list all 3 primaryAppMappedKeys and be rsynced!
+            refreshed_catalog = json.loads((out_dir / "catalog.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(refreshed_catalog["primaryAppMappedKeys"]), 3)
+            self.assertGreaterEqual(len(rsync_cmds), 2)
+
+            # Remote Django verification MUST use systemd-run EnvironmentFile= and NEVER shell-source server.env
             joined_remote = "\n".join(remote_cmds)
-            self.assertIn("chmod 0644", joined_remote)
-            self.assertIn("www-data", joined_remote)
+            self.assertIn("systemd-run", joined_remote)
+            self.assertIn("EnvironmentFile=/etc/wangjinghong/server.env", joined_remote)
+            self.assertNotIn(". /etc/wangjinghong/server.env", joined_remote)
+            self.assertIn("flock -w 30", joined_remote)
             self.assertIn("resolve_feishu_image_key", joined_remote)
+
+    def test_08_upload_fail_fast_persists_completed_progress_and_resumes_only_delta(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "out"
+            ckpt_dir = root / "ckpt"
+            out_dir.mkdir()
+            ckpt_dir.mkdir()
+            keys = [f"img_v3_02h9_test_batch_{idx:04d}" for idx in range(10)]
+            for k in keys:
+                (out_dir / f"{k}.png").write_bytes(FAKE_PNG)
+            (out_dir / "catalog.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "totalGroups": 1,
+                        "totalItems": 10,
+                        "uniqueIcons": 10,
+                        "groups": [{"name": "组", "images": [{"k": k, "d": k, "e": "png"} for k in keys]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            map_file = root / "map.json"
+            map_file.write_text("{}", encoding="utf-8")
+
+            # Run 1: concurrency=1, checkpoint_every=20, 4th icon (index 3) fails fatally.
+            # Must stop immediately after index 3 (4 upload calls total, NOT 10!) AND persist icons 0..2!
+            calls_run1: list[str] = []
+
+            def fail_on_fourth(_tok: str, icon_k: str, _p: Path) -> tuple[int, dict[str, object]]:
+                calls_run1.append(icon_k)
+                if icon_k == keys[3]:
+                    return 400, {"code": 234001, "msg": "fatal simulated error on 4th"}
+                return 200, {"code": 0, "data": {"image_key": f"img_v3_02187_ok_{icon_k[-4:]}"}}
+
+            with self.assertRaises(RuntimeError):
+                sti.upload_missing_icons_to_feishu(
+                    out_dir=out_dir,
+                    checkpoint_dir=ckpt_dir,
+                    map_file=map_file,
+                    app_id="cli_resume",
+                    app_secret="sec",
+                    concurrency=1,
+                    interval_sec=0.0,
+                    checkpoint_every=20,
+                    sleep_fn=lambda _: None,
+                    token_fetcher=lambda *_: "tok",
+                    image_uploader=fail_on_fourth,
+                )
+            self.assertEqual(calls_run1, keys[:4])
+            saved_mid = json.loads(map_file.read_text(encoding="utf-8"))
+            self.assertEqual(sorted(saved_mid["cli_resume"].keys()), keys[:3])
+
+            # Run 2: resumes and ONLY uploads remaining 7 keys (keys[3:])!
+            calls_run2: list[str] = []
+            res_final = sti.upload_missing_icons_to_feishu(
+                out_dir=out_dir,
+                checkpoint_dir=ckpt_dir,
+                map_file=map_file,
+                app_id="cli_resume",
+                app_secret="sec",
+                concurrency=2,
+                interval_sec=0.0,
+                checkpoint_every=5,
+                sleep_fn=lambda _: None,
+                token_fetcher=lambda *_: "tok",
+                image_uploader=lambda _t, icon_k, _p: (
+                    calls_run2.append(icon_k),
+                    (200, {"code": 0, "data": {"image_key": f"img_v3_02187_ok_{icon_k[-4:]}"}}),
+                )[1],
+            )
+            self.assertEqual(sorted(calls_run2), keys[3:])
+            self.assertEqual(len(res_final["cli_resume"]), 10)
 
 
 if __name__ == "__main__":

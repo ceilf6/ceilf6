@@ -419,7 +419,8 @@ python3 site/scripts/sync_tokensig_icons.py patch-nginx-snippet \
   --origin-ip <ECS_HOST> \
   --legacy-manifest site/scripts/tokensig_legacy_icons.json
 
-# 3. 飞书自建应用差集限速上传（自动刷新 tenant_access_token、指数退避、断点续传并原子替换 /opt/wangjinghong/shared/tokensig-icon-map.json）
+# 3. 飞书自建应用差集限速上传（自动读取并合并源站既有映射与并发变更、刷新 tenant_access_token、指数退避、断点续传，
+#    经 flock CAS 与 systemd-run 校验替换 /opt/wangjinghong/shared/tokensig-icon-map.json，并同步重建与发布最新 catalog.json）
 FEISHU_APP_ID=<PRIMARY_FEISHU_APP_ID> FEISHU_APP_SECRET=<APP_SECRET> \
   python3 site/scripts/sync_tokensig_icons.py upload-feishu \
   --out-dir ~/.cache/wangjinghong-tokensig-icons \
@@ -427,6 +428,19 @@ FEISHU_APP_ID=<PRIMARY_FEISHU_APP_ID> FEISHU_APP_SECRET=<APP_SECRET> \
   --map-file ~/.cache/wangjinghong-tokensig-meta/tokensig-icon-map.snapshot.json \
   --ssh-key <SSH_KEY_PATH> \
   --remote-host root@<ECS_HOST> \
-  --remote-map /opt/wangjinghong/shared/tokensig-icon-map.json
+  --remote-map /opt/wangjinghong/shared/tokensig-icon-map.json \
+  --refresh-remote-catalog
+
+# 4. 核验源站与公网公开清单的 primaryAppMappedKeys 已完整更新为 1,397 项且全部图标可达
+python3 site/scripts/sync_tokensig_icons.py verify-public \
+  --base-url https://www.wangjinghong.com \
+  --origin-ip <ECS_HOST> \
+  --legacy-manifest site/scripts/tokensig_legacy_icons.json \
+  --all-icons \
+  --expect-primary-mapped-count 1397
+python3 site/scripts/sync_tokensig_icons.py verify-public \
+  --base-url https://www.wangjinghong.com \
+  --legacy-manifest site/scripts/tokensig_legacy_icons.json \
+  --expect-primary-mapped-count 1397
 ```
 

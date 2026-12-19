@@ -508,6 +508,7 @@ def rsync_to_ecs(
             [
                 "rsync",
                 "-az",
+                "--chown=root:root",
                 "--chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r",
                 f"--files-from={list_file}",
                 "-e",
@@ -524,6 +525,7 @@ def rsync_to_ecs(
             [
                 "rsync",
                 "-az",
+                "--chown=root:root",
                 "--chmod=Fu=rw,Fgo=r",
                 "-e",
                 rsh,
@@ -550,11 +552,37 @@ def patch_nginx_snippet_text(original_text: str) -> str:
     if pattern.search(original_text):
         return pattern.sub(NGINX_TOKENSIG_BLOCK + "\n", original_text, count=1)
 
-    anchor = "location ^~ /django-static/"
-    idx = original_text.find(anchor)
-    if idx != -1:
-        return original_text[:idx] + NGINX_TOKENSIG_BLOCK + "\n\n" + original_text[idx:]
     return original_text.rstrip() + "\n\n" + NGINX_TOKENSIG_BLOCK + "\n"
+
+
+def _wait_for_origin_catalog_ready(
+    *,
+    base_url: str,
+    origin_ip: str,
+    timeout_sec: float = 10.0,
+    poll_interval_sec: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    prober: Callable[[], bool] | None = None,
+) -> None:
+    """Poll origin catalog.json briefly after `systemctl reload nginx` so old workers draining HUP don't false-fail."""
+    def _default_check() -> bool:
+        try:
+            st, hdrs, raw = _probe_url(base_url, "/tokensig-icons/catalog.json", origin_ip=origin_ip, timeout=5.0)
+            if st != 200 or "max-age=300" not in hdrs.get("cache-control", ""):
+                return False
+            parsed = json.loads(raw.decode("utf-8"))
+            return isinstance(parsed, dict) and isinstance(parsed.get("groups"), list)
+        except Exception:
+            return False
+
+    check_fn = prober or _default_check
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while True:
+        if check_fn():
+            return
+        if time.monotonic() >= deadline:
+            return
+        sleep_fn(poll_interval_sec)
 
 
 def transactional_patch_nginx_snippet(
@@ -570,6 +598,10 @@ def transactional_patch_nginx_snippet(
     reader_user: str = "www-data",
     min_groups: int = 71,
     min_unique: int = 1397,
+    reload_wait_timeout_sec: float = 10.0,
+    reload_poll_interval_sec: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    readiness_prober: Callable[[], bool] | None = None,
     ssh_runner: Callable[[str, str | None, str], str] = _default_ssh_runner,
     scp_writer: Callable[[Path, str, str | None, str], None] = _default_scp_writer,
     verifier: Callable[..., dict[str, Any]] | None = None,
@@ -607,11 +639,22 @@ def transactional_patch_nginx_snippet(
                 f"chmod 0644 {shlex.quote(remote_tmp)} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(snippet_path)} "
                 f"&& nginx -t && systemctl reload nginx",
             )
+            if verifier is None or readiness_prober is not None:
+                _wait_for_origin_catalog_ready(
+                    base_url=base_url,
+                    origin_ip=origin_ip,
+                    timeout_sec=reload_wait_timeout_sec,
+                    poll_interval_sec=reload_poll_interval_sec,
+                    sleep_fn=sleep_fn,
+                    prober=readiness_prober,
+                )
             summary = verify_fn(
                 base_url=base_url,
                 origin_ip=origin_ip,
                 legacy_items=legacy_manifest,
                 strict_headers=True,
+                check_all_icons=True,
+                check_api_health=True,
                 min_groups=min_groups,
                 min_unique=min_unique,
             )
@@ -693,11 +736,15 @@ def verify_public_catalog(
     legacy_items: list[dict[str, str]] | None = None,
     strict_headers: bool = False,
     sample_per_group: int = 1,
+    check_all_icons: bool = False,
+    check_api_health: bool = False,
+    verify_workers: int = 16,
     min_groups: int = 71,
     min_unique: int = 1397,
     expect_primary_mapped_count: int | None = None,
 ) -> dict[str, Any]:
     warnings: list[str] = []
+    warn_lock = threading.Lock()
     status, headers, body = _probe_url(base_url, "/tokensig-icons/catalog.json", origin_ip=origin_ip)
     if status != 200:
         raise ValueError(f"GET /tokensig-icons/catalog.json returned HTTP {status}")
@@ -711,12 +758,15 @@ def verify_public_catalog(
     groups = catalog.get("groups")
     if not isinstance(groups, list) or len(groups) < min_groups:
         raise ValueError(f"catalog.json groups count {len(groups) if isinstance(groups, list) else 'invalid'} < {min_groups}")
-    unique_in_catalog = {
-        item["k"]
-        for g in groups
-        for item in g.get("images", [])
-        if isinstance(item, dict) and isinstance(item.get("k"), str)
-    }
+    unique_in_catalog: dict[str, str] = {}
+    for g in groups:
+        for item in g.get("images", []):
+            if isinstance(item, dict) and isinstance(item.get("k"), str):
+                k = item["k"]
+                ext = str(item.get("e") or "png")
+                if k in unique_in_catalog and unique_in_catalog[k] != ext:
+                    raise ValueError(f"Conflicting extensions for {k} in catalog.json: {unique_in_catalog[k]} vs {ext}")
+                unique_in_catalog[k] = ext
     if len(unique_in_catalog) < min_unique:
         raise ValueError(f"catalog.json unique icons {len(unique_in_catalog)} < {min_unique}")
 
@@ -739,22 +789,42 @@ def verify_public_catalog(
         if "immutable" not in icc or "31536000" not in icc:
             if strict_headers or origin_ip:
                 raise ValueError(f"Icon {k}.{expected_ext} missing immutable Cache-Control: {icc!r}")
-            warnings.append(f"CDN icon {k}.{expected_ext} Cache-Control transitional: {icc!r}")
+            with warn_lock:
+                warnings.append(f"CDN icon {k}.{expected_ext} Cache-Control transitional: {icc!r}")
 
-    legacy_checked = 0
+    checked_keys: set[str] = set()
+    legacy_pairs: list[tuple[str, str]] = []
     legacy_gif_checked = 0
     for item in legacy_items or []:
-        _check_icon(item["k"], item["e"])
-        legacy_checked += 1
+        legacy_pairs.append((item["k"], item["e"]))
+        checked_keys.add(item["k"])
         if item["e"] == "gif":
             legacy_gif_checked += 1
 
-    sampled = 0
-    if sample_per_group > 0:
+    extra_pairs: list[tuple[str, str]] = []
+    if check_all_icons:
+        for k, ext in sorted(unique_in_catalog.items()):
+            if k not in checked_keys:
+                extra_pairs.append((k, ext))
+                checked_keys.add(k)
+    elif sample_per_group > 0:
         for g in groups:
             for item in g.get("images", [])[:sample_per_group]:
-                _check_icon(item["k"], item.get("e") or "png")
-                sampled += 1
+                k = item["k"]
+                ext = str(item.get("e") or "png")
+                if k not in checked_keys:
+                    extra_pairs.append((k, ext))
+                    checked_keys.add(k)
+
+    all_to_probe = legacy_pairs + extra_pairs
+    if len(all_to_probe) <= 4 or verify_workers <= 1:
+        for k, ext in all_to_probe:
+            _check_icon(k, ext)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, verify_workers)) as pool:
+            futs = [pool.submit(_check_icon, k, ext) for k, ext in all_to_probe]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
 
     # Verify 404 response does NOT carry immutable / 1-year Cache-Control
     st_404, hdrs_404, _ = _probe_url(
@@ -768,12 +838,22 @@ def verify_public_catalog(
     if "immutable" in cc_404 or "31536000" in cc_404:
         raise ValueError(f"404 response must NOT carry immutable long Cache-Control: {cc_404!r}")
 
+    if check_api_health:
+        st_api, _, raw_api = _probe_url(base_url, "/api/me/", origin_ip=origin_ip)
+        if st_api != 200:
+            raise ValueError(f"Expected 200 from /api/me/ health check, got HTTP {st_api}")
+        parsed_api = json.loads(raw_api.decode("utf-8"))
+        if not isinstance(parsed_api, dict):
+            raise ValueError("Invalid non-object JSON from /api/me/")
+
     return {
         "groups": len(groups),
         "unique_icons": len(unique_in_catalog),
-        "legacy_checked": legacy_checked,
+        "legacy_checked": len(legacy_pairs),
         "legacy_gif_checked": legacy_gif_checked,
-        "sampled": sampled,
+        "sampled": len(extra_pairs),
+        "total_icons_checked": len(all_to_probe),
+        "all_icons_checked": check_all_icons,
         "not_found_cache_clean": True,
         "warnings": warnings,
     }
@@ -833,6 +913,132 @@ def _default_feishu_image_uploader(token: str, icon_key: str, file_path: Path) -
         return err.code, parsed
 
 
+def _fetch_remote_icon_map_snapshot(
+    remote_host: str,
+    ssh_key: str | None,
+    remote_map_path: str,
+    ssh_runner: Callable[[str, str | None, str], str],
+) -> tuple[bool, str, dict[str, Any]]:
+    probe_py = (
+        "import hashlib, json, pathlib; "
+        f"p = pathlib.Path({remote_map_path!r}); "
+        "exists = p.is_file(); "
+        "raw = p.read_bytes() if exists else b''; "
+        "parsed = json.loads(raw.decode('utf-8')) if exists else {}; "
+        "assert isinstance(parsed, dict), 'remote icon map must be a JSON object'; "
+        "print(json.dumps({'exists': exists, 'sha256': hashlib.sha256(raw).hexdigest() if exists else '', 'map': parsed}))"
+    )
+    raw_out = ssh_runner(remote_host, ssh_key, f"python3 -c {shlex.quote(probe_py)}").strip()
+    try:
+        payload = json.loads(raw_out)
+    except ValueError as exc:
+        raise RuntimeError(f"Failed to parse remote icon map snapshot from {remote_map_path}: {raw_out[:200]!r}") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("map"), dict):
+        raise RuntimeError(f"Malformed remote icon map snapshot payload from {remote_map_path}")
+    return bool(payload.get("exists")), str(payload.get("sha256") or ""), dict(payload["map"])
+
+
+def _merge_icon_map_layers(
+    *layers: dict[str, Any],
+    target_app_id: str,
+    target_base_map: dict[str, str],
+    uploaded_delta: dict[str, str],
+) -> dict[str, Any]:
+    """Merge icon map layers in ascending precedence (later layers win), preserving all apps & metadata."""
+    merged: dict[str, Any] = {}
+    preset_union: list[str] = []
+    preset_seen: set[str] = set()
+
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        for raw_k, raw_v in layer.items():
+            if not isinstance(raw_k, str) or not raw_k.strip():
+                continue
+            k = raw_k.strip()
+            if k == "_preset_keys":
+                if isinstance(raw_v, list):
+                    for item in raw_v:
+                        if isinstance(item, str) and ICON_KEY_RE.fullmatch(item.strip()):
+                            ck = item.strip()
+                            if ck not in preset_seen:
+                                preset_seen.add(ck)
+                                preset_union.append(ck)
+                continue
+            if k.startswith("_"):
+                merged[k] = raw_v
+                continue
+            if isinstance(raw_v, dict):
+                app_dict = dict(merged.get(k) or {})
+                for ik, iv in raw_v.items():
+                    if (
+                        isinstance(ik, str)
+                        and ik.strip()
+                        and isinstance(iv, str)
+                        and ICON_KEY_RE.fullmatch(iv.strip())
+                    ):
+                        app_dict[ik.strip()] = iv.strip()
+                merged[k] = dict(sorted(app_dict.items()))
+
+    if preset_union:
+        merged["_preset_keys"] = preset_union
+
+    # Build target_app_id mapping: target_base_map -> latest layer's target_app_id -> newly uploaded delta (for missing keys)
+    target_combined = dict(target_base_map)
+    for layer in layers:
+        if isinstance(layer, dict) and isinstance(layer.get(target_app_id), dict):
+            for ik, iv in layer[target_app_id].items():
+                if (
+                    isinstance(ik, str)
+                    and ik.strip()
+                    and isinstance(iv, str)
+                    and ICON_KEY_RE.fullmatch(iv.strip())
+                ):
+                    target_combined[ik.strip()] = iv.strip()
+    for ik, iv in uploaded_delta.items():
+        if ik not in target_combined:
+            target_combined[ik] = iv
+    merged[target_app_id] = dict(sorted(target_combined.items()))
+    return merged
+
+
+def _build_systemd_run_django_verify_cmd(
+    *,
+    verify_py: str,
+    service_user: str = "www-data",
+    service_group: str = "www-data",
+    app_root: str = "/opt/wangjinghong",
+    var_dir: str = "/var/lib/wangjinghong",
+    env_file: str = "/etc/wangjinghong/server.env",
+) -> str:
+    """Build shell-safe `systemd-run` command matching `wangjinghong-api.service` without shell-sourcing `server.env`."""
+    argv = [
+        "systemd-run",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--description=wangjinghong-tokensig-map-verify",
+        f"--property=User={service_user}",
+        f"--property=Group={service_group}",
+        f"--property=WorkingDirectory={app_root.rstrip('/')}/current/server",
+        "--property=Environment=DJANGO_DOTENV_PATH=/dev/null",
+        "--property=Environment=DJANGO_DEBUG=false",
+        f"--property=Environment=WANGJINGHONG_MAINTENANCE_FILE={app_root.rstrip('/')}/shared/.maintenance",
+        f"--property=Environment=SQLITE_PATH={var_dir.rstrip('/')}/db.sqlite3",
+        f"--property=Environment=DJANGO_CACHE_PATH={var_dir.rstrip('/')}/cache",
+        f"--property=Environment=EMAIL_FILE_PATH={var_dir.rstrip('/')}/mail",
+        f"--property=EnvironmentFile={env_file}",
+        "--property=UMask=0027",
+        "--property=NoNewPrivileges=true",
+        "--property=PrivateTmp=true",
+        "--",
+        f"{app_root.rstrip('/')}/shared/venv/bin/python",
+        "-c",
+        verify_py,
+    ]
+    return " ".join(shlex.quote(arg) for arg in argv)
+
+
 def upload_missing_icons_to_feishu(
     *,
     out_dir: Path,
@@ -851,8 +1057,16 @@ def upload_missing_icons_to_feishu(
     ssh_key: str | None = None,
     remote_map_path: str | None = None,
     reader_user: str = "www-data",
+    refresh_catalog_presets_file: Path | None = None,
+    refresh_catalog_lock_file: Path | None = None,
+    refresh_catalog_preset_keys_file: Path | None = None,
+    refresh_catalog_legacy_manifest: Path | None = None,
+    refresh_min_groups: int = 71,
+    refresh_min_unique: int = 1397,
+    remote_icons_dir: str = "/var/www/wangjinghong-icons",
     ssh_runner: Callable[[str, str | None, str], str] = _default_ssh_runner,
     scp_writer: Callable[[Path, str, str | None, str], None] = _default_scp_writer,
+    cmd_runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
     clean_app = app_id.strip()
     if not clean_app or not app_secret.strip():
@@ -861,26 +1075,40 @@ def upload_missing_icons_to_feishu(
     icon_files = collect_whitelisted_public_files(out_dir)
     file_by_key = {p.stem: p for p in icon_files}
 
-    full_map: dict[str, Any] = {}
+    local_initial_map: dict[str, Any] = {}
     if map_file.is_file():
-        full_map = json.loads(map_file.read_text(encoding="utf-8"))
+        loaded_local = json.loads(map_file.read_text(encoding="utf-8"))
+        if not isinstance(loaded_local, dict):
+            raise ValueError(f"Local map_file {map_file} must contain a JSON object")
+        local_initial_map = loaded_local
+
+    remote_initial_map: dict[str, Any] = {}
+    if remote_host and remote_map_path:
+        _, _, remote_initial_map = _fetch_remote_icon_map_snapshot(
+            remote_host, ssh_key, remote_map_path, ssh_runner
+        )
+
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = checkpoint_dir / f"feishu-upload-{clean_app}.checkpoint.json"
-    app_map: dict[str, str] = dict(full_map.get(clean_app) or {})
-    if ckpt_path.is_file():
-        ckpt_data = json.loads(ckpt_path.read_text(encoding="utf-8"))
-        if isinstance(ckpt_data, dict):
-            for k, v in ckpt_data.items():
-                if k not in app_map and isinstance(v, str) and ICON_KEY_RE.fullmatch(v.strip()):
-                    app_map[k] = v.strip()
+    app_map: dict[str, str] = {}
+    for src_dict in (
+        local_initial_map.get(clean_app),
+        json.loads(ckpt_path.read_text(encoding="utf-8")) if ckpt_path.is_file() else None,
+        remote_initial_map.get(clean_app),
+    ):
+        if isinstance(src_dict, dict):
+            for k, v in src_dict.items():
+                if isinstance(k, str) and k.strip() and isinstance(v, str) and ICON_KEY_RE.fullmatch(v.strip()):
+                    app_map[k.strip()] = v.strip()
 
-    existing_sample_key = next(iter(app_map.keys()), None)
     todo_keys = [k for k in sorted(file_by_key) if k not in app_map]
+    uploaded_delta: dict[str, str] = {}
 
     token_lock = threading.Lock()
     state = {"token": token_fetcher(clean_app, app_secret) if todo_keys else ""}
     rate_lock = threading.Lock()
     next_slot = {"t": 0.0}
+    stop_event = threading.Event()
 
     def _throttle() -> None:
         if interval_sec <= 0:
@@ -901,7 +1129,11 @@ def upload_missing_icons_to_feishu(
     def _upload_one(icon_k: str) -> tuple[str, str]:
         fpath = file_by_key[icon_k]
         for attempt in range(max_attempts):
+            if stop_event.is_set():
+                raise RuntimeError("Upload stopped due to earlier failure")
             _throttle()
+            if stop_event.is_set():
+                raise RuntimeError("Upload stopped due to earlier failure")
             tok = state["token"]
             status, payload = image_uploader(tok, icon_k, fpath)
             code = payload.get("code")
@@ -913,6 +1145,8 @@ def upload_missing_icons_to_feishu(
                 _refresh_token(tok)
                 continue
             if status == 429 or code in RATE_LIMIT_CODES or status >= 500:
+                if stop_event.is_set():
+                    raise RuntimeError("Upload stopped due to earlier failure")
                 sleep_fn(min(30.0, 1.0 * (2**attempt)))
                 continue
             raise RuntimeError(
@@ -920,54 +1154,172 @@ def upload_missing_icons_to_feishu(
             )
         raise RuntimeError(f"Exhausted {max_attempts} upload attempts for {icon_k}")
 
-    newly_uploaded_key: str | None = None
+    def _flush_progress() -> dict[str, Any]:
+        sorted_app = dict(sorted(app_map.items()))
+        atomic_write_json(ckpt_path, sorted_app)
+        merged = _merge_icon_map_layers(
+            local_initial_map,
+            remote_initial_map,
+            target_app_id=clean_app,
+            target_base_map=sorted_app,
+            uploaded_delta=uploaded_delta,
+        )
+        atomic_write_json(map_file, merged)
+        return merged
+
     if todo_keys:
+        max_workers = max(1, concurrency)
+        todo_iter = iter(todo_keys)
         completed_since_flush = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-            futures = {pool.submit(_upload_one, k): k for k in todo_keys}
-            for fut in concurrent.futures.as_completed(futures):
-                icon_k, owned_key = fut.result()
-                app_map[icon_k] = owned_key
-                newly_uploaded_key = icon_k
-                completed_since_flush += 1
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            in_flight: dict[concurrent.futures.Future[tuple[str, str]], str] = {}
+            for _ in range(max_workers):
+                nxt = next(todo_iter, None)
+                if nxt is None:
+                    break
+                in_flight[pool.submit(_upload_one, nxt)] = nxt
+
+            while in_flight:
+                done, _ = concurrent.futures.wait(
+                    in_flight.keys(), return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                first_exc: BaseException | None = None
+                for fut in done:
+                    in_flight.pop(fut, None)
+                    exc = fut.exception()
+                    if exc is None:
+                        icon_k, owned_key = fut.result()
+                        app_map[icon_k] = owned_key
+                        uploaded_delta[icon_k] = owned_key
+                        completed_since_flush += 1
+                    elif first_exc is None:
+                        first_exc = exc
+                        stop_event.set()
+
+                if first_exc is not None:
+                    if in_flight:
+                        rem_done, _ = concurrent.futures.wait(in_flight.keys())
+                        for rfut in rem_done:
+                            if rfut.exception() is None:
+                                rk, rown = rfut.result()
+                                app_map[rk] = rown
+                                uploaded_delta[rk] = rown
+                        in_flight.clear()
+                    _flush_progress()
+                    raise first_exc
+
                 if completed_since_flush >= max(1, checkpoint_every):
-                    atomic_write_json(ckpt_path, app_map)
-                    full_map[clean_app] = dict(sorted(app_map.items()))
-                    atomic_write_json(map_file, full_map)
+                    _flush_progress()
                     completed_since_flush = 0
 
-    full_map[clean_app] = dict(sorted(app_map.items()))
-    atomic_write_json(ckpt_path, full_map[clean_app])
-    atomic_write_json(map_file, full_map)
+                while len(in_flight) < max_workers:
+                    nxt = next(todo_iter, None)
+                    if nxt is None:
+                        break
+                    in_flight[pool.submit(_upload_one, nxt)] = nxt
+
+    full_map = _flush_progress()
 
     if remote_host and remote_map_path:
+        # Re-read live remote map immediately before swap to merge any concurrent changes
+        latest_exists, latest_sha, latest_remote_map = _fetch_remote_icon_map_snapshot(
+            remote_host, ssh_key, remote_map_path, ssh_runner
+        )
+        full_map = _merge_icon_map_layers(
+            local_initial_map,
+            remote_initial_map,
+            latest_remote_map,
+            target_app_id=clean_app,
+            target_base_map=dict(sorted(app_map.items())),
+            uploaded_delta=uploaded_delta,
+        )
+        atomic_write_json(ckpt_path, full_map[clean_app])
+        atomic_write_json(map_file, full_map)
+
         ts = time.strftime("%Y%m%d%H%M%S", time.gmtime())
         remote_tmp = f"{remote_map_path}.tmp-{ts}"
         remote_bak = f"{remote_map_path}.bak-{ts}"
         scp_writer(map_file, remote_host, ssh_key, remote_tmp)
-        probe_keys = [k for k in (existing_sample_key, newly_uploaded_key) if k]
-        probe_json = json.dumps(probe_keys)
+
+        expected_app_counts = {
+            k: len(v)
+            for k, v in full_map.items()
+            if isinstance(k, str) and not k.startswith("_") and isinstance(v, dict)
+        }
+        expected_counts_json = json.dumps(expected_app_counts)
+        cas_check_py = (
+            "import hashlib, pathlib, sys; "
+            f"p = pathlib.Path({remote_map_path!r}); "
+            f"exp_exists = {latest_exists!r}; "
+            f"exp_sha = {latest_sha!r}; "
+            "cur_exists = p.is_file(); "
+            "cur_sha = hashlib.sha256(p.read_bytes()).hexdigest() if cur_exists else ''; "
+            "sys.exit(0 if (cur_exists == exp_exists and cur_sha == exp_sha) else 42)"
+        )
         verify_py = (
-            "import json, os, django; "
+            "import json, os, pathlib, django; "
             "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings'); "
             "django.setup(); "
             "from tokensig.services import resolve_feishu_image_key; "
-            f"keys = json.loads({probe_json!r}); "
-            f"missing = [k for k in keys if not resolve_feishu_image_key(k, app_id={clean_app!r})]; "
-            "assert not missing, f'Unresolved keys after swap: {missing}'"
+            f"disk = json.loads(pathlib.Path({remote_map_path!r}).read_text(encoding='utf-8')); "
+            f"exp_counts = json.loads({expected_counts_json!r}); "
+            "assert all(isinstance(disk.get(a), dict) and len(disk[a]) == c for a, c in exp_counts.items()), 'App map count mismatch'; "
+            f"app_entries = disk.get({clean_app!r}) or {{}}; "
+            f"bad = [k for k, v in app_entries.items() if resolve_feishu_image_key(k, app_id={clean_app!r}) != v]; "
+            "assert not bad, f'Unresolved or mismatched keys after swap: {bad[:5]}'"
         )
-        remote_script = (
+        systemd_verify_cmd = _build_systemd_run_django_verify_cmd(
+            verify_py=verify_py,
+            service_user=reader_user,
+            service_group=reader_user,
+        )
+        rollback_branch = (
+            f"if [ -f {shlex.quote(remote_bak)} ]; then mv -f {shlex.quote(remote_bak)} {shlex.quote(remote_map_path)}; "
+            + ("" if latest_exists else f"else rm -f {shlex.quote(remote_map_path)}; ")
+            + "fi; exit 1"
+        )
+        locked_inner = (
+            f"python3 -c {shlex.quote(cas_check_py)} || {{ rm -f {shlex.quote(remote_tmp)}; echo 'CONCURRENT_REMOTE_MAP_CHANGE' >&2; exit 42; }}; "
             f"chown root:root {shlex.quote(remote_tmp)} && chmod 0644 {shlex.quote(remote_tmp)} "
             f"&& runuser -u {shlex.quote(reader_user)} -- python3 -c "
             f"{shlex.quote(f'import json; d=json.load(open({remote_tmp!r})); assert isinstance(d.get({clean_app!r}), dict)')} "
             f"&& ( [ ! -f {shlex.quote(remote_map_path)} ] || cp -p {shlex.quote(remote_map_path)} {shlex.quote(remote_bak)} ) "
             f"&& mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_map_path)} "
-            f"&& ( cd /opt/wangjinghong/current/server && set -a && . /etc/wangjinghong/server.env && set +a "
-            f"&& DJANGO_DOTENV_PATH=/dev/null runuser -u {shlex.quote(reader_user)} -- "
-            f"/opt/wangjinghong/shared/venv/bin/python -c {shlex.quote(verify_py)} ) "
-            f"|| ( [ -f {shlex.quote(remote_bak)} ] && mv -f {shlex.quote(remote_bak)} {shlex.quote(remote_map_path)}; exit 1 )"
+            f"&& {systemd_verify_cmd} "
+            f"|| {{ {rollback_branch}; }}"
+        )
+        remote_script = (
+            f"flock -w 30 /var/lock/wangjinghong-tokensig-map.lock bash -c {shlex.quote(locked_inner)}"
         )
         ssh_runner(remote_host, ssh_key, remote_script)
+
+    if refresh_catalog_presets_file is not None:
+        preset_keys_path = (
+            refresh_catalog_preset_keys_file
+            or Path(__file__).resolve().parent.parent / "server" / "tokensig" / "preset_icon_keys.json"
+        )
+        build_catalog(
+            out_dir=out_dir,
+            presets_file=refresh_catalog_presets_file,
+            lock_file=refresh_catalog_lock_file,
+            preset_keys_file=preset_keys_path,
+            legacy_manifest_file=refresh_catalog_legacy_manifest,
+            icon_map_file=map_file,
+            primary_app_id=clean_app,
+            min_groups=refresh_min_groups,
+            min_unique=refresh_min_unique,
+        )
+        if remote_host:
+            rsync_to_ecs(
+                out_dir=out_dir,
+                preset_keys_file=preset_keys_path,
+                remote_host=remote_host,
+                ssh_key=ssh_key,
+                remote_dir=remote_icons_dir,
+                reader_user=reader_user,
+                ssh_runner=ssh_runner,
+                cmd_runner=cmd_runner,
+            )
 
     return full_map
 
@@ -1023,6 +1375,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_vp.add_argument("--origin-ip", default="")
     p_vp.add_argument("--legacy-manifest", type=Path)
     p_vp.add_argument("--sample-per-group", type=int, default=1)
+    p_vp.add_argument("--all-icons", action="store_true")
+    p_vp.add_argument("--check-api-health", action="store_true")
     p_vp.add_argument("--min-groups", type=int, default=71)
     p_vp.add_argument("--min-unique", type=int, default=1397)
     p_vp.add_argument("--expect-primary-mapped-count", type=int)
@@ -1037,6 +1391,28 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--remote-host", default="")
     p_up.add_argument("--ssh-key", default=os.environ.get("DEPLOY_KEY", ""))
     p_up.add_argument("--remote-map", default="")
+    p_up.add_argument("--refresh-remote-catalog", action="store_true")
+    p_up.add_argument(
+        "--presets-file",
+        type=Path,
+        default=Path.home() / ".cache" / "wangjinghong-tokensig-meta" / "presets-raw.json",
+    )
+    p_up.add_argument(
+        "--lock-file",
+        type=Path,
+        default=Path(__file__).resolve().parent / "tokensig_catalog_lock.json",
+    )
+    p_up.add_argument(
+        "--preset-keys-file",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent / "server" / "tokensig" / "preset_icon_keys.json",
+    )
+    p_up.add_argument(
+        "--legacy-manifest",
+        type=Path,
+        default=Path(__file__).resolve().parent / "tokensig_legacy_icons.json",
+    )
+    p_up.add_argument("--remote-icons-dir", default="/var/www/wangjinghong-icons")
 
     return p
 
@@ -1129,6 +1505,8 @@ def main(argv: list[str] | None = None) -> int:
             legacy_items=legacy_items,
             strict_headers=bool(origin_ip),
             sample_per_group=args.sample_per_group,
+            check_all_icons=args.all_icons,
+            check_api_health=args.check_api_health,
             min_groups=args.min_groups,
             min_unique=args.min_unique,
             expect_primary_mapped_count=args.expect_primary_mapped_count,
@@ -1139,7 +1517,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "upload-feishu":
         app_id = os.environ.get("FEISHU_APP_ID", "").strip()
         app_secret = os.environ.get("FEISHU_APP_SECRET", "").strip()
-        remote_host = _resolve_remote_host(args.remote_host) if args.remote_map else None
+        remote_host = _resolve_remote_host(args.remote_host) if (args.remote_map or args.refresh_remote_catalog) else None
         res_map = upload_missing_icons_to_feishu(
             out_dir=args.out_dir,
             checkpoint_dir=args.checkpoint_dir,
@@ -1152,6 +1530,11 @@ def main(argv: list[str] | None = None) -> int:
             remote_host=remote_host,
             ssh_key=args.ssh_key or None,
             remote_map_path=args.remote_map or None,
+            refresh_catalog_presets_file=args.presets_file if args.refresh_remote_catalog else None,
+            refresh_catalog_lock_file=args.lock_file if args.refresh_remote_catalog else None,
+            refresh_catalog_preset_keys_file=args.preset_keys_file if args.refresh_remote_catalog else None,
+            refresh_catalog_legacy_manifest=args.legacy_manifest if args.refresh_remote_catalog else None,
+            remote_icons_dir=args.remote_icons_dir,
         )
         print(json.dumps({"app_id": app_id, "mapped_count": len(res_map.get(app_id, {}))}))
         return 0

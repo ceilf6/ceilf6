@@ -60,6 +60,6 @@
 
 ## 后果与运维入口
 
-- **Nginx 变更纪律**：在源站新增独立静态资源 `location` 时，遵循 [docs/nginx-wangjinghong.conf](../nginx-wangjinghong.conf) 顶部规范——先备份 `/etc/nginx/sites-available/wangjinghong`，仅做增量块插入并经 `nginx -t` 校验后平滑 reload，严禁用仓库镜像整份覆盖源站配置。
+- **Nginx 变更纪律**：在源站新增独立静态资源 `location` 时，遵循 [docs/nginx-wangjinghong.conf](../nginx-wangjinghong.conf) 顶部规范——`tokenSig` 独立静态目录 `/tokensig-icons/` 统一通过源站已 `include` 的 `/etc/nginx/snippets/wangjinghong-api.conf`（模板见 `site/deploy/nginx-wangjinghong.conf`）内的 `# BEGIN/END tokensig-icons` 标记块幂等挂载：先备份原 snippet，仅更新标记块并经 `nginx -t`、平滑 `reload` 与源站直连全量验活（失败自动恢复备份并重载），严禁用仓库镜像整份覆盖源站配置。
 - **备份与发布隔离**：前端发版脚本（`deploy/publish.sh`）与后端发版脚本（`site/deploy/publish-server.sh`）均不得删除或清空独立的 `/var/www/wangjinghong-*` 静态资源目录；离线同步采用 `rsync` 增量推送。
 - **后续任务入口**：`tokenSig` 全量 1,397 张动图图标库扩容的具体实施与验收清单记录在 [site/TODO.md](../../site/TODO.md)。

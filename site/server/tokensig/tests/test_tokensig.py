@@ -2753,6 +2753,66 @@ class TokenSigMonotonicTotalsTests(TestCase):
                             resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
                             "img_v3_02h9_tenant_own_custom_01",
                         )
+
+                    # 8) TOKENSIG_ICON_MAP_FILE transient corruption/deletion retains last-known-good
+                    #    isolation (cli_app_a target key & _preset_keys stay blocked for cli_app_b!)
+                    preset_file.write_text(
+                        json.dumps(["img_v3_02e1_preset_a", "img_v3_02h9_preset_b"]),
+                        encoding="utf-8",
+                    )
+                    map_file.write_text("{corrupt-map-json", encoding="utf-8")
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                        "",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02zz_dynamic_extra", app_id="cli_app_b"),
+                        "",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                        "img_v3_02187_app_a_owned",
+                    )
+
+                    # 9) Cold-start corrupt or missing configured TOKENSIG_ICON_MAP_FILE fails closed,
+                    #    never leaking other apps' target keys, and auto-recovers once repaired!
+                    ts_services._ICON_MAP_CACHE = None
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                        "",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                        "",
+                    )
+                    missing_map = root / "missing_icon_map.json"
+                    with override_settings(TOKENSIG_ICON_MAP_FILE=missing_map):
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                            "",
+                        )
+                        missing_map.write_text(
+                            json.dumps(
+                                {
+                                    "cli_app_a": {
+                                        "img_v3_02e1_preset_a": "img_v3_02187_app_a_owned",
+                                    }
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                            "",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                            "img_v3_02187_app_a_owned",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                            "img_v3_02h9_tenant_own_custom_01",
+                        )
         finally:
             ts_services._BUNDLED_PRESET_CACHE = old_preset_cache
             ts_services._ICON_MAP_CACHE = old_map_cache
