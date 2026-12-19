@@ -100,7 +100,7 @@
 
 3. **挂载 Nginx 同域反代片段并校验重载**（必须在首次后端发布之前完成，`remote_server.py` 发布预检会通过 `systemctl show` 与 `nginx -T` 核对双层日志脱敏已生效）：
 
-   将 `site/deploy/nginx-wangjinghong.conf` 复制至 `/etc/nginx/snippets/wangjinghong-api.conf`，确认其中后台路径（默认 `/ops-console/`）与 `/etc/wangjinghong/server.env` 中的 `DJANGO_ADMIN_PATH` 一致，然后在源站 HTTPS `server { ... }` 块中加入：
+   将 `site/deploy/nginx-wangjinghong.conf` 复制至 `/etc/nginx/snippets/wangjinghong-api.conf`（初始模板刻意不含 `/tokensig-icons/` 独立目录块，避免在 `/var/www/wangjinghong-icons/` 同步就绪前提前劫持旧静态图标路径；待 §7 完成图标同步后再通过 `patch-nginx-snippet` 事务启用），确认其中后台路径（默认 `/ops-console/`）与 `/etc/wangjinghong/server.env` 中的 `DJANGO_ADMIN_PATH` 一致，然后在源站 HTTPS `server { ... }` 块中加入：
 
    ```nginx
    include /etc/nginx/snippets/wangjinghong-api.conf;

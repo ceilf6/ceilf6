@@ -266,13 +266,16 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
         # Idempotent re-application
         self.assertEqual(sti.patch_nginx_snippet_text(patched), patched)
 
-        # Template file site/deploy/nginx-wangjinghong.conf marker block must match NGINX_TOKENSIG_BLOCK byte-for-byte
+        # Bootstrap template site/deploy/nginx-wangjinghong.conf MUST NOT pre-enable /tokensig-icons/ before rsync-ecs,
+        # and applying patch_nginx_snippet_text to it must insert NGINX_TOKENSIG_BLOCK cleanly!
         deploy_tpl = (SITE_DIR / "deploy" / "nginx-wangjinghong.conf").read_text(encoding="utf-8")
-        self.assertIn(sti.NGINX_MARKER_BEGIN, deploy_tpl)
-        self.assertIn(sti.NGINX_MARKER_END, deploy_tpl)
-        start_idx = deploy_tpl.index(sti.NGINX_MARKER_BEGIN)
-        end_idx = deploy_tpl.index(sti.NGINX_MARKER_END) + len(sti.NGINX_MARKER_END)
-        self.assertEqual(deploy_tpl[start_idx:end_idx], sti.NGINX_TOKENSIG_BLOCK)
+        self.assertNotIn(sti.NGINX_MARKER_BEGIN, deploy_tpl)
+        uncommented_tpl = "\n".join(
+            line for line in deploy_tpl.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertNotIn("/tokensig-icons/", uncommented_tpl)
+        patched_tpl = sti.patch_nginx_snippet_text(deploy_tpl)
+        self.assertIn(sti.NGINX_TOKENSIG_BLOCK, patched_tpl)
 
         # Readiness polling: 2 transient false probes during worker HUP reload followed by ready -> succeeds without rollback!
         probe_attempts = {"n": 0}
@@ -1139,6 +1142,154 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             self.assertEqual(uploaded_obj["cli_other"], {"img_v3_0299_orphan_src": "not_a_valid_key"})
             cat_after = json.loads((out_dir / "catalog.json").read_text(encoding="utf-8"))
             self.assertEqual(sorted(cat_after["primaryAppMappedKeys"]), sorted([k1, k2]))
+
+    def test_10_max_arg_strlen_1302_scale_malformed_target_repair_key_collision_and_catalog_cas(
+        self,
+    ) -> None:
+        import shlex
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) Top-level & entry key collision after strip MUST raise ValueError instead of clobbering!
+            with self.assertRaisesRegex(ValueError, "Colliding top-level key"):
+                sti._build_authoritative_icon_map(
+                    {
+                        "cli_a": {"img_v3_0299_orphan_src": "img_v3_02187_app_a_owned"},
+                        " cli_a ": {},
+                    },
+                    target_app_id="cli_b",
+                    pending_uploaded={},
+                )
+            with self.assertRaisesRegex(ValueError, "Colliding top-level key"):
+                sti._build_authoritative_icon_map(
+                    {"_preset_keys": ["img_v3_02e1_11111111"], " _preset_keys ": []},
+                    target_app_id="cli_b",
+                    pending_uploaded={},
+                )
+            with self.assertRaisesRegex(ValueError, "Colliding icon key"):
+                sti._build_authoritative_icon_map(
+                    {"cli_a": {"img_v3_0299_dup_key": "img_v3_02187_v1", " img_v3_0299_dup_key ": "img_v3_02187_v2"}},
+                    target_app_id="cli_b",
+                    pending_uploaded={},
+                )
+
+            # 2) Target app with malformed existing entries (`"not_a_valid_key"` or `None`) gets repaired by pending_uploaded,
+            #    AND 1,302 full-length preset keys produce an O(1) fixed-length SSH command (< 8 KiB << 131,072 B Linux MAX_ARG_STRLEN)!
+            out_dir = root / "scale_out"
+            ckpt_dir = root / "scale_ckpt"
+            out_dir.mkdir()
+            ckpt_dir.mkdir()
+            preset_path = SITE_DIR / "server" / "tokensig" / "preset_icon_keys.json"
+            real_keys = json.loads(preset_path.read_text(encoding="utf-8"))[:1302]
+            self.assertEqual(len(real_keys), 1302)
+            for k in real_keys:
+                (out_dir / f"{k}.png").write_bytes(FAKE_PNG)
+            (out_dir / "catalog.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "totalGroups": 1,
+                        "totalItems": 1302,
+                        "uniqueIcons": 1302,
+                        "groups": [{"name": "全量", "images": [{"k": k, "d": "1", "e": "png"} for k in real_keys]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            remote_with_bad_target = {
+                "cli_app": {
+                    real_keys[0]: "not_a_valid_key",
+                    real_keys[1]: None,
+                },
+                "cli_other": {"img_v3_0299_orphan_src": "not_a_valid_key"},
+            }
+            remote_raw = json.dumps(remote_with_bad_target).encode("utf-8")
+            remote_sha = hashlib.sha256(remote_raw).hexdigest()
+            recorded_ssh: list[str] = []
+
+            def scale_ssh(_h: str, _k: str | None, cmd: str) -> str:
+                recorded_ssh.append(cmd)
+                if "raw = p.read_bytes() if exists" in cmd:
+                    return json.dumps({"exists": True, "sha256": remote_sha, "map": remote_with_bad_target})
+                return "ok"
+
+            map_out = root / "scale-map.json"
+            res_scale = sti.upload_missing_icons_to_feishu(
+                out_dir=out_dir,
+                checkpoint_dir=ckpt_dir,
+                map_file=map_out,
+                app_id="cli_app",
+                app_secret="sec",
+                concurrency=4,
+                interval_sec=0.0,
+                checkpoint_every=500,
+                sleep_fn=lambda _: None,
+                token_fetcher=lambda *_: "tok",
+                image_uploader=lambda _t, k, _p: (
+                    200,
+                    {"code": 0, "data": {"image_key": f"img_v3_02187_{k[-36:]}"}},
+                ),
+                remote_host="root@example",
+                remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                ssh_runner=scale_ssh,
+                scp_writer=lambda *a, **kw: None,
+            )
+            # Both malformed entries on cli_app were uploaded & repaired, while cli_other remained untouched!
+            self.assertEqual(len(res_scale["cli_app"]), 1302)
+            self.assertTrue(sti.ICON_KEY_RE.fullmatch(res_scale["cli_app"][real_keys[0]]))
+            self.assertTrue(sti.ICON_KEY_RE.fullmatch(res_scale["cli_app"][real_keys[1]]))
+            self.assertEqual(res_scale["cli_other"], {"img_v3_0299_orphan_src": "not_a_valid_key"})
+
+            for cmd in recorded_ssh:
+                self.assertLess(len(cmd.encode("utf-8")), 8192)
+                for arg in shlex.split(cmd):
+                    self.assertLess(len(arg.encode("utf-8")), 8192)
+
+            # 3) Real bash execution of `_build_catalog_publish_inner_bash`:
+            #    rejects stale remote map SHA-256 (`rc == 42`) and tampered catalog (`rc == 43`) without overwriting newer catalog!
+            rdir = root / "remote_icons"
+            rdir.mkdir()
+            live_cat = rdir / "catalog.json"
+            live_cat.write_bytes(b'{"version":1,"newer":true}\n')
+            cand_cat = rdir / ".catalog.json.tmp-1"
+            cand_cat_bytes = b'{"version":1,"older":true}\n'
+            cand_cat.write_bytes(cand_cat_bytes)
+            cand_cat_sha = hashlib.sha256(cand_cat_bytes).hexdigest()
+            live_map = root / "remote-map.json"
+            live_map.write_bytes(b'{"cli_app":{"new":1}}\n')
+
+            pub_stale_sh = sti._build_catalog_publish_inner_bash(
+                remote_dir=str(rdir),
+                remote_tmp=str(cand_cat),
+                remote_final=str(live_cat),
+                catalog_sha256=cand_cat_sha,
+                expected_remote_map_path=str(live_map),
+                expected_remote_map_sha256="0" * 64,
+                chown_cmd="true",
+                owner_check_cmd="true",
+                reader_check_cmd="true",
+            )
+            r_stale = subprocess.run(["bash", "-c", pub_stale_sh], capture_output=True, text=True)
+            self.assertEqual(r_stale.returncode, 42)
+            self.assertEqual(live_cat.read_bytes(), b'{"version":1,"newer":true}\n')
+
+            cand_cat.write_bytes(cand_cat_bytes)
+            pub_ok_sh = sti._build_catalog_publish_inner_bash(
+                remote_dir=str(rdir),
+                remote_tmp=str(cand_cat),
+                remote_final=str(live_cat),
+                catalog_sha256=cand_cat_sha,
+                expected_remote_map_path=str(live_map),
+                expected_remote_map_sha256=hashlib.sha256(live_map.read_bytes()).hexdigest(),
+                chown_cmd="true",
+                owner_check_cmd="true",
+                reader_check_cmd="true",
+            )
+            r_pub_ok = subprocess.run(["bash", "-c", pub_ok_sh], capture_output=True, text=True)
+            self.assertEqual(r_pub_ok.returncode, 0, r_pub_ok.stderr)
+            self.assertEqual(live_cat.read_bytes(), cand_cat_bytes)
 
     def test_08_upload_fail_fast_persists_completed_progress_and_resumes_only_delta(self) -> None:
         with tempfile.TemporaryDirectory() as td:

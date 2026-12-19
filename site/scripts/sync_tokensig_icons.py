@@ -200,6 +200,7 @@ def _find_cached_icon_file(out_dir: Path, key: str) -> tuple[Path, str] | None:
 def build_catalog(
     *,
     out_dir: Path,
+    catalog_out_file: Path | None = None,
     presets_url: str = DEFAULT_PRESETS_URL,
     presets_file: Path | None = None,
     write_presets_file: Path | None = None,
@@ -407,6 +408,8 @@ def build_catalog(
     if presets_file is None and write_presets_file is not None:
         atomic_write_bytes(write_presets_file, raw_presets_bytes)
     atomic_write_json(out_dir / "catalog.json", catalog)
+    if catalog_out_file is not None and catalog_out_file.resolve() != (out_dir / "catalog.json").resolve():
+        atomic_write_json(catalog_out_file, catalog)
     if write_preset_keys and preset_keys_file is not None:
         atomic_write_json(preset_keys_file, sorted_unique_keys)
     if write_lock_file and lock_file is not None:
@@ -415,10 +418,14 @@ def build_catalog(
     return catalog
 
 
-def collect_whitelisted_public_files(out_dir: Path) -> list[Path]:
-    catalog_path = out_dir / "catalog.json"
+def collect_whitelisted_public_files(
+    out_dir: Path,
+    *,
+    catalog_file: Path | None = None,
+) -> list[Path]:
+    catalog_path = catalog_file if catalog_file is not None else (out_dir / "catalog.json")
     if not catalog_path.is_file():
-        raise FileNotFoundError(f"Missing catalog.json in {out_dir}")
+        raise FileNotFoundError(f"Missing catalog.json at {catalog_path}")
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
     referenced: dict[str, str] = {}
     for g in catalog.get("groups", []):
@@ -458,6 +465,69 @@ def _default_scp_writer(local_path: Path, remote_host: str, ssh_key: str | None,
     subprocess.run(argv, check=True)
 
 
+def _build_catalog_publish_inner_bash(
+    *,
+    remote_dir: str,
+    remote_tmp: str,
+    remote_final: str,
+    catalog_sha256: str,
+    reader_user: str = "www-data",
+    expected_remote_map_path: str | None = None,
+    expected_remote_map_sha256: str | None = None,
+    chown_cmd: str | None = None,
+    owner_check_cmd: str | None = None,
+    reader_check_cmd: str | None = None,
+) -> str:
+    check_lines = [
+        "import hashlib, pathlib, sys",
+        f"cand = pathlib.Path({remote_tmp!r})",
+        f"exp_cat_sha = {catalog_sha256!r}",
+        "if not cand.is_file() or hashlib.sha256(cand.read_bytes()).hexdigest() != exp_cat_sha:",
+        "    sys.exit(43)",
+    ]
+    if expected_remote_map_path and expected_remote_map_sha256:
+        check_lines.extend(
+            [
+                f"mp = pathlib.Path({expected_remote_map_path!r})",
+                f"exp_map_sha = {expected_remote_map_sha256!r}",
+                "if not mp.is_file() or hashlib.sha256(mp.read_bytes()).hexdigest() != exp_map_sha:",
+                "    sys.exit(42)",
+            ]
+        )
+    check_lines.append("sys.exit(0)")
+    check_py = "\n".join(check_lines)
+
+    eff_chown = chown_cmd if chown_cmd is not None else f"chown -R root:root {shlex.quote(remote_dir)}"
+    eff_owner_chk = (
+        owner_check_cmd
+        if owner_check_cmd is not None
+        else f"! find {shlex.quote(remote_dir)} \\( ! -user root -o ! -group root \\) -print -quit | grep -q ."
+    )
+    eff_reader = (
+        reader_check_cmd
+        if reader_check_cmd is not None
+        else f"runuser -u {shlex.quote(reader_user)} -- test -r {shlex.quote(remote_final)}"
+    )
+    return "\n".join(
+        [
+            "set -e",
+            "rc=0",
+            f"python3 -c {shlex.quote(check_py)} || rc=$?",
+            'if [ "$rc" -ne 0 ]; then',
+            f"  rm -f {shlex.quote(remote_tmp)}",
+            '  echo "CATALOG_PUBLISH_CAS_OR_CAND_MISMATCH:$rc" >&2',
+            '  exit "$rc"',
+            "fi",
+            eff_chown,
+            f"chmod 0755 {shlex.quote(remote_dir)}",
+            f"chmod 0644 {shlex.quote(remote_tmp)}",
+            f"mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_final)}",
+            eff_owner_chk,
+            eff_reader,
+        ]
+    )
+
+
 def rsync_to_ecs(
     *,
     out_dir: Path,
@@ -467,6 +537,10 @@ def rsync_to_ecs(
     remote_dir: str = "/var/www/wangjinghong-icons",
     remote_preset_path: str = "/opt/wangjinghong/current/server/tokensig/preset_icon_keys.json",
     reader_user: str = "www-data",
+    catalog_file_override: Path | None = None,
+    expected_remote_map_path: str | None = None,
+    expected_remote_map_sha256: str | None = None,
+    lock_path: str = "/var/lock/wangjinghong-tokensig-map.lock",
     ssh_runner: Callable[[str, str | None, str], str] = _default_ssh_runner,
     cmd_runner: Callable[..., Any] = subprocess.run,
 ) -> None:
@@ -475,7 +549,11 @@ def rsync_to_ecs(
     if not preset_keys_file.is_file():
         raise FileNotFoundError(f"Missing preset_keys_file: {preset_keys_file}")
 
-    icon_files = collect_whitelisted_public_files(out_dir)
+    catalog_src = catalog_file_override if catalog_file_override is not None else (out_dir / "catalog.json")
+    catalog_bytes = catalog_src.read_bytes()
+    catalog_sha256 = hashlib.sha256(catalog_bytes).hexdigest()
+
+    icon_files = collect_whitelisted_public_files(out_dir, catalog_file=catalog_src)
     catalog_keys = {p.stem for p in icon_files}
     preset_bytes = preset_keys_file.read_bytes()
     preset_set = set(json.loads(preset_bytes.decode("utf-8")))
@@ -500,11 +578,16 @@ def rsync_to_ecs(
         f"install -d -m 0755 -o root -g root {shlex.quote(remote_dir)}",
     )
 
-    # Stage whitelisted files list via --files-from so non-whitelisted files NEVER leak to ECS
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".lst", delete=False) as tf:
+    # Stage whitelisted files list via --files-from AND stage catalog bytes in a private temp file
+    with (
+        tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".lst", delete=False) as tf,
+        tempfile.NamedTemporaryFile("wb", suffix=".catalog.json", delete=False) as ctf,
+    ):
         list_file = Path(tf.name)
         for p in icon_files:
             tf.write(p.name + "\n")
+        private_catalog_tmp = Path(ctf.name)
+        ctf.write(catalog_bytes)
     try:
         rsh = "ssh -o BatchMode=yes"
         if ssh_key:
@@ -522,7 +605,7 @@ def rsync_to_ecs(
             ],
             check=True,
         )
-        # Upload catalog.json atomically last with unique temp suffix
+        # Upload catalog.json atomically last with unique temp suffix and lock-protected CAS check
         nonce = _make_unique_nonce()
         remote_tmp = f"{remote_dir.rstrip('/')}/.catalog.json.tmp-{nonce}"
         remote_final = f"{remote_dir.rstrip('/')}/catalog.json"
@@ -533,22 +616,28 @@ def rsync_to_ecs(
                 "--chmod=Fu=rw,Fgo=r",
                 "-e",
                 rsh,
-                str(out_dir / "catalog.json"),
+                str(private_catalog_tmp),
                 f"{remote_host}:{remote_tmp}",
             ],
             check=True,
         )
+        publish_inner = _build_catalog_publish_inner_bash(
+            remote_dir=remote_dir,
+            remote_tmp=remote_tmp,
+            remote_final=remote_final,
+            catalog_sha256=catalog_sha256,
+            reader_user=reader_user,
+            expected_remote_map_path=expected_remote_map_path,
+            expected_remote_map_sha256=expected_remote_map_sha256,
+        )
         ssh_runner(
             remote_host,
             ssh_key,
-            f"chown -R root:root {shlex.quote(remote_dir)} "
-            f"&& chmod 0755 {shlex.quote(remote_dir)} "
-            f"&& chmod 0644 {shlex.quote(remote_tmp)} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_final)} "
-            f"&& ! find {shlex.quote(remote_dir)} \\( ! -user root -o ! -group root \\) -print -quit | grep -q . "
-            f"&& runuser -u {shlex.quote(reader_user)} -- test -r {shlex.quote(remote_final)}",
+            f"flock -w 30 {shlex.quote(lock_path)} bash -c {shlex.quote(publish_inner)}",
         )
     finally:
         list_file.unlink(missing_ok=True)
+        private_catalog_tmp.unlink(missing_ok=True)
 
 
 def patch_nginx_snippet_text(original_text: str) -> str:
@@ -1097,19 +1186,29 @@ def _build_authoritative_icon_map(
     target_app_id: str,
     pending_uploaded: dict[str, str],
 ) -> dict[str, Any]:
-    """Build icon map strictly from `authoritative_base`, adding ONLY `pending_uploaded` keys to `target_app_id`.
+    """Build icon map strictly from `authoritative_base`, adding/repairing `pending_uploaded` keys on `target_app_id`.
 
-    Preserves non-target app dicts, `_preset_keys`, metadata, and existing entries verbatim so
-    backend `all_mapped` isolation on partially malformed entries is never weakened; fails closed
-    on top-level structural corruption (non-dict app mapping or non-list `_preset_keys`).
+    - Rejects colliding top-level keys after `.strip()` (e.g. `"cli_a"` vs `" cli_a "`) so existing apps are never
+      silently overwritten;
+    - Preserves non-target app dicts, `_preset_keys`, and metadata verbatim so backend `all_mapped` isolation on
+      partially malformed entries is never weakened;
+    - On `target_app_id`, repairs entries whose existing value is missing or invalid (`not ICON_KEY_RE`) using
+      newly uploaded `pending_uploaded` values, matching diff calculation 1-to-1.
     """
+    clean_target = target_app_id.strip()
+    if not clean_target:
+        raise ValueError("target_app_id must not be empty")
     if not isinstance(authoritative_base, dict):
         raise ValueError("Authoritative icon map root must be a JSON object")
     result: dict[str, Any] = {}
+    seen_top_keys: set[str] = set()
     for raw_k, raw_v in authoritative_base.items():
         if not isinstance(raw_k, str) or not raw_k.strip():
             raise ValueError("Empty or non-string top-level key in authoritative icon map")
         k = raw_k.strip()
+        if k in seen_top_keys:
+            raise ValueError(f"Colliding top-level key after whitespace normalization in icon map: {raw_k!r}")
+        seen_top_keys.add(k)
         if k == "_preset_keys":
             if not isinstance(raw_v, list):
                 raise ValueError("Malformed non-list _preset_keys in authoritative icon map")
@@ -1120,22 +1219,36 @@ def _build_authoritative_icon_map(
             continue
         if not isinstance(raw_v, dict):
             raise ValueError(f"Malformed non-dict app mapping for {k!r} in authoritative icon map")
-        for ek in raw_v:
-            if not isinstance(ek, str):
-                raise ValueError(f"Non-string entry key under app {k!r}")
-        result[k] = dict(raw_v)
+        seen_entries: set[str] = set()
+        norm_entries: dict[str, Any] = {}
+        for ek, ev in raw_v.items():
+            if not isinstance(ek, str) or not ek.strip():
+                raise ValueError(f"Empty or non-string entry key under app {k!r}")
+            cek = ek.strip()
+            if cek in seen_entries:
+                raise ValueError(f"Colliding icon key after whitespace normalization under app {k!r}: {ek!r}")
+            seen_entries.add(cek)
+            if k == clean_target:
+                norm_entries[cek] = ev.strip() if isinstance(ev, str) else ev
+            else:
+                norm_entries[ek] = ev
+        result[k] = norm_entries
 
-    target_dict = dict(result.get(target_app_id) or {})
+    target_dict = dict(result.get(clean_target) or {})
     for ik, iv in pending_uploaded.items():
         if (
             isinstance(ik, str)
             and ik.strip()
             and isinstance(iv, str)
             and ICON_KEY_RE.fullmatch(iv.strip())
-            and ik.strip() not in target_dict
         ):
-            target_dict[ik.strip()] = iv.strip()
-    result[target_app_id] = dict(sorted(target_dict.items()))
+            cik = ik.strip()
+            civ = iv.strip()
+            cur_val = target_dict.get(cik)
+            cur_valid = isinstance(cur_val, str) and bool(ICON_KEY_RE.fullmatch(cur_val.strip()))
+            if not cur_valid:
+                target_dict[cik] = civ
+    result[clean_target] = dict(sorted(target_dict.items()))
     return result
 
 
@@ -1508,6 +1621,17 @@ def upload_missing_icons_to_feishu(
             target_app_id=clean_app,
             pending_uploaded=pending_uploaded,
         )
+        # Verify locally before serialization that every newly uploaded entry is present & valid in full_map[clean_app],
+        # keeping remote SSH/Python argv O(1) fixed-size (<< Linux 131 KiB MAX_ARG_STRLEN even for 1,397+ icons!).
+        final_target_entries = full_map.get(clean_app) or {}
+        for pk, pv in pending_uploaded.items():
+            actual_pv = final_target_entries.get(pk)
+            if not isinstance(actual_pv, str) or not ICON_KEY_RE.fullmatch(actual_pv.strip()):
+                raise RuntimeError(f"Candidate map missing valid value for newly uploaded key {pk}: {actual_pv!r}")
+        expected_valid_count = sum(
+            1 for v in final_target_entries.values() if isinstance(v, str) and ICON_KEY_RE.fullmatch(v.strip())
+        )
+
         # Serialize immutable candidate bytes ONCE in memory and upload from a private temp file
         # so concurrent processes sharing `map_file` can never tamper with the SCP payload or SHA!
         candidate_bytes = (json.dumps(full_map, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -1520,25 +1644,24 @@ def upload_missing_icons_to_feishu(
         with tempfile.NamedTemporaryFile("wb", suffix=".iconmap.json", delete=False) as tf:
             cand_local_tmp = Path(tf.name)
             tf.write(candidate_bytes)
+        cand_catalog_tmp: Path | None = None
         try:
             scp_writer(cand_local_tmp, remote_host, ssh_key, remote_tmp)
 
-            pending_json = json.dumps(pending_uploaded)
             verify_py = "\n".join(
                 [
-                    "import hashlib, json, os, pathlib, django",
+                    "import hashlib, json, os, pathlib, re, django",
                     "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')",
                     "django.setup()",
-                    "from tokensig.services import resolve_feishu_image_key",
+                    "from tokensig.services import ICON_KEY_RE, resolve_feishu_image_key",
                     f"raw_bytes = pathlib.Path({remote_map_path!r}).read_bytes()",
                     f"assert hashlib.sha256(raw_bytes).hexdigest() == {candidate_sha256!r}, 'Swapped map SHA-256 mismatch'",
                     "disk = json.loads(raw_bytes.decode('utf-8'))",
                     f"app_entries = disk.get({clean_app!r})",
                     "assert isinstance(app_entries, dict), 'Missing target app dict after swap'",
-                    f"expected_pending = json.loads({pending_json!r})",
-                    "for pk, pv in expected_pending.items():",
-                    "    assert app_entries.get(pk) == pv, f'Missing newly uploaded entry {pk}'",
-                    f"bad = [k for k, v in app_entries.items() if isinstance(v, str) and resolve_feishu_image_key(k, app_id={clean_app!r}) != v]",
+                    "valid_items = [(k, v.strip()) for k, v in app_entries.items() if isinstance(v, str) and ICON_KEY_RE.fullmatch(v.strip())]",
+                    f"assert len(valid_items) == {expected_valid_count}, f'Valid item count mismatch: {{len(valid_items)}} != {expected_valid_count}'",
+                    f"bad = [k for k, v in valid_items if resolve_feishu_image_key(k, app_id={clean_app!r}) != v]",
                     "assert not bad, f'Unresolved or mismatched keys after swap: {bad[:5]}'",
                 ]
             )
@@ -1574,12 +1697,15 @@ def upload_missing_icons_to_feishu(
             atomic_write_bytes(map_file, candidate_bytes)
 
             if refresh_catalog_presets_file is not None:
+                with tempfile.NamedTemporaryFile("wb", suffix=".catalog.json", delete=False) as ctf:
+                    cand_catalog_tmp = Path(ctf.name)
                 preset_keys_path = (
                     refresh_catalog_preset_keys_file
                     or Path(__file__).resolve().parent.parent / "server" / "tokensig" / "preset_icon_keys.json"
                 )
                 build_catalog(
                     out_dir=out_dir,
+                    catalog_out_file=cand_catalog_tmp,
                     presets_file=refresh_catalog_presets_file,
                     lock_file=refresh_catalog_lock_file,
                     preset_keys_file=preset_keys_path,
@@ -1596,11 +1722,16 @@ def upload_missing_icons_to_feishu(
                     ssh_key=ssh_key,
                     remote_dir=remote_icons_dir,
                     reader_user=reader_user,
+                    catalog_file_override=cand_catalog_tmp,
+                    expected_remote_map_path=remote_map_path,
+                    expected_remote_map_sha256=candidate_sha256,
                     ssh_runner=ssh_runner,
                     cmd_runner=cmd_runner,
                 )
         finally:
             cand_local_tmp.unlink(missing_ok=True)
+            if cand_catalog_tmp is not None:
+                cand_catalog_tmp.unlink(missing_ok=True)
     elif refresh_catalog_presets_file is not None:
         preset_keys_path = (
             refresh_catalog_preset_keys_file
