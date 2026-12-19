@@ -201,3 +201,12 @@ class TokenSigRollbackTests(unittest.TestCase):
             (sbx.app_root / "releases" / "v2-0001-only").resolve(),
         )
         self.assertEqual(icon_map_path.read_text(encoding="utf-8"), existing_map_payload)
+
+        # 5. Explicit TOKENSIG_ICON_MAP_FILE in server.env is honored by _ensure_tokensig_icon_map_file!
+        custom_map = sbx.app_root / "shared" / "custom-tokensig-map.json"
+        with sbx.etc_env.open("a", encoding="utf-8") as fh:
+            fh.write(f"\nTOKENSIG_ICON_MAP_FILE={custom_map}\n")
+        staged_v5 = sbx.clone_staged_server("v5-custom-map-env")
+        remote_server.deploy_release(cfg, staged_server=staged_v5, release_id="v5-custom-map-env")
+        self.assertTrue(custom_map.is_file())
+        self.assertEqual(custom_map.read_text(encoding="utf-8"), "{}\n")

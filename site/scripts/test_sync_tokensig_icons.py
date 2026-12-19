@@ -451,12 +451,32 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             )
             self.assertTrue(len(transferred_cmds) >= 2)
             for cmd in transferred_cmds:
-                self.assertIn("-rlptz", cmd)
+                self.assertIn("-rptz", cmd)
+                self.assertNotIn("-rlptz", cmd)
                 self.assertNotIn("--chown=root:root", cmd)
             self.assertTrue(any("chown -R root:root" in c for c in ssh_cmds))
             flat = " ".join(" ".join(c) for c in transferred_cmds)
             self.assertNotIn("presets-raw.json", flat)
             self.assertNotIn("upload-checkpoint.json", flat)
+
+            # Symlinked icon in local cache or remote static dir MUST be rejected (`r08-seat02-R7`)!
+            real_png_outside = root / "outside_valid.png"
+            real_png_outside.write_bytes(FAKE_PNG)
+            (out_dir / f"{k1}.png").unlink()
+            (out_dir / f"{k1}.png").symlink_to(real_png_outside)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                sti.collect_whitelisted_public_files(out_dir)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                sti.rsync_to_ecs(
+                    out_dir=out_dir,
+                    preset_keys_file=preset_file,
+                    remote_host="root@example",
+                    ssh_key=None,
+                    ssh_runner=fake_rsync_ssh,
+                    cmd_runner=lambda *a, **kw: None,
+                )
+            (out_dir / f"{k1}.png").unlink()
+            (out_dir / f"{k1}.png").write_bytes(FAKE_PNG)
 
             # Execute the REAL system `rsync` binary locally with the exact flags used by `rsync_to_ecs`
             # so macOS openrsync (protocol 29) & GNU rsync compatibility is verified in CI and dev!
@@ -472,7 +492,7 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             subprocess.run(
                 [
                     "rsync",
-                    "-rlptz",
+                    "-rptz",
                     "--chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r",
                     f"--files-from={list_file}",
                     f"{out_dir}/",
@@ -483,7 +503,7 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             subprocess.run(
                 [
                     "rsync",
-                    "-rlptz",
+                    "-rptz",
                     "--chmod=Fu=rw,Fgo=r",
                     str(out_dir / "catalog.json"),
                     str(local_dst / ".catalog.json.tmp"),
@@ -493,6 +513,21 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             self.assertTrue((local_dst / f"{k1}.png").is_file())
             self.assertTrue((local_dst / ".catalog.json.tmp").is_file())
             self.assertFalse((local_dst / "presets-raw.json").exists())
+
+            # Remote publish inner bash MUST reject any symlink inside remote_dir (`rc == 45`)
+            (local_dst / "sneaky_link.png").symlink_to(real_png_outside)
+            cat_raw = (local_dst / ".catalog.json.tmp").read_bytes()
+            sh_sym_reject = sti._build_catalog_publish_inner_bash(
+                remote_dir=str(local_dst),
+                remote_tmp=str(local_dst / ".catalog.json.tmp"),
+                remote_final=str(local_dst / "catalog.json"),
+                catalog_sha256=hashlib.sha256(cat_raw).hexdigest(),
+                chown_cmd="true",
+                owner_check_cmd="true",
+                reader_check_cmd="true",
+            )
+            r_sym = subprocess.run(["bash", "-c", sh_sym_reject], capture_output=True, text=True)
+            self.assertEqual(r_sym.returncode, 45)
 
     def test_06_verify_public_catalog_all_icons_and_404_no_immutable_cache(self) -> None:
         k_png = "img_v3_02e1_11111111-2222-3333-4444-55555555555g"
@@ -2012,6 +2047,27 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 if any(".catalog.json" in a for a in argv):
                     published_catalogs.append(json.loads(Path(argv[-2]).read_text(encoding="utf-8")))
 
+            def upload_and_mutate_frozen_midflight(_t: str, k: str, _p: Path):
+                uploaded_keys_seen.append(k)
+                # r08-seat02-R3: Concurrently rewrite frozen_presets + frozen_lock on disk to ONLY k_a mid-upload!
+                # The in-flight run MUST keep its immutable preflight snapshot ([k_b]) and publish [k_b]!
+                mutated_bytes = json.dumps(
+                    {"result": [{"name": "中途并发篡改组", "images": [{"key": k_a, "description": "A"}]}]}
+                ).encode("utf-8")
+                frozen_presets.write_bytes(mutated_bytes)
+                frozen_lock.write_text(
+                    json.dumps(
+                        {
+                            "presetsSha256": hashlib.sha256(mutated_bytes).hexdigest(),
+                            "totalGroups": 1,
+                            "totalItems": 1,
+                            "uniqueIcons": 1,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 200, {"code": 0, "data": {"image_key": "img_v3_02187_primary_kb"}}
+
             res_multi = sti.upload_missing_icons_to_feishu(
                 out_dir=u_dir,
                 checkpoint_dir=u_ckpt,
@@ -2022,10 +2078,7 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 interval_sec=0.0,
                 sleep_fn=lambda _: None,
                 token_fetcher=lambda *_: "tok",
-                image_uploader=lambda _t, k, _p: (
-                    uploaded_keys_seen.append(k),
-                    (200, {"code": 0, "data": {"image_key": "img_v3_02187_primary_kb"}}),
-                )[1],
+                image_uploader=upload_and_mutate_frozen_midflight,
                 remote_host="root@example",
                 remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
                 refresh_catalog_presets_file=frozen_presets,
@@ -2041,9 +2094,68 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             self.assertEqual(res_multi["cli_other_enterprise"], other_only_map["cli_other_enterprise"])
             self.assertEqual(res_multi["cli_primary"], {k_b: "img_v3_02187_primary_kb"})
             self.assertEqual(len(published_catalogs), 1)
+            self.assertEqual(published_catalogs[0]["groups"][0]["images"][0]["k"], k_b)
             self.assertEqual(published_catalogs[0]["primaryAppMappedKeys"], [k_b])
 
-            # 3) r07-seat02-R4: Real bash test of concurrent identical Nginx snippet cutover!
+            # r08-seat02-R2: Missing/empty remote map with populated history (or disappearing mid-upload in 1C) MUST abort!
+            frozen_presets.write_bytes(frozen_bytes)
+            frozen_lock.write_text(
+                json.dumps(
+                    {
+                        "presetsSha256": hashlib.sha256(frozen_bytes).hexdigest(),
+                        "totalGroups": 1,
+                        "totalItems": 1,
+                        "uniqueIcons": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "prior populated history"):
+                sti.upload_missing_icons_to_feishu(
+                    out_dir=u_dir,
+                    checkpoint_dir=u_ckpt,
+                    map_file=other_only_file,
+                    app_id="cli_primary",
+                    app_secret="sec",
+                    remote_host="root@example",
+                    remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                    ssh_runner=lambda _h, _k, cmd: (
+                        json.dumps({"exists": False, "sha256": "", "map": {}, "populated_history": True})
+                        if "raw = p.read_bytes() if exists" in cmd
+                        else ""
+                    ),
+                )
+
+            disappear_step = {"n": 0}
+
+            def midflight_disappear_ssh(_h: str, _k: str | None, cmd: str) -> str:
+                if "raw = p.read_bytes() if exists" in cmd:
+                    disappear_step["n"] += 1
+                    if disappear_step["n"] == 1:
+                        return json.dumps({"exists": True, "sha256": other_only_sha, "map": other_only_map})
+                    return json.dumps({"exists": False, "sha256": "", "map": {}})
+                return ""
+
+            with self.assertRaisesRegex(RuntimeError, "disappeared during upload"):
+                sti.upload_missing_icons_to_feishu(
+                    out_dir=u_dir,
+                    checkpoint_dir=u_ckpt,
+                    map_file=other_only_file,
+                    app_id="cli_primary",
+                    app_secret="sec",
+                    concurrency=1,
+                    interval_sec=0.0,
+                    sleep_fn=lambda _: None,
+                    token_fetcher=lambda *_: "tok",
+                    image_uploader=lambda *_: (200, {"code": 0, "data": {"image_key": "img_v3_02187_primary_kb"}}),
+                    remote_host="root@example",
+                    remote_map_path="/opt/wangjinghong/shared/tokensig-icon-map.json",
+                    ssh_runner=midflight_disappear_ssh,
+                    scp_writer=lambda *a, **kw: None,
+                )
+
+            # 3) r07-seat02-R4 + r08-seat02-R4/R5/R6: Real bash tests of Nginx tx lease, state write failure,
+            #    strict commit ownership check, and dual-failure expired-lease baseline inheritance!
             n_dir = root / "nginx_tx"
             n_dir.mkdir()
             snip = n_dir / "wangjinghong-api.conf"
@@ -2057,9 +2169,11 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             cand_a = n_dir / "cand.a"
             bak_a = n_dir / "bak.a"
             rb_a = n_dir / "rb.a"
-            cand_a.write_text(patched_text, encoding="utf-8")
 
-            # Task A applies patch (`tx-A`, `verifying` with active TTL)
+            # r08-seat02-R6: If tx_state_path is occupied by a directory (or unwritable), apply MUST fail
+            # BEFORE modifying snippet_path so unverified config is NEVER left active!
+            tx_file.mkdir()
+            cand_a.write_text(patched_text, encoding="utf-8")
             sh_apply_a = sti._build_nginx_apply_inner_bash(
                 snippet_path=str(snip),
                 remote_tmp=str(cand_a),
@@ -2072,6 +2186,22 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
                 tx_state_path=str(tx_file),
                 tx_ttl_sec=120.0,
             )
+            r_tx_dir = subprocess.run(["bash", "-c", sh_apply_a], capture_output=True, text=True)
+            self.assertNotEqual(r_tx_dir.returncode, 0)
+            self.assertEqual(snip.read_text(encoding="utf-8"), orig_text)
+            tx_file.rmdir()
+
+            # r08-seat02-R5: Commit when tx_file is missing MUST fail non-zero (`rc == 49`)!
+            sh_commit_missing = sti._build_nginx_commit_inner_bash(
+                tx_id="tx-A",
+                tx_state_path=str(tx_file),
+                snippet_path=str(snip),
+                patched_sha256=patched_sha,
+            )
+            self.assertEqual(subprocess.run(["bash", "-c", sh_commit_missing]).returncode, 49)
+
+            # Task A applies patch (`tx-A`, `verifying` with active TTL)
+            cand_a.write_text(patched_text, encoding="utf-8")
             ra = subprocess.run(["bash", "-c", sh_apply_a], capture_output=True, text=True)
             self.assertEqual(ra.returncode, 0, ra.stderr)
 
@@ -2095,13 +2225,49 @@ class SyncTokenSigIconsUnitTests(unittest.TestCase):
             rb_overlap = subprocess.run(["bash", "-c", sh_apply_b_active], capture_output=True, text=True)
             self.assertEqual(rb_overlap.returncode, 47)
 
-            # Suppose Task A's lease expired, Task B applied identical `patched_text` and committed (`tx-B`),
-            # and then stale Task A attempts to roll back -> MUST exit 42 and keep Task B's committed snippet!
-            tx_file.write_text(json.dumps({"tx_id": "tx-A", "state": "verifying", "expires_at": 0.0}), encoding="utf-8")
+            # r08-seat02-R4: Task A's lease expires (`expires_at=0`), Task B takes over identical `patched_text`
+            # (`orig_sha256 == patched_sha256`), AND Task B ALSO fails verification!
+            # Task B MUST inherit pre-A `orig_text` baseline and restore `orig_text` (NOT `patched_text`)!
+            expired_a_tx = json.loads(tx_file.read_text(encoding="utf-8"))
+            expired_a_tx["expires_at"] = 0.0
+            tx_file.write_text(json.dumps(expired_a_tx), encoding="utf-8")
             cand_b.write_text(patched_text, encoding="utf-8")
-            rb_takeover = subprocess.run(["bash", "-c", sh_apply_b_active], capture_output=True, text=True)
-            self.assertEqual(rb_takeover.returncode, 0, rb_takeover.stderr)
-            sh_commit_b = sti._build_nginx_commit_inner_bash(tx_id="tx-B", tx_state_path=str(tx_file))
+            rb_takeover_fail = subprocess.run(["bash", "-c", sh_apply_b_active], capture_output=True, text=True)
+            self.assertEqual(rb_takeover_fail.returncode, 0, rb_takeover_fail.stderr)
+
+            # Stale Task A attempting to commit after Task B took over MUST fail (`rc == 49`)!
+            self.assertEqual(subprocess.run(["bash", "-c", sh_commit_missing]).returncode, 49)
+
+            sh_rb_b = sti._build_nginx_rollback_inner_bash(
+                snippet_path=str(snip),
+                remote_tmp=str(cand_b),
+                backup_path=str(bak_b),
+                rollback_tmp=str(rb_b),
+                orig_sha256=patched_sha,
+                patched_sha256=patched_sha,
+                nginx_reload_cmd="true",
+                tx_id="tx-B",
+                tx_state_path=str(tx_file),
+            )
+            r_b_rollback = subprocess.run(["bash", "-c", sh_rb_b], capture_output=True, text=True)
+            self.assertEqual(r_b_rollback.returncode, 0, r_b_rollback.stderr)
+            self.assertEqual(snip.read_text(encoding="utf-8"), orig_text)
+            self.assertFalse(tx_file.exists())
+
+            # Now test Task A expired -> Task B takes over AND commits -> stale Task A rollback exits 42 without undoing B!
+            cand_a.write_text(patched_text, encoding="utf-8")
+            self.assertEqual(subprocess.run(["bash", "-c", sh_apply_a]).returncode, 0)
+            expired_a_tx2 = json.loads(tx_file.read_text(encoding="utf-8"))
+            expired_a_tx2["expires_at"] = 0.0
+            tx_file.write_text(json.dumps(expired_a_tx2), encoding="utf-8")
+            cand_b.write_text(patched_text, encoding="utf-8")
+            self.assertEqual(subprocess.run(["bash", "-c", sh_apply_b_active]).returncode, 0)
+            sh_commit_b = sti._build_nginx_commit_inner_bash(
+                tx_id="tx-B",
+                tx_state_path=str(tx_file),
+                snippet_path=str(snip),
+                patched_sha256=patched_sha,
+            )
             self.assertEqual(subprocess.run(["bash", "-c", sh_commit_b]).returncode, 0)
 
             sh_rb_a = sti._build_nginx_rollback_inner_bash(

@@ -24,7 +24,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -183,6 +183,10 @@ def export_legacy_manifest(seed_dir: Path, out_file: Path | None = None) -> list
     entries: list[dict[str, str]] = []
     seen: set[str] = set()
     for p in sorted(seed_dir.iterdir()):
+        if p.is_symlink():
+            if PUBLIC_ICON_FILENAME_RE.fullmatch(p.name):
+                raise ValueError(f"Refusing symlink icon file in seed_dir: {p}")
+            continue
         if not p.is_file():
             continue
         m = PUBLIC_ICON_FILENAME_RE.fullmatch(p.name)
@@ -204,6 +208,8 @@ def export_legacy_manifest(seed_dir: Path, out_file: Path | None = None) -> list
 def _find_cached_icon_file(out_dir: Path, key: str) -> tuple[Path, str] | None:
     for ext in ("png", "gif"):
         candidate = out_dir / f"{key}.{ext}"
+        if candidate.is_symlink():
+            raise ValueError(f"Refusing symlink icon file in cache directory: {candidate}")
         if candidate.is_file():
             actual_ext = detect_image_ext(candidate.read_bytes())
             if actual_ext != ext:
@@ -257,10 +263,16 @@ def build_catalog(
     # 2) Seed existing files into out_dir without overwriting
     if seed_dir is not None and seed_dir.is_dir():
         for p in sorted(seed_dir.iterdir()):
+            if p.is_symlink():
+                if PUBLIC_ICON_FILENAME_RE.fullmatch(p.name):
+                    raise ValueError(f"Refusing symlink icon file in seed_dir: {p}")
+                continue
             if not p.is_file() or not PUBLIC_ICON_FILENAME_RE.fullmatch(p.name):
                 continue
             ext = detect_image_ext(p.read_bytes())
             dest = out_dir / f"{p.stem}.{ext}"
+            if dest.is_symlink():
+                raise ValueError(f"Refusing symlink destination in out_dir: {dest}")
             if not dest.exists():
                 atomic_write_bytes(dest, p.read_bytes())
 
@@ -563,6 +575,8 @@ def collect_whitelisted_public_files(
     for k in sorted(referenced):
         ext = referenced[k]
         p = out_dir / f"{k}.{ext}"
+        if p.is_symlink():
+            raise ValueError(f"Refusing symlink in public icon whitelist: {p}")
         if not p.is_file():
             raise FileNotFoundError(f"Catalog references missing icon file: {p}")
         actual = detect_image_ext(p.read_bytes())
@@ -570,6 +584,51 @@ def collect_whitelisted_public_files(
             raise InvalidImageFormatError(f"Icon {p} magic {actual} != catalog ext {ext}")
         files.append(p)
     return files
+
+
+def _attach_primary_app_mapping_to_catalog(
+    base_catalog: dict[str, Any],
+    *,
+    icon_map_bytes: bytes,
+    primary_app_id: str,
+    allow_missing_primary_app: bool = False,
+) -> dict[str, Any]:
+    """Attach `primaryAppId`, `primaryAppMappedKeys`, and `primaryAppMapSha256` to an immutable preflight catalog."""
+    clean_primary_app = primary_app_id.strip()
+    if not clean_primary_app:
+        raise ValueError("primary_app_id must not be empty")
+    unique_in_catalog = validate_catalog_data(base_catalog)
+    unique_keys = set(unique_in_catalog)
+    primary_map_sha256 = hashlib.sha256(icon_map_bytes).hexdigest()
+    norm_map = _normalize_icon_map_structure(json.loads(icon_map_bytes.decode("utf-8")))
+    if clean_primary_app not in norm_map:
+        if not allow_missing_primary_app:
+            raise KeyError(f"Primary Feishu app_id {clean_primary_app!r} not found in icon map")
+        mapped_preset_keys: list[str] = []
+    else:
+        app_dict = norm_map[clean_primary_app]
+        if not isinstance(app_dict, dict):
+            raise ValueError(f"Invalid mapping object for {clean_primary_app!r}")
+        mapped_preset_keys = sorted(
+            k.strip()
+            for k, v in app_dict.items()
+            if isinstance(k, str)
+            and k.strip() in unique_keys
+            and isinstance(v, str)
+            and ICON_KEY_RE.fullmatch(v.strip())
+        )
+    enriched: dict[str, Any] = {
+        "version": base_catalog.get("version", 1),
+        "totalGroups": base_catalog["totalGroups"],
+        "totalItems": base_catalog["totalItems"],
+        "uniqueIcons": base_catalog["uniqueIcons"],
+        "primaryAppId": clean_primary_app,
+        "primaryAppMappedKeys": mapped_preset_keys,
+        "primaryAppMapSha256": primary_map_sha256,
+        "groups": json.loads(json.dumps(base_catalog["groups"], ensure_ascii=False)),
+    }
+    validate_catalog_data(enriched, require_map_sha_when_mapped=True)
+    return enriched
 
 
 def _default_ssh_runner(remote_host: str, ssh_key: str | None, remote_cmd: str) -> str:
@@ -611,9 +670,12 @@ def _build_catalog_publish_inner_bash(
     eff_is_mapped = is_mapped_catalog or bool(clean_map_sha)
     check_lines = [
         "import hashlib, json, pathlib, sys",
+        f"rdir = pathlib.Path({remote_dir!r})",
+        "if rdir.is_symlink() or (rdir.is_dir() and any(e.is_symlink() for e in rdir.iterdir())):",
+        "    sys.exit(45)",
         f"cand = pathlib.Path({remote_tmp!r})",
         f"exp_cat_sha = {catalog_sha256!r}",
-        "if not cand.is_file() or hashlib.sha256(cand.read_bytes()).hexdigest() != exp_cat_sha:",
+        "if cand.is_symlink() or not cand.is_file() or hashlib.sha256(cand.read_bytes()).hexdigest() != exp_cat_sha:",
         "    sys.exit(43)",
     ]
     if eff_is_mapped:
@@ -831,7 +893,7 @@ def rsync_to_ecs(
         cmd_runner(
             [
                 "rsync",
-                "-rlptz",
+                "-rptz",
                 "--chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r",
                 f"--files-from={list_file}",
                 "-e",
@@ -848,7 +910,7 @@ def rsync_to_ecs(
         cmd_runner(
             [
                 "rsync",
-                "-rlptz",
+                "-rptz",
                 "--chmod=Fu=rw,Fgo=r",
                 "-e",
                 rsh,
@@ -952,6 +1014,9 @@ def _build_nginx_apply_inner_bash(
     tx_state_path: str = "",
     tx_ttl_sec: float = 120.0,
 ) -> str:
+    use_tx = bool(tx_id and tx_state_path)
+    tx_prev_tmp = f"{tx_state_path}.prev-{tx_id}" if use_tx else ""
+    tx_write_tmp = f"{tx_state_path}.tmp-{tx_id}" if use_tx else ""
     cas_lines = [
         "import hashlib, json, pathlib, sys, time",
         f"p = pathlib.Path({snippet_path!r})",
@@ -963,44 +1028,92 @@ def _build_nginx_apply_inner_bash(
         "if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != exp_orig:",
         "    sys.exit(42)",
     ]
-    if tx_id and tx_state_path:
+    if use_tx:
         cas_lines.extend(
             [
                 f"txp = pathlib.Path({tx_state_path!r})",
-                "if txp.is_file():",
+                "if txp.exists():",
+                "    if not txp.is_file():",
+                "        sys.exit(48)",
                 "    try:",
                 "        tx_obj = json.loads(txp.read_text(encoding='utf-8'))",
                 "    except Exception:",
-                "        tx_obj = None",
-                "    if isinstance(tx_obj, dict) and tx_obj.get('state') == 'verifying' and float(tx_obj.get('expires_at') or 0.0) > time.time():",
-                "        sys.exit(47)",
+                "        sys.exit(48)",
+                "    if not isinstance(tx_obj, dict):",
+                "        sys.exit(48)",
+                "    if tx_obj.get('state') == 'verifying':",
+                "        if float(tx_obj.get('expires_at') or 0.0) > time.time():",
+                "            sys.exit(47)",
+                "        base_bak = pathlib.Path(str(tx_obj.get('baseline_backup_path') or ''))",
+                "        base_sha = str(tx_obj.get('baseline_sha256') or '')",
+                "        if not base_bak.is_file() or hashlib.sha256(base_bak.read_bytes()).hexdigest() != base_sha:",
+                "            sys.exit(44)",
             ]
         )
     cas_lines.append("sys.exit(0)")
     cas_py = "\n".join(cas_lines)
-    bak_verify_py = "\n".join(
-        [
-            "import hashlib, pathlib, sys",
-            f"bak = pathlib.Path({backup_path!r})",
-            f"exp_orig = {orig_sha256!r}",
-            "if not bak.is_file() or hashlib.sha256(bak.read_bytes()).hexdigest() != exp_orig:",
-            "    sys.exit(44)",
-            "sys.exit(0)",
-        ]
-    )
-    tx_write_lines: list[str] = []
-    if tx_id and tx_state_path:
-        tx_py = "\n".join(
+
+    prep_lines = [
+        "import hashlib, json, os, pathlib, shutil, sys, time",
+        f"snip = pathlib.Path({snippet_path!r})",
+        f"cand = pathlib.Path({remote_tmp!r})",
+        f"bak = pathlib.Path({backup_path!r})",
+        f"baseline_src = snip",
+        f"baseline_sha = {orig_sha256!r}",
+    ]
+    if use_tx:
+        prep_lines.extend(
             [
-                "import json, os, pathlib, time",
                 f"txp = pathlib.Path({tx_state_path!r})",
-                f"tmp = pathlib.Path({(tx_state_path + '.tmp-' + tx_id)!r})",
-                f"payload = {{'tx_id': {tx_id!r}, 'state': 'verifying', 'expires_at': time.time() + {float(tx_ttl_sec)!r}}}",
-                "tmp.write_text(json.dumps(payload) + '\\n', encoding='utf-8')",
-                "os.replace(tmp, txp)",
+                f"tx_prev = pathlib.Path({tx_prev_tmp!r})",
+                f"tx_tmp = pathlib.Path({tx_write_tmp!r})",
+                "tx_prev.unlink(missing_ok=True)",
+                "if txp.is_file():",
+                "    shutil.copy2(txp, tx_prev)",
+                "    prev_obj = json.loads(tx_prev.read_text(encoding='utf-8'))",
+                "    if isinstance(prev_obj, dict) and prev_obj.get('state') == 'verifying':",
+                "        baseline_src = pathlib.Path(str(prev_obj['baseline_backup_path']))",
+                "        baseline_sha = str(prev_obj['baseline_sha256'])",
             ]
         )
-        tx_write_lines.append(f"python3 -c {shlex.quote(tx_py)}")
+    prep_lines.extend(
+        [
+            "shutil.copy2(baseline_src, bak)",
+            "if not bak.is_file() or hashlib.sha256(bak.read_bytes()).hexdigest() != baseline_sha:",
+            "    sys.exit(44)",
+            "os.chmod(cand, 0o644)",
+        ]
+    )
+    if use_tx:
+        prep_lines.extend(
+            [
+                "payload = {",
+                f"    'tx_id': {tx_id!r},",
+                "    'state': 'verifying',",
+                f"    'expires_at': time.time() + {float(tx_ttl_sec)!r},",
+                f"    'patched_sha256': {patched_sha256!r},",
+                f"    'baseline_backup_path': {backup_path!r},",
+                "    'baseline_sha256': baseline_sha,",
+                "}",
+                "tx_tmp.write_text(json.dumps(payload) + '\\n', encoding='utf-8')",
+                "os.replace(tx_tmp, txp)",
+            ]
+        )
+    prep_py = "\n".join(prep_lines)
+
+    restore_tx_lines = (
+        [
+            f"  if [ -f {shlex.quote(tx_prev_tmp)} ]; then mv -f {shlex.quote(tx_prev_tmp)} {shlex.quote(tx_state_path)}; else rm -f {shlex.quote(tx_state_path)}; fi",
+        ]
+        if use_tx
+        else []
+    )
+    clean_prep_temps = (
+        f"rm -f {shlex.quote(remote_tmp)} {shlex.quote(backup_path)} {shlex.quote(tx_write_tmp)} {shlex.quote(tx_prev_tmp)}"
+        if use_tx
+        else f"rm -f {shlex.quote(remote_tmp)} {shlex.quote(backup_path)}"
+    )
+    finish_tx_cleanup = [f"rm -f {shlex.quote(tx_prev_tmp)}"] if use_tx else []
     return "\n".join(
         [
             "set -e",
@@ -1011,40 +1124,62 @@ def _build_nginx_apply_inner_bash(
             '  echo "NGINX_SNIPPET_CAS_OR_CAND_MISMATCH:$rc" >&2',
             '  exit "$rc"',
             "fi",
-            f"if ! ( cp -p {shlex.quote(snippet_path)} {shlex.quote(backup_path)} && python3 -c {shlex.quote(bak_verify_py)} && chmod 0644 {shlex.quote(remote_tmp)} ); then",
-            f"  rm -f {shlex.quote(remote_tmp)} {shlex.quote(backup_path)}",
+            f"if ! python3 -c {shlex.quote(prep_py)}; then",
+            *restore_tx_lines,
+            f"  {clean_prep_temps}",
             "  exit 1",
             "fi",
             f"if ! mv -f {shlex.quote(remote_tmp)} {shlex.quote(snippet_path)}; then",
-            f"  rm -f {shlex.quote(remote_tmp)} {shlex.quote(backup_path)}",
+            *restore_tx_lines,
+            f"  {clean_prep_temps}",
             "  exit 1",
             "fi",
             f"if ! ( {nginx_reload_cmd} ); then",
             f"  cp -p {shlex.quote(backup_path)} {shlex.quote(rollback_tmp)} && mv -f {shlex.quote(rollback_tmp)} {shlex.quote(snippet_path)}",
+            *restore_tx_lines,
             "  exit 1",
             "fi",
-            *tx_write_lines,
+            *finish_tx_cleanup,
         ]
     )
 
 
-def _build_nginx_commit_inner_bash(*, tx_id: str, tx_state_path: str) -> str:
-    commit_py = "\n".join(
+def _build_nginx_commit_inner_bash(
+    *,
+    tx_id: str,
+    tx_state_path: str,
+    snippet_path: str = "",
+    patched_sha256: str = "",
+) -> str:
+    commit_lines = [
+        "import hashlib, json, os, pathlib, sys",
+        f"txp = pathlib.Path({tx_state_path!r})",
+        f"tmp = pathlib.Path({(tx_state_path + '.commit-' + tx_id)!r})",
+        "if not txp.is_file():",
+        "    sys.exit(49)",
+        "try:",
+        "    obj = json.loads(txp.read_text(encoding='utf-8'))",
+        "except Exception:",
+        "    sys.exit(49)",
+        f"if not isinstance(obj, dict) or obj.get('tx_id') != {tx_id!r} or obj.get('state') != 'verifying':",
+        "    sys.exit(49)",
+    ]
+    if snippet_path and patched_sha256:
+        commit_lines.extend(
+            [
+                f"snip = pathlib.Path({snippet_path!r})",
+                f"if not snip.is_file() or hashlib.sha256(snip.read_bytes()).hexdigest() != {patched_sha256!r}:",
+                "    sys.exit(49)",
+            ]
+        )
+    commit_lines.extend(
         [
-            "import json, os, pathlib",
-            f"txp = pathlib.Path({tx_state_path!r})",
-            f"tmp = pathlib.Path({(tx_state_path + '.commit-' + tx_id)!r})",
-            "if txp.is_file():",
-            "    try:",
-            "        obj = json.loads(txp.read_text(encoding='utf-8'))",
-            "    except Exception:",
-            "        obj = None",
-            f"    if isinstance(obj, dict) and obj.get('tx_id') == {tx_id!r}:",
-            "        obj['state'] = 'committed'",
-            "        tmp.write_text(json.dumps(obj) + '\\n', encoding='utf-8')",
-            "        os.replace(tmp, txp)",
+            "obj['state'] = 'committed'",
+            "tmp.write_text(json.dumps(obj) + '\\n', encoding='utf-8')",
+            "os.replace(tmp, txp)",
         ]
     )
+    commit_py = "\n".join(commit_lines)
     return f"set -e\npython3 -c {shlex.quote(commit_py)}"
 
 
@@ -1066,10 +1201,6 @@ def _build_nginx_rollback_inner_bash(
         f"bak = pathlib.Path({backup_path!r})",
         f"exp_patched = {patched_sha256!r}",
         f"exp_orig = {orig_sha256!r}",
-        "if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != exp_patched:",
-        "    sys.exit(42)",
-        "if not bak.is_file() or hashlib.sha256(bak.read_bytes()).hexdigest() != exp_orig:",
-        "    sys.exit(44)",
     ]
     if tx_id and tx_state_path:
         rb_lines.extend(
@@ -1083,9 +1214,18 @@ def _build_nginx_rollback_inner_bash(
                 "    sys.exit(42)",
                 f"if not isinstance(tx_obj, dict) or tx_obj.get('tx_id') != {tx_id!r} or tx_obj.get('state') != 'verifying':",
                 "    sys.exit(42)",
+                "exp_orig = str(tx_obj.get('baseline_sha256') or exp_orig)",
             ]
         )
-    rb_lines.append("sys.exit(0)")
+    rb_lines.extend(
+        [
+            "if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != exp_patched:",
+            "    sys.exit(42)",
+            "if not bak.is_file() or hashlib.sha256(bak.read_bytes()).hexdigest() != exp_orig:",
+            "    sys.exit(44)",
+            "sys.exit(0)",
+        ]
+    )
     rb_check_py = "\n".join(rb_lines)
     cleanup_tx = [f"rm -f {shlex.quote(tx_state_path)}"] if (tx_id and tx_state_path) else []
     return "\n".join(
@@ -1196,16 +1336,6 @@ def transactional_patch_nginx_snippet(
                 min_groups=min_groups,
                 min_unique=min_unique,
             )
-            commit_inner = _build_nginx_commit_inner_bash(
-                tx_id=nonce,
-                tx_state_path=tx_state_path,
-            )
-            ssh_runner(
-                remote_host,
-                ssh_key,
-                f"flock -w 30 {shlex.quote(lock_path)} bash -c {shlex.quote(commit_inner)}",
-            )
-            return summary
         except BaseException as exc:
             if applied_to_remote:
                 rb_inner = _build_nginx_rollback_inner_bash(
@@ -1226,6 +1356,24 @@ def transactional_patch_nginx_snippet(
             raise RuntimeError(
                 f"Nginx cutover or post-reload origin verification failed; rolled back from {backup_path}: {exc}"
             ) from exc
+        commit_inner = _build_nginx_commit_inner_bash(
+            tx_id=nonce,
+            tx_state_path=tx_state_path,
+            snippet_path=snippet_path,
+            patched_sha256=patched_sha256,
+        )
+        try:
+            ssh_runner(
+                remote_host,
+                ssh_key,
+                f"flock -w 30 {shlex.quote(lock_path)} bash -c {shlex.quote(commit_inner)}",
+            )
+        except BaseException as commit_exc:
+            raise RuntimeError(
+                f"Nginx cutover passed verification but lost transaction ownership before commit ({nonce}); "
+                f"not rolling back concurrent state: {commit_exc}"
+            ) from commit_exc
+        return summary
     finally:
         local_tmp.unlink(missing_ok=True)
 
@@ -1464,21 +1612,47 @@ def _default_feishu_image_uploader(token: str, icon_key: str, file_path: Path) -
         return err.code, parsed
 
 
+def _map_dict_has_populated_entries(raw_map: Mapping[str, Any]) -> bool:
+    for raw_k, raw_v in raw_map.items():
+        if not isinstance(raw_k, str):
+            continue
+        k = raw_k.strip()
+        if k == "_preset_keys" and isinstance(raw_v, list) and raw_v:
+            return True
+        if not k.startswith("_") and isinstance(raw_v, dict) and raw_v:
+            return True
+    return False
+
+
+def _icon_map_populated_marker_for(remote_map_path: str) -> str:
+    mp = Path(remote_map_path)
+    marker_name = (
+        ".tokensig-icon-map.populated"
+        if mp.name == "tokensig-icon-map.json"
+        else f".{mp.name}.populated"
+    )
+    return str(mp.parent / marker_name)
+
+
 def _fetch_remote_icon_map_snapshot(
     remote_host: str,
     ssh_key: str | None,
     remote_map_path: str,
     ssh_runner: Callable[[str, str | None, str], str],
 ) -> tuple[bool, str, dict[str, Any]]:
+    marker_str = _icon_map_populated_marker_for(remote_map_path)
     probe_py = "\n".join(
         [
             "import hashlib, json, pathlib",
             f"p = pathlib.Path({remote_map_path!r})",
+            f"marker = pathlib.Path({marker_str!r})",
             "exists = p.is_file()",
             "raw = p.read_bytes() if exists else b''",
             "parsed = json.loads(raw.decode('utf-8')) if exists else {}",
             "assert isinstance(parsed, dict), 'remote icon map must be a JSON object'",
-            "print(json.dumps({'exists': exists, 'sha256': hashlib.sha256(raw).hexdigest() if exists else '', 'map': parsed}))",
+            "has_baks = p.parent.is_dir() and any(p.parent.glob(p.name + '.bak-*'))",
+            "pop_hist = bool(marker.exists() or marker.is_symlink() or has_baks)",
+            "print(json.dumps({'exists': exists, 'sha256': hashlib.sha256(raw).hexdigest() if exists else '', 'map': parsed, 'populated_history': pop_hist}))",
         ]
     )
     raw_out = ssh_runner(remote_host, ssh_key, f"python3 -c {shlex.quote(probe_py)}").strip()
@@ -1488,7 +1662,16 @@ def _fetch_remote_icon_map_snapshot(
         raise RuntimeError(f"Failed to parse remote icon map snapshot from {remote_map_path}: {raw_out[:200]!r}") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("map"), dict):
         raise RuntimeError(f"Malformed remote icon map snapshot payload from {remote_map_path}")
-    return bool(payload.get("exists")), str(payload.get("sha256") or ""), dict(payload["map"])
+    exists = bool(payload.get("exists"))
+    sha256 = str(payload.get("sha256") or "")
+    map_obj = dict(payload["map"])
+    populated_history = bool(payload.get("populated_history", False))
+    if populated_history and (not exists or not _map_dict_has_populated_entries(map_obj)):
+        raise RuntimeError(
+            f"Remote icon map {remote_map_path} is missing or empty despite prior populated history "
+            f"({marker_str} or .bak-*); restore from backup before running upload-feishu"
+        )
+    return exists, sha256, map_obj
 
 
 def _normalize_icon_map_structure(raw_map: Any) -> dict[str, Any]:
@@ -1567,10 +1750,12 @@ def _build_remote_map_cas_py(
     latest_sha: str,
     candidate_sha256: str,
 ) -> str:
+    marker_str = _icon_map_populated_marker_for(remote_map_path)
     return "\n".join(
         [
-            "import hashlib, pathlib, sys",
+            "import hashlib, json, pathlib, sys",
             f"p = pathlib.Path({remote_map_path!r})",
+            f"marker = pathlib.Path({marker_str!r})",
             f"cand = pathlib.Path({remote_tmp!r})",
             f"exp_exists = {latest_exists!r}",
             f"exp_sha = {latest_sha!r}",
@@ -1578,9 +1763,20 @@ def _build_remote_map_cas_py(
             "if not cand.is_file() or hashlib.sha256(cand.read_bytes()).hexdigest() != exp_cand_sha:",
             "    sys.exit(43)",
             "cur_exists = p.is_file()",
-            "cur_sha = hashlib.sha256(p.read_bytes()).hexdigest() if cur_exists else ''",
+            "cur_bytes = p.read_bytes() if cur_exists else b''",
+            "cur_sha = hashlib.sha256(cur_bytes).hexdigest() if cur_exists else ''",
             "if cur_exists != exp_exists or cur_sha != exp_sha:",
             "    sys.exit(42)",
+            "has_baks = p.parent.is_dir() and any(p.parent.glob(p.name + '.bak-*'))",
+            "if marker.exists() or marker.is_symlink() or has_baks:",
+            "    if not cur_exists:",
+            "        sys.exit(49)",
+            "    cur_obj = json.loads(cur_bytes.decode('utf-8'))",
+            "    has_entries = isinstance(cur_obj, dict) and (",
+            "        bool(cur_obj.get('_preset_keys')) or any(not str(k).strip().startswith('_') and bool(v) for k, v in cur_obj.items())",
+            "    )",
+            "    if not has_entries:",
+            "        sys.exit(49)",
             "sys.exit(0)",
         ]
     )
@@ -1654,6 +1850,17 @@ def _build_remote_map_swap_inner_bash(
                 "fi",
             ]
         )
+    marker_str = _icon_map_populated_marker_for(remote_map_path)
+    prune_baks_py = "\n".join(
+        [
+            "import pathlib",
+            f"p = pathlib.Path({remote_map_path!r})",
+            "if p.parent.is_dir():",
+            "    baks = sorted(p.parent.glob(p.name + '.bak-*'), key=lambda b: b.stat().st_mtime_ns, reverse=True)",
+            "    for old_b in baks[3:]:",
+            "        old_b.unlink(missing_ok=True)",
+        ]
+    )
     lines.extend(
         [
             f"if ! mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_map_path)}; then",
@@ -1668,8 +1875,9 @@ def _build_remote_map_swap_inner_bash(
             ),
             "  exit 1",
             "fi",
-            f"marker={shlex.quote(str(Path(remote_map_path).parent / '.tokensig-icon-map.populated'))}",
+            f"marker={shlex.quote(marker_str)}",
             'printf \'1\\n\' > "$marker.tmp.$$" && chmod 0644 "$marker.tmp.$$" && mv -f "$marker.tmp.$$" "$marker"',
+            f"python3 -c {shlex.quote(prune_baks_py)}",
         ]
     )
     return "\n".join(lines)
@@ -1786,6 +1994,7 @@ def upload_missing_icons_to_feishu(
         or Path(__file__).resolve().parent.parent / "server" / "tokensig" / "preset_icon_keys.json"
     )
     preflight_catalog_tmp: Path | None = None
+    preflight_catalog_obj: dict[str, Any] | None = None
     try:
         if refresh_catalog_presets_file is not None:
             if is_remote_mode and not allow_replace_primary_app:
@@ -1814,7 +2023,7 @@ def upload_missing_icons_to_feishu(
                         )
             with tempfile.NamedTemporaryFile("wb", suffix=".preflight.catalog.json", delete=False) as ptf:
                 preflight_catalog_tmp = Path(ptf.name)
-            build_catalog(
+            preflight_catalog_obj = build_catalog(
                 out_dir=out_dir,
                 catalog_out_file=preflight_catalog_tmp,
                 presets_file=refresh_catalog_presets_file,
@@ -1826,7 +2035,7 @@ def upload_missing_icons_to_feishu(
             )
             icon_files = collect_whitelisted_public_files(
                 out_dir,
-                catalog_file=preflight_catalog_tmp,
+                catalog_data=preflight_catalog_obj,
                 min_groups=refresh_min_groups,
                 min_unique=refresh_min_unique,
             )
@@ -1848,10 +2057,11 @@ def upload_missing_icons_to_feishu(
             json.loads(map_file.read_text(encoding="utf-8"))
         )
 
+    remote_initial_exists = False
     remote_initial_map: dict[str, Any] = {}
     if is_remote_mode:
         assert remote_host is not None and remote_map_path is not None
-        _, _, raw_remote_initial = _fetch_remote_icon_map_snapshot(
+        remote_initial_exists, _, raw_remote_initial = _fetch_remote_icon_map_snapshot(
             remote_host, ssh_key, remote_map_path, ssh_runner
         )
         remote_initial_map = _normalize_icon_map_structure(raw_remote_initial)
@@ -2009,9 +2219,19 @@ def upload_missing_icons_to_feishu(
             remote_host, ssh_key, remote_map_path, ssh_runner
         )
         latest_remote_map = _normalize_icon_map_structure(raw_latest_remote)
+        if remote_initial_exists and not latest_exists:
+            raise RuntimeError(
+                f"Remote icon map {remote_map_path} disappeared during upload; aborting publish to prevent data loss"
+            )
         if clean_app in remote_initial_map and clean_app not in latest_remote_map:
             raise RuntimeError(
                 f"Target app {clean_app!r} was concurrently removed from remote {remote_map_path}; aborting publish"
+            )
+        if _map_dict_has_populated_entries(remote_initial_map) and not _map_dict_has_populated_entries(
+            latest_remote_map
+        ):
+            raise RuntimeError(
+                f"Remote icon map {remote_map_path} became empty during upload despite prior populated entries; aborting publish"
             )
         full_map = _build_authoritative_icon_map(
             latest_remote_map,
@@ -2094,24 +2314,16 @@ def upload_missing_icons_to_feishu(
             atomic_write_bytes(map_file, candidate_bytes)
 
             if refresh_catalog_presets_file is not None:
+                assert preflight_catalog_obj is not None
+                enriched_catalog = _attach_primary_app_mapping_to_catalog(
+                    preflight_catalog_obj,
+                    icon_map_bytes=candidate_bytes,
+                    primary_app_id=clean_app,
+                )
                 with tempfile.NamedTemporaryFile("wb", suffix=".catalog.json", delete=False) as ctf:
                     cand_catalog_tmp = Path(ctf.name)
-                preset_keys_path = (
-                    refresh_catalog_preset_keys_file
-                    or Path(__file__).resolve().parent.parent / "server" / "tokensig" / "preset_icon_keys.json"
-                )
-                build_catalog(
-                    out_dir=out_dir,
-                    catalog_out_file=cand_catalog_tmp,
-                    presets_file=refresh_catalog_presets_file,
-                    lock_file=refresh_catalog_lock_file,
-                    preset_keys_file=preset_keys_path,
-                    legacy_manifest_file=refresh_catalog_legacy_manifest,
-                    icon_map_file=cand_local_tmp,
-                    primary_app_id=clean_app,
-                    min_groups=refresh_min_groups,
-                    min_unique=refresh_min_unique,
-                )
+                atomic_write_json(cand_catalog_tmp, enriched_catalog)
+                atomic_write_json(out_dir / "catalog.json", enriched_catalog)
                 rsync_to_ecs(
                     out_dir=out_dir,
                     preset_keys_file=preset_keys_path,
@@ -2133,21 +2345,13 @@ def upload_missing_icons_to_feishu(
             if cand_catalog_tmp is not None:
                 cand_catalog_tmp.unlink(missing_ok=True)
     elif refresh_catalog_presets_file is not None:
-        preset_keys_path = (
-            refresh_catalog_preset_keys_file
-            or Path(__file__).resolve().parent.parent / "server" / "tokensig" / "preset_icon_keys.json"
-        )
-        build_catalog(
-            out_dir=out_dir,
-            presets_file=refresh_catalog_presets_file,
-            lock_file=refresh_catalog_lock_file,
-            preset_keys_file=preset_keys_path,
-            legacy_manifest_file=refresh_catalog_legacy_manifest,
-            icon_map_file=map_file,
+        assert preflight_catalog_obj is not None
+        enriched_local_catalog = _attach_primary_app_mapping_to_catalog(
+            preflight_catalog_obj,
+            icon_map_bytes=map_file.read_bytes(),
             primary_app_id=clean_app,
-            min_groups=refresh_min_groups,
-            min_unique=refresh_min_unique,
         )
+        atomic_write_json(out_dir / "catalog.json", enriched_local_catalog)
 
     return full_map
 

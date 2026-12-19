@@ -140,10 +140,33 @@ def _write_populated_icon_map_marker(marker: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _resolve_tokensig_icon_map_target(
+    app_root: Path, parsed_env: Mapping[str, str] | None = None
+) -> tuple[Path, Path]:
+    raw_override = (parsed_env or {}).get("TOKENSIG_ICON_MAP_FILE", "").strip()
+    if raw_override:
+        dst = Path(raw_override)
+        if not dst.is_absolute():
+            raise DeployError(
+                f"TOKENSIG_ICON_MAP_FILE in server.env must be an absolute path, got {raw_override!r}"
+            )
+    else:
+        dst = app_root / "shared" / "tokensig-icon-map.json"
+    marker_name = (
+        ".tokensig-icon-map.populated"
+        if dst.name == "tokensig-icon-map.json"
+        else f".{dst.name}.populated"
+    )
+    return dst, dst.parent / marker_name
+
+
 def _ensure_tokensig_icon_map_file(
-    app_root: Path, *, staged_server: Path
+    app_root: Path,
+    *,
+    staged_server: Path,
+    parsed_env: Mapping[str, str] | None = None,
 ) -> Path | None:
-    """Idempotently initialize `<app_root>/shared/tokensig-icon-map.json` (`0644`) on first deploy,
+    """Idempotently initialize `TOKENSIG_ICON_MAP_FILE` (`0644`) on first deploy,
     while failing closed if a previously populated icon map was accidentally lost or cleared."""
     if not (staged_server / "tokensig").is_dir():
         return None
@@ -151,14 +174,17 @@ def _ensure_tokensig_icon_map_file(
     shared_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(app_root, 0o755)
     os.chmod(shared_dir, 0o755)
-    dst = shared_dir / "tokensig-icon-map.json"
-    marker = shared_dir / ".tokensig-icon-map.populated"
+    dst, marker = _resolve_tokensig_icon_map_target(app_root, parsed_env)
+    parent_dir = dst.parent
+    if parent_dir.is_symlink():
+        raise DeployError(f"Refusing symlink parent directory for TOKENSIG_ICON_MAP_FILE: {parent_dir}")
+    parent_dir.mkdir(parents=True, exist_ok=True)
     if dst.is_symlink():
         raise DeployError(f"Refusing symlink at TOKENSIG_ICON_MAP_FILE: {dst}")
     if marker.is_symlink():
         raise DeployError(f"Refusing symlink at icon-map populated marker: {marker}")
     has_prior_history = marker.exists() or any(
-        shared_dir.glob("tokensig-icon-map.json.bak-*")
+        parent_dir.glob(f"{dst.name}.bak-*")
     )
     if dst.exists():
         if not dst.is_file():
@@ -176,7 +202,7 @@ def _ensure_tokensig_icon_map_file(
             f"TOKENSIG_ICON_MAP_FILE missing at {dst} on an already-populated host; "
             "restore from backup instead of auto-initializing {} and reopening cross-app key pass-through."
         )
-    tmp = shared_dir / f".tokensig-icon-map.json.tmp.{os.getpid()}"
+    tmp = parent_dir / f".{dst.name}.tmp.{os.getpid()}"
     tmp.unlink(missing_ok=True)
     try:
         tmp.write_text("{}\n", encoding="utf-8")
@@ -1423,7 +1449,9 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
         _install_gunicorn_conf_helper(cfg.app_root)
-        _ensure_tokensig_icon_map_file(cfg.app_root, staged_server=staged_server)
+        _ensure_tokensig_icon_map_file(
+            cfg.app_root, staged_server=staged_server, parsed_env=parsed_env
+        )
         current_link = cfg.app_root / "current"
         previous_target = _hist.current_release_target(current_link)
         prior_history = _hist.read_release_history(cfg.app_root)
@@ -1635,7 +1663,9 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
         bound_analytics_manage = _render_analytics_manage_script(cfg)
         prior_analytics_manage = _snapshot_analytics_manage_bytes(cfg.app_root)
         _install_gunicorn_conf_helper(cfg.app_root)
-        _ensure_tokensig_icon_map_file(cfg.app_root, staged_server=target_dir / "server")
+        _ensure_tokensig_icon_map_file(
+            cfg.app_root, staged_server=target_dir / "server", parsed_env=parsed_env
+        )
 
         target_venv = ensure_release_venv(cfg.app_root, target_dir / "server" / "requirements.txt")
         py_bin = str(target_venv / "bin" / "python")

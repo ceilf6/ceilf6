@@ -480,3 +480,7 @@ python3 site/scripts/sync_tokensig_icons.py verify-public \
   --expect-primary-mapped-count 1397
 ```
 
+- **映射备份恢复与有意重置（下线全部飞书应用映射）**：
+  - `upload-feishu` 每次原子替换成功后会自动保留最近 3 份 `/opt/wangjinghong/shared/tokensig-icon-map.json.bak-*` 备份并写入 `.tokensig-icon-map.populated` 历史标记；若映射文件意外丢失或损坏，可在源站执行 `cp -p "$(ls -1t /opt/wangjinghong/shared/tokensig-icon-map.json.bak-* | head -n 1)" /opt/wangjinghong/shared/tokensig-icon-map.json.restore && mv -f /opt/wangjinghong/shared/tokensig-icon-map.json.restore /opt/wangjinghong/shared/tokensig-icon-map.json` 原子恢复。
+  - 若站主**有意**下线全部飞书应用并重置为空映射 `{}`，须在 `/var/lock/wangjinghong-tokensig-map.lock` 锁内显式移除历史标记与备份后再写入 `{}`（`rm -f /opt/wangjinghong/shared/.tokensig-icon-map.populated /opt/wangjinghong/shared/tokensig-icon-map.json.bak-* && printf '{}\n' > /opt/wangjinghong/shared/tokensig-icon-map.json.reset && chmod 0644 /opt/wangjinghong/shared/tokensig-icon-map.json.reset && mv -f /opt/wangjinghong/shared/tokensig-icon-map.json.reset /opt/wangjinghong/shared/tokensig-icon-map.json`）。
+
