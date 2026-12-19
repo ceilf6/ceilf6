@@ -2630,3 +2630,381 @@ class TokenSigMonotonicTotalsTests(TestCase):
             )
             table_sql = cursor.fetchone()[0]
             self.assertNotIn("CHECK", table_sql.upper())
+
+    def test_exact_preset_set_cross_app_target_isolation_fail_closed_and_chat_card_icon(self) -> None:
+        from unittest import mock
+        import tokensig.services as ts_services
+        from tokensig.services import build_feishu_inline_payload, resolve_feishu_image_key
+
+        old_preset_cache = getattr(ts_services, "_BUNDLED_PRESET_CACHE", None)
+        old_map_cache = getattr(ts_services, "_ICON_MAP_CACHE", None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                preset_file = root / "preset_keys.json"
+                preset_file.write_text(
+                    json.dumps(["img_v3_02e1_preset_a", "img_v3_02h9_preset_b"]),
+                    encoding="utf-8",
+                )
+                map_file = root / "icon_map.json"
+                map_file.write_text(
+                    json.dumps(
+                        {
+                            "_preset_keys": ["img_v3_02zz_dynamic_extra"],
+                            "cli_app_a": {
+                                "img_v3_02e1_preset_a": "img_v3_02187_app_a_owned",
+                            },
+                            "cli_app_b": {},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                ts_services._BUNDLED_PRESET_CACHE = None
+                ts_services._ICON_MAP_CACHE = None
+
+                with (
+                    override_settings(TOKENSIG_ICON_MAP_FILE=map_file),
+                    mock.patch.object(ts_services, "_get_preset_icon_keys_path", return_value=preset_file),
+                ):
+                    # 1) Mapped preset key & own mapped target value work for cli_app_a
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                        "img_v3_02187_app_a_owned",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_a"),
+                        "img_v3_02187_app_a_owned",
+                    )
+                    # 2) Unmapped preset keys (bundled or _preset_keys) blocked across apps
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02h9_preset_b", app_id="cli_app_a"),
+                        "",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02zz_dynamic_extra", app_id="cli_app_a"),
+                        "",
+                    )
+                    # 3) Other app's exclusive target value pasted as iconKey MUST NOT leak to cli_app_b
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                        "",
+                    )
+                    # 4) Non-preset tenant-owned key sharing 02h9 prefix passes through unharmed
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                        "img_v3_02h9_tenant_own_custom_01",
+                    )
+
+                    # 5) Chat card (im_message) includes header.icon when resolved, omits when unmapped
+                    self.profile.icon_key = "img_v3_02e1_preset_a"
+                    self.profile.save(update_fields=["icon_key"])
+                    mapped_chat = build_feishu_inline_payload(
+                        self.profile, [], app_id="cli_app_a", host="im_message"
+                    )
+                    self.assertEqual(mapped_chat["inline"]["image_key"], "img_v3_02187_app_a_owned")
+                    self.assertEqual(
+                        mapped_chat["card"]["data"]["header"]["icon"],
+                        {"tag": "custom_icon", "img_key": "img_v3_02187_app_a_owned"},
+                    )
+                    self.assertEqual(len(mapped_chat["card"]["data"]["body"]["elements"]), 4)
+
+                    unmapped_chat = build_feishu_inline_payload(
+                        self.profile, [], app_id="cli_app_b", host="im_message"
+                    )
+                    self.assertNotIn("image_key", unmapped_chat["inline"])
+                    self.assertNotIn("icon", unmapped_chat["card"]["data"]["header"])
+
+                    # 6) Transient corruption after valid load retains last-known-good set
+                    preset_file.write_text("{corrupt-json", encoding="utf-8")
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02h9_preset_b", app_id="cli_app_b"),
+                        "",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                        "img_v3_02h9_tenant_own_custom_01",
+                    )
+
+                    # 7) Cold start with missing/corrupt preset_keys.json fails closed (never caches empty set)
+                    ts_services._BUNDLED_PRESET_CACHE = None
+                    missing_file = root / "missing_presets.json"
+                    with mock.patch.object(ts_services, "_get_preset_icon_keys_path", return_value=missing_file):
+                        # Explicit mapping for cli_app_a still works
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                            "img_v3_02187_app_a_owned",
+                        )
+                        # Unverified keys fail closed during cold-start outage
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_unmapped_legacy", app_id="cli_app_b"),
+                            "",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_unverified_key", app_id="cli_app_b"),
+                            "",
+                        )
+                        # Once file appears, auto-recovers without process restart!
+                        missing_file.write_text(json.dumps(["img_v3_02h9_preset_b"]), encoding="utf-8")
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_preset_b", app_id="cli_app_b"),
+                            "",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                            "img_v3_02h9_tenant_own_custom_01",
+                        )
+
+                    # 8) TOKENSIG_ICON_MAP_FILE transient corruption/deletion retains last-known-good
+                    #    isolation (cli_app_a target key & _preset_keys stay blocked for cli_app_b!)
+                    preset_file.write_text(
+                        json.dumps(["img_v3_02e1_preset_a", "img_v3_02h9_preset_b"]),
+                        encoding="utf-8",
+                    )
+                    map_file.write_text("{corrupt-map-json", encoding="utf-8")
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                        "",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02zz_dynamic_extra", app_id="cli_app_b"),
+                        "",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                        "img_v3_02187_app_a_owned",
+                    )
+
+                    # 9) Cold-start corrupt or missing configured TOKENSIG_ICON_MAP_FILE fails closed,
+                    #    never leaking other apps' target keys, and auto-recovers once repaired!
+                    ts_services._ICON_MAP_CACHE = None
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                        "",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                        "",
+                    )
+                    missing_map = root / "missing_icon_map.json"
+                    with override_settings(TOKENSIG_ICON_MAP_FILE=missing_map):
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                            "",
+                        )
+                        missing_map.write_text(
+                            json.dumps(
+                                {
+                                    "cli_app_a": {
+                                        "img_v3_02e1_preset_a": "img_v3_02187_app_a_owned",
+                                    }
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                            "",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                            "img_v3_02187_app_a_owned",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                            "img_v3_02h9_tenant_own_custom_01",
+                        )
+
+                    # 10) Production release-layout default path (`<app>/releases/<id>/server` -> `<app>/shared/tokensig-icon-map.json`)
+                    #     without explicit env var MUST ALSO fail closed when missing on cold start!
+                    from config.env import resolve_runtime_settings
+
+                    fake_app_root = root / "prod_app"
+                    fake_base_dir = fake_app_root / "releases" / "20261219T000000Z" / "server"
+                    fake_base_dir.mkdir(parents=True)
+                    rt = resolve_runtime_settings({"DJANGO_DEBUG": "true"}, base_dir=fake_base_dir)
+                    self.assertEqual(
+                        rt.tokensig_icon_map_file,
+                        fake_app_root / "shared" / "tokensig-icon-map.json",
+                    )
+                    ts_services._ICON_MAP_CACHE = None
+                    with override_settings(
+                        BASE_DIR=fake_base_dir,
+                        TOKENSIG_ICON_MAP_FILE=rt.tokensig_icon_map_file,
+                    ):
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                            "",
+                        )
+
+                    # 11) Single malformed value in one entry logs error and skips that entry
+                    #     without taking down valid sibling entries or leaking valid keys across apps
+                    partial_bad_map = root / "partial_bad_map.json"
+                    partial_bad_map.write_text(
+                        json.dumps(
+                            {
+                                "cli_app_a": {
+                                    "img_v3_02e1_preset_a": "img_v3_02187_app_a_owned",
+                                    "img_v3_0299_orphan_src": "not_a_valid_key",
+                                }
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    ts_services._ICON_MAP_CACHE = None
+                    with override_settings(TOKENSIG_ICON_MAP_FILE=partial_bad_map):
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                            "img_v3_02187_app_a_owned",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_0299_orphan_src", app_id="cli_app_b"),
+                            "",
+                        )
+
+                    # 12) Joint regression with sync_tokensig_icons._build_authoritative_icon_map:
+                    #     syncing another app preserves partial_bad_map entries verbatim so cross-app isolation never weakens!
+                    import sys
+
+                    scripts_dir = str(Path(__file__).resolve().parents[3] / "scripts")
+                    if scripts_dir not in sys.path:
+                        sys.path.insert(0, scripts_dir)
+                    import sync_tokensig_icons as sti
+
+                    synced_map = sti._build_authoritative_icon_map(
+                        json.loads(partial_bad_map.read_text(encoding="utf-8")),
+                        target_app_id="cli_app_b",
+                        pending_uploaded={"img_v3_02h9_preset_b": "img_v3_02187_app_b_owned"},
+                    )
+                    partial_bad_map.write_text(json.dumps(synced_map), encoding="utf-8")
+                    ts_services._ICON_MAP_CACHE = None
+                    with override_settings(TOKENSIG_ICON_MAP_FILE=partial_bad_map):
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_0299_orphan_src", app_id="cli_app_b"),
+                            "",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_preset_b", app_id="cli_app_b"),
+                            "img_v3_02187_app_b_owned",
+                        )
+
+                    # 13) Interleaved stat() -> atomic candidate replace -> read -> cp -p rollback (preserving mtime_ns & size):
+                    #     fd-bound os.fstat + st_ino cache key MUST invalidate withdrawn candidate after rollback!
+                    import os
+                    import shutil
+                    from unittest import mock
+
+                    race_map = root / "race_icon_map.json"
+                    old_bytes = (
+                        json.dumps({"cli_app_a": {"img_v3_02e1_preset_a": "img_v3_02187_old_target_01"}}) + "\n"
+                    ).encode("utf-8")
+                    cand_bytes = (
+                        json.dumps({"cli_app_a": {"img_v3_02e1_preset_a": "img_v3_02187_cnd_target_02"}}) + "\n"
+                    ).encode("utf-8")
+                    self.assertEqual(len(old_bytes), len(cand_bytes))
+                    race_map.write_bytes(old_bytes)
+                    fixed_ns = 1_766_000_000_123_456_789
+                    os.utime(race_map, ns=(fixed_ns, fixed_ns))
+
+                    # Create cp -p style backup preserving exact mtime_ns & byte size on a distinct inode
+                    race_bak = root / "race_icon_map.json.bak"
+                    shutil.copy2(race_map, race_bak)
+                    os.utime(race_bak, ns=(fixed_ns, fixed_ns))
+
+                    race_cand = root / "race_icon_map.json.tmp"
+                    race_cand.write_bytes(cand_bytes)
+                    os.utime(race_cand, ns=(fixed_ns, fixed_ns))
+
+                    orig_path_open = Path.open
+                    swapped_once = {"done": False}
+
+                    def interleaved_open(self_path: Path, *args, **kwargs):
+                        if self_path == race_map and not swapped_once["done"]:
+                            swapped_once["done"] = True
+                            # Atomic swap happens AFTER path.stat() saw old inode, right before open()!
+                            os.replace(race_cand, race_map)
+                        return orig_path_open(self_path, *args, **kwargs)
+
+                    ts_services._ICON_MAP_CACHE = None
+                    with override_settings(TOKENSIG_ICON_MAP_FILE=race_map):
+                        with mock.patch.object(Path, "open", autospec=True, side_effect=interleaved_open):
+                            first_val = resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a")
+                        self.assertTrue(swapped_once["done"])
+                        self.assertEqual(first_val, "img_v3_02187_cnd_target_02")
+
+                        # Roll back to cp -p backup (identical mtime_ns & size as both old and candidate, distinct inode!)
+                        os.replace(race_bak, race_map)
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                            "img_v3_02187_old_target_01",
+                        )
+
+                    # 14) Unexpectedly cleared `{}` map after populated history MUST NOT discard valid cache on hot reload
+                    #     AND MUST fail closed (`""`) on cold start when `.tokensig-icon-map.populated` marker exists!
+                    clear_dir = root / "unexpected_clear"
+                    clear_dir.mkdir()
+                    clear_map = clear_dir / "tokensig-icon-map.json"
+                    clear_marker = clear_dir / ".tokensig-icon-map.populated"
+                    populated_text = json.dumps(
+                        {
+                            "_preset_keys": ["img_v3_02zz_dynamic_extra"],
+                            "cli_app_a": {"img_v3_02e1_preset_a": "img_v3_02187_app_a_owned"},
+                        }
+                    )
+                    clear_map.write_text(populated_text, encoding="utf-8")
+                    clear_marker.write_text("1\n", encoding="utf-8")
+
+                    ts_services._ICON_MAP_CACHE = None
+                    with override_settings(TOKENSIG_ICON_MAP_FILE=clear_map):
+                        # Initial load isolates cli_app_a's target key from cli_app_b
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                            "",
+                        )
+                        # Hot reload after accidental overwrite with `{}` OR truncated `_preset_keys`-only map (`r10-seat03-R1`):
+                        # retains last-known-good isolation & mapping!
+                        for truncated_body in ("{}\n", '{"_preset_keys":["img_v3_02zz_dynamic_extra"]}\n'):
+                            clear_map.write_text(truncated_body, encoding="utf-8")
+                            self.assertEqual(
+                                resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                                "",
+                            )
+                            self.assertEqual(
+                                resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                                "img_v3_02187_app_a_owned",
+                            )
+                        # Cold start with `{}` OR truncated `_preset_keys`-only map + `.populated` marker:
+                        # fails closed (blocks pass-through of foreign target key!)
+                        for truncated_body in ("{}\n", '{"_preset_keys":["img_v3_02zz_dynamic_extra"]}\n'):
+                            clear_map.write_text(truncated_body, encoding="utf-8")
+                            ts_services._ICON_MAP_CACHE = None
+                            self.assertEqual(
+                                resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                                "",
+                            )
+                        # Restoring original map recovers immediately
+                        clear_map.write_text(populated_text, encoding="utf-8")
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                            "",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                            "img_v3_02187_app_a_owned",
+                        )
+                        # Explicit operator reset per README (remove `.populated` + `.bak-*` and atomically write `{}`)
+                        # MUST take effect immediately in running workers without requiring process restart (`r09-seat03-R3`)!
+                        clear_marker.unlink()
+                        reset_tmp = clear_dir / "tokensig-icon-map.json.reset"
+                        reset_tmp.write_text("{}\n", encoding="utf-8")
+                        os.replace(reset_tmp, clear_map)
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                            "",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                            "img_v3_02h9_tenant_own_custom_01",
+                        )
+        finally:
+            ts_services._BUNDLED_PRESET_CACHE = old_preset_cache
+            ts_services._ICON_MAP_CACHE = old_map_cache

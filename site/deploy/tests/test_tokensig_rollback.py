@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import stat
 import unittest
 
 from deploy import remote_server
@@ -55,10 +56,17 @@ class TokenSigRollbackTests(unittest.TestCase):
         staged_v1 = sbx.clone_staged_server("v1-no-tokensig")
         _strip_tokensig_from_server(staged_v1)
         remote_server.deploy_release(cfg, staged_server=staged_v1, release_id="v1-no-tokensig")
+        icon_map_path = sbx.app_root / "shared" / "tokensig-icon-map.json"
+        self.assertFalse(icon_map_path.exists())
 
         # 2. Deploy current release with tokensig (db_constraint=False on TokenSigProfile.user)
+        #    Must idempotently create shared/tokensig-icon-map.json (`{}` 0644) on legacy hosts!
         staged_v2 = sbx.clone_staged_server("v2-with-tokensig")
         remote_server.deploy_release(cfg, staged_server=staged_v2, release_id="v2-with-tokensig")
+        self.assertTrue(icon_map_path.is_file())
+        self.assertFalse(icon_map_path.is_symlink())
+        self.assertEqual(icon_map_path.read_text(encoding="utf-8"), "{}\n")
+        self.assertEqual(stat.S_IMODE(icon_map_path.stat().st_mode), 0o644)
 
         # Code-only rollback to v1 MUST succeed without --restore-db!
         remote_server.rollback_release(cfg, to_release="v1-no-tokensig")
@@ -163,12 +171,122 @@ class TokenSigRollbackTests(unittest.TestCase):
         remote_server.deploy_release(cfg, staged_server=staged_v2, release_id="v2-0001-only")
 
         # 2. Deploy current release with 0002_tokensigprofile_archived_devices_json
+        #    Pre-populate live icon mappings and verify subsequent deploys record populated history & never overwrite them!
+        icon_map_path = sbx.app_root / "shared" / "tokensig-icon-map.json"
+        populated_marker = sbx.app_root / "shared" / ".tokensig-icon-map.populated"
+        existing_map_payload = '{"cli_existing":{"img_v3_02e1_11111111":"img_v3_02187_22222222"}}\n'
+        icon_map_path.write_text(existing_map_payload, encoding="utf-8")
         staged_v3 = sbx.clone_staged_server("v3-with-0002")
         remote_server.deploy_release(cfg, staged_server=staged_v3, release_id="v3-with-0002")
+        self.assertEqual(icon_map_path.read_text(encoding="utf-8"), existing_map_payload)
+        self.assertTrue(populated_marker.is_file())
 
-        # 3. Pure code-only rollback back to v2-0001-only MUST succeed without --restore-db
+        # 3. Accidental loss of a previously populated icon map MUST fail closed on BOTH deploy and rollback
+        #    instead of silently auto-creating `{}` and reopening cross-app target key pass-through!
+        icon_map_path.unlink()
+        staged_v4 = sbx.clone_staged_server("v4-after-map-loss")
+        with self.assertRaisesRegex(DeployError, "already-populated host"):
+            remote_server.deploy_release(cfg, staged_server=staged_v4, release_id="v4-after-map-loss")
+        self.assertFalse(icon_map_path.exists())
+        with self.assertRaisesRegex(DeployError, "already-populated host"):
+            remote_server.rollback_release(cfg, to_release="v2-0001-only")
+        self.assertFalse(icon_map_path.exists())
+
+        # Restoring valid backup recovers normal rollback!
+        icon_map_path.write_text(existing_map_payload, encoding="utf-8")
+        # 4. Pure code-only rollback back to v2-0001-only MUST succeed without --restore-db
         remote_server.rollback_release(cfg, to_release="v2-0001-only")
         self.assertEqual(
             (sbx.app_root / "current").resolve(),
             (sbx.app_root / "releases" / "v2-0001-only").resolve(),
         )
+        self.assertEqual(icon_map_path.read_text(encoding="utf-8"), existing_map_payload)
+
+        # 5. Explicit TOKENSIG_ICON_MAP_FILE in server.env is honored by _ensure_tokensig_icon_map_file!
+        custom_map = sbx.app_root / "shared" / "custom-tokensig-map.json"
+        with sbx.etc_env.open("a", encoding="utf-8") as fh:
+            fh.write(f"\nTOKENSIG_ICON_MAP_FILE={custom_map}\n")
+        staged_v5 = sbx.clone_staged_server("v5-custom-map-env")
+        remote_server.deploy_release(cfg, staged_server=staged_v5, release_id="v5-custom-map-env")
+        self.assertTrue(custom_map.is_file())
+        self.assertEqual(custom_map.read_text(encoding="utf-8"), "{}\n")
+
+        # 6. Concurrent upload lock exclusion (`r11-seat04-R1` & `r12-seat05-R2`):
+        #    Even when `cfg.lock_file` (`REMOTE_LOCK_FILE`) is in a completely separate custom directory,
+        #    `_ensure_tokensig_icon_map_file` and `sync_tokensig_icons._icon_map_lock_for` MUST resolve
+        #    to the EXACT SAME co-located map lock path (`<map_dir>/.<map_name>.lock`)!
+        import fcntl
+        import os
+        import sys
+        import threading
+        from pathlib import Path
+
+        scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import sync_tokensig_icons as sti
+
+        custom_deploy_lock_dir = sbx.var_dir / "custom_remote_lock_dir"
+        custom_deploy_lock_dir.mkdir(parents=True, exist_ok=True)
+        cfg_custom_lock = DeployConfig(
+            app_root=sbx.app_root,
+            etc_env=sbx.etc_env,
+            var_dir=sbx.var_dir,
+            lock_file=custom_deploy_lock_dir / "custom-deploy.lock",
+            systemctl_bin=str(sbx.systemctl_bin),
+            health_url=sbx.health_url,
+            keep_releases=10,
+            health_retries=10,
+            health_interval=0.1,
+            health_timeout=2.0,
+        )
+        _, _, deploy_resolved_lock = remote_server._resolve_tokensig_icon_map_target(
+            cfg_custom_lock.app_root,
+            {"TOKENSIG_ICON_MAP_FILE": str(custom_map)},
+        )
+        uploader_resolved_lock = Path(sti._icon_map_lock_for(str(custom_map)))
+        self.assertEqual(deploy_resolved_lock, uploader_resolved_lock)
+        self.assertNotEqual(deploy_resolved_lock.parent, cfg_custom_lock.lock_file.parent)
+
+        map_lock_path = uploader_resolved_lock
+        custom_marker = sbx.app_root / "shared" / ".custom-tokensig-map.json.populated"
+        lock_fd = os.open(str(map_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            # Simulate unverified candidate temporarily placed at custom_map while upload holds map_lock_path
+            custom_map.write_text(existing_map_payload, encoding="utf-8")
+            with self.assertRaisesRegex(DeployError, "Timed out"):
+                remote_server._ensure_tokensig_icon_map_file(
+                    cfg_custom_lock.app_root,
+                    staged_server=staged_v5,
+                    parsed_env={"TOKENSIG_ICON_MAP_FILE": str(custom_map)},
+                    lock_timeout_sec=0.1,
+                )
+            self.assertFalse(custom_marker.exists())
+
+            # Now simulate upload verification failing and rolling back to `{}` BEFORE releasing the lock!
+            released = threading.Event()
+
+            def _rollback_and_unlock() -> None:
+                custom_map.write_text("{}\n", encoding="utf-8")
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                released.set()
+
+            timer = threading.Timer(0.1, _rollback_and_unlock)
+            timer.start()
+            remote_server._ensure_tokensig_icon_map_file(
+                cfg_custom_lock.app_root,
+                staged_server=staged_v5,
+                parsed_env={"TOKENSIG_ICON_MAP_FILE": str(custom_map)},
+                lock_timeout_sec=5.0,
+            )
+            timer.join(2.0)
+            self.assertTrue(released.is_set())
+            self.assertFalse(custom_marker.exists())
+            self.assertEqual(custom_map.read_text(encoding="utf-8"), "{}\n")
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)

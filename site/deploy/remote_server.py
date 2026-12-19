@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
+import fcntl
 import fnmatch
+import json
 import os
 import re
 import shlex
@@ -14,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -96,6 +100,170 @@ def _install_gunicorn_conf_helper(app_root: Path) -> Path:
     else:
         os.chmod(dst, 0o644)
     return dst
+
+
+_DEPLOY_ICON_KEY_RE = re.compile(r"^img_[A-Za-z0-9_-]{8,100}$")
+
+
+def _icon_map_is_populated(map_path: Path) -> bool:
+    try:
+        raw = json.loads(map_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        raise DeployError(f"Invalid JSON in TOKENSIG_ICON_MAP_FILE at {map_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise DeployError(f"Expected JSON object in TOKENSIG_ICON_MAP_FILE at {map_path}")
+    for raw_k, raw_v in raw.items():
+        if not isinstance(raw_k, str):
+            continue
+        k = raw_k.strip()
+        if not k or k.startswith("_") or not isinstance(raw_v, dict):
+            continue
+        for ek, ev in raw_v.items():
+            if (
+                isinstance(ek, str)
+                and ek.strip()
+                and isinstance(ev, str)
+                and _DEPLOY_ICON_KEY_RE.fullmatch(ev.strip())
+            ):
+                return True
+    return False
+
+
+def _write_populated_icon_map_marker(marker: Path) -> None:
+    if marker.is_symlink():
+        raise DeployError(f"Refusing symlink at icon-map populated marker: {marker}")
+    if marker.exists():
+        if not marker.is_file():
+            raise DeployError(f"Expected regular file at icon-map populated marker: {marker}")
+        return
+    tmp = marker.parent / f".tokensig-icon-map.populated.tmp.{os.getpid()}"
+    tmp.unlink(missing_ok=True)
+    try:
+        tmp.write_text("1\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        try:
+            os.link(tmp, marker)
+        except FileExistsError:
+            if marker.is_symlink() or not marker.is_file():
+                raise DeployError(
+                    f"Unsafe concurrent entry at icon-map populated marker: {marker}"
+                ) from None
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _resolve_tokensig_icon_map_target(
+    app_root: Path, parsed_env: Mapping[str, str] | None = None
+) -> tuple[Path, Path, Path]:
+    raw_override = (parsed_env or {}).get("TOKENSIG_ICON_MAP_FILE", "").strip()
+    if raw_override:
+        dst = Path(raw_override)
+        if not dst.is_absolute():
+            raise DeployError(
+                f"TOKENSIG_ICON_MAP_FILE in server.env must be an absolute path, got {raw_override!r}"
+            )
+    else:
+        dst = app_root / "shared" / "tokensig-icon-map.json"
+    if dst.name == "tokensig-icon-map.json":
+        marker_name = ".tokensig-icon-map.populated"
+        lock_name = ".tokensig-icon-map.lock"
+    else:
+        marker_name = f".{dst.name}.populated"
+        lock_name = f".{dst.name}.lock"
+    return dst, dst.parent / marker_name, dst.parent / lock_name
+
+
+@contextlib.contextmanager
+def _exclusive_lock_with_timeout(lock_file: Path, *, timeout_sec: float = 30.0):
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_file), open_flags, 0o600)
+    except OSError as exc:
+        raise DeployError(f"Unable to open icon-map lock file {lock_file}: {exc}") from exc
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    locked = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise DeployError(
+                        f"Timed out after {timeout_sec:.1f}s waiting for icon-map lock {lock_file}"
+                    ) from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _ensure_tokensig_icon_map_file(
+    app_root: Path,
+    *,
+    staged_server: Path,
+    parsed_env: Mapping[str, str] | None = None,
+    map_lock_file: Path | None = None,
+    lock_timeout_sec: float = 30.0,
+) -> Path | None:
+    """Idempotently initialize `TOKENSIG_ICON_MAP_FILE` (`0644`) on first deploy under the co-located map lock,
+    while failing closed if a previously populated icon map was accidentally lost or cleared."""
+    if not (staged_server / "tokensig").is_dir():
+        return None
+    shared_dir = app_root / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(app_root, 0o755)
+    os.chmod(shared_dir, 0o755)
+    dst, marker, default_map_lock = _resolve_tokensig_icon_map_target(app_root, parsed_env)
+    parent_dir = dst.parent
+    if parent_dir.is_symlink():
+        raise DeployError(f"Refusing symlink parent directory for TOKENSIG_ICON_MAP_FILE: {parent_dir}")
+    parent_dir.mkdir(parents=True, exist_ok=True)
+    eff_map_lock = map_lock_file or default_map_lock
+    with _exclusive_lock_with_timeout(eff_map_lock, timeout_sec=lock_timeout_sec):
+        if dst.is_symlink():
+            raise DeployError(f"Refusing symlink at TOKENSIG_ICON_MAP_FILE: {dst}")
+        if marker.is_symlink():
+            raise DeployError(f"Refusing symlink at icon-map populated marker: {marker}")
+        has_prior_history = marker.exists() or any(
+            parent_dir.glob(f"{dst.name}.bak-*")
+        )
+        if dst.exists():
+            if not dst.is_file():
+                raise DeployError(f"Expected regular file at TOKENSIG_ICON_MAP_FILE: {dst}")
+            if _icon_map_is_populated(dst):
+                _write_populated_icon_map_marker(marker)
+            elif has_prior_history:
+                raise DeployError(
+                    f"TOKENSIG_ICON_MAP_FILE at {dst} is empty on a host with prior populated icon mappings; "
+                    "restore from backup instead of clearing cross-app isolation."
+                )
+            return dst
+        if has_prior_history:
+            raise DeployError(
+                f"TOKENSIG_ICON_MAP_FILE missing at {dst} on an already-populated host; "
+                "restore from backup instead of auto-initializing {} and reopening cross-app key pass-through."
+            )
+        tmp = parent_dir / f".{dst.name}.tmp.{os.getpid()}"
+        tmp.unlink(missing_ok=True)
+        try:
+            tmp.write_text("{}\n", encoding="utf-8")
+            os.chmod(tmp, 0o644)
+            try:
+                os.link(tmp, dst)
+            except FileExistsError:
+                if dst.is_symlink() or not dst.is_file():
+                    raise DeployError(
+                        f"Unsafe concurrent entry at TOKENSIG_ICON_MAP_FILE: {dst}"
+                    ) from None
+        finally:
+            tmp.unlink(missing_ok=True)
+        return dst
 
 
 def _render_analytics_manage_script(cfg: DeployConfig) -> str:
@@ -1328,6 +1496,11 @@ def deploy_release(cfg: DeployConfig, *, staged_server: Path, release_id: str) -
         )
         helper_py = _install_sqlite_ops_helper(cfg.app_root)
         _install_gunicorn_conf_helper(cfg.app_root)
+        _ensure_tokensig_icon_map_file(
+            cfg.app_root,
+            staged_server=staged_server,
+            parsed_env=parsed_env,
+        )
         current_link = cfg.app_root / "current"
         previous_target = _hist.current_release_target(current_link)
         prior_history = _hist.read_release_history(cfg.app_root)
@@ -1539,6 +1712,11 @@ def rollback_release(cfg: DeployConfig, *, to_release: str | None = None, restor
         bound_analytics_manage = _render_analytics_manage_script(cfg)
         prior_analytics_manage = _snapshot_analytics_manage_bytes(cfg.app_root)
         _install_gunicorn_conf_helper(cfg.app_root)
+        _ensure_tokensig_icon_map_file(
+            cfg.app_root,
+            staged_server=target_dir / "server",
+            parsed_env=parsed_env,
+        )
 
         target_venv = ensure_release_venv(cfg.app_root, target_dir / "server" / "requirements.txt")
         py_bin = str(target_venv / "bin" / "python")

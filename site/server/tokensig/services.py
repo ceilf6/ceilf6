@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import logging
+import os
 import re
 import secrets
 import time
@@ -34,6 +36,8 @@ from tokensig.models import (
     TokenSigDevice,
     TokenSigProfile,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_DEVICES_PER_PROFILE = 20
 MAX_TEMPLATE_LENGTH = 200
@@ -849,51 +853,217 @@ def render_preview_text(
     return f"{rendered[: MAX_TEMPLATE_LENGTH - 1]}…"
 
 
-_ICON_MAP_CACHE: tuple[str, int, int, dict[str, dict[str, str]]] | None = None
+_BUNDLED_PRESET_CACHE: tuple[str, int, int, int, int, frozenset[str]] | None = None
+_ICON_MAP_CACHE: (
+    tuple[str, int, int, int, int, dict[str, dict[str, str]], frozenset[str], frozenset[str]]
+    | None
+) = None
 PRESET_LEGACY_ICON_PREFIX = "img_v3_02e1_"
+
+
+def _get_preset_icon_keys_path() -> Path:
+    return Path(__file__).resolve().parent / "preset_icon_keys.json"
+
+
+def _load_bundled_preset_icon_keys() -> frozenset[str] | None:
+    """Load bundled preset icon keys with fd-bound `(dev, ino, mtime_ns, size)` cache; return None on cold-start failure."""
+    global _BUNDLED_PRESET_CACHE
+    path = _get_preset_icon_keys_path()
+    path_str = str(path)
+    try:
+        st = path.stat()
+    except OSError as exc:
+        logger.error("Failed to stat tokenSig preset_icon_keys.json at %s: %s", path_str, exc)
+        if _BUNDLED_PRESET_CACHE is not None and _BUNDLED_PRESET_CACHE[0] == path_str:
+            return _BUNDLED_PRESET_CACHE[5]
+        return None
+
+    if (
+        _BUNDLED_PRESET_CACHE is not None
+        and _BUNDLED_PRESET_CACHE[0] == path_str
+        and _BUNDLED_PRESET_CACHE[1] == st.st_dev
+        and _BUNDLED_PRESET_CACHE[2] == st.st_ino
+        and _BUNDLED_PRESET_CACHE[3] == st.st_mtime_ns
+        and _BUNDLED_PRESET_CACHE[4] == st.st_size
+    ):
+        return _BUNDLED_PRESET_CACHE[5]
+
+    try:
+        with path.open("rb") as fh:
+            f_st = os.fstat(fh.fileno())
+            raw = json.loads(fh.read().decode("utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        logger.error("Failed to parse tokenSig preset_icon_keys.json at %s: %s", path_str, exc)
+        if _BUNDLED_PRESET_CACHE is not None and _BUNDLED_PRESET_CACHE[0] == path_str:
+            return _BUNDLED_PRESET_CACHE[5]
+        return None
+
+    if not isinstance(raw, list) or not raw:
+        logger.error("Invalid or empty tokenSig preset_icon_keys.json at %s", path_str)
+        if _BUNDLED_PRESET_CACHE is not None and _BUNDLED_PRESET_CACHE[0] == path_str:
+            return _BUNDLED_PRESET_CACHE[5]
+        return None
+
+    cleaned_keys: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not ICON_KEY_RE.fullmatch(item.strip()):
+            logger.error("Malformed icon key entry in tokenSig preset_icon_keys.json at %s", path_str)
+            if _BUNDLED_PRESET_CACHE is not None and _BUNDLED_PRESET_CACHE[0] == path_str:
+                return _BUNDLED_PRESET_CACHE[5]
+            return None
+        cleaned_keys.add(item.strip())
+
+    frozen = frozenset(cleaned_keys)
+    _BUNDLED_PRESET_CACHE = (
+        path_str,
+        f_st.st_dev,
+        f_st.st_ino,
+        f_st.st_mtime_ns,
+        f_st.st_size,
+        frozen,
+    )
+    return frozen
+
+
+def _get_icon_map_populated_marker_path(map_path: Path) -> Path:
+    marker_name = (
+        ".tokensig-icon-map.populated"
+        if map_path.name == "tokensig-icon-map.json"
+        else f".{map_path.name}.populated"
+    )
+    return map_path.parent / marker_name
+
+
+def _has_on_disk_populated_icon_map_history(map_path: Path) -> bool:
+    marker_path = _get_icon_map_populated_marker_path(map_path)
+    try:
+        if marker_path.exists() or marker_path.is_symlink():
+            return True
+        parent = map_path.parent
+        if parent.is_dir() and any(parent.glob(f"{map_path.name}.bak-*")):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _load_icon_map_state() -> tuple[
+    dict[str, dict[str, str]], frozenset[str], frozenset[str], bool
+]:
+    """Load `(app_maps, dynamic_preset_keys, all_mapped_keys_and_values, map_state_ok)` from `TOKENSIG_ICON_MAP_FILE`.
+
+    Uses `os.fstat(fh.fileno())` on the opened file descriptor and includes `(st_dev, st_ino, st_mtime_ns, st_size)`
+    in the cache key so atomic `mv` swaps and timestamp-preserving (`cp -p`) rollbacks never retain a stale candidate.
+    Refuses unexpectedly cleared `{}` files when on-disk populated history (`.populated` marker or `.bak-*`) exists,
+    while allowing explicit operator reset once `.populated` and `.bak-*` are removed under the map lock.
+    """
+    global _ICON_MAP_CACHE
+    raw_path = getattr(settings, "TOKENSIG_ICON_MAP_FILE", None)
+    if not raw_path:
+        return {}, frozenset(), frozenset(), True
+    path = Path(raw_path)
+    path_str = str(path)
+    try:
+        st = path.stat()
+    except OSError as exc:
+        logger.error("Failed to stat configured TOKENSIG_ICON_MAP_FILE at %s: %s", path_str, exc)
+        if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
+            return _ICON_MAP_CACHE[5], _ICON_MAP_CACHE[6], _ICON_MAP_CACHE[7], True
+        return {}, frozenset(), frozenset(), False
+
+    if (
+        _ICON_MAP_CACHE is not None
+        and _ICON_MAP_CACHE[0] == path_str
+        and _ICON_MAP_CACHE[1] == st.st_dev
+        and _ICON_MAP_CACHE[2] == st.st_ino
+        and _ICON_MAP_CACHE[3] == st.st_mtime_ns
+        and _ICON_MAP_CACHE[4] == st.st_size
+    ):
+        return _ICON_MAP_CACHE[5], _ICON_MAP_CACHE[6], _ICON_MAP_CACHE[7], True
+
+    try:
+        with path.open("rb") as fh:
+            f_st = os.fstat(fh.fileno())
+            raw = json.loads(fh.read().decode("utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        logger.error("Failed to parse TOKENSIG_ICON_MAP_FILE at %s: %s", path_str, exc)
+        if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
+            return _ICON_MAP_CACHE[5], _ICON_MAP_CACHE[6], _ICON_MAP_CACHE[7], True
+        return {}, frozenset(), frozenset(), False
+
+    if not isinstance(raw, dict):
+        logger.error("Invalid non-object TOKENSIG_ICON_MAP_FILE at %s", path_str)
+        if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
+            return _ICON_MAP_CACHE[5], _ICON_MAP_CACHE[6], _ICON_MAP_CACHE[7], True
+        return {}, frozenset(), frozenset(), False
+
+    parsed: dict[str, dict[str, str]] = {}
+    dynamic_presets: set[str] = set()
+    all_mapped: set[str] = set()
+    for raw_key, mapping in raw.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            logger.error("Skipping empty/non-string top-level key in TOKENSIG_ICON_MAP_FILE at %s", path_str)
+            continue
+        app_id = raw_key.strip()
+        if app_id == "_preset_keys":
+            if not isinstance(mapping, list):
+                logger.error("Malformed non-list _preset_keys in TOKENSIG_ICON_MAP_FILE at %s", path_str)
+                if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
+                    return _ICON_MAP_CACHE[5], _ICON_MAP_CACHE[6], _ICON_MAP_CACHE[7], True
+                return {}, frozenset(), frozenset(), False
+            for item in mapping:
+                if not isinstance(item, str) or not ICON_KEY_RE.fullmatch(item.strip()):
+                    logger.error("Skipping malformed entry in _preset_keys at %s", path_str)
+                    continue
+                dynamic_presets.add(item.strip())
+            continue
+        if app_id.startswith("_"):
+            continue
+        if not isinstance(mapping, dict):
+            logger.error("Malformed non-dict app mapping for %s in %s", app_id, path_str)
+            if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
+                return _ICON_MAP_CACHE[5], _ICON_MAP_CACHE[6], _ICON_MAP_CACHE[7], True
+            return {}, frozenset(), frozenset(), False
+        clean_map: dict[str, str] = {}
+        for k, v in mapping.items():
+            ck = k.strip() if isinstance(k, str) else ""
+            cv = v.strip() if isinstance(v, str) else ""
+            if ck and ICON_KEY_RE.fullmatch(ck):
+                all_mapped.add(ck)
+            if cv and ICON_KEY_RE.fullmatch(cv):
+                all_mapped.add(cv)
+            if not ck or not ICON_KEY_RE.fullmatch(cv):
+                logger.error("Skipping malformed icon mapping entry under %s in %s", app_id, path_str)
+                continue
+            clean_map[ck] = cv
+        if clean_map:
+            parsed[app_id] = clean_map
+    frozen_dynamic = frozenset(dynamic_presets)
+    frozen_all_mapped = frozenset(all_mapped)
+    if not parsed and _has_on_disk_populated_icon_map_history(path):
+        logger.error(
+            "Refusing unexpectedly empty or app-truncated TOKENSIG_ICON_MAP_FILE at %s despite on-disk populated history",
+            path_str,
+        )
+        if _ICON_MAP_CACHE is not None and _ICON_MAP_CACHE[0] == path_str:
+            return _ICON_MAP_CACHE[5], _ICON_MAP_CACHE[6], _ICON_MAP_CACHE[7], True
+        return {}, frozenset(), frozenset(), False
+    _ICON_MAP_CACHE = (
+        path_str,
+        f_st.st_dev,
+        f_st.st_ino,
+        f_st.st_mtime_ns,
+        f_st.st_size,
+        parsed,
+        frozen_dynamic,
+        frozen_all_mapped,
+    )
+    return parsed, frozen_dynamic, frozen_all_mapped, True
 
 
 def _load_icon_map() -> dict[str, dict[str, str]]:
     """Load `{app_id: {icon_key: app_owned_image_key}}` from `TOKENSIG_ICON_MAP_FILE` with stat cache."""
-    global _ICON_MAP_CACHE
-    raw_path = getattr(settings, "TOKENSIG_ICON_MAP_FILE", None)
-    if not raw_path:
-        return {}
-    path = Path(raw_path)
-    try:
-        st = path.stat()
-    except OSError:
-        return {}
-    path_str = str(path)
-    if (
-        _ICON_MAP_CACHE is not None
-        and _ICON_MAP_CACHE[0] == path_str
-        and _ICON_MAP_CACHE[1] == st.st_mtime_ns
-        and _ICON_MAP_CACHE[2] == st.st_size
-    ):
-        return _ICON_MAP_CACHE[3]
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-    parsed: dict[str, dict[str, str]] = {}
-    for app_id, mapping in raw.items():
-        if not isinstance(app_id, str) or not app_id.strip() or not isinstance(mapping, dict):
-            continue
-        clean_map: dict[str, str] = {}
-        for k, v in mapping.items():
-            if (
-                isinstance(k, str)
-                and isinstance(v, str)
-                and ICON_KEY_RE.fullmatch(v.strip())
-            ):
-                clean_map[k.strip()] = v.strip()
-        if clean_map:
-            parsed[app_id.strip()] = clean_map
-    _ICON_MAP_CACHE = (path_str, st.st_mtime_ns, st.st_size, parsed)
-    return parsed
+    return _load_icon_map_state()[0]
 
 
 def resolve_feishu_image_key(icon_key: str, *, app_id: str = "") -> str:
@@ -901,7 +1071,9 @@ def resolve_feishu_image_key(icon_key: str, *, app_id: str = "") -> str:
     cleaned = (icon_key or "").strip()
     if not cleaned:
         return ""
-    icon_map = _load_icon_map()
+    icon_map, dynamic_presets, all_mapped_keys_and_values, map_state_ok = _load_icon_map_state()
+    if not map_state_ok:
+        return ""
     app_key = (app_id or "").strip()
     if app_key and app_key in icon_map:
         app_mapping = icon_map[app_key]
@@ -909,9 +1081,15 @@ def resolve_feishu_image_key(icon_key: str, *, app_id: str = "") -> str:
             return app_mapping[cleaned]
         if cleaned in app_mapping.values():
             return cleaned
-    # Preset keys belong only to apps explicitly listed in `icon_map`; never leak them to other apps.
-    if cleaned.startswith(PRESET_LEGACY_ICON_PREFIX) or any(
-        cleaned in mapping for mapping in icon_map.values()
+    bundled_presets = _load_bundled_preset_icon_keys()
+    if bundled_presets is None:
+        return ""
+    # Preset keys and other apps' mapped source/target keys belong only to their mapped app.
+    if (
+        cleaned.startswith(PRESET_LEGACY_ICON_PREFIX)
+        or cleaned in bundled_presets
+        or cleaned in dynamic_presets
+        or cleaned in all_mapped_keys_and_values
     ):
         return ""
     return cleaned
@@ -926,6 +1104,8 @@ def build_feishu_chat_card(
     profile: TokenSigProfile,
     totals: dict[str, Any],
     title: str,
+    *,
+    image_key: str = "",
 ) -> dict[str, Any]:
     """Build Feishu `url.preview.get` Card JSON 2.0 raw preview card for `im_message` hosts."""
     effective_unit = UNIT_ZH if profile.unit == UNIT_ZH else UNIT_EN
@@ -956,15 +1136,19 @@ def build_feishu_chat_card(
             ],
         }
 
+    header: dict[str, Any] = {
+        "template": "blue",
+        "title": {"tag": "plain_text", "content": title},
+    }
+    if image_key:
+        header["icon"] = {"tag": "custom_icon", "img_key": image_key}
+
     return {
         "type": "raw",
         "data": {
             "schema": "2.0",
             "config": {"enable_forward": True},
-            "header": {
-                "template": "blue",
-                "title": {"tag": "plain_text", "content": title},
-            },
+            "header": header,
             "body": {
                 "elements": [
                     {
@@ -1067,7 +1251,9 @@ def build_feishu_inline_payload(
         inline["image_key"] = resolved_image_key
     payload: dict[str, Any] = {"inline": inline}
     if host == FEISHU_CHAT_HOST:
-        payload["card"] = build_feishu_chat_card(profile, totals, title)
+        payload["card"] = build_feishu_chat_card(
+            profile, totals, title, image_key=resolved_image_key
+        )
     return payload
 
 

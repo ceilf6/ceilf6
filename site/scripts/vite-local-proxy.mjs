@@ -17,6 +17,7 @@ const RESERVED_FRONTEND_ROOTS = new Set([
   "creation",
   "workshop",
   "tokensig",
+  "tokensig-icons",
   "harness",
   "resume-awards",
   "notes",
@@ -106,6 +107,10 @@ export function buildSiteProxy(env = process.env) {
 
   return {
     "/assets": { target: REMOTE_ASSETS_ORIGIN, changeOrigin: true },
+    [boundaryRegexKey("/tokensig-icons")]: {
+      target: REMOTE_ASSETS_ORIGIN,
+      changeOrigin: true,
+    },
     [boundaryRegexKey("/api")]: { ...backendRule },
     [boundaryRegexKey("/accounts")]: { ...backendRule },
     [boundaryRegexKey("/django-static")]: { ...backendRule },
