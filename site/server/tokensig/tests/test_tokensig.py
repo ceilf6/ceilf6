@@ -2630,3 +2630,129 @@ class TokenSigMonotonicTotalsTests(TestCase):
             )
             table_sql = cursor.fetchone()[0]
             self.assertNotIn("CHECK", table_sql.upper())
+
+    def test_exact_preset_set_cross_app_target_isolation_fail_closed_and_chat_card_icon(self) -> None:
+        from unittest import mock
+        import tokensig.services as ts_services
+        from tokensig.services import build_feishu_inline_payload, resolve_feishu_image_key
+
+        old_preset_cache = getattr(ts_services, "_BUNDLED_PRESET_CACHE", None)
+        old_map_cache = getattr(ts_services, "_ICON_MAP_CACHE", None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                preset_file = root / "preset_keys.json"
+                preset_file.write_text(
+                    json.dumps(["img_v3_02e1_preset_a", "img_v3_02h9_preset_b"]),
+                    encoding="utf-8",
+                )
+                map_file = root / "icon_map.json"
+                map_file.write_text(
+                    json.dumps(
+                        {
+                            "_preset_keys": ["img_v3_02zz_dynamic_extra"],
+                            "cli_app_a": {
+                                "img_v3_02e1_preset_a": "img_v3_02187_app_a_owned",
+                            },
+                            "cli_app_b": {},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                ts_services._BUNDLED_PRESET_CACHE = None
+                ts_services._ICON_MAP_CACHE = None
+
+                with (
+                    override_settings(TOKENSIG_ICON_MAP_FILE=map_file),
+                    mock.patch.object(ts_services, "_get_preset_icon_keys_path", return_value=preset_file),
+                ):
+                    # 1) Mapped preset key & own mapped target value work for cli_app_a
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                        "img_v3_02187_app_a_owned",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_a"),
+                        "img_v3_02187_app_a_owned",
+                    )
+                    # 2) Unmapped preset keys (bundled or _preset_keys) blocked across apps
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02h9_preset_b", app_id="cli_app_a"),
+                        "",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02zz_dynamic_extra", app_id="cli_app_a"),
+                        "",
+                    )
+                    # 3) Other app's exclusive target value pasted as iconKey MUST NOT leak to cli_app_b
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02187_app_a_owned", app_id="cli_app_b"),
+                        "",
+                    )
+                    # 4) Non-preset tenant-owned key sharing 02h9 prefix passes through unharmed
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                        "img_v3_02h9_tenant_own_custom_01",
+                    )
+
+                    # 5) Chat card (im_message) includes header.icon when resolved, omits when unmapped
+                    self.profile.icon_key = "img_v3_02e1_preset_a"
+                    self.profile.save(update_fields=["icon_key"])
+                    mapped_chat = build_feishu_inline_payload(
+                        self.profile, [], app_id="cli_app_a", host="im_message"
+                    )
+                    self.assertEqual(mapped_chat["inline"]["image_key"], "img_v3_02187_app_a_owned")
+                    self.assertEqual(
+                        mapped_chat["card"]["data"]["header"]["icon"],
+                        {"tag": "custom_icon", "img_key": "img_v3_02187_app_a_owned"},
+                    )
+                    self.assertEqual(len(mapped_chat["card"]["data"]["body"]["elements"]), 4)
+
+                    unmapped_chat = build_feishu_inline_payload(
+                        self.profile, [], app_id="cli_app_b", host="im_message"
+                    )
+                    self.assertNotIn("image_key", unmapped_chat["inline"])
+                    self.assertNotIn("icon", unmapped_chat["card"]["data"]["header"])
+
+                    # 6) Transient corruption after valid load retains last-known-good set
+                    preset_file.write_text("{corrupt-json", encoding="utf-8")
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02h9_preset_b", app_id="cli_app_b"),
+                        "",
+                    )
+                    self.assertEqual(
+                        resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                        "img_v3_02h9_tenant_own_custom_01",
+                    )
+
+                    # 7) Cold start with missing/corrupt preset_keys.json fails closed (never caches empty set)
+                    ts_services._BUNDLED_PRESET_CACHE = None
+                    missing_file = root / "missing_presets.json"
+                    with mock.patch.object(ts_services, "_get_preset_icon_keys_path", return_value=missing_file):
+                        # Explicit mapping for cli_app_a still works
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_preset_a", app_id="cli_app_a"),
+                            "img_v3_02187_app_a_owned",
+                        )
+                        # Unverified keys fail closed during cold-start outage
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02e1_unmapped_legacy", app_id="cli_app_b"),
+                            "",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_unverified_key", app_id="cli_app_b"),
+                            "",
+                        )
+                        # Once file appears, auto-recovers without process restart!
+                        missing_file.write_text(json.dumps(["img_v3_02h9_preset_b"]), encoding="utf-8")
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_preset_b", app_id="cli_app_b"),
+                            "",
+                        )
+                        self.assertEqual(
+                            resolve_feishu_image_key("img_v3_02h9_tenant_own_custom_01", app_id="cli_app_b"),
+                            "img_v3_02h9_tenant_own_custom_01",
+                        )
+        finally:
+            ts_services._BUNDLED_PRESET_CACHE = old_preset_cache
+            ts_services._ICON_MAP_CACHE = old_map_cache

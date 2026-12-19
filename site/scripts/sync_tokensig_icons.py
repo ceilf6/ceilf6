@@ -1,0 +1,1163 @@
+#!/usr/bin/env python3
+"""Offline CLI for tokenSig 71-group icon catalog sync, transactional Nginx cutover, and Feishu upload."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+ICON_KEY_RE = re.compile(r"^img_[A-Za-z0-9_-]{8,100}$")
+PUBLIC_ICON_FILENAME_RE = re.compile(r"^(img_[A-Za-z0-9_-]{8,100})\.(png|gif)$")
+CJK_SPACED_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
+PURE_RANK_RE = re.compile(r"^(?:TOP\s*\d+|No\.?\s*\d+|\d+)$", re.IGNORECASE)
+
+DEFAULT_PRESETS_URL = "https://l.garyyang.work/api/presets-data"
+DEFAULT_IMAGE_URLS = (
+    "https://feishu-image-proxy-cdn.garyyang.work/api/lark-image?k={key}",
+    "https://open.feishu.cn/open-apis/block-kit/image/{key}",
+)
+FEISHU_AUTH_URL = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
+FEISHU_UPLOAD_URL = "https://open.feishu.cn/open-apis/im/v1/images"
+
+NGINX_MARKER_BEGIN = "# BEGIN tokensig-icons"
+NGINX_MARKER_END = "# END tokensig-icons"
+NGINX_TOKENSIG_BLOCK = f"""{NGINX_MARKER_BEGIN}
+location = /tokensig-icons/catalog.json {{
+    alias /var/www/wangjinghong-icons/catalog.json;
+    default_type application/json;
+    add_header Cache-Control "public, max-age=300";
+    add_header X-Content-Type-Options "nosniff" always;
+    access_log off;
+}}
+
+location ^~ /tokensig-icons/ {{
+    alias /var/www/wangjinghong-icons/;
+    add_header Cache-Control "public, max-age=31536000, immutable";
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Content-Security-Policy "default-src 'none'; sandbox" always;
+    access_log off;
+}}
+{NGINX_MARKER_END}"""
+
+RATE_LIMIT_CODES = frozenset({99991400, 99991429})
+TOKEN_EXPIRED_CODES = frozenset({99991661, 99991663, 99991664, 99991668})
+
+
+class InvalidImageFormatError(ValueError):
+    """Raised when downloaded icon bytes are neither PNG nor GIF."""
+
+
+def validate_icon_key(key: str) -> str:
+    cleaned = (key or "").strip()
+    if not ICON_KEY_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid Feishu icon key: {key!r}")
+    return cleaned
+
+
+def detect_image_ext(data: bytes) -> str:
+    if len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if len(data) >= 6 and data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    raise InvalidImageFormatError(
+        f"Unsupported or corrupt image magic header ({len(data)} bytes): {data[:16]!r}"
+    )
+
+
+def normalize_group_name(raw_name: str) -> str:
+    collapsed = " ".join((raw_name or "").strip().split())
+    return CJK_SPACED_RE.sub("", collapsed)
+
+
+def atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_json(path: Path, obj: Any, mode: int = 0o644) -> None:
+    text = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    verify_paths = ssl.get_default_verify_paths()
+    if verify_paths.cafile is None and Path("/etc/ssl/cert.pem").is_file():
+        return ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+    return ssl.create_default_context()
+
+
+def _build_direct_opener(use_env_proxy: bool = False) -> urllib.request.OpenerDirector:
+    https_handler = urllib.request.HTTPSHandler(context=_build_ssl_context())
+    if use_env_proxy:
+        return urllib.request.build_opener(https_handler)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), https_handler)
+
+
+def _http_get_bytes(url: str, *, timeout: float = 20.0, use_env_proxy: bool = False) -> bytes:
+    opener = _build_direct_opener(use_env_proxy)
+    req = urllib.request.Request(url, headers={"User-Agent": "wangjinghong-tokensig-sync/1.0"})
+    with opener.open(req, timeout=timeout) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"GET {url} returned HTTP {resp.status}")
+        return resp.read()
+
+
+def default_download_icon(
+    key: str,
+    *,
+    url_templates: tuple[str, ...] = DEFAULT_IMAGE_URLS,
+    use_env_proxy: bool = False,
+) -> bytes:
+    validate_icon_key(key)
+    last_err: Exception | None = None
+    for tpl in url_templates:
+        url = tpl.format(key=urllib.parse.quote(key, safe=""))
+        for attempt in range(3):
+            try:
+                raw = _http_get_bytes(url, timeout=25.0, use_env_proxy=use_env_proxy)
+                detect_image_ext(raw)
+                return raw
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(0.5 * (2**attempt))
+    raise RuntimeError(f"Failed to download valid PNG/GIF for {key}: {last_err}")
+
+
+def export_legacy_manifest(seed_dir: Path, out_file: Path | None = None) -> list[dict[str, str]]:
+    if not seed_dir.is_dir():
+        raise FileNotFoundError(f"Seed directory does not exist: {seed_dir}")
+    entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for p in sorted(seed_dir.iterdir()):
+        if not p.is_file():
+            continue
+        m = PUBLIC_ICON_FILENAME_RE.fullmatch(p.name)
+        if not m:
+            continue
+        key, declared_ext = m.group(1), m.group(2)
+        actual_ext = detect_image_ext(p.read_bytes())
+        if actual_ext != declared_ext:
+            raise ValueError(f"Seed file {p.name} magic is {actual_ext}, expected {declared_ext}")
+        if key in seen:
+            raise ValueError(f"Duplicate seed icon key: {key}")
+        seen.add(key)
+        entries.append({"k": key, "e": actual_ext})
+    if out_file is not None:
+        atomic_write_json(out_file, entries)
+    return entries
+
+
+def _find_cached_icon_file(out_dir: Path, key: str) -> tuple[Path, str] | None:
+    for ext in ("png", "gif"):
+        candidate = out_dir / f"{key}.{ext}"
+        if candidate.is_file():
+            actual_ext = detect_image_ext(candidate.read_bytes())
+            if actual_ext != ext:
+                raise InvalidImageFormatError(
+                    f"Cached file {candidate} has {actual_ext} magic bytes, mismatched .{ext}"
+                )
+            return candidate, actual_ext
+    return None
+
+
+def build_catalog(
+    *,
+    out_dir: Path,
+    presets_url: str = DEFAULT_PRESETS_URL,
+    presets_file: Path | None = None,
+    write_presets_file: Path | None = None,
+    seed_dir: Path | None = None,
+    legacy_manifest_file: Path | None = None,
+    preset_keys_file: Path | None = None,
+    write_preset_keys: bool = False,
+    lock_file: Path | None = None,
+    write_lock_file: bool = False,
+    icon_map_file: Path | None = None,
+    primary_app_id: str = "",
+    min_groups: int = 71,
+    min_unique: int = 1397,
+    download_workers: int = 8,
+    use_env_proxy: bool = False,
+    downloader: Callable[[str], bytes] | None = None,
+) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1) Load presets payload strictly (never fall back to network when presets_file is specified)
+    if presets_file is not None:
+        if not presets_file.is_file():
+            raise FileNotFoundError(
+                f"Frozen presets file not found (network fallback forbidden): {presets_file}"
+            )
+        raw_presets_bytes = presets_file.read_bytes()
+    else:
+        raw_presets_bytes = _http_get_bytes(presets_url, timeout=30.0, use_env_proxy=use_env_proxy)
+        if write_presets_file is not None:
+            atomic_write_bytes(write_presets_file, raw_presets_bytes)
+
+    presets_sha256 = hashlib.sha256(raw_presets_bytes).hexdigest()
+    presets_data = json.loads(raw_presets_bytes.decode("utf-8"))
+    raw_groups = presets_data.get("result")
+    if not isinstance(raw_groups, list):
+        raise ValueError("Invalid presets payload: missing `result` list")
+
+    # 2) Seed existing files into out_dir without overwriting
+    if seed_dir is not None and seed_dir.is_dir():
+        for p in sorted(seed_dir.iterdir()):
+            if not p.is_file() or not PUBLIC_ICON_FILENAME_RE.fullmatch(p.name):
+                continue
+            ext = detect_image_ext(p.read_bytes())
+            dest = out_dir / f"{p.stem}.{ext}"
+            if not dest.exists():
+                atomic_write_bytes(dest, p.read_bytes())
+
+    # 3) Normalize groups and collect cross-group semantic descriptions
+    normalized_raw_groups: list[tuple[str, list[tuple[str, str]]]] = []
+    semantic_by_key: dict[str, list[str]] = {}
+    unique_keys: set[str] = set()
+    total_items = 0
+
+    for g in raw_groups:
+        if not isinstance(g, dict):
+            continue
+        images = g.get("images")
+        if not isinstance(images, list) or not images:
+            continue
+        g_name = normalize_group_name(str(g.get("name") or ""))
+        if not g_name:
+            continue
+        parsed_imgs: list[tuple[str, str]] = []
+        for item in images:
+            if not isinstance(item, dict):
+                continue
+            k = validate_icon_key(str(item.get("key") or ""))
+            desc = " ".join(str(item.get("description") or "").strip().split())
+            parsed_imgs.append((k, desc))
+            unique_keys.add(k)
+            total_items += 1
+            if g_name != "本月热门":
+                label = f"{g_name} {desc}".strip() if desc and not PURE_RANK_RE.fullmatch(desc) else g_name
+                bucket = semantic_by_key.setdefault(k, [])
+                if label not in bucket:
+                    bucket.append(label)
+        if parsed_imgs:
+            normalized_raw_groups.append((g_name, parsed_imgs))
+
+    if len(normalized_raw_groups) < min_groups:
+        raise ValueError(
+            f"Catalog group count {len(normalized_raw_groups)} below minimum {min_groups}"
+        )
+    if len(unique_keys) < min_unique:
+        raise ValueError(
+            f"Catalog unique icon count {len(unique_keys)} below minimum {min_unique}"
+        )
+
+    # 4) Verify lock_file invariants before/after build
+    sorted_unique_keys = sorted(unique_keys)
+    lock_payload = {
+        "presetsSha256": presets_sha256,
+        "totalGroups": len(normalized_raw_groups),
+        "totalItems": total_items,
+        "uniqueIcons": len(sorted_unique_keys),
+    }
+    if lock_file is not None and not write_lock_file:
+        if not lock_file.is_file():
+            raise FileNotFoundError(f"Lock file not found: {lock_file}")
+        expected_lock = json.loads(lock_file.read_text(encoding="utf-8"))
+        if expected_lock.get("presetsSha256") != presets_sha256:
+            raise ValueError(
+                f"Presets SHA-256 mismatch: got {presets_sha256}, expected {expected_lock.get('presetsSha256')}"
+            )
+        if expected_lock.get("uniqueIcons") != len(sorted_unique_keys):
+            raise ValueError(
+                f"Unique icons mismatch vs lock file: got {len(sorted_unique_keys)}, expected {expected_lock.get('uniqueIcons')}"
+            )
+
+    if preset_keys_file is not None and not write_preset_keys:
+        if not preset_keys_file.is_file():
+            raise FileNotFoundError(f"Preset keys file not found: {preset_keys_file}")
+        existing_presets = set(json.loads(preset_keys_file.read_text(encoding="utf-8")))
+        uncovered = unique_keys - existing_presets
+        if uncovered:
+            raise ValueError(
+                f"Catalog contains {len(uncovered)} keys absent from frozen {preset_keys_file}: {sorted(uncovered)[:5]}"
+            )
+
+    # 5) Download any missing icons and determine verified magic extensions
+    ext_by_key: dict[str, str] = {}
+    missing_keys: list[str] = []
+    for k in sorted_unique_keys:
+        cached = _find_cached_icon_file(out_dir, k)
+        if cached is not None:
+            ext_by_key[k] = cached[1]
+        else:
+            missing_keys.append(k)
+
+    fetch_fn = downloader or (lambda icon_k: default_download_icon(icon_k, use_env_proxy=use_env_proxy))
+    if missing_keys:
+        def _download_one(icon_k: str) -> tuple[str, str]:
+            data = fetch_fn(icon_k)
+            ext = detect_image_ext(data)
+            atomic_write_bytes(out_dir / f"{icon_k}.{ext}", data)
+            return icon_k, ext
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, download_workers)) as pool:
+            futures = {pool.submit(_download_one, k): k for k in missing_keys}
+            for fut in concurrent.futures.as_completed(futures):
+                icon_k, ext = fut.result()
+                ext_by_key[icon_k] = ext
+
+    # 6) Validate 100% legacy manifest coverage & extension identity
+    if legacy_manifest_file is not None:
+        if not legacy_manifest_file.is_file():
+            raise FileNotFoundError(f"Legacy manifest not found: {legacy_manifest_file}")
+        legacy_items = json.loads(legacy_manifest_file.read_text(encoding="utf-8"))
+        for entry in legacy_items:
+            lk = entry["k"]
+            le = entry["e"]
+            if lk not in ext_by_key:
+                raise ValueError(f"Legacy icon {lk} missing from built catalog!")
+            if ext_by_key[lk] != le:
+                raise ValueError(
+                    f"Legacy icon {lk} extension changed from .{le} to .{ext_by_key[lk]}!"
+                )
+
+    # 7) Resolve optional primary Feishu app mapped keys (explicit app_id required!)
+    clean_primary_app = primary_app_id.strip()
+    mapped_preset_keys: list[str] | None = None
+    if icon_map_file is not None:
+        if not clean_primary_app:
+            raise ValueError("--primary-app-id is required whenever --icon-map-file is provided")
+        raw_map = json.loads(icon_map_file.read_text(encoding="utf-8"))
+        if not isinstance(raw_map, dict) or clean_primary_app not in raw_map:
+            raise KeyError(
+                f"Primary Feishu app_id {clean_primary_app!r} not found in {icon_map_file}"
+            )
+        app_dict = raw_map[clean_primary_app]
+        if not isinstance(app_dict, dict):
+            raise ValueError(f"Invalid mapping object for {clean_primary_app!r}")
+        mapped_preset_keys = sorted(
+            k for k, v in app_dict.items()
+            if k in unique_keys and isinstance(v, str) and ICON_KEY_RE.fullmatch(v.strip())
+        )
+
+    # 8) Build final enriched catalog groups
+    catalog_groups: list[dict[str, Any]] = []
+    for g_name, imgs in normalized_raw_groups:
+        out_imgs: list[dict[str, str]] = []
+        for idx, (k, raw_desc) in enumerate(imgs, start=1):
+            desc = raw_desc
+            if g_name == "本月热门":
+                aliases = semantic_by_key.get(k, [])
+                if aliases:
+                    suffix = " / ".join(aliases[:2])
+                    desc = f"{desc} · {suffix}" if desc else f"本月热门 #{idx} · {suffix}"
+                elif not desc or PURE_RANK_RE.fullmatch(desc):
+                    desc = f"本月热门 {desc}".strip() if desc else f"本月热门 #{idx}"
+            elif not desc:
+                desc = f"{g_name} #{idx}"
+            out_imgs.append({"k": k, "d": desc, "e": ext_by_key[k]})
+        catalog_groups.append({"name": g_name, "images": out_imgs})
+
+    catalog: dict[str, Any] = {
+        "version": 1,
+        "totalGroups": len(catalog_groups),
+        "totalItems": total_items,
+        "uniqueIcons": len(sorted_unique_keys),
+    }
+    if mapped_preset_keys is not None:
+        catalog["primaryAppId"] = clean_primary_app
+        catalog["primaryAppMappedKeys"] = mapped_preset_keys
+    catalog["groups"] = catalog_groups
+
+    atomic_write_json(out_dir / "catalog.json", catalog)
+    if write_preset_keys and preset_keys_file is not None:
+        atomic_write_json(preset_keys_file, sorted_unique_keys)
+    if write_lock_file and lock_file is not None:
+        atomic_write_json(lock_file, lock_payload)
+
+    return catalog
+
+
+def collect_whitelisted_public_files(out_dir: Path) -> list[Path]:
+    catalog_path = out_dir / "catalog.json"
+    if not catalog_path.is_file():
+        raise FileNotFoundError(f"Missing catalog.json in {out_dir}")
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    referenced: dict[str, str] = {}
+    for g in catalog.get("groups", []):
+        for item in g.get("images", []):
+            k = validate_icon_key(item["k"])
+            ext = item.get("e") or "png"
+            if ext not in ("png", "gif"):
+                raise ValueError(f"Invalid icon extension {ext!r} for {k}")
+            referenced[k] = ext
+    files: list[Path] = []
+    for k in sorted(referenced):
+        ext = referenced[k]
+        p = out_dir / f"{k}.{ext}"
+        if not p.is_file():
+            raise FileNotFoundError(f"Catalog references missing icon file: {p}")
+        actual = detect_image_ext(p.read_bytes())
+        if actual != ext:
+            raise InvalidImageFormatError(f"Icon {p} magic {actual} != catalog ext {ext}")
+        files.append(p)
+    return files
+
+
+def _default_ssh_runner(remote_host: str, ssh_key: str | None, remote_cmd: str) -> str:
+    argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
+    if ssh_key:
+        argv.extend(["-i", ssh_key])
+    argv.extend([remote_host, remote_cmd])
+    res = subprocess.run(argv, check=True, capture_output=True, text=True)
+    return res.stdout.strip()
+
+
+def _default_scp_writer(local_path: Path, remote_host: str, ssh_key: str | None, remote_path: str) -> None:
+    argv = ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
+    if ssh_key:
+        argv.extend(["-i", ssh_key])
+    argv.extend([str(local_path), f"{remote_host}:{remote_path}"])
+    subprocess.run(argv, check=True)
+
+
+def rsync_to_ecs(
+    *,
+    out_dir: Path,
+    preset_keys_file: Path,
+    remote_host: str,
+    ssh_key: str | None,
+    remote_dir: str = "/var/www/wangjinghong-icons",
+    remote_preset_path: str = "/opt/wangjinghong/current/server/tokensig/preset_icon_keys.json",
+    reader_user: str = "www-data",
+    ssh_runner: Callable[[str, str | None, str], str] = _default_ssh_runner,
+    cmd_runner: Callable[..., Any] = subprocess.run,
+) -> None:
+    if not remote_host:
+        raise ValueError("remote_host is required")
+    if not preset_keys_file.is_file():
+        raise FileNotFoundError(f"Missing preset_keys_file: {preset_keys_file}")
+
+    icon_files = collect_whitelisted_public_files(out_dir)
+    catalog_keys = {p.stem for p in icon_files}
+    preset_bytes = preset_keys_file.read_bytes()
+    preset_set = set(json.loads(preset_bytes.decode("utf-8")))
+    if not catalog_keys.issubset(preset_set):
+        diff = sorted(catalog_keys - preset_set)[:5]
+        raise ValueError(f"Catalog keys not covered by local preset_icon_keys.json: {diff}")
+
+    local_sha = hashlib.sha256(preset_bytes).hexdigest()
+    remote_sha_out = ssh_runner(
+        remote_host,
+        ssh_key,
+        f"sha256sum {shlex.quote(remote_preset_path)} | awk '{{print $1}}'",
+    ).strip()
+    if remote_sha_out != local_sha:
+        raise ValueError(
+            f"Remote deployed preset_icon_keys.json SHA-256 ({remote_sha_out}) != local ({local_sha}); deploy backend first!"
+        )
+
+    ssh_runner(
+        remote_host,
+        ssh_key,
+        f"install -d -m 0755 -o root -g root {shlex.quote(remote_dir)}",
+    )
+
+    # Stage whitelisted files list via --files-from so non-whitelisted files NEVER leak to ECS
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".lst", delete=False) as tf:
+        list_file = Path(tf.name)
+        for p in icon_files:
+            tf.write(p.name + "\n")
+    try:
+        rsh = "ssh -o BatchMode=yes"
+        if ssh_key:
+            rsh += f" -i {shlex.quote(ssh_key)}"
+        cmd_runner(
+            [
+                "rsync",
+                "-az",
+                "--chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r",
+                f"--files-from={list_file}",
+                "-e",
+                rsh,
+                f"{out_dir}/",
+                f"{remote_host}:{remote_dir.rstrip('/')}/",
+            ],
+            check=True,
+        )
+        # Upload catalog.json atomically last
+        remote_tmp = f"{remote_dir.rstrip('/')}/.catalog.json.tmp"
+        remote_final = f"{remote_dir.rstrip('/')}/catalog.json"
+        cmd_runner(
+            [
+                "rsync",
+                "-az",
+                "--chmod=Fu=rw,Fgo=r",
+                "-e",
+                rsh,
+                str(out_dir / "catalog.json"),
+                f"{remote_host}:{remote_tmp}",
+            ],
+            check=True,
+        )
+        ssh_runner(
+            remote_host,
+            ssh_key,
+            f"chmod 0644 {shlex.quote(remote_tmp)} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_final)} "
+            f"&& runuser -u {shlex.quote(reader_user)} -- test -r {shlex.quote(remote_final)}",
+        )
+    finally:
+        list_file.unlink(missing_ok=True)
+
+
+def patch_nginx_snippet_text(original_text: str) -> str:
+    pattern = re.compile(
+        rf"{re.escape(NGINX_MARKER_BEGIN)}[\s\S]*?{re.escape(NGINX_MARKER_END)}\n?",
+        re.MULTILINE,
+    )
+    if pattern.search(original_text):
+        return pattern.sub(NGINX_TOKENSIG_BLOCK + "\n", original_text, count=1)
+
+    anchor = "location ^~ /django-static/"
+    idx = original_text.find(anchor)
+    if idx != -1:
+        return original_text[:idx] + NGINX_TOKENSIG_BLOCK + "\n\n" + original_text[idx:]
+    return original_text.rstrip() + "\n\n" + NGINX_TOKENSIG_BLOCK + "\n"
+
+
+def transactional_patch_nginx_snippet(
+    *,
+    remote_host: str,
+    ssh_key: str | None,
+    origin_ip: str,
+    legacy_manifest: list[dict[str, str]],
+    snippet_path: str = "/etc/nginx/snippets/wangjinghong-api.conf",
+    backup_dir: str = "/opt/wangjinghong/shared",
+    icons_dir: str = "/var/www/wangjinghong-icons",
+    base_url: str = "https://www.wangjinghong.com",
+    reader_user: str = "www-data",
+    min_groups: int = 71,
+    min_unique: int = 1397,
+    ssh_runner: Callable[[str, str | None, str], str] = _default_ssh_runner,
+    scp_writer: Callable[[Path, str, str | None, str], None] = _default_scp_writer,
+    verifier: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    # 1) Pre-check www-data readability on remote static directory before touching Nginx
+    ssh_runner(
+        remote_host,
+        ssh_key,
+        f"runuser -u {shlex.quote(reader_user)} -- test -r {shlex.quote(icons_dir.rstrip('/') + '/catalog.json')}",
+    )
+
+    # 2) Read live snippet and create timestamped backup
+    ts = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+    backup_path = f"{backup_dir.rstrip('/')}/wangjinghong-api.conf.bak-{ts}"
+    remote_tmp = f"{snippet_path}.tmp-{ts}"
+    live_text = ssh_runner(remote_host, ssh_key, f"cat {shlex.quote(snippet_path)}")
+    ssh_runner(
+        remote_host,
+        ssh_key,
+        f"cp -p {shlex.quote(snippet_path)} {shlex.quote(backup_path)}",
+    )
+
+    patched_text = patch_nginx_snippet_text(live_text)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".conf", delete=False) as tf:
+        local_tmp = Path(tf.name)
+        tf.write(patched_text)
+
+    verify_fn = verifier or verify_public_catalog
+    try:
+        scp_writer(local_tmp, remote_host, ssh_key, remote_tmp)
+        try:
+            ssh_runner(
+                remote_host,
+                ssh_key,
+                f"chmod 0644 {shlex.quote(remote_tmp)} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(snippet_path)} "
+                f"&& nginx -t && systemctl reload nginx",
+            )
+            summary = verify_fn(
+                base_url=base_url,
+                origin_ip=origin_ip,
+                legacy_items=legacy_manifest,
+                strict_headers=True,
+                min_groups=min_groups,
+                min_unique=min_unique,
+            )
+            return summary
+        except BaseException as exc:
+            # Automatic rollback of Nginx snippet + reload to restore legacy static root fallback
+            ssh_runner(
+                remote_host,
+                ssh_key,
+                f"rm -f {shlex.quote(remote_tmp)} && cp -p {shlex.quote(backup_path)} {shlex.quote(snippet_path + '.rollback')} "
+                f"&& mv -f {shlex.quote(snippet_path + '.rollback')} {shlex.quote(snippet_path)} "
+                f"&& nginx -t && systemctl reload nginx",
+            )
+            raise RuntimeError(
+                f"Nginx cutover or post-reload origin verification failed; rolled back from {backup_path}: {exc}"
+            ) from exc
+    finally:
+        local_tmp.unlink(missing_ok=True)
+
+
+class _OriginPinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connects TCP directly to `origin_ip:port` while sending TLS SNI for `sni_host`."""
+
+    def __init__(self, origin_ip: str, sni_host: str, port: int = 443, timeout: float = 20.0) -> None:
+        super().__init__(sni_host, port=port, timeout=timeout, context=_build_ssl_context())
+        self._origin_ip = origin_ip
+        self._sni_host = sni_host
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._origin_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_host)
+
+
+def _probe_url(
+    base_url: str,
+    path_and_query: str,
+    *,
+    origin_ip: str | None = None,
+    timeout: float = 20.0,
+) -> tuple[int, dict[str, str], bytes]:
+    parsed = urllib.parse.urlsplit(base_url)
+    host_header = parsed.netloc
+    hostname = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    if origin_ip and parsed.scheme == "https":
+        conn = _OriginPinnedHTTPSConnection(origin_ip, hostname, port=port, timeout=timeout)
+        try:
+            conn.request(
+                "GET",
+                path_and_query,
+                headers={"Host": host_header, "User-Agent": "wangjinghong-tokensig-verify/1.0"},
+            )
+            resp = conn.getresponse()
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, headers, resp.read()
+        finally:
+            conn.close()
+
+    opener = _build_direct_opener(use_env_proxy=False)
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}{path_and_query}",
+        headers={"User-Agent": "wangjinghong-tokensig-verify/1.0"},
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, headers, resp.read()
+    except urllib.error.HTTPError as err:
+        headers = {k.lower(): v for k, v in err.headers.items()}
+        body = err.read() if err.fp else b""
+        return err.code, headers, body
+
+
+def verify_public_catalog(
+    *,
+    base_url: str = "https://www.wangjinghong.com",
+    origin_ip: str | None = None,
+    legacy_items: list[dict[str, str]] | None = None,
+    strict_headers: bool = False,
+    sample_per_group: int = 1,
+    min_groups: int = 71,
+    min_unique: int = 1397,
+    expect_primary_mapped_count: int | None = None,
+) -> dict[str, Any]:
+    warnings: list[str] = []
+    status, headers, body = _probe_url(base_url, "/tokensig-icons/catalog.json", origin_ip=origin_ip)
+    if status != 200:
+        raise ValueError(f"GET /tokensig-icons/catalog.json returned HTTP {status}")
+    cc = headers.get("cache-control", "")
+    if "max-age=300" not in cc:
+        if strict_headers or origin_ip:
+            raise ValueError(f"catalog.json missing max-age=300 Cache-Control: {cc!r}")
+        warnings.append(f"CDN catalog.json Cache-Control transitional value: {cc!r}")
+
+    catalog = json.loads(body.decode("utf-8"))
+    groups = catalog.get("groups")
+    if not isinstance(groups, list) or len(groups) < min_groups:
+        raise ValueError(f"catalog.json groups count {len(groups) if isinstance(groups, list) else 'invalid'} < {min_groups}")
+    unique_in_catalog = {
+        item["k"]
+        for g in groups
+        for item in g.get("images", [])
+        if isinstance(item, dict) and isinstance(item.get("k"), str)
+    }
+    if len(unique_in_catalog) < min_unique:
+        raise ValueError(f"catalog.json unique icons {len(unique_in_catalog)} < {min_unique}")
+
+    if expect_primary_mapped_count is not None:
+        mapped = catalog.get("primaryAppMappedKeys")
+        actual_mapped = len(mapped) if isinstance(mapped, list) else -1
+        if actual_mapped != expect_primary_mapped_count:
+            raise ValueError(
+                f"catalog.json primaryAppMappedKeys count {actual_mapped} != expected {expect_primary_mapped_count}"
+            )
+
+    def _check_icon(k: str, expected_ext: str) -> None:
+        st, hdrs, raw = _probe_url(base_url, f"/tokensig-icons/{k}.{expected_ext}", origin_ip=origin_ip)
+        if st != 200:
+            raise ValueError(f"Icon /tokensig-icons/{k}.{expected_ext} returned HTTP {st}")
+        actual_ext = detect_image_ext(raw)
+        if actual_ext != expected_ext:
+            raise ValueError(f"Icon {k}.{expected_ext} magic mismatch: {actual_ext}")
+        icc = hdrs.get("cache-control", "")
+        if "immutable" not in icc or "31536000" not in icc:
+            if strict_headers or origin_ip:
+                raise ValueError(f"Icon {k}.{expected_ext} missing immutable Cache-Control: {icc!r}")
+            warnings.append(f"CDN icon {k}.{expected_ext} Cache-Control transitional: {icc!r}")
+
+    legacy_checked = 0
+    legacy_gif_checked = 0
+    for item in legacy_items or []:
+        _check_icon(item["k"], item["e"])
+        legacy_checked += 1
+        if item["e"] == "gif":
+            legacy_gif_checked += 1
+
+    sampled = 0
+    if sample_per_group > 0:
+        for g in groups:
+            for item in g.get("images", [])[:sample_per_group]:
+                _check_icon(item["k"], item.get("e") or "png")
+                sampled += 1
+
+    # Verify 404 response does NOT carry immutable / 1-year Cache-Control
+    st_404, hdrs_404, _ = _probe_url(
+        base_url,
+        "/tokensig-icons/img_v3_nonexistent_404_cache_probe.png",
+        origin_ip=origin_ip,
+    )
+    if st_404 != 404:
+        raise ValueError(f"Expected 404 for nonexistent icon probe, got HTTP {st_404}")
+    cc_404 = hdrs_404.get("cache-control", "")
+    if "immutable" in cc_404 or "31536000" in cc_404:
+        raise ValueError(f"404 response must NOT carry immutable long Cache-Control: {cc_404!r}")
+
+    return {
+        "groups": len(groups),
+        "unique_icons": len(unique_in_catalog),
+        "legacy_checked": legacy_checked,
+        "legacy_gif_checked": legacy_gif_checked,
+        "sampled": sampled,
+        "not_found_cache_clean": True,
+        "warnings": warnings,
+    }
+
+
+def _default_feishu_token_fetcher(app_id: str, app_secret: str) -> str:
+    opener = _build_direct_opener(use_env_proxy=False)
+    body = json.dumps({"app_id": app_id, "app_secret": app_secret}).encode("utf-8")
+    req = urllib.request.Request(
+        FEISHU_AUTH_URL,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json; charset=utf-8"},
+    )
+    with opener.open(req, timeout=20.0) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if payload.get("code") != 0 or not payload.get("tenant_access_token"):
+        raise RuntimeError(f"Feishu tenant_access_token error: code={payload.get('code')} msg={payload.get('msg')}")
+    return str(payload["tenant_access_token"])
+
+
+def _default_feishu_image_uploader(token: str, icon_key: str, file_path: Path) -> tuple[int, dict[str, Any]]:
+    boundary = f"----wjhTokensigBoundary{int(time.time() * 1000)}"
+    ext = file_path.suffix.lstrip(".").lower()
+    mime = "image/gif" if ext == "gif" else "image/png"
+    file_bytes = file_path.read_bytes()
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"image_type\"\r\n\r\nmessage\r\n".encode("utf-8"),
+        (
+            f"--{boundary}\r\n"
+            f"Content-Disposition: form-data; name=\"image\"; filename=\"{icon_key}.{ext}\"\r\n"
+            f"Content-Type: {mime}\r\n\r\n"
+        ).encode("utf-8")
+        + file_bytes
+        + f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    body = b"".join(parts)
+    opener = _build_direct_opener(use_env_proxy=False)
+    req = urllib.request.Request(
+        FEISHU_UPLOAD_URL,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+    )
+    try:
+        with opener.open(req, timeout=30.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace") if err.fp else "{}"
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = {"code": err.code, "msg": raw[:200]}
+        return err.code, parsed
+
+
+def upload_missing_icons_to_feishu(
+    *,
+    out_dir: Path,
+    checkpoint_dir: Path,
+    map_file: Path,
+    app_id: str,
+    app_secret: str,
+    concurrency: int = 2,
+    interval_sec: float = 0.25,
+    checkpoint_every: int = 20,
+    max_attempts: int = 5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    token_fetcher: Callable[[str, str], str] = _default_feishu_token_fetcher,
+    image_uploader: Callable[[str, str, Path], tuple[int, dict[str, Any]]] = _default_feishu_image_uploader,
+    remote_host: str | None = None,
+    ssh_key: str | None = None,
+    remote_map_path: str | None = None,
+    reader_user: str = "www-data",
+    ssh_runner: Callable[[str, str | None, str], str] = _default_ssh_runner,
+    scp_writer: Callable[[Path, str, str | None, str], None] = _default_scp_writer,
+) -> dict[str, Any]:
+    clean_app = app_id.strip()
+    if not clean_app or not app_secret.strip():
+        raise ValueError("Both FEISHU_APP_ID and FEISHU_APP_SECRET are required")
+
+    icon_files = collect_whitelisted_public_files(out_dir)
+    file_by_key = {p.stem: p for p in icon_files}
+
+    full_map: dict[str, Any] = {}
+    if map_file.is_file():
+        full_map = json.loads(map_file.read_text(encoding="utf-8"))
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = checkpoint_dir / f"feishu-upload-{clean_app}.checkpoint.json"
+    app_map: dict[str, str] = dict(full_map.get(clean_app) or {})
+    if ckpt_path.is_file():
+        ckpt_data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        if isinstance(ckpt_data, dict):
+            for k, v in ckpt_data.items():
+                if k not in app_map and isinstance(v, str) and ICON_KEY_RE.fullmatch(v.strip()):
+                    app_map[k] = v.strip()
+
+    existing_sample_key = next(iter(app_map.keys()), None)
+    todo_keys = [k for k in sorted(file_by_key) if k not in app_map]
+
+    token_lock = threading.Lock()
+    state = {"token": token_fetcher(clean_app, app_secret) if todo_keys else ""}
+    rate_lock = threading.Lock()
+    next_slot = {"t": 0.0}
+
+    def _throttle() -> None:
+        if interval_sec <= 0:
+            return
+        with rate_lock:
+            now = time.monotonic()
+            wait = max(0.0, next_slot["t"] - now)
+            next_slot["t"] = max(now, next_slot["t"]) + interval_sec
+        if wait > 0:
+            sleep_fn(wait)
+
+    def _refresh_token(failed_tok: str) -> str:
+        with token_lock:
+            if state["token"] == failed_tok:
+                state["token"] = token_fetcher(clean_app, app_secret)
+            return state["token"]
+
+    def _upload_one(icon_k: str) -> tuple[str, str]:
+        fpath = file_by_key[icon_k]
+        for attempt in range(max_attempts):
+            _throttle()
+            tok = state["token"]
+            status, payload = image_uploader(tok, icon_k, fpath)
+            code = payload.get("code")
+            if status == 200 and code == 0:
+                new_key = str((payload.get("data") or {}).get("image_key") or "").strip()
+                validate_icon_key(new_key)
+                return icon_k, new_key
+            if code in TOKEN_EXPIRED_CODES:
+                _refresh_token(tok)
+                continue
+            if status == 429 or code in RATE_LIMIT_CODES or status >= 500:
+                sleep_fn(min(30.0, 1.0 * (2**attempt)))
+                continue
+            raise RuntimeError(
+                f"Feishu image upload rejected for {icon_k}: HTTP {status} code={code} msg={payload.get('msg')}"
+            )
+        raise RuntimeError(f"Exhausted {max_attempts} upload attempts for {icon_k}")
+
+    newly_uploaded_key: str | None = None
+    if todo_keys:
+        completed_since_flush = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+            futures = {pool.submit(_upload_one, k): k for k in todo_keys}
+            for fut in concurrent.futures.as_completed(futures):
+                icon_k, owned_key = fut.result()
+                app_map[icon_k] = owned_key
+                newly_uploaded_key = icon_k
+                completed_since_flush += 1
+                if completed_since_flush >= max(1, checkpoint_every):
+                    atomic_write_json(ckpt_path, app_map)
+                    full_map[clean_app] = dict(sorted(app_map.items()))
+                    atomic_write_json(map_file, full_map)
+                    completed_since_flush = 0
+
+    full_map[clean_app] = dict(sorted(app_map.items()))
+    atomic_write_json(ckpt_path, full_map[clean_app])
+    atomic_write_json(map_file, full_map)
+
+    if remote_host and remote_map_path:
+        ts = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+        remote_tmp = f"{remote_map_path}.tmp-{ts}"
+        remote_bak = f"{remote_map_path}.bak-{ts}"
+        scp_writer(map_file, remote_host, ssh_key, remote_tmp)
+        probe_keys = [k for k in (existing_sample_key, newly_uploaded_key) if k]
+        probe_json = json.dumps(probe_keys)
+        verify_py = (
+            "import json, os, django; "
+            "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings'); "
+            "django.setup(); "
+            "from tokensig.services import resolve_feishu_image_key; "
+            f"keys = json.loads({probe_json!r}); "
+            f"missing = [k for k in keys if not resolve_feishu_image_key(k, app_id={clean_app!r})]; "
+            "assert not missing, f'Unresolved keys after swap: {missing}'"
+        )
+        remote_script = (
+            f"chown root:root {shlex.quote(remote_tmp)} && chmod 0644 {shlex.quote(remote_tmp)} "
+            f"&& runuser -u {shlex.quote(reader_user)} -- python3 -c "
+            f"{shlex.quote(f'import json; d=json.load(open({remote_tmp!r})); assert isinstance(d.get({clean_app!r}), dict)')} "
+            f"&& ( [ ! -f {shlex.quote(remote_map_path)} ] || cp -p {shlex.quote(remote_map_path)} {shlex.quote(remote_bak)} ) "
+            f"&& mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_map_path)} "
+            f"&& ( cd /opt/wangjinghong/current/server && set -a && . /etc/wangjinghong/server.env && set +a "
+            f"&& DJANGO_DOTENV_PATH=/dev/null runuser -u {shlex.quote(reader_user)} -- "
+            f"/opt/wangjinghong/shared/venv/bin/python -c {shlex.quote(verify_py)} ) "
+            f"|| ( [ -f {shlex.quote(remote_bak)} ] && mv -f {shlex.quote(remote_bak)} {shlex.quote(remote_map_path)}; exit 1 )"
+        )
+        ssh_runner(remote_host, ssh_key, remote_script)
+
+    return full_map
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="tokenSig icon catalog & Feishu mapping sync tool")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_exp = sub.add_parser("export-legacy-manifest")
+    p_exp.add_argument("--seed-dir", type=Path, required=True)
+    p_exp.add_argument("--out-file", type=Path, required=True)
+
+    p_cat = sub.add_parser("build-catalog")
+    p_cat.add_argument("--out-dir", type=Path, required=True)
+    p_cat.add_argument("--presets-url", default=DEFAULT_PRESETS_URL)
+    p_cat.add_argument("--presets-file", type=Path)
+    p_cat.add_argument("--write-presets-file", type=Path)
+    p_cat.add_argument("--seed-dir", type=Path)
+    p_cat.add_argument("--legacy-manifest", type=Path)
+    p_cat.add_argument("--preset-keys-file", type=Path)
+    p_cat.add_argument("--write-preset-keys", action="store_true")
+    p_cat.add_argument("--lock-file", type=Path)
+    p_cat.add_argument("--write-lock-file", action="store_true")
+    p_cat.add_argument("--icon-map-file", type=Path)
+    p_cat.add_argument("--primary-app-id", default="")
+    p_cat.add_argument("--min-groups", type=int, default=71)
+    p_cat.add_argument("--min-unique", type=int, default=1397)
+    p_cat.add_argument("--download-workers", type=int, default=8)
+    p_cat.add_argument("--use-env-proxy", action="store_true")
+
+    p_rs = sub.add_parser("rsync-ecs")
+    p_rs.add_argument("--out-dir", type=Path, required=True)
+    p_rs.add_argument(
+        "--preset-keys-file",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent / "server" / "tokensig" / "preset_icon_keys.json",
+    )
+    p_rs.add_argument("--remote-host", default="")
+    p_rs.add_argument("--ssh-key", default=os.environ.get("DEPLOY_KEY", ""))
+    p_rs.add_argument("--remote-dir", default="/var/www/wangjinghong-icons")
+
+    p_ng = sub.add_parser("patch-nginx-snippet")
+    p_ng.add_argument("--remote-host", default="")
+    p_ng.add_argument("--ssh-key", default=os.environ.get("DEPLOY_KEY", ""))
+    p_ng.add_argument("--origin-ip", required=True)
+    p_ng.add_argument("--legacy-manifest", type=Path, required=True)
+    p_ng.add_argument("--snippet-path", default="/etc/nginx/snippets/wangjinghong-api.conf")
+    p_ng.add_argument("--backup-dir", default="/opt/wangjinghong/shared")
+    p_ng.add_argument("--base-url", default="https://www.wangjinghong.com")
+
+    p_vp = sub.add_parser("verify-public")
+    p_vp.add_argument("--base-url", default="https://www.wangjinghong.com")
+    p_vp.add_argument("--origin-ip", default="")
+    p_vp.add_argument("--legacy-manifest", type=Path)
+    p_vp.add_argument("--sample-per-group", type=int, default=1)
+    p_vp.add_argument("--min-groups", type=int, default=71)
+    p_vp.add_argument("--min-unique", type=int, default=1397)
+    p_vp.add_argument("--expect-primary-mapped-count", type=int)
+
+    p_up = sub.add_parser("upload-feishu")
+    p_up.add_argument("--out-dir", type=Path, required=True)
+    p_up.add_argument("--checkpoint-dir", type=Path, required=True)
+    p_up.add_argument("--map-file", type=Path, required=True)
+    p_up.add_argument("--concurrency", type=int, default=2)
+    p_up.add_argument("--interval-sec", type=float, default=0.25)
+    p_up.add_argument("--checkpoint-every", type=int, default=20)
+    p_up.add_argument("--remote-host", default="")
+    p_up.add_argument("--ssh-key", default=os.environ.get("DEPLOY_KEY", ""))
+    p_up.add_argument("--remote-map", default="")
+
+    return p
+
+
+def _resolve_remote_host(arg_host: str) -> str:
+    if arg_host.strip():
+        return arg_host.strip()
+    env_host = os.environ.get("DEPLOY_HOST", "").strip()
+    env_user = os.environ.get("DEPLOY_USER", "root").strip() or "root"
+    if not env_host:
+        raise ValueError("Specify --remote-host or set DEPLOY_HOST environment variable")
+    return f"{env_user}@{env_host}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_arg_parser().parse_args(argv)
+    if args.cmd == "export-legacy-manifest":
+        items = export_legacy_manifest(args.seed_dir, args.out_file)
+        print(json.dumps({"exported": len(items), "out_file": str(args.out_file)}))
+        return 0
+
+    if args.cmd == "build-catalog":
+        cat = build_catalog(
+            out_dir=args.out_dir,
+            presets_url=args.presets_url,
+            presets_file=args.presets_file,
+            write_presets_file=args.write_presets_file,
+            seed_dir=args.seed_dir,
+            legacy_manifest_file=args.legacy_manifest,
+            preset_keys_file=args.preset_keys_file,
+            write_preset_keys=args.write_preset_keys,
+            lock_file=args.lock_file,
+            write_lock_file=args.write_lock_file,
+            icon_map_file=args.icon_map_file,
+            primary_app_id=args.primary_app_id,
+            min_groups=args.min_groups,
+            min_unique=args.min_unique,
+            download_workers=args.download_workers,
+            use_env_proxy=args.use_env_proxy,
+        )
+        print(
+            json.dumps(
+                {
+                    "totalGroups": cat["totalGroups"],
+                    "totalItems": cat["totalItems"],
+                    "uniqueIcons": cat["uniqueIcons"],
+                    "primaryAppMappedCount": len(cat.get("primaryAppMappedKeys", []))
+                    if "primaryAppMappedKeys" in cat
+                    else None,
+                }
+            )
+        )
+        return 0
+
+    if args.cmd == "rsync-ecs":
+        rsync_to_ecs(
+            out_dir=args.out_dir,
+            preset_keys_file=args.preset_keys_file,
+            remote_host=_resolve_remote_host(args.remote_host),
+            ssh_key=args.ssh_key or None,
+            remote_dir=args.remote_dir,
+        )
+        print(json.dumps({"synced": True, "remote_dir": args.remote_dir}))
+        return 0
+
+    if args.cmd == "patch-nginx-snippet":
+        legacy = json.loads(args.legacy_manifest.read_text(encoding="utf-8"))
+        summary = transactional_patch_nginx_snippet(
+            remote_host=_resolve_remote_host(args.remote_host),
+            ssh_key=args.ssh_key or None,
+            origin_ip=args.origin_ip,
+            legacy_manifest=legacy,
+            snippet_path=args.snippet_path,
+            backup_dir=args.backup_dir,
+            base_url=args.base_url,
+        )
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "verify-public":
+        legacy_items = (
+            json.loads(args.legacy_manifest.read_text(encoding="utf-8"))
+            if args.legacy_manifest
+            else None
+        )
+        origin_ip = args.origin_ip.strip() or None
+        summary = verify_public_catalog(
+            base_url=args.base_url,
+            origin_ip=origin_ip,
+            legacy_items=legacy_items,
+            strict_headers=bool(origin_ip),
+            sample_per_group=args.sample_per_group,
+            min_groups=args.min_groups,
+            min_unique=args.min_unique,
+            expect_primary_mapped_count=args.expect_primary_mapped_count,
+        )
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "upload-feishu":
+        app_id = os.environ.get("FEISHU_APP_ID", "").strip()
+        app_secret = os.environ.get("FEISHU_APP_SECRET", "").strip()
+        remote_host = _resolve_remote_host(args.remote_host) if args.remote_map else None
+        res_map = upload_missing_icons_to_feishu(
+            out_dir=args.out_dir,
+            checkpoint_dir=args.checkpoint_dir,
+            map_file=args.map_file,
+            app_id=app_id,
+            app_secret=app_secret,
+            concurrency=args.concurrency,
+            interval_sec=args.interval_sec,
+            checkpoint_every=args.checkpoint_every,
+            remote_host=remote_host,
+            ssh_key=args.ssh_key or None,
+            remote_map_path=args.remote_map or None,
+        )
+        print(json.dumps({"app_id": app_id, "mapped_count": len(res_map.get(app_id, {}))}))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

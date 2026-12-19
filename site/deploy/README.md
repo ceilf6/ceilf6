@@ -9,6 +9,7 @@
 | 路径 | 属主与权限 | 用途说明 |
 | --- | --- | --- |
 | `/var/www/wangjinghong` | 静态前端专用 | 由前端发布脚本管理；**后端发布与回退全程绝不触碰** |
+| `/var/www/wangjinghong-icons` | `root:root` (`0755` / `0644`) | `tokenSig` 71 组 1,397 张动图图标与 `catalog.json` 独立静态目录（与前端发版目录和后端目录完全解耦，由 `site/scripts/sync_tokensig_icons.py` 按需增量同步，详见 ADR-0010） |
 | `/opt/wangjinghong/releases/<release_id>/server` | `root:root` (`0755` / `0644`) | 不可变后端历史版本目录（含 `staticfiles/` 与激活标记 `.activated`） |
 | `/opt/wangjinghong/shared/venvs/<req_sha>` | `root:root` (`0755`) | 按 `requirements.txt` 哈希隔离的 Python >= 3.12 虚拟环境 |
 | `/opt/wangjinghong/shared/venv` | 原子软链 | 指向当前生效版本对应的 `venvs/<req_sha>`（发布与回退同步原子切换） |
@@ -388,5 +389,44 @@ ssh root@<ECS_HOST> '
   systemctl show wangjinghong-analytics-rollup.service -p Result -p ExecMainStatus -p ExecMainExitTimestamp &&
   /opt/wangjinghong/shared/analytics-manage analytics_inspect --rollup
 '
+```
+
+---
+
+## 7. `tokenSig` 独立静态图标库同步、事务型 Nginx 切换与飞书增量上传
+
+架构选型详见 [`docs/adr/0010-large-static-assets-ecs-dir-vs-object-storage.md`](../../docs/adr/0010-large-static-assets-ecs-dir-vs-object-storage.md)。`site/scripts/sync_tokensig_icons.py` 提供零第三方依赖的离线同步、白名单发布、事务型 Nginx 增量补丁（reload 后源站直连验活失败自动回滚备份并重载）与飞书差集限速上传：
+
+```bash
+# 1. 基于入库锁文件与线上映射快照构建 catalog.json 并按白名单同步至 /var/www/wangjinghong-icons/
+python3 site/scripts/sync_tokensig_icons.py build-catalog \
+  --out-dir ~/.cache/wangjinghong-tokensig-icons \
+  --presets-file ~/.cache/wangjinghong-tokensig-meta/presets-raw.json \
+  --lock-file site/scripts/tokensig_catalog_lock.json \
+  --preset-keys-file site/server/tokensig/preset_icon_keys.json \
+  --legacy-manifest site/scripts/tokensig_legacy_icons.json \
+  --icon-map-file ~/.cache/wangjinghong-tokensig-meta/tokensig-icon-map.snapshot.json \
+  --primary-app-id <PRIMARY_FEISHU_APP_ID>
+python3 site/scripts/sync_tokensig_icons.py rsync-ecs \
+  --out-dir ~/.cache/wangjinghong-tokensig-icons \
+  --ssh-key <SSH_KEY_PATH> \
+  --remote-host root@<ECS_HOST>
+
+# 2. 幂等备份并增量更新 /etc/nginx/snippets/wangjinghong-api.conf 内的 # BEGIN/END tokensig-icons 标记块（内置源站直连全量验活与失败自动回滚）
+python3 site/scripts/sync_tokensig_icons.py patch-nginx-snippet \
+  --ssh-key <SSH_KEY_PATH> \
+  --remote-host root@<ECS_HOST> \
+  --origin-ip <ECS_HOST> \
+  --legacy-manifest site/scripts/tokensig_legacy_icons.json
+
+# 3. 飞书自建应用差集限速上传（自动刷新 tenant_access_token、指数退避、断点续传并原子替换 /opt/wangjinghong/shared/tokensig-icon-map.json）
+FEISHU_APP_ID=<PRIMARY_FEISHU_APP_ID> FEISHU_APP_SECRET=<APP_SECRET> \
+  python3 site/scripts/sync_tokensig_icons.py upload-feishu \
+  --out-dir ~/.cache/wangjinghong-tokensig-icons \
+  --checkpoint-dir ~/.cache/wangjinghong-tokensig-meta \
+  --map-file ~/.cache/wangjinghong-tokensig-meta/tokensig-icon-map.snapshot.json \
+  --ssh-key <SSH_KEY_PATH> \
+  --remote-host root@<ECS_HOST> \
+  --remote-map /opt/wangjinghong/shared/tokensig-icon-map.json
 ```
 

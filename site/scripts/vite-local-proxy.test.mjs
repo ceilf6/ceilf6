@@ -14,9 +14,13 @@ import {
 
 const SITE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-test("buildSiteProxy 默认同源代理到本地 127.0.0.1:8000 并保留 /assets 线上代理", () => {
+test("buildSiteProxy 默认同源代理到本地 127.0.0.1:8000 并保留 /assets 与 /tokensig-icons 线上代理", () => {
   const proxy = buildSiteProxy({});
   assert.deepEqual(proxy["/assets"], {
+    target: REMOTE_ASSETS_ORIGIN,
+    changeOrigin: true,
+  });
+  assert.deepEqual(proxy["^/tokensig-icons(?:/|\\?|$)"], {
     target: REMOTE_ASSETS_ORIGIN,
     changeOrigin: true,
   });
@@ -76,6 +80,7 @@ test("resolveApiOrigin 与 resolveAdminProxyPrefix 支持合法自定义并拒�
     "/creation/",
     "/workshop/",
     "/tokensig/",
+    "/tokensig-icons/",
     "/notes/",
     "/api/",
     "/assets/",
