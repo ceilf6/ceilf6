@@ -61,6 +61,7 @@
   --bg-deep: rgb(var(--bg-deep-rgb));
   --bg-midnight: rgb(var(--bg-midnight-rgb));
   --text-main: rgb(var(--text-main-rgb));
+  --text-soft: rgb(var(--text-soft-rgb));
   --text-muted: rgb(var(--text-muted-rgb));
   --accent-gold: rgb(var(--accent-gold-rgb));
   --accent-gold-light: rgb(var(--accent-gold-light-rgb));
@@ -107,8 +108,8 @@
     inset 0 -1px 0 rgba(var(--shadow-rgb), 0.22),
     0 6px 18px rgba(var(--accent-gold-rgb), 0.3);
   --card-index-fg: rgba(var(--text-faint-rgb), 0.4);
-  --footer-fg: var(--text-muted);
-  --footer-opacity: 0.55;
+  --footer-fg: var(--text-soft);
+  --footer-opacity: 0.78;
   --banner-desc-fg: rgba(var(--text-soft-rgb), 0.62);
   --banner-desc-hover-fg: rgba(var(--text-soft-rgb), 0.8);
   --loader-fg: rgba(var(--text-soft-rgb), 0.66);
@@ -220,6 +221,7 @@
   --btn-primary-hover-bg: var(--accent-gold-light);
   --btn-primary-shadow: 0 0 0 0 rgba(var(--shadow-rgb), 0);
   --btn-primary-play-hover-shadow: 0 6px 18px rgba(var(--accent-gold-rgb), 0.3);
+  --footer-opacity: 0.86;
   --decor-opacity: 0.95;
 }
 
@@ -369,6 +371,7 @@
   /* ② 派生变量必须跟着重建一遍，否则子元素继承的是 :root 上算好的主题色 */
   --bg-void: rgb(var(--bg-void-rgb));
   --text-main: rgb(var(--text-main-rgb));
+  --text-soft: rgb(var(--text-soft-rgb));
   --text-muted: rgb(var(--text-muted-rgb));
   --accent-gold: rgb(var(--accent-gold-rgb));
   --accent-gold-pale: rgb(var(--accent-gold-pale-rgb));

@@ -34,8 +34,10 @@
 }
 
 .icp-footer-link:hover {
-  color: var(--accent-gold);
-  opacity: 0.9;
+  color: var(--text-main);
+  opacity: 1;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .icp-footer-link:focus-visible,

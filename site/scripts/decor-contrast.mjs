@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 const SITE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const TOKENS_PATH = resolve(SITE_DIR, "src/styles/tokens.css");
 export const DECOR_CSS_PATH = resolve(SITE_DIR, "src/components/ThemeDecor.css");
+export const ICP_FOOTER_CSS_PATH = resolve(SITE_DIR, "src/components/IcpFooter.css");
 export const THEMES = Object.freeze(["midnight", "forest", "shore"]);
 export const AA = 4.5;
 
@@ -121,8 +122,11 @@ export function rgbOf(vars, name) {
 
 export function numberOf(vars, name) {
   const raw = vars.get(`--${name}`);
+  if (raw === undefined || raw.trim() === "") {
+    throw new Error(`--${name} 不是数值: ${raw}`);
+  }
   const n = Number(raw);
-  if (raw === undefined || !Number.isFinite(n)) throw new Error(`--${name} 不是数值: ${raw}`);
+  if (!Number.isFinite(n)) throw new Error(`--${name} 不是数值: ${raw}`);
   return n;
 }
 
@@ -263,11 +267,85 @@ export function foregrounds(vars) {
   ];
 }
 
+function resolveVerifiedDerivedToken(vars, tokenVarName, where) {
+  const derived = vars.get(`--${tokenVarName}`);
+  if (derived === undefined) {
+    throw new Error(`${where} 引用了未定义的派生变量 --${tokenVarName}`);
+  }
+  if (!new RegExp(`^rgb\\(\\s*var\\(--${tokenVarName}-rgb\\)\\s*\\)$`).test(derived.trim())) {
+    throw new Error(`--${tokenVarName} 必须为同通道不透明 rgb(var(--${tokenVarName}-rgb))，实际为 ${derived}`);
+  }
+  return rgbOf(vars, tokenVarName);
+}
+
 function footerForeground(vars) {
   const fg = vars.get("--footer-fg") ?? "";
-  const m = /var\(--(text-main|text-muted)\)/.exec(fg);
+  const m = /^var\(--(text-main|text-soft|text-muted)\)$/.exec(fg.trim());
   if (!m) throw new Error(`无法解析 --footer-fg: ${fg}`);
-  return { id: "页脚", rgb: rgbOf(vars, m[1]), alpha: numberOf(vars, "footer-opacity") };
+  const rgb = resolveVerifiedDerivedToken(vars, m[1], "--footer-fg");
+  const alpha = numberOf(vars, "footer-opacity");
+  if (!(alpha > 0 && alpha <= 1)) {
+    throw new Error(`--footer-opacity 必须满足 0 < --footer-opacity <= 1，实际为 ${alpha}`);
+  }
+  return { id: "页脚", rgb, alpha };
+}
+
+function parseRuleProps(body) {
+  const props = new Map();
+  for (const raw of body.split(/;(?![^(]*\))/)) {
+    const idx = raw.indexOf(":");
+    if (idx < 0) continue;
+    props.set(raw.slice(0, idx).trim(), raw.slice(idx + 1).trim().replace(/\s+/g, " "));
+  }
+  return props;
+}
+
+function assertFooterRestingRules(footerCss) {
+  const css = stripComments(footerCss);
+  for (const [sel, re] of [
+    [".icp-footer-link", /(?:^|\n)\s*\.icp-footer-link\s*\{/],
+    [".icp-footer-sep", /(?:^|\n)\s*\.icp-footer-sep\s*\{/],
+  ]) {
+    const body = blockBody(css, re);
+    if (body === null) {
+      throw new Error(`IcpFooter.css 缺少 ${sel} 规则`);
+    }
+    const props = parseRuleProps(body);
+    if (props.get("color") !== "var(--footer-fg)") {
+      throw new Error(`${sel} 必须声明 color: var(--footer-fg)，实际为 ${props.get("color")}`);
+    }
+    if (props.get("opacity") !== "var(--footer-opacity)") {
+      throw new Error(`${sel} 必须声明 opacity: var(--footer-opacity)，实际为 ${props.get("opacity")}`);
+    }
+  }
+}
+
+function parseFooterHoverSpec(footerCss) {
+  const css = stripComments(footerCss);
+  const body = blockBody(css, /(?:^|\n)\s*\.icp-footer-link:hover\s*\{/);
+  if (body === null) {
+    throw new Error("IcpFooter.css 缺少 .icp-footer-link:hover 规则");
+  }
+  const props = parseRuleProps(body);
+  const colorRaw = props.get("color") ?? "";
+  const m = /^var\(--([a-z0-9-]+)\)$/.exec(colorRaw);
+  if (!m) {
+    throw new Error(`.icp-footer-link:hover 的 color 必须为 var(--<token>)，实际为 ${colorRaw}`);
+  }
+  const opacityRaw = props.get("opacity") ?? "";
+  if (opacityRaw === "") {
+    throw new Error(".icp-footer-link:hover 必须显式声明数值 opacity");
+  }
+  const alpha = Number(opacityRaw);
+  if (!Number.isFinite(alpha) || !(alpha > 0 && alpha <= 1)) {
+    throw new Error(`.icp-footer-link:hover 的 opacity 必须满足 0 < opacity <= 1，实际为 ${opacityRaw}`);
+  }
+  return { colorToken: m[1], alpha };
+}
+
+function footerHoverForeground(vars, hoverSpec) {
+  const rgb = resolveVerifiedDerivedToken(vars, hoverSpec.colorToken, ".icp-footer-link:hover");
+  return { id: "页脚悬浮", rgb, alpha: hoverSpec.alpha };
 }
 
 function contrastOn(bg, fg) {
@@ -276,10 +354,10 @@ function contrastOn(bg, fg) {
 
 /**
  * 对一个取样点的一个前景：在所有可能底色、所有图元覆盖组合下，返回最低的「基线」与最低的「加装饰后」对比度，
- * 以及是否通过分流判定（基线 >= 4.5 时要求加装饰后 >= 4.5；否则要求不低于基线）。
+ * 以及是否通过判定（requireBaselineAA 为 true 时要求基线与加装饰后均 >= 4.5；否则采用分流规则）。
  * 判定逐个底色进行，保证比较的是同一位置、同一底色上有无装饰的差异。
  */
-export function evaluate({ backgrounds, fg, layerRgbs, groupOpacity }) {
+export function evaluate({ backgrounds, fg, layerRgbs, groupOpacity, requireBaselineAA = false }) {
   let worstBaseline = Infinity;
   let worstAfter = Infinity;
   let pass = true;
@@ -291,7 +369,11 @@ export function evaluate({ backgrounds, fg, layerRgbs, groupOpacity }) {
     for (const combo of combos) {
       const after = contrastOn(compositeGroup(bg, combo, groupOpacity), fg);
       worstAfter = Math.min(worstAfter, after);
-      const ok = baseline >= AA ? after >= AA : after >= baseline - 1e-9;
+      const ok = requireBaselineAA
+        ? baseline >= AA && after >= AA
+        : baseline >= AA
+          ? after >= AA
+          : after >= baseline - 1e-9;
       if (!ok) pass = false;
     }
   }
@@ -332,9 +414,15 @@ export function assertMidnightMoonDiskPixels(renderedRgb, bgRgb, where = "midnig
 }
 
 /** 生成整份报告：[{ theme, region, fg, baseline, after, pass }] */
-export function buildReport({ tokensCss, decorCss } = {}) {
+export function buildReport({
+  tokensCss,
+  decorCss,
+  footerCss = readFileSync(ICP_FOOTER_CSS_PATH, "utf8"),
+} = {}) {
   const themes = loadThemeVars(tokensCss);
   const caps = loadChannelAlphaCaps(decorCss);
+  assertFooterRestingRules(footerCss);
+  const hoverSpec = parseFooterHoverSpec(footerCss);
   const rows = [];
   for (const theme of THEMES) {
     const vars = themes[theme];
@@ -348,6 +436,7 @@ export function buildReport({ tokensCss, decorCss } = {}) {
       }
     }
     const footerBgs = pageBackgroundsAt(vars, 50, 100);
+    const footerLayers = FOOTER_LAYERS[theme].map(layerOf);
     rows.push({
       theme,
       region: "页脚",
@@ -355,8 +444,21 @@ export function buildReport({ tokensCss, decorCss } = {}) {
       ...evaluate({
         backgrounds: footerBgs,
         fg: footerForeground(vars),
-        layerRgbs: FOOTER_LAYERS[theme].map(layerOf),
+        layerRgbs: footerLayers,
         groupOpacity,
+        requireBaselineAA: true,
+      }),
+    });
+    rows.push({
+      theme,
+      region: "页脚悬浮",
+      fg: `页脚悬浮 .icp-footer-link:hover (--${hoverSpec.colorToken} × ${hoverSpec.alpha})`,
+      ...evaluate({
+        backgrounds: footerBgs,
+        fg: footerHoverForeground(vars, hoverSpec),
+        layerRgbs: footerLayers,
+        groupOpacity,
+        requireBaselineAA: true,
       }),
     });
   }
