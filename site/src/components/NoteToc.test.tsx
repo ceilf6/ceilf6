@@ -232,9 +232,8 @@ describe("NoteToc 桌面侧栏与紧凑视口交互", () => {
     vi.restoreAllMocks();
   });
 
-  it("桌面视口仅渲染唯一侧栏目录地标，点击章节调用 scrollIntoView、保留 location.state 并聚焦标题；修饰键点击放行", () => {
+  it("桌面视口仅渲染唯一侧栏目录地标且顶栏不放置任何抢焦点的回顶按钮，点击章节调用 scrollIntoView、保留 location.state 并聚焦标题；修饰键点击放行", () => {
     const scrollIntoViewSpy = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
-    const scrollToSpy = vi.spyOn(window, "scrollTo");
 
     render(
       <MemoryRouter initialEntries={[{ pathname: "/blog/a", state: { from: "/blog" } }]}>
@@ -250,6 +249,8 @@ describe("NoteToc 桌面侧栏与紧凑视口交互", () => {
     expect(navs).toHaveLength(1);
     expect(document.querySelector(".note-toc-rail")).not.toBeNull();
     expect(document.querySelector(".note-toc-mobile")).toBeNull();
+    // 桌面侧栏不渲染「顶部 ↑」胶囊按钮，避免与下方金色激活章节抢夺视觉重心
+    expect(within(navs[0]).queryAllByRole("button")).toHaveLength(0);
 
     const firstLink = within(navs[0]).getByRole("link", { name: "导言" });
     const secondLink = within(navs[0]).getByRole("link", { name: "1. 运行外壳、获取输入" });
@@ -274,18 +275,14 @@ describe("NoteToc 桌面侧栏与紧凑视口交互", () => {
     const loc = JSON.parse(screen.getByTestId("loc-probe").textContent!);
     expect(loc.state).toEqual({ from: "/blog" });
     expect(decodeURIComponent(loc.hash)).toBe("#1-运行外壳-获取输入");
-
-    // 回到顶部按钮调用 window.scrollTo
-    fireEvent.click(within(navs[0]).getByRole("button", { name: /顶部/ }));
-    expect(scrollToSpy).toHaveBeenCalledWith({ top: 0, behavior: "smooth" });
   });
 
-  it("prefers-reduced-motion: reduce 下点击目录与回到顶部均降级为 behavior: auto", () => {
+  it("prefers-reduced-motion: reduce 下桌面章节跳转与紧凑视口回到顶部均降级为 behavior: auto（常规紧凑视口回到顶部为 smooth）", () => {
     mockMatchMedia(new Set(["(prefers-reduced-motion: reduce)"]));
     const scrollIntoViewSpy = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
     const scrollToSpy = vi.spyOn(window, "scrollTo");
 
-    render(
+    const { unmount } = render(
       <MemoryRouter initialEntries={["/blog/a"]}>
         <TocHarness html='<h2 id="一">一</h2><h2 id="二">二</h2>' />
       </MemoryRouter>,
@@ -296,9 +293,195 @@ describe("NoteToc 桌面侧栏与紧凑视口交互", () => {
       behavior: "auto",
       block: "start",
     });
+    unmount();
 
-    fireEvent.click(screen.getByRole("button", { name: /顶部/ }));
+    // 紧凑视口 + reduced-motion：点击回到顶部降级为 auto
+    mockMatchMedia(new Set(["(max-width: 1199px)", "(prefers-reduced-motion: reduce)"]));
+    const { unmount: unmountCompactReduced } = render(
+      <MemoryRouter initialEntries={["/blog/a"]}>
+        <TocHarness html='<h2 id="一">一</h2><h2 id="二">二</h2>' />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "回到顶部" }));
     expect(scrollToSpy).toHaveBeenCalledWith({ top: 0, behavior: "auto" });
+    unmountCompactReduced();
+
+    // 紧凑视口常规动画：点击回到顶部为 smooth
+    scrollToSpy.mockClear();
+    mockMatchMedia(new Set(["(max-width: 1199px)"]));
+    render(
+      <MemoryRouter initialEntries={["/blog/a"]}>
+        <TocHarness html='<h2 id="一">一</h2><h2 id="二">二</h2>' />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "回到顶部" }));
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 0, behavior: "smooth" });
+  });
+
+  it("跨屏长距平滑滚动 (> 800ms) 全程 33 帧锁定目标末节零闪跳，支持飞行途中原生滚动条中断纠偏、连点迟到 scrollend/旧定时器隔离与停稳后原生滚动条解锁", () => {
+    vi.useFakeTimers();
+    const sixSectionsHtml = [
+      '<h3 id="s1">一、走出课堂</h3>',
+      '<h3 id="s2">二、纯粹的快乐</h3>',
+      '<h3 id="s3">三、双城奔波</h3>',
+      '<h3 id="s4">四、宇宙厂的五个月</h3>',
+      '<h3 id="s5">五、终场哨前的突围</h3>',
+      '<h3 id="s6">六、尾声</h3>',
+    ].join("");
+    const docOffsets: Record<string, number> = {
+      s1: 200,
+      s2: 1800,
+      s3: 3600,
+      s4: 6000,
+      s5: 8600,
+      s6: 9500,
+    };
+
+    let currentScrollY = 0;
+    Object.defineProperty(window, "innerHeight", { value: 900, configurable: true });
+    Object.defineProperty(document.documentElement, "scrollHeight", {
+      value: 10000, // maxScrollY = 9100；滚到底时 s6 top = 9500 - 9100 = 400 > 80px（典型文末短章节）
+      configurable: true,
+    });
+    Object.defineProperty(window, "scrollY", {
+      get: () => currentScrollY,
+      configurable: true,
+    });
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.id in docOffsets) {
+        const top = docOffsets[this.id] - currentScrollY;
+        return {
+          top,
+          bottom: top + 32,
+          left: 0,
+          right: 600,
+          width: 600,
+          height: 32,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return {
+        top: 0,
+        bottom: 0,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb: FrameRequestCallback) => {
+      cb(16);
+      return 1;
+    });
+
+    try {
+      render(
+        <MemoryRouter initialEntries={["/blog/student"]}>
+          <TocHarness html={sixSectionsHtml} />
+        </MemoryRouter>,
+      );
+
+      const link6 = screen.getByRole("link", { name: "六、尾声" });
+      const link5 = screen.getByRole("link", { name: "五、终场哨前的突围" });
+      const link3 = screen.getByRole("link", { name: "三、双城奔波" });
+      const link4 = screen.getByRole("link", { name: "四、宇宙厂的五个月" });
+
+      // 1) 点击「六、尾声」，模拟耗时 1320ms 的跨屏平滑滚动（每 40ms 一帧，穿越 s1..s5 减速段）：
+      // 在 840ms、960ms、1120ms、1280ms 等超过原 800ms 之处，绝不能闪亮「五、终场哨前的突围」！
+      fireEvent.click(link6);
+      expect(link6).toHaveAttribute("aria-current", "location");
+
+      const totalSteps = 33; // 33 * 40ms = 1320ms
+      for (let step = 1; step <= totalSteps; step += 1) {
+        // easeOutCubic 曲线：末尾 800ms~1320ms 正好慢速滑过 s5 (scrollY 8520..9095)
+        const progress = 1 - Math.pow(1 - step / totalSteps, 3);
+        currentScrollY = Math.round(9100 * progress);
+        act(() => {
+          vi.advanceTimersByTime(40);
+          window.dispatchEvent(new Event("scroll"));
+        });
+        expect(link6).toHaveAttribute("aria-current", "location");
+        expect(link5).not.toHaveAttribute("aria-current");
+      }
+
+      // 静置 200ms (> 180ms) 收束进入 pinned 态，且即使不改 scrollY 触发 resize 仍稳定锚定在 s6
+      act(() => {
+        vi.advanceTimersByTime(200);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(link6).toHaveAttribute("aria-current", "location");
+
+      // 2) 停稳后用户拖拽浏览器原生滚动条（无 wheel 事件，仅 scrollY 变化 + scroll）至第 3 节，立即解锁并激活第 3 节
+      currentScrollY = 3540; // s3 top = 60 <= 88
+      act(() => {
+        window.dispatchEvent(new Event("scroll"));
+      });
+      expect(link3).toHaveAttribute("aria-current", "location");
+
+      // 3) 飞行途中用户抓住原生滚动条停在中间章节（点击 s6 后滚到 s4 就停手，未抵达 s6）：
+      // 静置 200ms 后到位校验不通过，拒绝错误锚定 s6，当场纠正为 s4
+      fireEvent.click(link6);
+      expect(link6).toHaveAttribute("aria-current", "location");
+      currentScrollY = 5940; // s4 top = 60 <= 88，远未到底
+      act(() => {
+        vi.advanceTimersByTime(40);
+        window.dispatchEvent(new Event("scroll"));
+      });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(link4).toHaveAttribute("aria-current", "location");
+
+      // 4) 点击倒数第二节 s5（本来在 scrollY=8520 即可对齐 80px），飞行途中用户把滚动条直接拖到底 (scrollY=9100，s5 top = -500 早已越过 80px)：
+      // 触底兜底不得误放行已越过目标线的 s5，停稳核验应清锁并按触底规则高亮末节 s6
+      fireEvent.click(link5);
+      expect(link5).toHaveAttribute("aria-current", "location");
+      currentScrollY = 9100;
+      act(() => {
+        vi.advanceTimersByTime(40);
+        window.dispatchEvent(new Event("scroll"));
+      });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(link6).toHaveAttribute("aria-current", "location");
+
+      // 5) 连点 A(s3) -> 3.5s 后改点 B(s6)，且紧接着收到上一轮迟到的 scrollend：
+      // B 尚未到位时迟到 scrollend 不得清锁，且到 4.05s（旧锁 4s 上限）时 B 持续滚动仍保持锁定不闪跳
+      currentScrollY = 0;
+      fireEvent.click(link3);
+      for (let i = 0; i < 35; i += 1) {
+        currentScrollY += 40;
+        act(() => {
+          vi.advanceTimersByTime(100);
+          window.dispatchEvent(new Event("scroll"));
+        });
+      }
+      // t = 3500ms 改点 s6，随即收到前一次滚动迟到的 scrollend
+      fireEvent.click(link6);
+      act(() => {
+        window.dispatchEvent(new Event("scrollend"));
+      });
+      // 继续向 s6 滚动跨过 4000ms 至 4300ms（途经 s5: scrollY = 8700）
+      for (let i = 0; i < 20; i += 1) {
+        currentScrollY = 8550 + i * 10; // 全程位于 s5 区间且未触底
+        act(() => {
+          vi.advanceTimersByTime(40);
+          window.dispatchEvent(new Event("scroll"));
+        });
+        expect(link6).toHaveAttribute("aria-current", "location");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("Scroll-Spy 随滚动更新激活项、支持文末兜底，且 70 节长目录仅调整列表容器 scrollTop 而不触发链接 scrollIntoView", () => {

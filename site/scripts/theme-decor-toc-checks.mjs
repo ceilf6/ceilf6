@@ -69,6 +69,7 @@ export async function runBlogTocStickyAndGeometryChecks(cdp, serverOrigin, pageO
               scrollY: window.scrollY,
               isCompact,
               navCount: document.querySelectorAll('nav[aria-label="文章目录"]').length,
+              desktopRailButtonCount: document.querySelectorAll(".note-toc-rail button").length,
               noteRect: plain(document.querySelector("article.note")),
               desktopCardRect: plain(document.querySelector(".note-toc-card")),
               mobileBarRect: plain(document.querySelector(".note-toc-mobile-bar")),
@@ -88,6 +89,11 @@ export async function runBlogTocStickyAndGeometryChecks(cdp, serverOrigin, pageO
 
         if (!metrics.isCompact) {
           assert.equal(metrics.navCount, 1, `${tag} 桌面端应挂载唯一文章目录 nav`);
+          assert.equal(
+            metrics.desktopRailButtonCount,
+            0,
+            `${tag} 桌面端 .note-toc-rail 顶栏不应渲染抢夺视觉焦点的回顶按钮`,
+          );
           assert.ok(metrics.desktopCardRect, `${tag} 桌面端 (>=1200px) 未渲染 .note-toc-card`);
           assert.equal(metrics.mobileBarRect, null, `${tag} 桌面端不应渲染 .note-toc-mobile-bar`);
           assert.ok(
@@ -209,8 +215,144 @@ export async function runBlogTocStickyAndGeometryChecks(cdp, serverOrigin, pageO
     `70 节长目录窄屏列表应产生内部纵向可滚动区间: scrollHeight=${longTocResult.scrollHeight}, clientHeight=${longTocResult.clientHeight}`,
   );
 
+  // 1440×900 跨屏长距平滑滚动 (> 800ms) 逐帧高亮零闪跳门禁（覆盖 /blog/student 与 /blog/cc-source-analysis）
+  await applyViewport(
+    cdp,
+    { name: "1440x900", width: 1440, height: 900, mobile: false },
+    "toc:smoothScrollLock",
+  );
+  await evalInPage(
+    cdp,
+    `window.localStorage.setItem("wjh-theme", "midnight"); document.cookie = "wjh_theme=midnight;path=/";`,
+  );
+
+  const smoothScrollTraces = [];
+  for (const routePath of ["/blog/student", "/blog/cc-source-analysis"]) {
+    await navigateTo(cdp, `${serverOrigin}${routePath}`);
+    await reloadPage(cdp);
+    await waitForRouteReady(cdp, { ...studentRoute, path: routePath });
+    await evalInPage(
+      cdp,
+      `(() => {
+        window.scrollTo({ top: 0, behavior: "auto" });
+        return ${WAIT_TWO_FRAMES_EXPR};
+      })()`,
+      { awaitPromise: true, step: `toc:resetTop:${routePath}` },
+    );
+
+    const trace = await evalInPage(
+      cdp,
+      `(() => new Promise((resolve, reject) => {
+        const links = [...document.querySelectorAll(".note-toc-rail a.note-toc-link[data-toc-id]")];
+        if (links.length < 4) {
+          reject(new Error(${JSON.stringify(routePath)} + " 桌面目录链接数量不足: " + links.length));
+          return;
+        }
+        const targetLink = links[links.length - 1];
+        const expected = (targetLink.textContent || "").trim();
+        const targetId = targetLink.getAttribute("data-toc-id") || "";
+        const distinctYs = new Set();
+        const wrongFrames = [];
+        let totalFrames = 0;
+        let prevY = Math.round(window.scrollY);
+        let moved = false;
+        let stillCount = 0;
+        let scrollEnded = false;
+        let afterScrollEndFrames = 0;
+        const t0 = performance.now();
+
+        const onScrollEnd = () => {
+          scrollEnded = true;
+        };
+        window.addEventListener("scrollend", onScrollEnd, { once: true });
+        targetLink.click();
+
+        const sampleFrame = () => {
+          const t = Math.round(performance.now() - t0);
+          const y = Math.round(window.scrollY);
+          const activeEl = document.querySelector('.note-toc-rail a.note-toc-link[aria-current="location"]');
+          const active = activeEl ? (activeEl.textContent || "").trim() : null;
+          totalFrames += 1;
+          distinctYs.add(y);
+          if (active !== expected) {
+            wrongFrames.push({ t, y, active });
+          }
+          if (y > 0) moved = true;
+          if (moved && y === prevY) {
+            stillCount += 1;
+          } else {
+            stillCount = 0;
+          }
+          prevY = y;
+          if (scrollEnded) {
+            afterScrollEndFrames += 1;
+          }
+
+          if ((moved && (stillCount >= 14 || (scrollEnded && afterScrollEndFrames >= 3))) || t >= 5000) {
+            window.removeEventListener("scrollend", onScrollEnd);
+            const durationMs = t;
+            setTimeout(() => {
+              const settledEl = document.querySelector('.note-toc-rail a.note-toc-link[aria-current="location"]');
+              const headingEl = document.getElementById(targetId);
+              const targetTop = headingEl ? headingEl.getBoundingClientRect().top : null;
+              const isAtPageBottom =
+                window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+              resolve({
+                route: ${JSON.stringify(routePath)},
+                expected,
+                durationMs,
+                totalFrames,
+                distinctYs: distinctYs.size,
+                wrongFrameCount: wrongFrames.length,
+                sampleWrongFrames: wrongFrames.slice(0, 6),
+                settledActive: settledEl ? (settledEl.textContent || "").trim() : null,
+                finalScrollY: Math.round(window.scrollY),
+                targetTop,
+                isAtPageBottom,
+              });
+            }, 240);
+            return;
+          }
+          requestAnimationFrame(sampleFrame);
+        };
+        requestAnimationFrame(sampleFrame);
+      }))()`,
+      { awaitPromise: true, timeoutMs: 12000, step: `toc:smoothScroll:${routePath}` },
+    );
+
+    if (routePath === "/blog/student") {
+      assert.equal(trace.expected, "六、尾声", "/blog/student 末节标题应为「六、尾声」");
+    }
+    assert.ok(
+      trace.durationMs > 800,
+      `[${routePath}] 真实浏览器跨屏平滑滚动耗时 (${trace.durationMs}ms) 未超过 800ms，无法覆盖长距减速段防闪跳契约`,
+    );
+    assert.ok(
+      trace.distinctYs >= 8,
+      `[${routePath}] 平滑滚动采样帧不同 scrollY 数量过少 (${trace.distinctYs})，疑似未触发平滑动画`,
+    );
+    assert.ok(
+      typeof trace.targetTop === "number" &&
+        (Math.abs(trace.targetTop - 80) <= 24 ||
+          (trace.isAtPageBottom && trace.targetTop > 72 && trace.targetTop < 900)),
+      `[${routePath}] 平滑滚动停稳后目标章节未到位: targetTop=${trace.targetTop}, isAtPageBottom=${trace.isAtPageBottom}`,
+    );
+    assert.equal(
+      trace.wrongFrameCount,
+      0,
+      `[${routePath}] 点击「${trace.expected}」跨屏平滑滚动途中出现高亮闪跳: ${JSON.stringify(trace)}`,
+    );
+    assert.equal(
+      trace.settledActive,
+      trace.expected,
+      `[${routePath}] 平滑滚动停稳静置后激活项偏离「${trace.expected}」: 实际为 ${JSON.stringify(trace.settledActive)}`,
+    );
+    smoothScrollTraces.push(trace);
+  }
+
   return {
     checkedViewportThemePairs: checkedCount,
     longMobileToc390x844: longTocResult,
+    smoothScrollTraces,
   };
 }

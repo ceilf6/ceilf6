@@ -756,16 +756,21 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       const vars = themeVars[theme];
       const panelSpec = resolveTokenRgba(vars, vars.get("--panel-bg")!);
       const accountPanelRgb = rgbOf(vars, "panel");
-      const checks = [
+      const checks: ReadonlyArray<{
+        label: string;
+        fg: string;
+        bg: string | null;
+      }> = [
         { label: "status-ok", fg: "--status-ok", bg: "--status-ok-bg" },
         { label: "status-warn", fg: "--status-warn", bg: "--status-warn-bg" },
         { label: "action-btn", fg: "--action-btn-fg", bg: "--action-btn-bg" },
+        { label: "action-btn-text-only", fg: "--action-btn-fg", bg: null },
         {
           label: "action-btn-hover",
           fg: "--action-btn-hover-fg",
           bg: "--action-btn-hover-bg",
         },
-      ] as const;
+      ];
 
       for (const pageStop of ["bg-void", "bg-deep", "bg-midnight"] as const) {
         const pageBg = rgbOf(vars, pageStop);
@@ -773,13 +778,15 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
         const accountCardBg = over(pageBg, accountPanelRgb, 0.76);
         for (const item of checks) {
           const fgSpec = resolveTokenRgba(vars, vars.get(item.fg)!);
-          const bgSpec = resolveTokenRgba(vars, vars.get(item.bg)!);
+          const bgSpec = item.bg ? resolveTokenRgba(vars, vars.get(item.bg)!) : null;
           for (const [surfaceName, baseBg] of [
             ["页面底", pageBg],
             ["面板底", cardBg],
             ["账户面板底", accountCardBg],
           ] as const) {
-            const compositedBg = over(baseBg, bgSpec.rgb, bgSpec.alpha);
+            const compositedBg = bgSpec
+              ? over(baseBg, bgSpec.rgb, bgSpec.alpha)
+              : baseBg;
             const ratio = contrast(
               over(compositedBg, fgSpec.rgb, fgSpec.alpha),
               compositedBg,
@@ -845,8 +852,15 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       ".note-comments-btn",
       ".note-comment-reply-btn",
       ".note-back",
+      ".note-toc-mobile-top-btn",
       ".viewer-screen .original-link",
     ];
+    // 阅读页行内文字导航及已嵌在毛玻璃胶囊内的紧凑回顶动作：静止态必须为透明底 + var(--action-btn-fg)
+    const textOnlyActionSelectors = new Set([
+      ".note-back",
+      ".note-toc-mobile-top-btn",
+    ]);
+    const textOnlyActionFound = new Map<string, { hasFg: boolean; badBg: string | null }>();
     const lowEmphasisChromeExemptions = new Set([
       ".note-comment-delete-trigger",
       ".account-logout-btn",
@@ -865,7 +879,25 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
           return actionSelectorRe.test(b);
         });
         if (hitBranches.length === 0) continue;
-        for (const b of hitBranches) discoveredActionSelectors.add(b);
+        for (const b of hitBranches) {
+          discoveredActionSelectors.add(b);
+          if (textOnlyActionSelectors.has(b)) {
+            const prev = textOnlyActionFound.get(b) ?? { hasFg: false, badBg: null };
+            for (const decl of rule.declarations) {
+              if (decl.prop === "color" && decl.value.includes("var(--action-btn-fg)")) {
+                prev.hasFg = true;
+              }
+              if (
+                (decl.prop === "background" || decl.prop === "background-color") &&
+                decl.value.trim() !== "transparent" &&
+                decl.value.trim() !== "none"
+              ) {
+                prev.badBg = decl.value.trim();
+              }
+            }
+            textOnlyActionFound.set(b, prev);
+          }
+        }
 
         for (const decl of rule.declarations) {
           if (
@@ -894,6 +926,11 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       (sel) => !discoveredActionSelectors.has(sel),
     );
     expect(missingCovered).toEqual([]);
+    for (const sel of textOnlyActionSelectors) {
+      const state = textOnlyActionFound.get(sel);
+      expect(state?.hasFg, `${sel} 静止态必须绑定 color: var(--action-btn-fg)`).toBe(true);
+      expect(state?.badBg, `${sel} 静止态必须保持透明底色，实际: ${state?.badBg}`).toBeNull();
+    }
     expect(discoveredActionSelectors.size).toBeGreaterThanOrEqual(26);
     expect(grayButtonViolations).toEqual([]);
   });
