@@ -1,11 +1,12 @@
 import { useId, useMemo, useState } from "react";
-import type {
-  StudyConditionSpec,
-  StudyMatrixCell,
-  StudyMetricSpec,
-  StudyQualityAudit,
-  StudyReportV1,
-  StudyScaleSpec,
+import {
+  getOwnFiniteNumber,
+  type StudyConditionSpec,
+  type StudyMatrixCell,
+  type StudyMetricSpec,
+  type StudyQualityAudit,
+  type StudyReportV1,
+  type StudyScaleSpec,
 } from "../../data/harnessStudyReport";
 
 const SERIES_STROKES = [
@@ -32,6 +33,81 @@ export function formatMetricValue(
 ): string {
   const fixed = value.toFixed(metric.precision);
   return metric.unit ? `${fixed}${metric.unit}` : fixed;
+}
+
+export function formatComputeValue(compute: number): string {
+  if (!Number.isFinite(compute)) return "—";
+  if (compute === 0) return "0";
+  const abs = Math.abs(compute);
+  if (abs >= 1e6 || abs < 1e-3) {
+    return compute.toExponential(2);
+  }
+  if (abs >= 0.1) {
+    return compute.toFixed(2);
+  }
+  return Number(compute.toPrecision(3)).toString();
+}
+
+export function formatComputeTick(tick: number): string {
+  if (!Number.isFinite(tick) || tick <= 0) return "0";
+  if (tick >= 1e6 || tick < 1e-3) {
+    return Number(tick.toPrecision(2)).toExponential();
+  }
+  return Number(tick.toPrecision(3)).toString();
+}
+
+export function buildLogComputeAxis(logValues: readonly number[]): {
+  minLog: number;
+  maxLog: number;
+  ticks: number[];
+} {
+  const rawMin = logValues.length > 0 ? Math.min(...logValues) : -1;
+  const rawMax = logValues.length > 0 ? Math.max(...logValues) : 1;
+  const span = Math.max(0, rawMax - rawMin);
+  const pad = span > 0 ? Math.max(0.06, span * 0.12) : 0.25;
+  const minLog = rawMin - pad;
+  const maxLog = rawMax + pad;
+
+  const startExp = Math.floor(minLog) - 1;
+  const endExp = Math.ceil(maxLog) + 1;
+  const totalSpan = maxLog - minLog;
+  const ticks: number[] = [];
+
+  if (totalSpan > 3.5) {
+    const expStep = Math.max(1, Math.ceil((endExp - startExp) / 7));
+    for (let exp = Math.ceil(minLog); exp <= Math.floor(maxLog); exp += expStep) {
+      ticks.push(10 ** exp);
+    }
+  } else {
+    const mults = [1, 2, 5];
+    for (let exp = startExp; exp <= endExp; exp += 1) {
+      const base = 10 ** exp;
+      for (const m of mults) {
+        const val = m * base;
+        const lg = Math.log10(val);
+        if (lg >= minLog + 1e-9 && lg <= maxLog - 1e-9) {
+          ticks.push(val);
+        }
+      }
+    }
+  }
+
+  if (ticks.length < 2) {
+    if (span > 1e-6) {
+      return {
+        minLog,
+        maxLog,
+        ticks: [10 ** rawMin, 10 ** ((rawMin + rawMax) / 2), 10 ** rawMax],
+      };
+    }
+    return {
+      minLog,
+      maxLog,
+      ticks: [10 ** (rawMin - 0.15), 10 ** rawMin, 10 ** (rawMin + 0.15)],
+    };
+  }
+
+  return { minLog, maxLog, ticks };
 }
 
 function renderMarker(
@@ -95,18 +171,52 @@ function renderMarker(
   }
 }
 
-function computeMetricDomain(
+export function computeMetricDomain(
   metric: StudyMetricSpec,
   values: readonly number[],
 ): [number, number] {
   if (metric.minDomain !== null && metric.maxDomain !== null) {
     return [metric.minDomain, metric.maxDomain];
   }
-  const minVal = values.length > 0 ? Math.min(...values) : 0;
-  const maxVal = values.length > 0 ? Math.max(...values) : 100;
-  const lo = metric.minDomain !== null ? metric.minDomain : Math.min(0, minVal);
-  const hiRaw = metric.maxDomain !== null ? metric.maxDomain : maxVal * 1.12;
-  const hi = hiRaw > lo ? hiRaw : lo + 1;
+  const rawMin = values.length > 0 ? Math.min(...values) : 0;
+  const rawMax = values.length > 0 ? Math.max(...values) : 100;
+  const span = rawMax - rawMin;
+  const pad =
+    span > 0
+      ? span * 0.12
+      : rawMax === 0
+        ? 1
+        : Math.abs(rawMax) * 0.12;
+
+  let lo: number;
+  if (metric.minDomain !== null) {
+    lo = Math.min(metric.minDomain, rawMin);
+  } else if (rawMin >= 0) {
+    lo = 0;
+  } else {
+    lo = rawMin - pad;
+  }
+
+  let hi: number;
+  if (metric.maxDomain !== null) {
+    hi = Math.max(metric.maxDomain, rawMax);
+  } else if (rawMin >= 0) {
+    const fromZeroPad = (rawMax - lo) * 0.12;
+    hi = rawMax + Math.max(pad, fromZeroPad);
+  } else {
+    hi = rawMax + pad;
+  }
+
+  if (hi <= lo) {
+    const fallbackPad = pad > 0 ? pad : 1;
+    if (metric.minDomain !== null && metric.maxDomain === null) {
+      hi = lo + fallbackPad;
+    } else if (metric.maxDomain !== null && metric.minDomain === null) {
+      lo = hi - fallbackPad;
+    } else {
+      hi = lo + 1;
+    }
+  }
   return [lo, hi];
 }
 
@@ -154,8 +264,8 @@ export function ScaleMechanismChart({
         const key = `${scale.id}::${cond.id}`;
         const cell = cellMap.get(key);
         if (!cell) return;
-        const val = cell.values[selectedMetric.key];
-        if (typeof val !== "number" || !Number.isFinite(val)) return;
+        const val = getOwnFiniteNumber(cell.values, selectedMetric.key);
+        if (val === undefined) return;
         pts.push({
           key,
           scale,
@@ -164,7 +274,7 @@ export function ScaleMechanismChart({
           condIdx,
           cell,
           val,
-          std: cell.stdDevs[selectedMetric.key],
+          std: getOwnFiniteNumber(cell.stdDevs, selectedMetric.key),
         });
       });
     });
@@ -460,7 +570,7 @@ export function ScaleMechanismChart({
           </span>
           <span className="harness-inspector-meta">
             样本 {activePoint.cell.sampleCount} · 开销{" "}
-            {activePoint.cell.compute.toFixed(2)} {report.computeUnit}
+            {formatComputeValue(activePoint.cell.compute)} {report.computeUnit}
           </span>
         </div>
         {activePoint.cell.note && (
@@ -493,12 +603,11 @@ export function ComputeFrontierChart({
   const points = useMemo(() => {
     return report.cells
       .map((cell) => {
-        const val = cell.values[selectedMetric.key];
+        const val = getOwnFiniteNumber(cell.values, selectedMetric.key);
         const sc = scaleById.get(cell.scaleId);
         const cd = condById.get(cell.conditionId);
         if (
-          typeof val !== "number" ||
-          !Number.isFinite(val) ||
+          val === undefined ||
           !sc ||
           !cd ||
           cell.compute <= 0
@@ -537,8 +646,7 @@ export function ComputeFrontierChart({
   }
 
   const logValues = points.map((p) => p.logComp);
-  const minLog = Math.floor(Math.min(...logValues) * 2) / 2 - 0.15;
-  const maxLog = Math.ceil(Math.max(...logValues) * 2) / 2 + 0.15;
+  const { minLog, maxLog, ticks: xTicks } = buildLogComputeAxis(logValues);
   const [yMin, yMax] = computeMetricDomain(
     selectedMetric,
     points.map((p) => p.val),
@@ -554,17 +662,12 @@ export function ComputeFrontierChart({
   const plotH = H - padT - padB;
 
   const xForLog = (lg: number) =>
-    padL + ((lg - minLog) / Math.max(0.2, maxLog - minLog)) * plotW;
+    padL + ((lg - minLog) / Math.max(0.1, maxLog - minLog)) * plotW;
   const yForVal = (v: number) => {
     const clamped = Math.min(yMax, Math.max(yMin, v));
     return padT + plotH - ((clamped - yMin) / (yMax - yMin)) * plotH;
   };
 
-  const candidateTicks = [0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 40, 100];
-  const xTicks = candidateTicks.filter((t) => {
-    const lg = Math.log10(t);
-    return lg >= minLog && lg <= maxLog;
-  });
   const yTicks = [0, 0.25, 0.5, 0.75, 1].map((r) => yMin + (yMax - yMin) * r);
 
   const activePair =
@@ -631,8 +734,9 @@ export function ComputeFrontierChart({
                   y={padT + plotH + 20}
                   textAnchor="middle"
                   className="harness-svg-axis-label"
+                  data-testid="frontier-x-tick"
                 >
-                  {tk}
+                  {formatComputeTick(tk)}
                 </text>
               </g>
             );
@@ -777,8 +881,8 @@ export function QualityAuditBars({ audit }: { audit: StudyQualityAudit }) {
 
       <div className="harness-audit-bars">
         {audit.dimensions.map((dim) => {
-          const score = activeRow.scores[dim.key];
-          const hasScore = typeof score === "number" && Number.isFinite(score);
+          const score = getOwnFiniteNumber(activeRow.scores, dim.key);
+          const hasScore = score !== undefined;
           const pct = hasScore ? Math.min(100, Math.max(0, score)) : 0;
           return (
             <div key={dim.key} className="harness-audit-row">

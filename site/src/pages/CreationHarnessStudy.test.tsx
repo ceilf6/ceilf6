@@ -5,8 +5,15 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter, Route, Routes } from "react-router";
 import { ToastProvider } from "../components/ToastProvider";
 import {
+  buildLogComputeAxis,
+  computeMetricDomain,
+  formatComputeValue,
+} from "../components/creation/HarnessCharts";
+import { notifyCreationSessionUnlocked } from "../data/creationUnlockSync";
+import {
   parseStudyReport,
   parseStudyReportMeta,
+  type StudyMetricSpec,
 } from "../data/harnessStudyReport";
 import { SessionProvider, useSession } from "../session/SessionProvider";
 import syntheticFixture from "../test/fixtures/syntheticStudyReport.json";
@@ -249,9 +256,23 @@ describe("CreationHarnessStudy 研究可视化看板页", () => {
     expect(table.querySelectorAll("tbody tr")).toHaveLength(8);
     fireEvent.click(screen.getByTestId("scale-filter-Scale-S1"));
     expect(table.querySelectorAll("tbody tr")).toHaveLength(3);
+
+    // Subsequent passcode rotation re-locks on refresh: unlock submit button MUST reset to enabled "解锁看板" and allow re-unlock!
+    unlocked = false;
+    fireEvent.click(screen.getByTestId("harness-refresh-btn"));
+    expect(await screen.findByTestId("harness-locked-card")).toBeInTheDocument();
+    const relockBtn = screen.getByRole("button", { name: "解锁看板" });
+    expect(relockBtn).not.toBeDisabled();
+    fireEvent.change(screen.getByLabelText("访问授权码"), {
+      target: { value: "SYNTHPASS234" },
+    });
+    fireEvent.click(relockBtn);
+    expect(await screen.findByTestId("harness-report-hero")).toHaveTextContent(
+      "Rev #2",
+    );
   });
 
-  it("已解锁下报告撤下（report: null）立即清空旧图表展示空态，重新发布后恢复，且同身份乱序晚到旧响应不会回流", async () => {
+  it("已解锁下报告撤下（report: null）立即清空旧图表展示空态，重新发布后恢复，再次重锁立即清空保密正文", async () => {
     let reportCall = 0;
     let resolveSlowRefresh1!: (res: Response) => void;
 
@@ -353,12 +374,8 @@ describe("CreationHarnessStudy 研究可视化看板页", () => {
       "Rev #2",
     );
 
-    // Same-identity double refresh race: trigger slow call #4, then fast call #5 (locked)
-    const refreshBtn = screen.getByTestId("harness-refresh-btn");
-    fireEvent.click(refreshBtn);
-    // Trigger second refresh via empty/retry or identity-preserving load: wait — button is disabled while refreshing,
-    // let's resolve or test via account switch / concurrent load!
-    // Wait: if user switches account while call #4 is in-flight, call #4 resolves late -> MUST be discarded!
+    // Refresh #3 -> re-locked after grant revocation
+    fireEvent.click(screen.getByTestId("harness-refresh-btn"));
     await act(async () => {
       resolveSlowRefresh1(
         new Response(
@@ -373,6 +390,361 @@ describe("CreationHarnessStudy 研究可视化看板页", () => {
     });
     expect(await screen.findByTestId("harness-locked-card")).toBeInTheDocument();
     expect(screen.queryByTestId("harness-report-hero")).toBeNull();
+  });
+
+  it("同身份并发请求乱序返回时丢弃晚到的旧响应，且另一标签页解锁通知与不兼容非空报告均正确处理", async () => {
+    let callIdx = 0;
+    let resolveSlowUnlocked!: (res: Response) => void;
+    let remoteUnlocked = false;
+    let badNonNullSchema = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              user: null,
+              csrfToken: "csrf-race",
+              guestCommentsAllowed: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/harness-study/unlock/") {
+        // Fast wrong passcode response (call happens while slow background revalidate is in flight)
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: "invalid_passcode",
+              message: "授权码校验未通过。",
+            }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/harness-study/report/") {
+        callIdx += 1;
+        if (callIdx === 1) {
+          // Initial locked load
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                session: makeLockedSessionJson(),
+                report: null,
+                reportMeta: null,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (callIdx === 2) {
+          // Slow background revalidation (ignores signal abort to simulate late network arrival)
+          return new Promise<Response>((res) => {
+            resolveSlowUnlocked = res;
+          });
+        }
+        if (badNonNullSchema) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                session: makeUnlockedSessionJson(),
+                report: { schemaVersion: 999 },
+                reportMeta: makeReportMetaJson(5),
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: remoteUnlocked
+                ? makeUnlockedSessionJson()
+                : makeLockedSessionJson(),
+              report: remoteUnlocked ? syntheticFixture : null,
+              reportMeta: remoteUnlocked ? makeReportMetaJson(4) : null,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    renderHarnessRoute();
+    expect(await screen.findByTestId("harness-locked-card")).toBeInTheDocument();
+
+    // 1. Trigger slow background revalidation (#2) via cross-tab broadcast
+    act(() => {
+      notifyCreationSessionUnlocked("harness-study");
+    });
+    expect(callIdx).toBe(2);
+
+    // 2. While #2 is still in-flight, user submits a passcode (#3 unlock -> 403), incrementing requestSeqRef!
+    fireEvent.change(screen.getByLabelText("访问授权码"), {
+      target: { value: "BADPASS12345" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解锁看板" }));
+    expect(await screen.findByTestId("harness-passcode-error")).toHaveTextContent(
+      "授权码校验未通过",
+    );
+
+    // 3. Now slow request #2 resolves LATE with an unlocked report -> MUST be discarded (zero backfill)!
+    await act(async () => {
+      resolveSlowUnlocked(
+        new Response(
+          JSON.stringify({
+            session: makeUnlockedSessionJson(),
+            report: syntheticFixture,
+            reportMeta: makeReportMetaJson(99),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+    expect(screen.getByTestId("harness-locked-card")).toBeInTheDocument();
+    expect(screen.queryByTestId("harness-report-hero")).toBeNull();
+
+    // 4. Another open tab (/creation/online/harness-study) unlocks and broadcasts -> locked dashboard immediately syncs to unlocked!
+    await new Promise((r) => setTimeout(r, 180));
+    remoteUnlocked = true;
+    act(() => {
+      notifyCreationSessionUnlocked("harness-study");
+    });
+    expect(await screen.findByTestId("harness-report-hero")).toHaveTextContent(
+      "Rev #4",
+    );
+
+    // 5. Non-null incompatible report schema renders error banner, NOT misleading "未发布/已撤下" empty state!
+    badNonNullSchema = true;
+    fireEvent.click(screen.getByTestId("harness-refresh-btn"));
+    expect(await screen.findByTestId("harness-load-error")).toHaveTextContent(
+      "看板报告数据格式与当前页面版本不兼容",
+    );
+    expect(screen.queryByTestId("harness-empty-report")).toBeNull();
+  });
+
+  it("覆盖负值纵轴跨度、微小数与大跨度对数刻度、Unicode 码点边界及原型同名指标键（constructor）无崩溃渲染", async () => {
+    // 1. Negative, zero, single-point, and one-sided metric domain math
+    const baseMetric: StudyMetricSpec = {
+      key: "neg_m",
+      label: "负向指标",
+      shortLabel: "负向",
+      description: "",
+      unit: "",
+      precision: 1,
+      minDomain: null,
+      maxDomain: null,
+      higherIsBetter: true,
+    };
+    const [negLo, negHi] = computeMetricDomain(baseMetric, [-100, -93]);
+    expect(negLo).toBeLessThan(-100);
+    expect(negHi).toBeGreaterThan(-93);
+
+    const [zeroLo, zeroHi] = computeMetricDomain(baseMetric, [0, 0, 0]);
+    expect(zeroLo).toBe(0);
+    expect(zeroHi).toBeGreaterThan(0);
+
+    const [singleNegLo, singleNegHi] = computeMetricDomain(baseMetric, [-5]);
+    expect(singleNegLo).toBeLessThan(-5);
+    expect(singleNegHi).toBeGreaterThan(-5);
+
+    const [oneSideMinLo, oneSideMinHi] = computeMetricDomain(
+      { ...baseMetric, minDomain: -120 },
+      [-100, -93],
+    );
+    expect(oneSideMinLo).toBe(-120);
+    expect(oneSideMinHi).toBeGreaterThan(-93);
+
+    const [oneSideMaxLo, oneSideMaxHi] = computeMetricDomain(
+      { ...baseMetric, maxDomain: -80 },
+      [-100, -93],
+    );
+    expect(oneSideMaxLo).toBeLessThan(-100);
+    expect(oneSideMaxHi).toBe(-80);
+
+    // 2. Small and large compute formatting & dynamic log10 ticks
+    expect(formatComputeValue(0.001)).toBe("0.001");
+    expect(formatComputeValue(0.0017)).toBe("0.0017");
+    expect(formatComputeValue(0.00025)).toBe("2.50e-4");
+    expect(formatComputeValue(2_500_000)).toBe("2.50e+6");
+
+    const tinyAxis = buildLogComputeAxis([
+      Math.log10(0.001),
+      Math.log10(0.0017),
+    ]);
+    expect(tinyAxis.ticks.length).toBeGreaterThanOrEqual(2);
+
+    const hugeAxis = buildLogComputeAxis([
+      Math.log10(500_000),
+      Math.log10(5_000_000),
+    ]);
+    expect(hugeAxis.ticks.length).toBeGreaterThanOrEqual(2);
+
+    // 3. Unicode 160-code-point boundary (159 Hanzi + 1 emoji = 160 code points, 161 UTF-16 code units)
+    const unicodeReport = structuredClone(syntheticFixture) as Record<
+      string,
+      unknown
+    >;
+    (unicodeReport.overview as Record<string, unknown>).title =
+      "测".repeat(159) + "📊";
+    expect(parseStudyReport(unicodeReport)).not.toBeNull();
+
+    const tooLongUnicode = structuredClone(syntheticFixture) as Record<
+      string,
+      unknown
+    >;
+    (tooLongUnicode.overview as Record<string, unknown>).title =
+      "测".repeat(160) + "📊";
+    expect(parseStudyReport(tooLongUnicode)).toBeNull();
+
+    // 4. End-to-end render with metric key `constructor`, empty `stdDevs: {}`, negative values [-100, -96, -93], and tiny compute [0.001, 0.0014, 0.0017]
+    const protoNegReport = {
+      ...structuredClone(syntheticFixture),
+      metrics: [
+        {
+          key: "constructor",
+          label: "原型同名负值指标",
+          shortLabel: "负值指标",
+          description: "验证 constructor 键与全负值区间",
+          unit: "pt",
+          precision: 1,
+          minDomain: null,
+          maxDomain: null,
+          higherIsBetter: true,
+        },
+      ],
+      scales: [
+        { id: "Scale-S1", label: "Scale-S1", archTag: "Dense", order: 1 },
+        { id: "Scale-S2", label: "Scale-S2", archTag: "Dense", order: 2 },
+        { id: "Scale-S3", label: "Scale-S3", archTag: "Dense", order: 3 },
+      ],
+      conditions: [
+        {
+          id: "Cond-C0",
+          label: "基线条件",
+          shortLabel: "Cond-C0",
+          description: "合成基线对照条件",
+          category: "baseline",
+          inMainChart: true,
+        },
+      ],
+      zones: [],
+      cells: [
+        {
+          scaleId: "Scale-S1",
+          conditionId: "Cond-C0",
+          sampleCount: 10,
+          compute: 0.001,
+          values: { constructor: -100 },
+          stdDevs: {},
+          note: "",
+          tone: "neutral",
+        },
+        {
+          scaleId: "Scale-S2",
+          conditionId: "Cond-C0",
+          sampleCount: 10,
+          compute: 0.0014,
+          values: { constructor: -96 },
+          stdDevs: {},
+          note: "",
+          tone: "neutral",
+        },
+        {
+          scaleId: "Scale-S3",
+          conditionId: "Cond-C0",
+          sampleCount: 10,
+          compute: 0.0017,
+          values: { constructor: -93 },
+          stdDevs: {},
+          note: "",
+          tone: "positive",
+        },
+      ],
+      frontierCallouts: [],
+      qualityAudit: {
+        title: "原型同名维度审计",
+        summary: "",
+        dimensions: [{ key: "constructor", label: "构造维度", probed: true }],
+        rows: [
+          {
+            id: "row-proto",
+            label: "Scale-S1",
+            tag: "test",
+            scores: { constructor: 88.5 },
+          },
+        ],
+      },
+    };
+    expect(parseStudyReport(protoNegReport)).not.toBeNull();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              user: { id: 9, displayName: "U9", isCommentAdmin: false },
+              csrfToken: "csrf-9",
+              guestCommentsAllowed: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/harness-study/report/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson(),
+              report: protoNegReport,
+              reportMeta: makeReportMetaJson(8),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    renderHarnessRoute();
+    expect(await screen.findByTestId("harness-report-hero")).toBeInTheDocument();
+
+    // Verify all 3 negative points have distinct vertical `cy` positions (no clipping to -99!)
+    const cy1 = Number(
+      screen
+        .getByTestId("scale-point-Scale-S1-Cond-C0")
+        .querySelector("circle")
+        ?.getAttribute("cy"),
+    );
+    const cy2 = Number(
+      screen
+        .getByTestId("scale-point-Scale-S2-Cond-C0")
+        .querySelector("circle")
+        ?.getAttribute("cy"),
+    );
+    const cy3 = Number(
+      screen
+        .getByTestId("scale-point-Scale-S3-Cond-C0")
+        .querySelector("circle")
+        ?.getAttribute("cy"),
+    );
+    expect(cy1).toBeGreaterThan(cy2);
+    expect(cy2).toBeGreaterThan(cy3);
+
+    // Verify tiny compute `0.0017` is NOT displayed as `0.00` and frontier chart renders >= 2 X ticks
+    expect(
+      screen.getByTestId("harness-scale-point-inspector"),
+    ).toHaveTextContent("0.0017");
+    expect(
+      screen.getAllByTestId("frontier-x-tick").length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(screen.getByTestId("harness-master-table")).toHaveTextContent(
+      "0.001",
+    );
   });
 
   it("账号身份切换、Nginx HTML 503、非 JSON 404 升级窗口与 JSON 404 not_found 均立即清空保密正文且丢弃旧身份晚到响应", async () => {

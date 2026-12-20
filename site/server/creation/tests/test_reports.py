@@ -781,3 +781,87 @@ class StudyReportEndpointsAndLifecycleTests(TestCase):
             self.assertEqual(out["after_status"], 200, msg=out)
             self.assertFalse(out["after_payload"]["session"]["unlocked"], msg=out)
             self.assertIsNone(out["after_payload"]["report"], msg=out)
+
+    def test_admin_passcode_conflict_rejection_and_unicode_codepoint_bounds(
+        self,
+    ) -> None:
+        # 1. Unicode 160-code-point title (159 Hanzi + 1 emoji = 160 code points, 161 UTF-16 units) passes backend
+        rep_unicode = copy.deepcopy(self.report_fixture)
+        rep_unicode["overview"]["title"] = ("测" * 159) + "📊"
+        normalized = validate_and_normalize_report_payload(rep_unicode)
+        self.assertEqual(len(normalized["overview"]["title"]), 160)
+
+        rep_too_long = copy.deepcopy(self.report_fixture)
+        rep_too_long["overview"]["title"] = ("测" * 160) + "📊"
+        with self.assertRaises(SyncRejectError):
+            validate_and_normalize_report_payload(rep_too_long)
+
+        # 2. Protected session WITHOUT active report: filling `new_passcode` while unchecking `requires_passcode`
+        #    MUST fail Admin form & HTTP POST save without turning public or altering `passcode_version`/`passcode_hash`!
+        admin_user = self._make_verified_user(
+            "admin_guard",
+            "admin_guard@example.com",
+            is_superuser=True,
+        )
+        self.client.force_login(admin_user)
+        orig_hash = self.session.passcode_hash
+        orig_version = self.session.passcode_version
+        self.assertTrue(self.session.requires_passcode)
+
+        change_url = f"/admin/creation/syncedsession/{self.session.pk}/change/"
+        res_conflict = self.client.post(
+            change_url,
+            data={
+                "title": "Synthetic Study Session",
+                "subtitle": "",
+                "workspace_label": "",
+                "git_branch": "main",
+                "active_model": "",
+                "reported_state": "idle",
+                "agent_count": "0",
+                "running_tasks_json": "[]",
+                "omitted_task_count": "0",
+                "sort_order": "0",
+                "is_published": "on",
+                "is_listed": "on",
+                # `requires_passcode` omitted -> False in HTML checkbox submission!
+                "new_passcode": generate_passcode(),
+                "_save": "Save",
+            },
+        )
+        self.assertEqual(res_conflict.status_code, 200)  # Re-renders form with error, no 302 redirect!
+        self.session.refresh_from_db()
+        self.assertTrue(self.session.requires_passcode)
+        self.assertEqual(self.session.passcode_version, orig_version)
+        self.assertEqual(self.session.passcode_hash, orig_hash)
+
+        # 3. Public session toggled to `requires_passcode=True` without `new_passcode` MUST also be rejected
+        pub_sess = SyncedSession.objects.create(
+            slug="pub-guard-demo",
+            title="Public Session",
+            subtitle="",
+            source_tool="agy",
+            source_session_id="00000000-0000-0000-0000-000000000099",
+            is_published=True,
+            is_listed=True,
+            requires_passcode=False,
+            passcode_hash="",
+        )
+        pub_form = SyncedSessionAdminForm(
+            data={
+                "slug": "pub-guard-demo",
+                "title": "Public Session",
+                "source_tool": "agy",
+                "source_session_id": "00000000-0000-0000-0000-000000000099",
+                "reported_state": "idle",
+                "agent_count": 0,
+                "running_tasks_json": "[]",
+                "omitted_task_count": 0,
+                "sort_order": 0,
+                "is_published": True,
+                "is_listed": True,
+                "requires_passcode": True,
+            },
+            instance=pub_sess,
+        )
+        self.assertFalse(pub_form.is_valid())

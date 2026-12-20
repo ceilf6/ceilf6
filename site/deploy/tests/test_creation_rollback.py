@@ -47,6 +47,99 @@ def _strip_creation_from_server(staged_server) -> None:
         shutil.rmtree(creation_dir)
 
 
+def _strip_report_0002_from_creation_server(staged_server) -> None:
+    """Turn a cloned server directory into a `creation 0001_initial`-only release (without 0002)."""
+    for rel in (
+        "creation/migrations/0002_syncedsessionreport.py",
+        "creation/reports.py",
+        "creation/tests/test_reports.py",
+        "creation/management/commands/creation_admin.py",
+    ):
+        target = staged_server / rel
+        if target.exists():
+            target.unlink()
+
+    models_py = staged_server / "creation" / "models.py"
+    models_txt = models_py.read_text(encoding="utf-8")
+    marker = "\n\nclass SyncedSessionReport(models.Model):"
+    assert marker in models_txt, "SyncedSessionReport marker missing in models.py"
+    models_py.write_text(models_txt.split(marker, 1)[0] + "\n", encoding="utf-8")
+
+    services_py = staged_server / "creation" / "services.py"
+    services_txt = services_py.read_text(encoding="utf-8")
+    for snippet in (
+        "    SyncedSessionReport,\n",
+        """        if make_public and SyncedSessionReport.objects.filter(
+            session_id=locked.pk,
+            is_deleted=False,
+        ).exists():
+            raise ValidationError(
+                "该会话关联了受保护的研究看板报告，禁止直接切换为公开模式；请先执行 delete-report 撤下报告。"
+            )
+""",
+        "            SyncedSessionReport.objects.filter(session_id__in=pks).delete()\n",
+    ):
+        assert snippet in services_txt, f"Snippet missing in services.py: {snippet!r}"
+        services_txt = services_txt.replace(snippet, "")
+    services_py.write_text(services_txt, encoding="utf-8")
+
+    admin_py = staged_server / "creation" / "admin.py"
+    admin_txt = admin_py.read_text(encoding="utf-8")
+    for snippet in (
+        "    SyncedSessionReport,\n",
+        """            if (
+                wants_public
+                and SyncedSessionReport.objects.filter(
+                    session_id=self.instance.pk,
+                    is_deleted=False,
+                ).exists()
+            ):
+                raise ValidationError(
+                    "该会话关联了受保护的研究看板报告，禁止直接设为公开可读；请先执行 delete-report 撤下报告。"
+                )
+""",
+    ):
+        assert snippet in admin_txt, f"Snippet missing in admin.py: {snippet!r}"
+        admin_txt = admin_txt.replace(snippet, "")
+    admin_py.write_text(admin_txt, encoding="utf-8")
+
+    views_py = staged_server / "creation" / "views.py"
+    views_txt = views_py.read_text(encoding="utf-8")
+    import_block = """from creation.reports import (
+    decode_report_request_body,
+    get_report_meta_in_transaction,
+    read_active_report_row_for_unlocked_session,
+    serialize_report_row,
+    upsert_session_report_in_transaction,
+)
+"""
+    view_marker = "\n\n@csrf_exempt\ndef session_report_meta_view("
+    assert import_block in views_txt and view_marker in views_txt
+    views_txt = views_txt.replace(import_block, "").split(view_marker, 1)[0] + "\n"
+    views_py.write_text(views_txt, encoding="utf-8")
+
+    urls_py = staged_server / "creation" / "urls.py"
+    urls_txt = urls_py.read_text(encoding="utf-8")
+    for snippet in (
+        """    path(
+        "sessions/<str:slug>/report/",
+        session_report_view,
+        name="creation-session-report",
+    ),
+    path(
+        "sessions/<str:slug>/report/meta/",
+        session_report_meta_view,
+        name="creation-session-report-meta",
+    ),
+""",
+        "    session_report_meta_view,\n",
+        "    session_report_view,\n",
+    ):
+        assert snippet in urls_txt, f"Snippet missing in urls.py: {snippet!r}"
+        urls_txt = urls_txt.replace(snippet, "")
+    urls_py.write_text(urls_txt, encoding="utf-8")
+
+
 class CreationRollbackTests(unittest.TestCase):
     def test_creation_db_constraint_false_allows_code_only_rollback_and_default_fk_rejects(
         self,
@@ -167,4 +260,142 @@ class CreationRollbackTests(unittest.TestCase):
         self.assertEqual(
             (sbx_neg.app_root / "current").resolve(),
             (sbx_neg.app_root / "releases" / "neg-v2-bad-fk").resolve(),
+        )
+
+    def test_report_0002_rolls_back_to_creation_0001_preserving_report_data_while_report_fk_rejects(
+        self,
+    ) -> None:
+        import sqlite3
+
+        sbx = DeploySandbox()
+        self.addCleanup(sbx.close)
+        cfg = DeployConfig(
+            app_root=sbx.app_root,
+            etc_env=sbx.etc_env,
+            var_dir=sbx.var_dir,
+            lock_file=sbx.lock_file,
+            systemctl_bin=str(sbx.systemctl_bin),
+            health_url=sbx.health_url,
+            keep_releases=10,
+            health_retries=10,
+            health_interval=0.1,
+            health_timeout=2.0,
+        )
+
+        # 1. Deploy release with creation 0001_initial ONLY (`creation_syncedsession` exists in target release!)
+        staged_0001 = sbx.clone_staged_server("v1-creation-0001")
+        _strip_report_0002_from_creation_server(staged_0001)
+        remote_server.deploy_release(
+            cfg, staged_server=staged_0001, release_id="v1-creation-0001"
+        )
+
+        # 2. Deploy release adding 0002_syncedsessionreport (`db_constraint=False`)
+        staged_0002 = sbx.clone_staged_server("v2-creation-0002")
+        remote_server.deploy_release(
+            cfg, staged_server=staged_0002, release_id="v2-creation-0002"
+        )
+
+        db_file = sbx.var_dir / "db.sqlite3"
+        expected_json = '{"schemaVersion":1,"marker":"preserved-across-0001-rollback"}'
+        with sqlite3.connect(str(db_file)) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO creation_syncedsession (
+                    slug, generation, auth_nonce, title, subtitle, source_tool,
+                    source_session_id, workspace_label, git_branch, active_model,
+                    reported_state, agent_count, running_tasks_json, omitted_task_count,
+                    runtime_updated_ns, step_count, max_step_index, ack_step_index,
+                    max_source_updated_ns, current_revision, is_published, is_listed,
+                    requires_passcode, passcode_hash, passcode_version, sort_order,
+                    created_at, updated_at
+                ) VALUES (
+                    'harness-study', '0123456789abcdef', 'fedcba9876543210fedcba9876543210',
+                    'Study', '', 'agy', 'sess-2', '', 'main', '', 'idle', 0, '[]', 0,
+                    0, 0, -1, -1, 0, 0, 1, 1, 1, 'pbkdf2_sha256$1$a$b', 1, 0,
+                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                )
+                """
+            )
+            sess_pk = cur.lastrowid
+            conn.execute(
+                """
+                INSERT INTO creation_syncedsessionreport (
+                    session_id, session_generation, report_revision, delete_epoch,
+                    is_deleted, report_json, updated_at
+                ) VALUES (?, '0123456789abcdef', 7, 2, 0, ?, '2026-01-01T00:00:00Z')
+                """,
+                [sess_pk, expected_json],
+            )
+            conn.commit()
+
+        # 3. Code-only rollback to `v1-creation-0001` MUST succeed AND leave report data & watermarks intact!
+        remote_server.rollback_release(cfg, to_release="v1-creation-0001")
+        self.assertEqual(
+            (sbx.app_root / "current").resolve(),
+            (sbx.app_root / "releases" / "v1-creation-0001").resolve(),
+        )
+        with sqlite3.connect(str(db_file)) as conn:
+            row = conn.execute(
+                """
+                SELECT session_generation, report_revision, delete_epoch, is_deleted, report_json
+                FROM creation_syncedsessionreport
+                WHERE session_id = ?
+                """,
+                [sess_pk],
+            ).fetchone()
+        self.assertEqual(
+            row,
+            ("0123456789abcdef", 7, 2, 0, expected_json),
+        )
+
+        # 4. Negative control: restoring DB FK ONLY on SyncedSessionReport.session (`0002_syncedsessionreport`)
+        #    MUST be rejected when rolling back to `creation 0001_initial`!
+        sbx_neg = DeploySandbox()
+        self.addCleanup(sbx_neg.close)
+        cfg_neg = DeployConfig(
+            app_root=sbx_neg.app_root,
+            etc_env=sbx_neg.etc_env,
+            var_dir=sbx_neg.var_dir,
+            lock_file=sbx_neg.lock_file,
+            systemctl_bin=str(sbx_neg.systemctl_bin),
+            health_url=sbx_neg.health_url,
+            keep_releases=10,
+            health_retries=10,
+            health_interval=0.1,
+            health_timeout=2.0,
+        )
+        neg_0001 = sbx_neg.clone_staged_server("neg-v1-creation-0001")
+        _strip_report_0002_from_creation_server(neg_0001)
+        remote_server.deploy_release(
+            cfg_neg, staged_server=neg_0001, release_id="neg-v1-creation-0001"
+        )
+
+        neg_0002_bad = sbx_neg.clone_staged_server("neg-v2-bad-report-fk")
+        models_p = neg_0002_bad / "creation" / "models.py"
+        models_before = models_p.read_text(encoding="utf-8")
+        head, tail = models_before.split("class SyncedSessionReport(models.Model):", 1)
+        tail_after = tail.replace("        db_constraint=False,\n", "", 1)
+        self.assertNotEqual(tail_after, tail)
+        models_p.write_text(
+            head + "class SyncedSessionReport(models.Model):" + tail_after,
+            encoding="utf-8",
+        )
+
+        mig2_p = neg_0002_bad / "creation" / "migrations" / "0002_syncedsessionreport.py"
+        mig2_before = mig2_p.read_text(encoding="utf-8")
+        mig2_after = mig2_before.replace("db_constraint=False, ", "")
+        self.assertNotEqual(mig2_after, mig2_before)
+        mig2_p.write_text(mig2_after, encoding="utf-8")
+
+        remote_server.deploy_release(
+            cfg_neg, staged_server=neg_0002_bad, release_id="neg-v2-bad-report-fk"
+        )
+        with self.assertRaisesRegex(
+            DeployError,
+            r"Extra table creation_syncedsessionreport has NO ACTION FK referencing creation_syncedsession",
+        ):
+            remote_server.rollback_release(cfg_neg, to_release="neg-v1-creation-0001")
+        self.assertEqual(
+            (sbx_neg.app_root / "current").resolve(),
+            (sbx_neg.app_root / "releases" / "neg-v2-bad-report-fk").resolve(),
         )

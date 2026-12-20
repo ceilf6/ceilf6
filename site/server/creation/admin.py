@@ -101,9 +101,16 @@ class SyncedSessionAdminForm(forms.ModelForm):
         cleaned = super().clean()
         new_passcode = (cleaned.get("new_passcode") or "").strip()
         clear_passcode = bool(cleaned.get("clear_passcode"))
+        requires_passcode = bool(cleaned.get("requires_passcode", True))
+        wants_public = clear_passcode or not requires_passcode
 
         if new_passcode and clear_passcode:
             raise ValidationError("不能同时填写新授权码并勾选“清空口令并设为公开可读”。")
+
+        if new_passcode and wants_public:
+            raise ValidationError(
+                "填写新授权码时必须保持勾选“需要访问授权码”，且不能勾选“清空口令并设为公开可读”。"
+            )
 
         is_new = self.instance.pk is None
         if is_new:
@@ -116,15 +123,22 @@ class SyncedSessionAdminForm(forms.ModelForm):
                     "source_tool 或 source_session_id 格式非法。"
                 ) from exc
 
-            requires_passcode = bool(cleaned.get("requires_passcode", True))
-            if not clear_passcode and requires_passcode and not new_passcode:
+            if not wants_public and not new_passcode:
                 raise ValidationError(
                     "新建受保护会话时必须填写初始授权码，或勾选“清空口令并设为公开可读”。"
                 )
         else:
-            wants_public = clear_passcode or not bool(
-                cleaned.get("requires_passcode", True)
-            )
+            if (
+                not wants_public
+                and (
+                    not bool(self.instance.requires_passcode)
+                    or not bool(self.instance.passcode_hash)
+                )
+                and not new_passcode
+            ):
+                raise ValidationError(
+                    "将公开会话转为受保护状态时必须填写新授权码。"
+                )
             if (
                 wants_public
                 and SyncedSessionReport.objects.filter(
@@ -188,6 +202,11 @@ class SyncedSessionAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
     ) -> None:
         new_passcode = (form.cleaned_data.get("new_passcode") or "").strip()
         clear_passcode = bool(form.cleaned_data.get("clear_passcode"))
+        wants_public_input = clear_passcode or not bool(obj.requires_passcode)
+        if new_passcode and wants_public_input:
+            raise ValidationError(
+                "填写新授权码时必须保持勾选“需要访问授权码”，且不能勾选“清空口令并设为公开可读”。"
+            )
         wants_public = clear_passcode or (not change and not obj.requires_passcode)
 
         with transaction.atomic():

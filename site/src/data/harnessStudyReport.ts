@@ -261,6 +261,19 @@ function hasIllegalControlChars(text: string, allowNewlines: boolean): boolean {
   return false;
 }
 
+export function codePointLength(text: string): number {
+  return Array.from(text).length;
+}
+
+export function getOwnFiniteNumber(
+  map: Record<string, number>,
+  key: string,
+): number | undefined {
+  if (!Object.prototype.hasOwnProperty.call(map, key)) return undefined;
+  const v = map[key];
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
 function readStr(
   rec: Record<string, unknown>,
   key: string,
@@ -270,7 +283,8 @@ function readStr(
 ): string | null {
   const v = rec[key];
   if (typeof v !== "string") return null;
-  if (v.length < minLen || v.length > maxLen) return null;
+  const cpLen = codePointLength(v);
+  if (cpLen < minLen || cpLen > maxLen) return null;
   if (minLen > 0 && !v.trim()) return null;
   if (hasIllegalControlChars(v, allowNewlines)) return null;
   return v;
@@ -304,7 +318,9 @@ function readDateYmd(rec: Record<string, unknown>, key = "date"): string | null 
 
 function readIsoTs(rec: Record<string, unknown>, key: string): string | null {
   const v = rec[key];
-  if (typeof v !== "string" || v.length > 40 || !ISO_TS_RE.test(v)) return null;
+  if (typeof v !== "string" || codePointLength(v) > 40 || !ISO_TS_RE.test(v)) {
+    return null;
+  }
   if (!isValidCalendarYmd(v.slice(0, 10))) return null;
   if (v.includes("T") && Number.isNaN(Date.parse(v))) return null;
   return v;
@@ -651,7 +667,7 @@ export function parseStudyReport(raw: unknown): StudyReportV1 | null {
 
     const valEntries = Object.entries(item.values);
     if (valEntries.length < 1 || valEntries.length > metricKeys.size) return null;
-    const values: Record<string, number> = {};
+    const values = Object.create(null) as Record<string, number>;
     for (const [k, v] of valEntries) {
       if (!metricKeys.has(k) || !isFiniteNum(v) || v < -1e6 || v > 1e6) {
         return null;
@@ -660,7 +676,7 @@ export function parseStudyReport(raw: unknown): StudyReportV1 | null {
     }
     const stdEntries = Object.entries(item.stdDevs);
     if (stdEntries.length > valEntries.length) return null;
-    const stdDevs: Record<string, number> = {};
+    const stdDevs = Object.create(null) as Record<string, number>;
     for (const [k, v] of stdEntries) {
       if (
         !Object.prototype.hasOwnProperty.call(values, k) ||
@@ -768,8 +784,8 @@ export function parseStudyReport(raw: unknown): StudyReportV1 | null {
     for (const col of item.columns) {
       if (
         typeof col !== "string" ||
-        col.length < 1 ||
-        col.length > 64 ||
+        codePointLength(col) < 1 ||
+        codePointLength(col) > 64 ||
         !col.trim() ||
         hasIllegalControlChars(col, false)
       ) {
@@ -798,7 +814,7 @@ export function parseStudyReport(raw: unknown): StudyReportV1 | null {
       for (const cVal of rItem.cells) {
         if (
           typeof cVal !== "string" ||
-          cVal.length > 160 ||
+          codePointLength(cVal) > 160 ||
           hasIllegalControlChars(cVal, false)
         ) {
           return null;
@@ -871,7 +887,7 @@ export function parseStudyReport(raw: unknown): StudyReportV1 | null {
     if (!id || seenQaRows.has(id) || !label || tag === null) return null;
     const sEntries = Object.entries(qItem.scores);
     if (sEntries.length > dimKeys.size) return null;
-    const scores: Record<string, number> = {};
+    const scores = Object.create(null) as Record<string, number>;
     for (const [k, v] of sEntries) {
       if (!dimKeys.has(k) || !isFiniteNum(v) || v < 0 || v > 100) return null;
       scores[k] = v;
@@ -1034,8 +1050,8 @@ export function parseStudyReport(raw: unknown): StudyReportV1 | null {
     for (const hl of item.highlights) {
       if (
         typeof hl !== "string" ||
-        hl.length < 1 ||
-        hl.length > 300 ||
+        codePointLength(hl) < 1 ||
+        codePointLength(hl) > 300 ||
         !hl.trim() ||
         hasIllegalControlChars(hl, true)
       ) {
@@ -1233,11 +1249,26 @@ export async function fetchCreationSessionReport(
     };
   }
   const session = parseUnlockedDetail(body.session);
-  const report = body.report !== null ? parseStudyReport(body.report) : null;
+  if (body.report === null || body.report === undefined) {
+    return {
+      unlocked: true,
+      session,
+      report: null,
+      reportMeta: null,
+    };
+  }
+  const report = parseStudyReport(body.report);
   const reportMeta =
-    report !== null && body.reportMeta !== null
+    body.reportMeta !== null && body.reportMeta !== undefined
       ? parseStudyReportMeta(body.reportMeta)
       : null;
+  if (report === null || reportMeta === null) {
+    throw new CreationApiError(
+      "看板报告数据格式与当前页面版本不兼容，请刷新页面后重试。",
+      422,
+      "invalid_report_schema",
+    );
+  }
   return {
     unlocked: true,
     session,

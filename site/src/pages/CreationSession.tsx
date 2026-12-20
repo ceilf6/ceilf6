@@ -28,6 +28,10 @@ import {
   type UnlockedSessionDetail,
   type UnlockedSessionPayload,
 } from "../data/creation";
+import {
+  notifyCreationSessionUnlocked,
+  subscribeCreationSessionUnlock,
+} from "../data/creationUnlockSync";
 import { useSession } from "../session/SessionProvider";
 import "./CreationOnline.css";
 import "./CreationSession.css";
@@ -516,6 +520,82 @@ export default function CreationSession() {
     }
     void loadInitialDetail(false, urlViewMode);
   }, [slug, sessionStatus, viewerUserId, urlViewMode, loadInitialDetail]);
+
+  const isLockedSessionView =
+    Boolean(slug) &&
+    lockedCard !== null &&
+    unlockedSession === null &&
+    !serviceUnavailable &&
+    !notFound;
+
+  useEffect(() => {
+    if (!isLockedSessionView || !slug) return;
+    return subscribeCreationSessionUnlock(slug, () => {
+      if (
+        !mountedRef.current ||
+        activeCtrlRef.current !== null ||
+        unlockCtrlRef.current !== null
+      ) {
+        return;
+      }
+      const epoch = requestEpochRef.current;
+      const ctrl = new AbortController();
+      activeCtrlRef.current = ctrl;
+      void fetchCreationSessionDetail(slug, {
+        mode: viewModeRef.current,
+        signal: ctrl.signal,
+      })
+        .then((detail) => {
+          if (
+            !mountedRef.current ||
+            ctrl.signal.aborted ||
+            epoch !== requestEpochRef.current
+          ) {
+            return;
+          }
+          if (!detail.unlocked) {
+            setLockedCard(detail.session);
+            return;
+          }
+          setPasscodeInput("");
+          setPasscodeFieldError(null);
+          applyUnlockedPayload({
+            session: detail.session,
+            steps: detail.steps,
+            pagination: detail.pagination,
+          });
+        })
+        .catch((err: unknown) => {
+          if (
+            !mountedRef.current ||
+            isAbortLike(err, ctrl.signal) ||
+            epoch !== requestEpochRef.current
+          ) {
+            return;
+          }
+          if (err instanceof CreationApiError && err.status === 404) {
+            resetLoadedSessionView();
+            setLockedCard(null);
+            setNotFound(true);
+            return;
+          }
+          if (isCreationServiceUnavailable(err)) {
+            enterServiceUnavailable();
+          }
+        })
+        .finally(() => {
+          if (activeCtrlRef.current === ctrl) {
+            activeCtrlRef.current = null;
+          }
+        });
+    });
+  }, [
+    isLockedSessionView,
+    slug,
+    applyUnlockedPayload,
+    enterServiceUnavailable,
+    resetLoadedSessionView,
+  ]);
 
   const handleToggleViewMode = useCallback(() => {
     const nextMode: CreationViewMode =
@@ -1055,6 +1135,7 @@ export default function CreationSession() {
       }
       setPasscodeInput("");
       applyUnlockedPayload(unlocked);
+      notifyCreationSessionUnlocked(slug);
       showToast({ tone: "ok", text: "已解锁实时研究会话" });
     } catch (err: unknown) {
       if (

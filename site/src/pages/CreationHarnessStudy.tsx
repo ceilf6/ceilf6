@@ -13,6 +13,7 @@ import {
   ComputeFrontierChart,
   QualityAuditBars,
   ScaleMechanismChart,
+  formatComputeValue,
   formatMetricValue,
 } from "../components/creation/HarnessCharts";
 import { isAbortLike } from "../data/comments";
@@ -25,7 +26,12 @@ import {
   type UnlockedSessionDetail,
 } from "../data/creation";
 import {
+  notifyCreationSessionUnlocked,
+  subscribeCreationSessionUnlock,
+} from "../data/creationUnlockSync";
+import {
   fetchCreationSessionReport,
+  getOwnFiniteNumber,
   type StudyMetricSpec,
   type StudyReportMeta,
   type StudyReportV1,
@@ -83,6 +89,7 @@ export default function CreationHarnessStudy() {
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
+  const unlockSeqRef = useRef(0);
   const loadCtrlRef = useRef<AbortController | null>(null);
   const unlockCtrlRef = useRef<AbortController | null>(null);
 
@@ -96,6 +103,7 @@ export default function CreationHarnessStudy() {
     return () => {
       mountedRef.current = false;
       requestSeqRef.current += 1;
+      unlockSeqRef.current += 1;
       loadCtrlRef.current?.abort();
       unlockCtrlRef.current?.abort();
     };
@@ -237,6 +245,7 @@ export default function CreationHarnessStudy() {
     if (prevIdentityRef.current === viewerIdentityKey) return;
     prevIdentityRef.current = viewerIdentityKey;
     requestSeqRef.current += 1;
+    unlockSeqRef.current += 1;
     loadCtrlRef.current?.abort();
     unlockCtrlRef.current?.abort();
     clearConfidentialState();
@@ -250,6 +259,27 @@ export default function CreationHarnessStudy() {
     setLoadError(null);
     void loadReport(false);
   }, [clearConfidentialState, loadReport, viewerIdentityKey]);
+
+  const isLockedView =
+    lockedCard !== null &&
+    unlockedSession === null &&
+    !serviceUnavailable &&
+    !notFound &&
+    !endpointUpgrading;
+
+  useEffect(() => {
+    if (!isLockedView) return;
+    return subscribeCreationSessionUnlock(HARNESS_STUDY_SLUG, () => {
+      if (
+        !mountedRef.current ||
+        loadCtrlRef.current !== null ||
+        unlockCtrlRef.current !== null
+      ) {
+        return;
+      }
+      void loadReport(true);
+    });
+  }, [isLockedView, loadReport]);
 
   const refreshCsrfToken = useCallback(async () => {
     const refreshed = await refreshViewerSession();
@@ -265,6 +295,7 @@ export default function CreationHarnessStudy() {
     }
 
     const seqAtSubmit = ++requestSeqRef.current;
+    const unlockSeq = ++unlockSeqRef.current;
     loadCtrlRef.current?.abort();
     unlockCtrlRef.current?.abort();
     const ctrl = new AbortController();
@@ -281,12 +312,15 @@ export default function CreationHarnessStudy() {
       });
       if (
         !mountedRef.current ||
+        unlockSeq !== unlockSeqRef.current ||
         seqAtSubmit !== requestSeqRef.current ||
         ctrl.signal.aborted
       ) {
         return;
       }
       setPasscodeInput("");
+      setUnlocking(false);
+      notifyCreationSessionUnlocked(HARNESS_STUDY_SLUG);
       showToast({
         tone: "ok",
         text: "授权验证通过，实验看板与实时对话页已同步解锁。",
@@ -296,6 +330,7 @@ export default function CreationHarnessStudy() {
       if (
         isAbortLike(err) ||
         !mountedRef.current ||
+        unlockSeq !== unlockSeqRef.current ||
         seqAtSubmit !== requestSeqRef.current ||
         ctrl.signal.aborted
       ) {
@@ -327,7 +362,7 @@ export default function CreationHarnessStudy() {
       if (unlockCtrlRef.current === ctrl) {
         unlockCtrlRef.current = null;
       }
-      if (mountedRef.current && seqAtSubmit === requestSeqRef.current) {
+      if (mountedRef.current && unlockSeq === unlockSeqRef.current) {
         setUnlocking(false);
       }
     }
@@ -838,11 +873,11 @@ export default function CreationHarnessStudy() {
                               )}
                             </td>
                             {report.metrics.map((m) => {
-                              const v = cell.values[m.key];
-                              const sd = cell.stdDevs[m.key];
+                              const v = getOwnFiniteNumber(cell.values, m.key);
+                              const sd = getOwnFiniteNumber(cell.stdDevs, m.key);
                               return (
                                 <td key={m.key} className="harness-num-cell">
-                                  {typeof v === "number" && Number.isFinite(v)
+                                  {v !== undefined
                                     ? `${formatMetricValue(v, m)}${
                                         sd !== undefined
                                           ? ` ± ${sd.toFixed(m.precision)}`
@@ -853,7 +888,7 @@ export default function CreationHarnessStudy() {
                               );
                             })}
                             <td className="harness-num-cell">
-                              {cell.compute.toFixed(2)}
+                              {formatComputeValue(cell.compute)}
                             </td>
                           </tr>
                         );

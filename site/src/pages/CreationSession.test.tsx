@@ -4,6 +4,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { ToastProvider } from "../components/ToastProvider";
 import { SessionProvider } from "../session/SessionProvider";
 import type { SyncedStep } from "../data/creation";
+import { notifyCreationSessionUnlocked } from "../data/creationUnlockSync";
 import CreationSession from "./CreationSession";
 
 function makeStep(
@@ -853,5 +854,78 @@ describe("CreationSession 实时研究会话终端页", () => {
     expect(
       requestedUrls.some((u) => u.includes("/api/creation/sessions/harness-study/?mode=full")),
     ).toBe(true);
+  });
+
+  it("跨页面同步解锁：锁定态下收到看板页解锁通知后自动重验服务端并切换为已解锁内容", async () => {
+    let remoteUnlocked = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              user: null,
+              csrfToken: "csrf-sync",
+              guestCommentsAllowed: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/?")) {
+        if (!remoteUnlocked) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                session: {
+                  slug: "harness-study",
+                  title: "Agent harness 研究",
+                  subtitle: "",
+                  sourceTool: "agy",
+                  workspaceLabel: "",
+                  effectiveStatus: "idle",
+                  stepCount: 10,
+                  lastHeartbeatAt: "2026-12-11T08:30:00Z",
+                  lastActivityAt: "2026-12-11T08:30:00Z",
+                  requiresPasscode: true,
+                  unlocked: false,
+                  unlockMethod: null,
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson(),
+              steps: [makeStep(1, 1, "跨标签页同步解锁成功展示正文")],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 1,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    renderSessionRoute("/creation/online/harness-study");
+    expect(await screen.findByLabelText("访问授权码")).toBeInTheDocument();
+
+    remoteUnlocked = true;
+    act(() => {
+      notifyCreationSessionUnlocked("harness-study");
+    });
+
+    expect(
+      await screen.findByText("跨标签页同步解锁成功展示正文"),
+    ).toBeInTheDocument();
   });
 });
