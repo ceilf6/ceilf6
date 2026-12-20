@@ -1062,10 +1062,21 @@ export function parseStudyReport(raw: unknown): StudyReportV1 | null {
     seenMs.add(id);
     milestones.push({ id, date, badge, title, summary, highlights });
   }
+  const orderedFeedback = feedbackTimeline
+    .map((fb, idx) => ({ fb, idx }))
+    .sort((a, b) =>
+      a.fb.date !== b.fb.date
+        ? a.fb.date < b.fb.date
+          ? -1
+          : 1
+        : a.idx - b.idx,
+    )
+    .map((entry) => entry.fb);
+
   const orderedMilestones = milestones
     .map((m, idx) => ({ m, idx }))
     .sort((a, b) =>
-      a.m.date !== b.m.date ? (b.m.date > a.m.date ? 1 : -1) : a.idx - b.idx,
+      a.m.date !== b.m.date ? (a.m.date < b.m.date ? -1 : 1) : a.idx - b.idx,
     )
     .map((entry) => entry.m);
 
@@ -1095,7 +1106,7 @@ export function parseStudyReport(raw: unknown): StudyReportV1 | null {
     },
     findings,
     nextDirections,
-    feedbackTimeline,
+    feedbackTimeline: orderedFeedback,
     milestones: orderedMilestones,
   };
 }

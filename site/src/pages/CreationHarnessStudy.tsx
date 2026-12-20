@@ -770,7 +770,7 @@ export default function CreationHarnessStudy() {
                     推理开销（{report.computeUnit}）与「{activeMetric.shortLabel}」性价比分布
                   </h2>
                   <p className="harness-section-desc">
-                    横轴为单条完整轨迹消耗的 {report.computeUnit}（对数刻度），同尺寸模型随机制递进以细线串联；点击右侧关键节点卡片可在图中高亮定位。
+                    横轴为单条完整轨迹消耗的 {report.computeUnit}（对数刻度），同尺寸模型随机制递进以细线串联；点击下方关键节点说明可在图中高亮定位。
                   </p>
                 </div>
 
@@ -991,8 +991,11 @@ export default function CreationHarnessStudy() {
                       EMPIRICAL FINDINGS · PHENOMENA &amp; MECHANISMS
                     </span>
                     <h2 className="harness-section-title">
-                      核心实验现象、底层原因与阶段结论
+                      核心实验现象、原因分析与阶段性结论
                     </h2>
+                    <p className="harness-section-desc">
+                      注：唯一客观真相源为原始实验轨迹与评测数据；以下现象解读、原因分析与结论均为截至对应阶段日期的暂时性结论，随后续原始数据深挖与新实验持续修正。
+                    </p>
                   </div>
 
                   <div className="harness-cards-stack">
@@ -1095,18 +1098,18 @@ export default function CreationHarnessStudy() {
               <section id="sec-timeline" className="harness-section">
                 <div className="harness-section-head">
                   <span className="harness-section-kicker">
-                    CHRONOLOGY · GUIDANCE &amp; DATED MILESTONES
+                    CHRONOLOGY · GUIDANCE &amp; RESEARCH LOG
                   </span>
                   <h2 className="harness-section-title">
-                    指导意见脉络与按日期推进的阶段记录
+                    指导意见脉络与按时间顺序推进的研究记录
                   </h2>
                 </div>
 
-                <div className="harness-dual-timeline">
+                <div className="harness-single-timeline">
                   {report.feedbackTimeline.length > 0 && (
                     <div className="harness-timeline-col">
                       <h3 className="harness-col-subtitle">
-                        历次指导反馈与研究对齐
+                        历次指导反馈与研究对齐（按时间顺序）
                       </h3>
                       {report.feedbackTimeline.map((fb) => (
                         <article key={fb.id} className="harness-timeline-item">
@@ -1130,7 +1133,7 @@ export default function CreationHarnessStudy() {
 
                   <div className="harness-timeline-col">
                     <h3 className="harness-col-subtitle">
-                      阶段里程碑更新记录（按日期倒序追加）
+                      阶段研究记录与新进展（按时间顺序持续追加）
                     </h3>
                     {report.milestones.map((ms) => (
                       <article key={ms.id} className="harness-timeline-item">

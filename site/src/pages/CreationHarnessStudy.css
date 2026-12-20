@@ -1,3 +1,18 @@
+.harness-hero-card,
+.harness-jump-bar,
+.harness-section {
+  font-family:
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Roboto,
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Noto Sans SC",
+    "Microsoft YaHei",
+    sans-serif;
+}
+
 .harness-hero-card {
   position: relative;
   padding: 1.9rem 2rem;
@@ -26,27 +41,27 @@
   gap: 0.45rem;
   padding: 0.26rem 0.72rem;
   border-radius: 999px;
-  font-family: "Azeret Mono", "Noto Sans SC", monospace;
-  font-size: 0.75rem;
+  font-size: 0.76rem;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.04em;
   background: rgba(var(--accent-gold-rgb), 0.14);
   border: 1px solid rgba(var(--accent-gold-rgb), 0.4);
   color: var(--accent-gold-light);
 }
 
 .harness-revision-tag {
-  font-size: 0.78rem;
+  font-size: 0.8rem;
   color: var(--text-muted);
-  font-family: "Azeret Mono", "Noto Sans SC", monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
 .harness-title {
   margin: 0;
-  font-family: "ZCOOL XiaoWei", "Noto Sans SC", serif;
-  font-size: clamp(1.55rem, 2.8vw, 2.15rem);
-  line-height: 1.3;
-  letter-spacing: 0.01em;
+  font-size: clamp(1.45rem, 2.4vw, 1.95rem);
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: 0;
   color: var(--text-main);
 }
 
@@ -62,19 +77,19 @@
 }
 
 .harness-stats-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
 }
 
 .harness-stat-tile {
-  padding: 1rem 1.15rem;
-  border-radius: 14px;
+  padding: 0.85rem 1.1rem;
+  border-radius: 12px;
   background: rgba(var(--panel-rgb), 0.62);
   border: 1px solid var(--panel-border);
   display: flex;
   flex-direction: column;
-  gap: 0.28rem;
+  gap: 0.22rem;
 }
 
 .harness-stat-tile.harness-tone--positive {
@@ -112,9 +127,9 @@
 }
 
 .harness-spine-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
 }
 
 .harness-spine-card {
@@ -227,18 +242,18 @@
 }
 
 .harness-section-kicker {
-  font-family: "Azeret Mono", monospace;
-  font-size: 0.73rem;
+  font-size: 0.75rem;
   font-weight: 600;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--accent-cyan);
 }
 
 .harness-section-title {
   margin: 0;
-  font-family: "ZCOOL XiaoWei", "Noto Sans SC", serif;
-  font-size: 1.32rem;
+  font-size: 1.25rem;
+  font-weight: 700;
+  line-height: 1.4;
   color: var(--text-main);
 }
 
@@ -311,7 +326,8 @@
 .harness-svg-axis-label {
   font-size: 11px;
   fill: var(--text-muted);
-  font-family: "Azeret Mono", monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
 .harness-svg-scale-label {
@@ -371,7 +387,8 @@
   font-size: 1.02rem;
   font-weight: 700;
   color: var(--accent-cyan);
-  font-family: "Azeret Mono", "Noto Sans SC", monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
 .harness-inspector-meta {
@@ -387,10 +404,9 @@
 }
 
 .harness-frontier-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(260px, 1fr);
-  gap: 1rem;
-  align-items: start;
+  display: flex;
+  flex-direction: column;
+  gap: 0.95rem;
 }
 
 .harness-callout-list {
@@ -463,9 +479,9 @@
 }
 
 .harness-glossary-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-  gap: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
 }
 
 .harness-glossary-card {
@@ -530,7 +546,8 @@
 }
 
 .harness-num-cell {
-  font-family: "Azeret Mono", "Noto Sans SC", monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -603,9 +620,9 @@
 }
 
 .harness-audit-bars {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
-  gap: 0.85rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
 }
 
 .harness-audit-row {
@@ -648,7 +665,8 @@
 }
 
 .harness-audit-score {
-  font-family: "Azeret Mono", "Noto Sans SC", monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
   color: var(--text-main);
 }
 
@@ -724,9 +742,9 @@
 }
 
 .harness-triad-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
 }
 
 .harness-triad-cell {
@@ -753,34 +771,34 @@
   color: var(--text-soft);
 }
 
-.harness-dual-timeline {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-  gap: 1.25rem;
-  align-items: start;
+.harness-single-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 1.65rem;
 }
 
 .harness-timeline-col {
   display: flex;
   flex-direction: column;
-  gap: 0.9rem;
+  gap: 0.85rem;
 }
 
 .harness-col-subtitle {
   margin: 0;
-  font-size: 1rem;
+  font-size: 1.04rem;
+  font-weight: 700;
   color: var(--accent-gold-light);
 }
 
 .harness-timeline-item {
   position: relative;
-  padding: 1.05rem 1.2rem;
+  padding: 1.1rem 1.25rem;
   border-radius: 14px;
   background: rgba(var(--card-top-rgb), 0.54);
   border: 1px solid rgba(var(--grid-line-rgb), 0.22);
   display: flex;
   flex-direction: column;
-  gap: 0.45rem;
+  gap: 0.48rem;
 }
 
 .harness-timeline-top {
@@ -792,8 +810,9 @@
 }
 
 .harness-date-badge {
-  font-family: "Azeret Mono", "Noto Sans SC", monospace;
-  font-size: 0.78rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.82rem;
   font-weight: 700;
   color: var(--accent-cyan);
 }
@@ -839,10 +858,6 @@
 }
 
 @media (max-width: 900px) {
-  .harness-frontier-layout {
-    grid-template-columns: 1fr;
-  }
-
   .harness-hero-card,
   .harness-section {
     padding: 1.3rem 1.2rem;
