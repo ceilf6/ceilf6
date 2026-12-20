@@ -1,5 +1,6 @@
 /** 站内札记的最小 Markdown 编译器:只在构建期跑(vite 插件调用),
     运行时零解析器。刻意只支持文章实际用到的子集,先转义再替换防注入。 */
+import { createHeadingSlugger, stripInlineHtmlToText } from "./heading-slug.mjs";
 
 export function parseFrontmatter(src) {
   // 容忍 CRLF(与 mdToHtml 的归一化一致,否则 Windows 文件静默丢 frontmatter);
@@ -85,6 +86,7 @@ function inline(s, opts = {}) {
 
 export function mdToHtml(md, opts = {}) {
   const lines = md.replace(/\r\n/g, "\n").split("\n");
+  const nextSlug = createHeadingSlugger();
   const out = [];
   let i = 0;
   while (i < lines.length) {
@@ -101,7 +103,9 @@ export function mdToHtml(md, opts = {}) {
     if (h) {
       // 文内标题降一级:文章页 h1 归 frontmatter title
       const lv = h[1].length + 1;
-      out.push(`<h${lv}>${inline(h[2], opts)}</h${lv}>`);
+      const inner = inline(h[2], opts);
+      const id = nextSlug(stripInlineHtmlToText(inner));
+      out.push(`<h${lv} id="${esc(id)}">${inner}</h${lv}>`);
       i++;
       continue;
     }

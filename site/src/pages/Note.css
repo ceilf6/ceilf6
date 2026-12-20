@@ -1,10 +1,65 @@
 /* Note.css —— 文章排版:窄栏、留白、金色点缀,与全站体系同源 */
+:root {
+  --note-toc-mobile-h: 44px;
+}
+
+.note-layout {
+  flex: 1;
+  width: 100%;
+}
+
 .note {
   flex: 1;
   width: min(720px, 92vw);
   margin: 0 auto;
   padding: calc(var(--site-header-h) + 32px) 0 72px;
   color: var(--text-main);
+}
+
+@media (min-width: 1200px) {
+  .note-layout--with-toc {
+    display: grid;
+    grid-template-columns: minmax(0, 720px) 200px;
+    column-gap: 28px;
+    justify-content: center;
+    width: min(948px, calc(100% - 312px));
+    margin: 0 auto;
+  }
+
+  .note-layout--with-toc > .note {
+    grid-column: 1;
+    grid-row: 1;
+    width: 100%;
+    max-width: 720px;
+    min-width: 0;
+    margin: 0;
+  }
+
+  .note-layout--with-toc > .note-toc-rail {
+    grid-column: 2;
+    grid-row: 1;
+    align-self: stretch;
+    width: 200px;
+    min-width: 0;
+    padding: calc(var(--site-header-h) + 32px) 0 72px;
+  }
+}
+
+@media (min-width: 1500px) {
+  .note-layout--with-toc {
+    grid-template-columns: 1fr minmax(0, 720px) 1fr;
+    width: min(1180px, calc(100% - 312px));
+  }
+
+  .note-layout--with-toc > .note {
+    grid-column: 2;
+  }
+
+  .note-layout--with-toc > .note-toc-rail {
+    grid-column: 3;
+    width: 100%;
+    max-width: 202px;
+  }
 }
 
 @media (max-width: 640px) {
@@ -33,6 +88,21 @@
 .note-meta { color: var(--text-muted); font-size: 13px; margin-bottom: 30px; }
 .note-body { line-height: 2; font-size: 15.5px; color: var(--text-muted); overflow-wrap: anywhere; }
 .note-body h2, .note-body h3, .note-body h4 { color: var(--text-main); margin: 30px 0 12px; }
+
+/* 权重 (0,2,1) 明确高于 global.css h2[id] (0,1,1)，消除懒加载 CSS 注入顺序依赖 */
+.note-layout .note-body h2,
+.note-layout .note-body h3,
+.note-layout .note-body h4 {
+  scroll-margin-top: calc(var(--site-header-h) + 24px);
+}
+
+@media (max-width: 1199px) {
+  .note-layout--with-toc .note-body h2,
+  .note-layout--with-toc .note-body h3,
+  .note-layout--with-toc .note-body h4 {
+    scroll-margin-top: calc(var(--site-header-h) + var(--note-toc-mobile-h) + 24px);
+  }
+}
 .note-body p { margin: 14px 0; }
 .note-body ul { padding-left: 22px; margin: 14px 0; }
 .note-body li { margin: 8px 0; }

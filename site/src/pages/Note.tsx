@@ -3,6 +3,7 @@ import { Link, Navigate, useParams } from "react-router";
 import { loadNoteHtml, notes } from "../data/notes";
 import { ImageLightbox, type ImageLightboxTarget } from "../components/ImageLightbox";
 import { NoteComments } from "../components/NoteComments";
+import { NoteTocMobile, NoteTocRail, useNoteTocController } from "../components/NoteToc";
 import { PageTransition } from "../components/PageTransition";
 import "./Note.css";
 
@@ -50,10 +51,17 @@ export default function Note() {
   // 链接里的图片保留原导航行为,不接管。
   const zoomable = (t: EventTarget | null): t is HTMLImageElement =>
     t instanceof HTMLImageElement && !t.closest("a");
-  const bodyHtml = typeof body === "object" && body.status === "ready" ? body.html : null;
+  const activeBody = typeof body === "object" && body.slug === slug ? body : "loading";
+  const activeHtml = activeBody !== "loading" && activeBody.status === "ready" ? activeBody.html : null;
   // React 19 按引用比较 dangerouslySetInnerHTML:每次渲染新建 {__html} 会重写 innerHTML,
-  // 弹层开合/评论加载等重渲染都会重建正文 DOM(丢 tabindex、焦点无处可回),故按串记忆
-  const bodyInner = useMemo(() => ({ __html: bodyHtml ?? "" }), [bodyHtml]);
+  // 弹层开合/评论加载/目录高亮等重渲染都会重建正文 DOM(丢 tabindex、焦点无处可回),故按串记忆
+  const bodyInner = useMemo(() => ({ __html: activeHtml ?? "" }), [activeHtml]);
+  const toc = useNoteTocController({
+    bodyRef,
+    readyKey: activeHtml !== null ? `${slug}:${activeHtml}` : null,
+    lightboxOpen: zoom !== null,
+  });
+
   useEffect(() => {
     bodyRef.current?.querySelectorAll("img").forEach((img) => {
       if (!zoomable(img)) return;
@@ -62,7 +70,7 @@ export default function Note() {
       img.setAttribute("role", "button");
       img.setAttribute("aria-label", img.alt ? `查看大图：${img.alt}` : "查看大图");
     });
-  }, [bodyHtml]);
+  }, [activeHtml]);
 
   const openZoom = (img: HTMLImageElement) => {
     triggerRef.current = img;
@@ -80,46 +88,50 @@ export default function Note() {
 
   if (!meta) return <Navigate to="/blog" replace />;
 
-  const activeBody = typeof body === "object" && body.slug === slug ? body : "loading";
+  const hasToc = toc.items.length > 0;
 
   return (
     <PageTransition testId="page-note">
-      <article className="note">
-        <header className="note-head">
-          <Link className="note-back" to="/blog">← 博客论坛</Link>
-          <h1>{meta.title}</h1>
-          <p className="note-meta">
-            {meta.date}
-            {meta.source !== "站内" ? ` · 首发于 ${meta.source}` : ""}
-          </p>
-        </header>
-        {/* 正文为本人撰写、私仓审查签字后构建期编译的静态串:无用户输入,无注入面 */}
-        {activeBody !== "loading" && activeBody.status === "ready" ? (
-          <div
-            ref={bodyRef}
-            className="note-body"
-            onClick={onBodyClick}
-            onKeyDown={onBodyKeyDown}
-            dangerouslySetInnerHTML={bodyInner}
-          />
-        ) : activeBody !== "loading" && activeBody.status === "error" ? (
-          <p className="note-error">正文加载失败,请刷新重试</p>
-        ) : (
-          <p className="note-loading">加载中…</p>
-        )}
-        {meta.sourceUrl && (
-          <footer className="note-foot">
-            首发于{" "}
-            <a href={meta.sourceUrl} target="_blank" rel="noopener noreferrer">
-              {meta.source}
-            </a>
-            ,欢迎去原帖交流。
-          </footer>
-        )}
-        {activeBody !== "loading" && activeBody.status === "ready" && (
-          <NoteComments slug={slug} />
-        )}
-      </article>
+      <div className={hasToc ? "note-layout note-layout--with-toc" : "note-layout"}>
+        <article className="note">
+          <header className="note-head">
+            <Link className="note-back" to="/blog">← 博客论坛</Link>
+            <h1>{meta.title}</h1>
+            <p className="note-meta">
+              {meta.date}
+              {meta.source !== "站内" ? ` · 首发于 ${meta.source}` : ""}
+            </p>
+          </header>
+          {hasToc && toc.isCompactViewport && <NoteTocMobile controller={toc} />}
+          {/* 正文为本人撰写、私仓审查签字后构建期编译的静态串:无用户输入,无注入面 */}
+          {activeBody !== "loading" && activeBody.status === "ready" ? (
+            <div
+              ref={bodyRef}
+              className="note-body"
+              onClick={onBodyClick}
+              onKeyDown={onBodyKeyDown}
+              dangerouslySetInnerHTML={bodyInner}
+            />
+          ) : activeBody !== "loading" && activeBody.status === "error" ? (
+            <p className="note-error">正文加载失败,请刷新重试</p>
+          ) : (
+            <p className="note-loading">加载中…</p>
+          )}
+          {meta.sourceUrl && (
+            <footer className="note-foot">
+              首发于{" "}
+              <a href={meta.sourceUrl} target="_blank" rel="noopener noreferrer">
+                {meta.source}
+              </a>
+              ,欢迎去原帖交流。
+            </footer>
+          )}
+          {activeBody !== "loading" && activeBody.status === "ready" && (
+            <NoteComments slug={slug} />
+          )}
+        </article>
+        {hasToc && !toc.isCompactViewport && <NoteTocRail controller={toc} />}
+      </div>
       <ImageLightbox
         target={zoom}
         trigger={triggerRef.current}

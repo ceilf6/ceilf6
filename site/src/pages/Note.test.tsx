@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
 import Note from "./Note";
 
 /** 每次 loadNoteHtml 调用都暴露 resolve/reject 句柄,由测试手控返回时序
@@ -15,8 +17,8 @@ vi.mock("../data/notes", () => {
     title: `标题${slug}`,
     date: "2026-07-01",
     summary: "摘要",
-    source: "站内",
-    sourceUrl: "",
+    source: slug === "a" ? "稀土掘金" : "站内",
+    sourceUrl: slug === "a" ? "https://juejin.cn/post/1" : "",
   });
   return {
     notes: [meta("a"), meta("b")],
@@ -246,5 +248,166 @@ describe("Note 配图点击放大", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "查看大图" }));
     expect(screen.getByRole("dialog", { name: "查看配图" })).toBeInTheDocument();
+  });
+});
+
+function NoteLocationProbe() {
+  const loc = useLocation();
+  return (
+    <output data-testid="note-loc-probe">
+      {JSON.stringify({ pathname: loc.pathname, hash: loc.hash, state: loc.state })}
+    </output>
+  );
+}
+
+const atEntry = (entry: string | { pathname: string; hash?: string; state?: unknown }) =>
+  render(
+    <MemoryRouter initialEntries={[entry]}>
+      <Nav to="/blog/a" />
+      <Nav to="/blog/b" />
+      <Routes>
+        <Route
+          path="/blog/:slug"
+          element={
+            <>
+              <Note />
+              <NoteLocationProbe />
+            </>
+          }
+        />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+describe("Note 文章侧边目录（TOC）与锚点深链集成", () => {
+  it("含小标题札记渲染唯一目录地标、保持 .note-foot 与评论区在 .note 主列内，点击目录跳转并保留路由 state", async () => {
+    const scrollIntoViewSpy = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    atEntry({ pathname: "/blog/a", state: { from: "/blog" } });
+
+    await settle(() =>
+      inflight.get("a")!.resolve(
+        '<h2 id="一-引言">一、引言</h2><p>段落1</p><h3 id="1-运行外壳-获取输入">1. 运行外壳、获取输入</h3><p>段落2</p>',
+      ),
+    );
+
+    const layout = document.querySelector(".note-layout");
+    expect(layout).toHaveClass("note-layout--with-toc");
+    const navs = screen.getAllByRole("navigation", { name: "文章目录" });
+    expect(navs).toHaveLength(1);
+
+    const articleEl = document.querySelector("article.note")!;
+    expect(articleEl.querySelector(".note-foot")).not.toBeNull();
+    expect(await screen.findByRole("heading", { name: "评论" })).toBeInTheDocument();
+    expect(articleEl.querySelector(".note-comments")).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("link", { name: "1. 运行外壳、获取输入" }));
+    expect(scrollIntoViewSpy).toHaveBeenCalledWith({
+      behavior: "smooth",
+      block: "start",
+    });
+
+    const loc = JSON.parse(screen.getByTestId("note-loc-probe").textContent!);
+    expect(loc.state).toEqual({ from: "/blog" });
+    expect(decodeURIComponent(loc.hash)).toBe("#1-运行外壳-获取输入");
+  });
+
+  it("无小标题短文不挂载任何目录节点且不加 note-layout--with-toc", async () => {
+    atEntry("/blog/a");
+    await settle(() => inflight.get("a")!.resolve("<p>纯短文无小标题</p>"));
+
+    expect(screen.getByText("纯短文无小标题")).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "文章目录" })).toBeNull();
+    expect(document.querySelector(".note-toc-rail")).toBeNull();
+    expect(document.querySelector(".note-toc-mobile")).toBeNull();
+    expect(document.querySelector(".note-layout")).not.toHaveClass("note-layout--with-toc");
+  });
+
+  it("从含目录札记切往另一篇时 loading 帧立即清空旧目录，新文就绪后更新为新目录", async () => {
+    atEntry("/blog/a");
+    await settle(() => inflight.get("a")!.resolve('<h2 id="甲章">甲章</h2>'));
+    expect(screen.getByRole("link", { name: "甲章" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("nav:/blog/b"));
+    expect(screen.getByText(/加载中/)).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "文章目录" })).toBeNull();
+
+    await settle(() => inflight.get("b")!.resolve('<h3 id="乙节">乙节</h3>'));
+    expect(screen.queryByRole("link", { name: "甲章" })).toBeNull();
+    expect(screen.getByRole("link", { name: "乙节" })).toBeInTheDocument();
+  });
+
+  it("携带初始 #hash（含数字开头与中文编码）进入时异步正文就绪后自动定位，畸形 % 编码安全容错不抛错", async () => {
+    const scrollIntoViewSpy = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    atEntry("/blog/a#1-%E8%BF%90%E8%A1%8C%E5%A4%96%E5%A3%B3-%E8%8E%B7%E5%8F%96%E8%BE%93%E5%85%A5");
+
+    await settle(() =>
+      inflight.get("a")!.resolve(
+        '<h2 id="导读">导读</h2><h4 id="1-运行外壳-获取输入">1. 运行外壳、获取输入</h4>',
+      ),
+    );
+
+    expect(scrollIntoViewSpy).toHaveBeenCalledWith({
+      behavior: "auto",
+      block: "start",
+    });
+    expect(screen.getByRole("link", { name: "1. 运行外壳、获取输入" })).toHaveAttribute(
+      "aria-current",
+      "location",
+    );
+
+    cleanup();
+    scrollIntoViewSpy.mockClear();
+
+    // 畸形百分号编码不抛错、不触发无效滚动、正文正常展示
+    atEntry("/blog/b#%E0%A4%A");
+    await settle(() => inflight.get("b")!.resolve('<h2 id="正常章节">正常章节</h2>'));
+    expect(screen.getByRole("heading", { name: "正常章节" })).toBeInTheDocument();
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+  });
+
+  it("紧凑视口下展开目录后点开正文配图灯箱，窄屏目录弹层自动收起", async () => {
+    const prevMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn((query: string) => ({
+      matches: query === "(max-width: 1199px)",
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      atEntry("/blog/a");
+      await settle(() =>
+        inflight.get("a")!.resolve(
+          '<h2 id="图解章节">图解章节</h2><figure class="note-figure"><img alt="架构图" src="/arch.webp"></figure>',
+        ),
+      );
+
+      const toggleBtn = screen.getByRole("button", { name: /目录/ });
+      fireEvent.click(toggleBtn);
+      expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
+
+      fireEvent.click(screen.getByAltText("架构图"));
+      expect(screen.getByRole("dialog", { name: "架构图" })).toBeInTheDocument();
+      expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  it("Note.css 定义高于 global.css h2[id] 权重的响应式 scroll-margin-top 与 >=1200px 主列防溢出规则", () => {
+    const css = readFileSync(resolve(__dirname, "./Note.css"), "utf8");
+    expect(css).toMatch(
+      /\.note-layout\s+\.note-body\s+h2[\s\S]*?scroll-margin-top:\s*calc\(var\(--site-header-h\)\s*\+\s*24px\)/,
+    );
+    expect(css).toMatch(
+      /@media\s*\(max-width:\s*1199px\)[\s\S]*?\.note-layout--with-toc\s+\.note-body\s+h2[\s\S]*?scroll-margin-top:\s*calc\(var\(--site-header-h\)\s*\+\s*var\(--note-toc-mobile-h\)\s*\+\s*24px\)/,
+    );
+    expect(css).toMatch(
+      /@media\s*\(min-width:\s*1200px\)[\s\S]*?\.note-layout--with-toc\s*>\s*\.note\s*\{[\s\S]*?width:\s*100%[\s\S]*?max-width:\s*720px/,
+    );
   });
 });
