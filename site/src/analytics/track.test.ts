@@ -125,6 +125,9 @@ describe("analytics/track", () => {
     expect(normalizePath("/viewer%2F")).toBe("/viewer%2f");
     expect(normalizePath("/Workshop/TokenSig/")).toBe("/workshop/tokensig");
     expect(normalizePath("/Creation/Online/")).toBe("/creation/online");
+    expect(normalizePath("/Creation/Harness-Study/")).toBe(
+      "/creation/harness-study",
+    );
     expect(normalizePath("/Blog/Demo_Post-1/")).toBe("/blog/Demo_Post-1");
     expect(normalizePath("/Creation/up-to-the-moon/")).toBe(
       "/creation/up-to-the-moon",
@@ -163,6 +166,7 @@ describe("analytics/track", () => {
       "/viewer%2F",
       "/Workshop/TokenSig/",
       "/Creation/Online/",
+      "/Creation/Harness-Study/",
       ...notes.map((n) => `/blog/${n.slug}`),
       ...CREATION_WORKS.map((w) => `/creation/${w.slug}`),
       ...CREATION_WORKS.map((w) => `/Creation/${w.slug.toUpperCase()}`),

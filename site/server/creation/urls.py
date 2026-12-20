@@ -6,6 +6,8 @@ from django.urls import path
 
 from creation.views import (
     session_detail_view,
+    session_report_meta_view,
+    session_report_view,
     session_steps_view,
     session_unlock_view,
     sessions_list_view,
@@ -25,6 +27,16 @@ urlpatterns = [
         "sessions/<str:slug>/unlock/",
         session_unlock_view,
         name="creation-session-unlock",
+    ),
+    path(
+        "sessions/<str:slug>/report/",
+        session_report_view,
+        name="creation-session-report",
+    ),
+    path(
+        "sessions/<str:slug>/report/meta/",
+        session_report_meta_view,
+        name="creation-session-report-meta",
     ),
     path("sync/cursor/", sync_cursor_view, name="creation-sync-cursor"),
     path("sync/", sync_ingest_view, name="creation-sync"),

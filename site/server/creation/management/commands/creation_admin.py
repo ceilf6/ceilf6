@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -22,10 +24,17 @@ from creation.models import (
     CreationSyncToken,
     SyncedSession,
     SyncedSessionAccess,
+    SyncedSessionReport,
     SyncedSessionTombstone,
     validate_session_slug,
 )
+from creation.reports import (
+    ENVELOPE_KEYS,
+    soft_delete_session_report_in_transaction,
+    upsert_session_report_in_transaction,
+)
 from creation.services import (
+    SyncRejectError,
     delete_sessions_with_tombstone,
     generate_passcode,
     generate_sync_token,
@@ -163,6 +172,31 @@ class Command(BaseCommand):
             help="Skip automatic passcode rotation on passcode-protected sessions.",
         )
 
+        # 7. upsert-report
+        rep_up_p = subparsers.add_parser(
+            "upsert-report",
+            help="Validate and atomically persist a protected study report JSON (envelope or raw report with explicit binding flags).",
+        )
+        rep_up_p.add_argument("--slug", type=str, required=True, help="Target session slug.")
+        rep_up_p.add_argument(
+            "--file",
+            type=str,
+            required=True,
+            help="Path to report JSON file, or '-' to read UTF-8 JSON from stdin.",
+        )
+        rep_up_p.add_argument("--source-tool", type=str, default=None, help="Expected source_tool (required if file is raw report JSON).")
+        rep_up_p.add_argument("--source-id", type=str, default=None, help="Expected source_session_id (required if file is raw report JSON).")
+        rep_up_p.add_argument("--expected-generation", type=str, default=None, help="Expected 16-hex session generation (required if file is raw report JSON).")
+        rep_up_p.add_argument("--expected-delete-epoch", type=int, default=None, help="Expected delete_epoch watermark (defaults to 0 when omitted on raw report JSON).")
+        rep_up_p.add_argument("--revision", type=int, default=None, help="Monotonic reportRevision (required if file is raw report JSON).")
+
+        # 8. delete-report
+        rep_del_p = subparsers.add_parser(
+            "delete-report",
+            help="Withdraw a session's study report while preserving revision floor and incrementing delete_epoch.",
+        )
+        rep_del_p.add_argument("--slug", type=str, required=True, help="Target session slug.")
+
     def _add_common_session_args(
         self,
         parser: CommandParser,
@@ -288,6 +322,10 @@ class Command(BaseCommand):
             self._handle_provision_viewer(options)
         elif sub == "revoke-viewer":
             self._handle_revoke_viewer(options)
+        elif sub == "upsert-report":
+            self._handle_upsert_report(options)
+        elif sub == "delete-report":
+            self._handle_delete_report(options)
         else:  # pragma: no cover
             raise CommandError(f"Unknown subcommand: {sub}")
 
@@ -433,7 +471,10 @@ class Command(BaseCommand):
                 existing.save()
 
                 if access_mode == "public":
-                    set_session_passcode(existing, make_public=True)
+                    try:
+                        set_session_passcode(existing, make_public=True)
+                    except ValidationError as exc:
+                        raise CommandError(exc.messages[0]) from exc
                 elif access_mode == "passcode":
                     set_session_passcode(existing, raw_passcode=raw_passcode)
                 session = existing
@@ -485,6 +526,7 @@ class Command(BaseCommand):
             inherit_sort = old_row.sort_order if old_row is not None else 0
 
             if old_row is not None:
+                SyncedSessionReport.objects.filter(session_id=old_row.pk).delete()
                 old_row.delete()
             SyncedSessionTombstone.objects.filter(slug=slug).delete()
 
@@ -657,3 +699,85 @@ class Command(BaseCommand):
         )
         if rotated_passcode:
             self.stderr.write(f"Generated passcode (shown once): {rotated_passcode}")
+
+    def _handle_upsert_report(self, options: dict[str, Any]) -> None:
+        slug = _validate_cli_slug(options.get("slug"))
+        file_arg = (options.get("file") or "").strip()
+        if not file_arg:
+            raise CommandError("--file is required.")
+
+        try:
+            if file_arg == "-":
+                stream = getattr(self, "stdin", None) or sys.stdin
+                raw_text = stream.read()
+            else:
+                raw_text = Path(file_arg).read_text(encoding="utf-8")
+            parsed = json.loads(raw_text)
+        except (OSError, ValueError) as exc:
+            raise CommandError(f"Failed to read valid UTF-8 JSON from {file_arg!r}: {exc}") from exc
+
+        if not isinstance(parsed, dict):
+            raise CommandError("Report input must be a JSON object.")
+
+        if set(parsed.keys()) == ENVELOPE_KEYS:
+            envelope = dict(parsed)
+            if options.get("source_tool") is not None:
+                envelope["sourceTool"] = options["source_tool"].strip()
+            if options.get("source_id") is not None:
+                envelope["sourceSessionId"] = options["source_id"].strip()
+            if options.get("expected_generation") is not None:
+                envelope["expectedGeneration"] = options["expected_generation"].strip()
+            if options.get("expected_delete_epoch") is not None:
+                envelope["expectedDeleteEpoch"] = options["expected_delete_epoch"]
+            if options.get("revision") is not None:
+                envelope["reportRevision"] = options["revision"]
+        else:
+            if (
+                options.get("source_tool") is None
+                or options.get("source_id") is None
+                or options.get("expected_generation") is None
+                or options.get("revision") is None
+            ):
+                raise CommandError(
+                    "Raw StudyReportV1 input requires --source-tool, --source-id, "
+                    "--expected-generation, and --revision (or pass a full wire envelope JSON)."
+                )
+            envelope = {
+                "sourceTool": options["source_tool"].strip(),
+                "sourceSessionId": options["source_id"].strip(),
+                "expectedGeneration": options["expected_generation"].strip(),
+                "expectedDeleteEpoch": (
+                    options["expected_delete_epoch"]
+                    if options.get("expected_delete_epoch") is not None
+                    else 0
+                ),
+                "reportRevision": options["revision"],
+                "report": parsed,
+            }
+
+        try:
+            res = upsert_session_report_in_transaction(slug=slug, envelope=envelope)
+        except SyncRejectError as exc:
+            raise CommandError(f"[{exc.code}] {exc.message}") from exc
+
+        self.stdout.write(
+            self.style.SUCCESS(
+                f"Upserted study report slug={res['slug']!r} generation={res['generation']} "
+                f"revision={res['reportRevision']} delete_epoch={res['deleteEpoch']}."
+            )
+        )
+
+    def _handle_delete_report(self, options: dict[str, Any]) -> None:
+        slug = _validate_cli_slug(options.get("slug"))
+        try:
+            res = soft_delete_session_report_in_transaction(slug=slug)
+        except ValidationError as exc:
+            raise CommandError(exc.messages[0]) from exc
+
+        self.stdout.write(
+            self.style.SUCCESS(
+                f"Withdrew study report slug={res['slug']!r} "
+                f"(had_active={res['hadActiveReport']}, revision_floor={res['reportRevision']}, "
+                f"delete_epoch={res['deleteEpoch']})."
+            )
+        )

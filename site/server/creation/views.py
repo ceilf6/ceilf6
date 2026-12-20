@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -24,6 +25,13 @@ from creation.ratelimit import (
     consume_sync_ip_rate_limit,
     consume_sync_token_rate_limit,
     consume_unlock_rate_limit,
+)
+from creation.reports import (
+    decode_report_request_body,
+    get_report_meta_in_transaction,
+    read_active_report_row_for_unlocked_session,
+    serialize_report_row,
+    upsert_session_report_in_transaction,
 )
 from creation.services import (
     GENERATION_HEX_RE,
@@ -672,3 +680,107 @@ def sync_ingest_view(request: HttpRequest) -> HttpResponse:
         return json_no_store(exc.to_payload(), status=exc.status)
 
     return json_no_store(result, status=200)
+
+
+@csrf_exempt
+def session_report_meta_view(request: HttpRequest, slug: str) -> HttpResponse:
+    """Source-bound Bearer metadata pre-flight query for study report publishers."""
+    if is_creation_disabled():
+        return _service_unavailable_response()
+    if request.method != "GET":
+        return _method_not_allowed_response("GET")
+
+    _, auth_err = _authenticate_sync_request(request)
+    if auth_err is not None:
+        return auth_err
+
+    try:
+        payload = get_report_meta_in_transaction(
+            slug=slug,
+            raw_source_tool=request.GET.get("source_tool"),
+            raw_source_session_id=request.GET.get("source_session_id"),
+        )
+    except SyncRejectError as exc:
+        return json_no_store(exc.to_payload(), status=exc.status)
+
+    return json_no_store(payload, status=200)
+
+
+@csrf_exempt
+def session_report_view(request: HttpRequest, slug: str) -> HttpResponse:
+    """Visitor GET (sharing session unlock state) and machine Bearer POST for study reports."""
+    if is_creation_disabled():
+        return _service_unavailable_response()
+
+    if request.method == "GET":
+        # Default SQLite runs BEGIN IMMEDIATE on atomic(), serializing concurrent
+        # passcode rotations / report uploads so visibility, access, and report row
+        # come from one consistent DB snapshot; JSON parsing runs outside the lock.
+        with transaction.atomic():
+            session, err_res = get_visible_session_or_404(request, slug)
+            if err_res is not None or session is None:
+                return err_res  # type: ignore[return-value]
+
+            unlocked, unlock_method = resolve_session_access(request, session)
+            if not unlocked:
+                locked_card = serialize_public_session_card(
+                    session,
+                    request=request,
+                    access_override=(False, None),
+                )
+                return json_no_store(
+                    {
+                        "session": locked_card,
+                        "report": None,
+                        "reportMeta": None,
+                    },
+                    status=200,
+                )
+
+            unlocked_session = serialize_unlocked_session(
+                session,
+                request=request,
+                unlock_method=unlock_method,
+            )
+            report_row = read_active_report_row_for_unlocked_session(session)
+
+        report_payload, report_meta = serialize_report_row(session, report_row)
+        return json_no_store(
+            {
+                "session": unlocked_session,
+                "report": report_payload,
+                "reportMeta": report_meta,
+            },
+            status=200,
+        )
+
+    if request.method == "POST":
+        digest, auth_err = _authenticate_sync_request(request)
+        if auth_err is not None or digest is None:
+            return auth_err  # type: ignore[return-value]
+
+        if not _is_json_content_type(request):
+            return json_no_store(
+                {
+                    "error": "invalid_payload",
+                    "message": "报告上传请求须使用 application/json 格式。",
+                },
+                status=400,
+            )
+
+        try:
+            envelope = decode_report_request_body(
+                request.body,
+                request.META.get("HTTP_CONTENT_ENCODING"),
+            )
+            result = upsert_session_report_in_transaction(
+                slug=slug,
+                envelope=envelope,
+                token_hash=digest,
+            )
+        except SyncRejectError as exc:
+            return json_no_store(exc.to_payload(), status=exc.status)
+
+        return json_no_store(result, status=200)
+
+    return _method_not_allowed_response("GET, POST")

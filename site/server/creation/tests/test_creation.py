@@ -86,7 +86,7 @@ def _sample_runtime(
 ) -> dict[str, object]:
     return {
         "runtimeUpdatedNs": ns,
-        "workspaceLabel": "~/Desktop/workspace/paper",
+        "workspaceLabel": "~/Desktop/workspace/demo-project",
         "gitBranch": branch,
         "activeModel": model,
         "reportedState": state,
@@ -744,8 +744,8 @@ class CreationAccessControlKillSwitchAndCliTests(TestCase):
             title="Agent harness 研究",
             subtitle="实时实验记录",
             source_tool="agy",
-            source_session_id="128f6015-362e-4fdc-8f03-1a78a790ceb8",
-            workspace_label="~/Desktop/workspace/paper",
+            source_session_id="00000000-0000-0000-0000-000000000001",
+            workspace_label="~/Desktop/workspace/demo-project",
             git_branch="main",
             active_model="gemini-4-carbon-high",
             reported_state="running",

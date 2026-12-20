@@ -48,6 +48,8 @@ describe("routePaths", () => {
       "/creation",
       "/creation/",
       "/Creation/Online",
+      "/creation/harness-study",
+      "/Creation/Harness-Study/",
       "/creation/online/harness-study",
       "/creation/online/harness-study/",
       "/creation/up-to-the-moon",
@@ -59,6 +61,7 @@ describe("routePaths", () => {
     expect(isCreationWorkPath("/creation/up-to-the-moon")).toBe(true);
     expect(isCreationWorkPath("/Creation/Up-To-The-Moon/")).toBe(true);
     expect(isCreationWorkPath("/creation/online")).toBe(false);
+    expect(isCreationWorkPath("/creation/harness-study")).toBe(false);
     expect(isCreationWorkPath("/creation/other")).toBe(false);
 
     for (const p of ["/", "/creation/other", "/creation/online/a/b", "/blog"]) {
@@ -83,6 +86,7 @@ describe("装饰相关路由判断", () => {
       "/",
       "/creation",
       "/creation/online",
+      "/creation/harness-study",
       "/creation/online/harness-study",
       "/creation/up-to-the-moon",
       "/Creation/Up-To-The-Moon/",

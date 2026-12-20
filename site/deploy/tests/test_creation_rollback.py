@@ -74,13 +74,48 @@ class CreationRollbackTests(unittest.TestCase):
             cfg, staged_server=staged_v1, release_id="v1-no-creation"
         )
 
-        # 2. Deploy current release with creation (db_constraint=False on SyncedSessionAccess.user)
+        # 2. Deploy current release with creation (0001_initial + 0002_syncedsessionreport, db_constraint=False)
         staged_v2 = sbx.clone_staged_server("v2-with-creation")
         remote_server.deploy_release(
             cfg, staged_server=staged_v2, release_id="v2-with-creation"
         )
 
-        # Code-only rollback to v1 MUST succeed without --restore-db!
+        # Populate a SyncedSession + SyncedSessionReport row in live SQLite DB before code-only rollback!
+        import sqlite3
+
+        db_file = sbx.var_dir / "db.sqlite3"
+        with sqlite3.connect(str(db_file)) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO creation_syncedsession (
+                    slug, generation, auth_nonce, title, subtitle, source_tool,
+                    source_session_id, workspace_label, git_branch, active_model,
+                    reported_state, agent_count, running_tasks_json, omitted_task_count,
+                    runtime_updated_ns, step_count, max_step_index, ack_step_index,
+                    max_source_updated_ns, current_revision, is_published, is_listed,
+                    requires_passcode, passcode_hash, passcode_version, sort_order,
+                    created_at, updated_at
+                ) VALUES (
+                    'rollback-demo', '0123456789abcdef', 'fedcba9876543210fedcba9876543210',
+                    'Demo', '', 'agy', 'sess-1', '', 'main', '', 'idle', 0, '[]', 0,
+                    0, 0, -1, -1, 0, 0, 1, 1, 1, 'pbkdf2_sha256$1$a$b', 1, 0,
+                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                )
+                """
+            )
+            sess_pk = cur.lastrowid
+            conn.execute(
+                """
+                INSERT INTO creation_syncedsessionreport (
+                    session_id, session_generation, report_revision, delete_epoch,
+                    is_deleted, report_json, updated_at
+                ) VALUES (?, '0123456789abcdef', 1, 0, 0, '{}', '2026-01-01T00:00:00Z')
+                """,
+                [sess_pk],
+            )
+            conn.commit()
+
+        # Code-only rollback to v1 (pre-creation) MUST succeed without --restore-db!
         remote_server.rollback_release(cfg, to_release="v1-no-creation")
         self.assertEqual(
             (sbx.app_root / "current").resolve(),

@@ -15,6 +15,7 @@ from creation.models import (
     CreationSyncToken,
     SyncedSession,
     SyncedSessionAccess,
+    SyncedSessionReport,
     SyncedSessionStep,
     SyncedSessionTombstone,
     validate_session_slug,
@@ -120,6 +121,20 @@ class SyncedSessionAdminForm(forms.ModelForm):
                 raise ValidationError(
                     "新建受保护会话时必须填写初始授权码，或勾选“清空口令并设为公开可读”。"
                 )
+        else:
+            wants_public = clear_passcode or not bool(
+                cleaned.get("requires_passcode", True)
+            )
+            if (
+                wants_public
+                and SyncedSessionReport.objects.filter(
+                    session_id=self.instance.pk,
+                    is_deleted=False,
+                ).exists()
+            ):
+                raise ValidationError(
+                    "该会话关联了受保护的研究看板报告，禁止直接设为公开可读；请先执行 delete-report 撤下报告。"
+                )
         return cleaned
 
 
@@ -185,8 +200,20 @@ class SyncedSessionAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
                     set_session_passcode(obj, raw_passcode=new_passcode)
                 super().save_model(request, obj, form, change)
             else:
+                was_protected = (
+                    SyncedSession.objects.select_for_update()
+                    .filter(pk=obj.pk)
+                    .values_list("requires_passcode", flat=True)
+                    .first()
+                )
+                transitioning_to_public = clear_passcode or (
+                    bool(was_protected) and not bool(obj.requires_passcode)
+                )
+                if transitioning_to_public:
+                    # Restore flag before super().save_model so set_session_passcode owns the locked transition & version bump
+                    obj.requires_passcode = True
                 super().save_model(request, obj, form, change)
-                if clear_passcode:
+                if transitioning_to_public:
                     set_session_passcode(obj, make_public=True)
                 elif new_passcode:
                     set_session_passcode(obj, raw_passcode=new_passcode)

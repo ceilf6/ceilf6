@@ -1,0 +1,322 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-01-15T12:00:00Z",
+  "computeUnit": "ComputeUnits",
+  "overview": {
+    "badge": "SYNTHETIC · STAGE REPORT",
+    "title": "Synthetic Multi-Module Study Portal Fixture",
+    "question": "How do synthetic mechanism layers affect sequential completion and retention across synthetic model scales?",
+    "spine": [
+      {
+        "id": "Spine-1",
+        "step": "Stage 1 · Baseline",
+        "title": "Direct Output vs Single-Loop Repair",
+        "summary": "Measure baseline sequential pass rate and single-agent runtime error recovery."
+      },
+      {
+        "id": "Spine-2",
+        "step": "Stage 2 · Coordination",
+        "title": "Task Decomposition & Review",
+        "summary": "Compare sliced execution and independent review under matched repair constraints."
+      }
+    ],
+    "stats": [
+      {
+        "id": "Stat-1",
+        "label": "Completed Runs",
+        "value": "360",
+        "hint": "Synthetic test matrix",
+        "tone": "positive"
+      },
+      {
+        "id": "Stat-2",
+        "label": "Peak Score",
+        "value": "42.50%",
+        "hint": "Scale-S2 + Cond-C1",
+        "tone": "neutral"
+      }
+    ]
+  },
+  "metrics": [
+    {
+      "key": "Metric-M1",
+      "label": "Primary Sequential Score",
+      "shortLabel": "Primary Score",
+      "description": "Primary synthetic sequential pass percentage.",
+      "unit": "%",
+      "precision": 2,
+      "minDomain": 0,
+      "maxDomain": 60,
+      "higherIsBetter": true
+    },
+    {
+      "key": "Metric-M2",
+      "label": "Sparse Auxiliary Ratio",
+      "shortLabel": "Sparse Ratio",
+      "description": "Optional sparse metric omitted on Scale-S3 to test non-imputation.",
+      "unit": "%",
+      "precision": 1,
+      "minDomain": 0,
+      "maxDomain": 100,
+      "higherIsBetter": false
+    },
+    {
+      "key": "Metric-Empty",
+      "label": "Unpopulated Metric",
+      "shortLabel": "Empty Metric",
+      "description": "Metric intentionally absent on all cells to test empty chart fallback.",
+      "unit": "pt",
+      "precision": 1,
+      "minDomain": null,
+      "maxDomain": null,
+      "higherIsBetter": true
+    }
+  ],
+  "scales": [
+    { "id": "Scale-S1", "label": "S1-Small", "archTag": "Dense", "order": 1 },
+    { "id": "Scale-S2", "label": "S2-Medium", "archTag": "Dense", "order": 2 },
+    { "id": "Scale-S3", "label": "S3-Sparse", "archTag": "Sparse", "order": 3 }
+  ],
+  "conditions": [
+    {
+      "id": "Cond-C0",
+      "shortLabel": "Base(C0)",
+      "label": "Baseline Direct Generation (C0)",
+      "description": "Single pass without repair loop.",
+      "category": "baseline",
+      "inMainChart": true
+    },
+    {
+      "id": "Cond-C1",
+      "shortLabel": "Repair(C1)",
+      "label": "Single-Agent Runtime Repair (C1)",
+      "description": "Single agent with runtime error feedback.",
+      "category": "single",
+      "inMainChart": true
+    },
+    {
+      "id": "Cond-C2",
+      "shortLabel": "Multi(C2)",
+      "label": "Multi-Agent Sliced Coordination (C2)",
+      "description": "Task slicing plus review pass.",
+      "category": "multi",
+      "inMainChart": true
+    },
+    {
+      "id": "Cond-Abl",
+      "shortLabel": "Ablation",
+      "label": "Orthogonal Ablation (Abl)",
+      "description": "Review without task slicing.",
+      "category": "ablation",
+      "inMainChart": false
+    }
+  ],
+  "zones": [
+    {
+      "id": "Zone-Z1",
+      "fromScaleId": "Scale-S1",
+      "toScaleId": "Scale-S1",
+      "label": "Zone 1 · Gain Band",
+      "summary": "Slicing reduces synthetic redundancy.",
+      "tone": "positive"
+    },
+    {
+      "id": "Zone-Z2",
+      "fromScaleId": "Scale-S2",
+      "toScaleId": "Scale-S3",
+      "label": "Zone 2 · Overhead Band",
+      "summary": "Uncoordinated slicing adds interface drift.",
+      "tone": "warning"
+    }
+  ],
+  "cells": [
+    {
+      "scaleId": "Scale-S1",
+      "conditionId": "Cond-C0",
+      "sampleCount": 30,
+      "compute": 0.5,
+      "values": { "Metric-M1": 12.0, "Metric-M2": 48.5 },
+      "stdDevs": { "Metric-M1": 1.1 },
+      "note": "",
+      "tone": "neutral"
+    },
+    {
+      "scaleId": "Scale-S1",
+      "conditionId": "Cond-C1",
+      "sampleCount": 30,
+      "compute": 1.0,
+      "values": { "Metric-M1": 18.5, "Metric-M2": 46.0 },
+      "stdDevs": { "Metric-M1": 1.4 },
+      "note": "",
+      "tone": "neutral"
+    },
+    {
+      "scaleId": "Scale-S1",
+      "conditionId": "Cond-C2",
+      "sampleCount": 30,
+      "compute": 2.4,
+      "values": { "Metric-M1": 26.0, "Metric-M2": 33.2 },
+      "stdDevs": { "Metric-M1": 1.5 },
+      "note": "Synthetic positive gain on S1",
+      "tone": "positive"
+    },
+    {
+      "scaleId": "Scale-S2",
+      "conditionId": "Cond-C0",
+      "sampleCount": 30,
+      "compute": 2.0,
+      "values": { "Metric-M1": 31.0, "Metric-M2": 30.0 },
+      "stdDevs": { "Metric-M1": 1.2 },
+      "note": "",
+      "tone": "neutral"
+    },
+    {
+      "scaleId": "Scale-S2",
+      "conditionId": "Cond-C1",
+      "sampleCount": 30,
+      "compute": 3.2,
+      "values": { "Metric-M1": 42.5, "Metric-M2": 28.4 },
+      "stdDevs": { "Metric-M1": 1.8 },
+      "note": "Synthetic cost-effective peak",
+      "tone": "positive"
+    },
+    {
+      "scaleId": "Scale-S2",
+      "conditionId": "Cond-C2",
+      "sampleCount": 30,
+      "compute": 9.6,
+      "values": { "Metric-M1": 29.0, "Metric-M2": 34.0 },
+      "stdDevs": { "Metric-M1": 1.6 },
+      "note": "Synthetic coordination regression",
+      "tone": "warning"
+    },
+    {
+      "scaleId": "Scale-S2",
+      "conditionId": "Cond-Abl",
+      "sampleCount": 30,
+      "compute": 6.5,
+      "values": { "Metric-M1": 27.5 },
+      "stdDevs": {},
+      "note": "Ablation row",
+      "tone": "warning"
+    },
+    {
+      "scaleId": "Scale-S3",
+      "conditionId": "Cond-C0",
+      "sampleCount": 30,
+      "compute": 0.8,
+      "values": { "Metric-M1": 35.0 },
+      "stdDevs": { "Metric-M1": 2.0 },
+      "note": "Sparse cell omitting Metric-M2",
+      "tone": "positive"
+    }
+  ],
+  "frontierCallouts": [
+    {
+      "id": "Callout-1",
+      "scaleId": "Scale-S2",
+      "conditionId": "Cond-C1",
+      "badge": "Frontier Peak",
+      "text": "Scale-S2 + Cond-C1 achieves highest primary score.",
+      "tone": "positive"
+    },
+    {
+      "id": "Callout-Sparse",
+      "scaleId": "Scale-S3",
+      "conditionId": "Cond-C0",
+      "badge": "Sparse Point",
+      "text": "Visible on Metric-M1, hidden on Metric-M2 because Metric-M2 is absent.",
+      "tone": "neutral"
+    }
+  ],
+  "comparisonGroups": [
+    {
+      "id": "Comp-1",
+      "tag": "Ablation A",
+      "title": "Synthetic Orthogonal Check",
+      "question": "Does review help without task slicing?",
+      "takeaway": "Review without slicing reduces score in synthetic fixture.",
+      "tone": "warning",
+      "columns": ["Configuration", "Primary Score", "Compute"],
+      "rows": [
+        {
+          "id": "Row-1",
+          "cells": ["Scale-S2 · Cond-C1", "42.50%", "3.20 ComputeUnits"],
+          "tone": "positive"
+        },
+        {
+          "id": "Row-2",
+          "cells": ["Scale-S2 · Cond-Abl", "27.50%", "6.50 ComputeUnits"],
+          "tone": "warning"
+        }
+      ]
+    }
+  ],
+  "qualityAudit": {
+    "title": "Synthetic Multi-Dimension Quality Audit",
+    "summary": "Probed dimensions improve while unprobed dimensions remain flat.",
+    "dimensions": [
+      { "key": "Dim-Probed", "label": "Runtime Clean Rate (Probed)", "probed": true },
+      { "key": "Dim-Unprobed", "label": "Viewport Fit Rate (Unprobed)", "probed": false }
+    ],
+    "rows": [
+      {
+        "id": "Audit-1",
+        "label": "Scale-S2 · Cond-C0",
+        "tag": "Baseline",
+        "scores": { "Dim-Probed": 55.0, "Dim-Unprobed": 72.0 }
+      },
+      {
+        "id": "Audit-2",
+        "label": "Scale-S2 · Cond-C1",
+        "tag": "Repaired",
+        "scores": { "Dim-Probed": 82.0, "Dim-Unprobed": 72.5 }
+      }
+    ]
+  },
+  "findings": [
+    {
+      "id": "Finding-1",
+      "tag": "Finding 1",
+      "title": "Runtime Repair Improves Cost Efficiency",
+      "phenomenon": "Scale-S2 + Cond-C1 rises from 31.0% to 42.5%.",
+      "cause": "Runtime signals catch deterministic integration faults.",
+      "conclusion": "Single-agent feedback establishes a strong baseline.",
+      "tone": "positive"
+    }
+  ],
+  "nextDirections": [
+    {
+      "id": "Dir-1",
+      "tag": "Candidate 1",
+      "title": "Shared Interface Contracts",
+      "budgetEstimate": "~50 units",
+      "question": "Can frozen interface contracts prevent cross-module drift?",
+      "design": "Compare Cond-C2 with and without frozen contract headers.",
+      "expectedSignal": "Reduced cross-step regressions on Scale-S2.",
+      "tone": "positive"
+    }
+  ],
+  "feedbackTimeline": [
+    {
+      "id": "Fb-1",
+      "date": "2026-01-10",
+      "stage": "Initial Review",
+      "summary": "Confirmed strict separation between runtime probes and offline grading.",
+      "impact": "Locked isolation boundary across all conditions."
+    }
+  ],
+  "milestones": [
+    {
+      "id": "Ms-1",
+      "date": "2026-01-15",
+      "badge": "Stage 1",
+      "title": "Completed Synthetic Matrix",
+      "summary": "Finished all synthetic baseline and ablation cells.",
+      "highlights": [
+        "Verified single-agent runtime repair gains",
+        "Identified scale-dependent coordination threshold"
+      ]
+    }
+  ]
+}

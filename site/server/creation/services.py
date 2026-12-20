@@ -31,6 +31,7 @@ from creation.models import (
     CreationSyncToken,
     SyncedSession,
     SyncedSessionAccess,
+    SyncedSessionReport,
     SyncedSessionStep,
     SyncedSessionTombstone,
     generate_session_auth_nonce,
@@ -231,6 +232,13 @@ def set_session_passcode(
 
     with transaction.atomic():
         locked = SyncedSession.objects.select_for_update().get(pk=session.pk)
+        if make_public and SyncedSessionReport.objects.filter(
+            session_id=locked.pk,
+            is_deleted=False,
+        ).exists():
+            raise ValidationError(
+                "该会话关联了受保护的研究看板报告，禁止直接切换为公开模式；请先执行 delete-report 撤下报告。"
+            )
         locked.requires_passcode = next_requires
         locked.passcode_hash = next_hash
         locked.passcode_version += 1
@@ -260,6 +268,7 @@ def delete_sessions_with_tombstone(sessions: Iterable[SyncedSession]) -> list[st
             if sess.pk is not None:
                 pks.append(sess.pk)
         if pks:
+            SyncedSessionReport.objects.filter(session_id__in=pks).delete()
             SyncedSession.objects.filter(pk__in=pks).delete()
         now = timezone.now()
         for slug in deleted_slugs:

@@ -39,8 +39,8 @@ describe("SessionMarkdown 运行时安全渲染器", () => {
   it("链接协议白名单：放行 http/https 外链，file/conversation 转为只读胶囊，javascript/data 降级为纯文本", () => {
     const md = [
       "[论文页面](https://www.wangjinghong.com/creation)",
-      "[设计文档](file:///Users/demo/paper/docs/adr/0013.md#L10)",
-      "[子代理会话](conversation://128f6015-362e-4fdc-8f03-1a78a790ceb8)",
+      "[设计文档](file:///Users/demo/project/docs/adr/0013.md#L10)",
+      "[子代理会话](conversation://00000000-0000-0000-0000-000000000001)",
       "[恶意脚本](javascript:alert(document.cookie))",
       "[恶意Data](data:text/html,<script>alert(1)</script>)",
     ].join(" · ");

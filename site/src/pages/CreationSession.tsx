@@ -1107,26 +1107,42 @@ export default function CreationSession() {
             <Link to="/creation/online" className="creation-session-back">
               ← 返回会话列表
             </Link>
-            {unlockedSession && !serviceUnavailable && (
+            {(slug === "harness-study" ||
+              (unlockedSession && !serviceUnavailable)) && (
               <div className="creation-session-nav-actions">
-                <button
-                  type="button"
-                  className={`creation-session-action-btn${
-                    viewMode === "full" ? " is-active" : ""
-                  }`}
-                  aria-pressed={viewMode === "full"}
-                  data-testid="creation-view-mode-toggle"
-                  onClick={handleToggleViewMode}
-                >
-                  {viewMode === "full" ? "● 完整轨迹（切回纯对话）" : "查看完整轨迹"}
-                </button>
-                <button
-                  type="button"
-                  className="creation-session-action-btn"
-                  onClick={() => void runIncrementalPoll()}
-                >
-                  ↻ 立即拉取更新
-                </button>
+                {slug === "harness-study" && (
+                  <Link
+                    to="/creation/harness-study"
+                    className="creation-session-action-btn"
+                    data-testid="creation-to-harness-report-link"
+                  >
+                    实验数据看板 →
+                  </Link>
+                )}
+                {unlockedSession && !serviceUnavailable && (
+                  <>
+                    <button
+                      type="button"
+                      className={`creation-session-action-btn${
+                        viewMode === "full" ? " is-active" : ""
+                      }`}
+                      aria-pressed={viewMode === "full"}
+                      data-testid="creation-view-mode-toggle"
+                      onClick={handleToggleViewMode}
+                    >
+                      {viewMode === "full"
+                        ? "● 完整轨迹（切回纯对话）"
+                        : "查看完整轨迹"}
+                    </button>
+                    <button
+                      type="button"
+                      className="creation-session-action-btn"
+                      onClick={() => void runIncrementalPoll()}
+                    >
+                      ↻ 立即拉取更新
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>

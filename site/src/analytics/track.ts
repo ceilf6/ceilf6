@@ -21,6 +21,7 @@ export const STATIC_WHITELIST_PATHS: ReadonlySet<string> = new Set([
   "/workshop/tokensig",
   "/creation",
   "/creation/online",
+  "/creation/harness-study",
 ]);
 
 const NOTE_SLUG_SET: ReadonlySet<string> = new Set(notes.map((n) => n.slug));
@@ -125,8 +126,9 @@ export function normalizePath(rawPath: string): string {
       return `/blog/${second}`;
     }
     if (first === "creation") {
-      if (second.toLowerCase() === "online") {
-        return "/creation/online";
+      const secondLower = second.toLowerCase();
+      if (secondLower === "online" || secondLower === "harness-study") {
+        return `/creation/${secondLower}`;
       }
       const canonicalWork = getCreationWorkBySlug(second);
       return `/creation/${canonicalWork ? canonicalWork.slug : second}`;
