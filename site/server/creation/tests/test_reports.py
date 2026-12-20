@@ -865,3 +865,67 @@ class StudyReportEndpointsAndLifecycleTests(TestCase):
             instance=pub_sess,
         )
         self.assertFalse(pub_form.is_valid())
+
+        # 4. Grant-only protected session (`requires_passcode=True, passcode_hash=""`, as auto-created by sync daemon)
+        #    MUST be editable in Admin (e.g., updating title/is_published) without requiring a new passcode!
+        grant_only = SyncedSession.objects.create(
+            slug="grant-only-demo",
+            title="Auto Created Daemon Session",
+            subtitle="",
+            source_tool="agy",
+            source_session_id="00000000-0000-0000-0000-000000000088",
+            is_published=False,
+            is_listed=False,
+            requires_passcode=True,
+            passcode_hash="",
+        )
+        orig_grant_ver = grant_only.passcode_version
+        res_grant_edit = self.client.post(
+            f"/admin/creation/syncedsession/{grant_only.pk}/change/",
+            data={
+                "title": "Published Grant-Only Session",
+                "subtitle": "仅授权账号可读",
+                "workspace_label": "",
+                "git_branch": "main",
+                "active_model": "",
+                "reported_state": "idle",
+                "agent_count": "0",
+                "running_tasks_json": "[]",
+                "omitted_task_count": "0",
+                "sort_order": "2",
+                "is_published": "on",
+                "is_listed": "on",
+                "requires_passcode": "on",
+                "new_passcode": "",
+                "_save": "Save",
+            },
+        )
+        self.assertEqual(res_grant_edit.status_code, 302)
+        grant_only.refresh_from_db()
+        self.assertEqual(grant_only.title, "Published Grant-Only Session")
+        self.assertTrue(grant_only.is_published)
+        self.assertTrue(grant_only.requires_passcode)
+        self.assertEqual(grant_only.passcode_hash, "")
+        self.assertEqual(grant_only.passcode_version, orig_grant_ver)
+
+        # 5. Huge integers (`10**309`) in compute / values / stdDevs / scores / minDomain return 400 invalid_report_schema (no 500 OverflowError!)
+        huge = 10**309
+        for mutator in (
+            lambda r: r["cells"][0].__setitem__("compute", huge),
+            lambda r: r["cells"][0]["values"].__setitem__("Metric-M1", huge),
+            lambda r: r["cells"][0]["stdDevs"].__setitem__("Metric-M1", huge),
+            lambda r: r["qualityAudit"]["rows"][0]["scores"].__setitem__("dim_a", huge),
+            lambda r: r["metrics"][0].__setitem__("maxDomain", huge),
+        ):
+            bad_rep = copy.deepcopy(self.report_fixture)
+            mutator(bad_rep)
+            env = self._make_envelope(revision=1)
+            env["report"] = bad_rep
+            res_huge = self.client.post(
+                "/api/creation/sessions/harness-study/report/",
+                data=json.dumps(env),
+                content_type="application/json",
+                HTTP_AUTHORIZATION=f"Bearer {self.raw_token}",
+            )
+            self.assertEqual(res_huge.status_code, 400)
+            self.assertEqual(res_huge.json()["error"], "invalid_report_schema")

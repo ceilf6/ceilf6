@@ -230,10 +230,16 @@ export default function CreationSession() {
   viewModeRef.current = viewMode;
 
   const mountedRef = useRef(true);
+  const syncSenderIdRef = useRef(
+    `session-${Math.random().toString(36).slice(2, 10)}`,
+  );
   const requestEpochRef = useRef(0);
   const activeCtrlRef = useRef<AbortController | null>(null);
   const pollCtrlRef = useRef<AbortController | null>(null);
   const unlockCtrlRef = useRef<AbortController | null>(null);
+  const probeCtrlRef = useRef<AbortController | null>(null);
+  const pendingUnlockSyncRef = useRef(false);
+  const runLockedUnlockProbeRef = useRef<(() => void) | null>(null);
   const pollInFlightRef = useRef(false);
   const pollTimerRef = useRef<number | null>(null);
   const maintTimerRef = useRef<number | null>(null);
@@ -286,6 +292,9 @@ export default function CreationSession() {
     pollCtrlRef.current = null;
     unlockCtrlRef.current?.abort();
     unlockCtrlRef.current = null;
+    probeCtrlRef.current?.abort();
+    probeCtrlRef.current = null;
+    pendingUnlockSyncRef.current = false;
     pollInFlightRef.current = false;
     clearTimers();
 
@@ -313,6 +322,7 @@ export default function CreationSession() {
       activeCtrlRef.current?.abort();
       pollCtrlRef.current?.abort();
       unlockCtrlRef.current?.abort();
+      probeCtrlRef.current?.abort();
       clearTimers();
     };
   }, [clearTimers]);
@@ -320,6 +330,9 @@ export default function CreationSession() {
   const applyUnlockedPayload = useCallback(
     (payload: UnlockedSessionPayload) => {
       clearTimers();
+      probeCtrlRef.current?.abort();
+      probeCtrlRef.current = null;
+      pendingUnlockSyncRef.current = false;
       maintAttemptRef.current = 0;
       serviceUnavailableRef.current = false;
       preWindowRevisionsRef.current.clear();
@@ -484,6 +497,15 @@ export default function CreationSession() {
         } else if (mountedRef.current && epoch === requestEpochRef.current) {
           setLoadingInitial(false);
         }
+        if (
+          mountedRef.current &&
+          epoch === requestEpochRef.current &&
+          pendingUnlockSyncRef.current &&
+          loadedGenerationRef.current === null
+        ) {
+          pendingUnlockSyncRef.current = false;
+          runLockedUnlockProbeRef.current?.();
+        }
       }
     },
     [slug, resetLoadedSessionView, applyUnlockedPayload, enterServiceUnavailable],
@@ -521,6 +543,74 @@ export default function CreationSession() {
     void loadInitialDetail(false, urlViewMode);
   }, [slug, sessionStatus, viewerUserId, urlViewMode, loadInitialDetail]);
 
+  const runLockedUnlockProbe = useCallback(() => {
+    if (
+      !mountedRef.current ||
+      !slug ||
+      loadedGenerationRef.current !== null ||
+      serviceUnavailableRef.current
+    ) {
+      return;
+    }
+    probeCtrlRef.current?.abort();
+    const epoch = requestEpochRef.current;
+    const ctrl = new AbortController();
+    probeCtrlRef.current = ctrl;
+    void fetchCreationSessionDetail(slug, {
+      mode: viewModeRef.current,
+      signal: ctrl.signal,
+    })
+      .then((detail) => {
+        if (
+          !mountedRef.current ||
+          ctrl.signal.aborted ||
+          epoch !== requestEpochRef.current
+        ) {
+          return;
+        }
+        if (!detail.unlocked) {
+          setLockedCard(detail.session);
+          return;
+        }
+        setPasscodeInput("");
+        setPasscodeFieldError(null);
+        applyUnlockedPayload({
+          session: detail.session,
+          steps: detail.steps,
+          pagination: detail.pagination,
+        });
+      })
+      .catch((err: unknown) => {
+        if (
+          !mountedRef.current ||
+          isAbortLike(err, ctrl.signal) ||
+          epoch !== requestEpochRef.current
+        ) {
+          return;
+        }
+        if (err instanceof CreationApiError && err.status === 404) {
+          resetLoadedSessionView();
+          setLockedCard(null);
+          setNotFound(true);
+          return;
+        }
+        if (isCreationServiceUnavailable(err)) {
+          enterServiceUnavailable();
+        }
+      })
+      .finally(() => {
+        if (probeCtrlRef.current === ctrl) {
+          probeCtrlRef.current = null;
+        }
+      });
+  }, [
+    slug,
+    applyUnlockedPayload,
+    enterServiceUnavailable,
+    resetLoadedSessionView,
+  ]);
+  runLockedUnlockProbeRef.current = runLockedUnlockProbe;
+
   const isLockedSessionView =
     Boolean(slug) &&
     lockedCard !== null &&
@@ -530,72 +620,34 @@ export default function CreationSession() {
 
   useEffect(() => {
     if (!isLockedSessionView || !slug) return;
-    return subscribeCreationSessionUnlock(slug, () => {
-      if (
-        !mountedRef.current ||
-        activeCtrlRef.current !== null ||
-        unlockCtrlRef.current !== null
-      ) {
-        return;
-      }
-      const epoch = requestEpochRef.current;
-      const ctrl = new AbortController();
-      activeCtrlRef.current = ctrl;
-      void fetchCreationSessionDetail(slug, {
-        mode: viewModeRef.current,
-        signal: ctrl.signal,
-      })
-        .then((detail) => {
+    return subscribeCreationSessionUnlock(
+      slug,
+      (reason) => {
+        if (!mountedRef.current) return;
+        if (reason === "unlock_broadcast") {
           if (
-            !mountedRef.current ||
-            ctrl.signal.aborted ||
-            epoch !== requestEpochRef.current
+            activeCtrlRef.current !== null ||
+            unlockCtrlRef.current !== null
           ) {
+            pendingUnlockSyncRef.current = true;
             return;
           }
-          if (!detail.unlocked) {
-            setLockedCard(detail.session);
-            return;
-          }
-          setPasscodeInput("");
-          setPasscodeFieldError(null);
-          applyUnlockedPayload({
-            session: detail.session,
-            steps: detail.steps,
-            pagination: detail.pagination,
-          });
-        })
-        .catch((err: unknown) => {
-          if (
-            !mountedRef.current ||
-            isAbortLike(err, ctrl.signal) ||
-            epoch !== requestEpochRef.current
-          ) {
-            return;
-          }
-          if (err instanceof CreationApiError && err.status === 404) {
-            resetLoadedSessionView();
-            setLockedCard(null);
-            setNotFound(true);
-            return;
-          }
-          if (isCreationServiceUnavailable(err)) {
-            enterServiceUnavailable();
-          }
-        })
-        .finally(() => {
-          if (activeCtrlRef.current === ctrl) {
-            activeCtrlRef.current = null;
-          }
-        });
-    });
-  }, [
-    isLockedSessionView,
-    slug,
-    applyUnlockedPayload,
-    enterServiceUnavailable,
-    resetLoadedSessionView,
-  ]);
+          pendingUnlockSyncRef.current = false;
+          runLockedUnlockProbe();
+          return;
+        }
+        if (
+          activeCtrlRef.current !== null ||
+          unlockCtrlRef.current !== null ||
+          probeCtrlRef.current !== null
+        ) {
+          return;
+        }
+        runLockedUnlockProbe();
+      },
+      { ignoreSenderId: syncSenderIdRef.current },
+    );
+  }, [isLockedSessionView, slug, runLockedUnlockProbe]);
 
   const handleToggleViewMode = useCallback(() => {
     const nextMode: CreationViewMode =
@@ -1135,7 +1187,7 @@ export default function CreationSession() {
       }
       setPasscodeInput("");
       applyUnlockedPayload(unlocked);
-      notifyCreationSessionUnlocked(slug);
+      notifyCreationSessionUnlocked(slug, syncSenderIdRef.current);
       showToast({ tone: "ok", text: "已解锁实时研究会话" });
     } catch (err: unknown) {
       if (
@@ -1168,6 +1220,13 @@ export default function CreationSession() {
       }
       if (mountedRef.current && epochAtSubmit === requestEpochRef.current) {
         setUnlocking(false);
+        if (
+          pendingUnlockSyncRef.current &&
+          loadedGenerationRef.current === null
+        ) {
+          pendingUnlockSyncRef.current = false;
+          runLockedUnlockProbeRef.current?.();
+        }
       }
     }
   };

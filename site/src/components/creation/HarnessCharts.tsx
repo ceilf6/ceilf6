@@ -48,66 +48,89 @@ export function formatComputeValue(compute: number): string {
   return Number(compute.toPrecision(3)).toString();
 }
 
-export function formatComputeTick(tick: number): string {
+export interface LogComputeTick {
+  readonly value: number;
+  readonly log: number;
+  readonly label: string;
+}
+
+export function formatComputeTick(tick: number, precision = 3): string {
   if (!Number.isFinite(tick) || tick <= 0) return "0";
   if (tick >= 1e6 || tick < 1e-3) {
-    return Number(tick.toPrecision(2)).toExponential();
+    return Number(tick.toPrecision(Math.max(2, precision - 1))).toExponential();
   }
-  return Number(tick.toPrecision(3)).toString();
+  return Number(tick.toPrecision(precision)).toString();
 }
 
 export function buildLogComputeAxis(logValues: readonly number[]): {
   minLog: number;
   maxLog: number;
-  ticks: number[];
+  ticks: LogComputeTick[];
 } {
   const rawMin = logValues.length > 0 ? Math.min(...logValues) : -1;
   const rawMax = logValues.length > 0 ? Math.max(...logValues) : 1;
   const span = Math.max(0, rawMax - rawMin);
-  const pad = span > 0 ? Math.max(0.06, span * 0.12) : 0.25;
+  const pad = Math.max(0.06, span * 0.12);
   const minLog = rawMin - pad;
   const maxLog = rawMax + pad;
+  const totalSpan = maxLog - minLog;
 
   const startExp = Math.floor(minLog) - 1;
   const endExp = Math.ceil(maxLog) + 1;
-  const totalSpan = maxLog - minLog;
-  const ticks: number[] = [];
+  const candidateLogs: number[] = [];
 
   if (totalSpan > 3.5) {
     const expStep = Math.max(1, Math.ceil((endExp - startExp) / 7));
     for (let exp = Math.ceil(minLog); exp <= Math.floor(maxLog); exp += expStep) {
-      ticks.push(10 ** exp);
+      candidateLogs.push(exp);
     }
   } else {
     const mults = [1, 2, 5];
+    const edgeMargin = totalSpan * 0.04;
     for (let exp = startExp; exp <= endExp; exp += 1) {
       const base = 10 ** exp;
       for (const m of mults) {
-        const val = m * base;
-        const lg = Math.log10(val);
-        if (lg >= minLog + 1e-9 && lg <= maxLog - 1e-9) {
-          ticks.push(val);
+        const lg = Math.log10(m * base);
+        if (lg >= minLog + edgeMargin && lg <= maxLog - edgeMargin) {
+          candidateLogs.push(lg);
         }
       }
     }
   }
 
-  if (ticks.length < 2) {
-    if (span > 1e-6) {
-      return {
-        minLog,
-        maxLog,
-        ticks: [10 ** rawMin, 10 ** ((rawMin + rawMax) / 2), 10 ** rawMax],
-      };
+  const minLogGap = totalSpan * 0.14;
+  const spacedLogs: number[] = [];
+  for (const lg of candidateLogs) {
+    if (
+      spacedLogs.length === 0 ||
+      lg - spacedLogs[spacedLogs.length - 1] >= minLogGap
+    ) {
+      spacedLogs.push(lg);
     }
-    return {
-      minLog,
-      maxLog,
-      ticks: [10 ** (rawMin - 0.15), 10 ** rawMin, 10 ** (rawMin + 0.15)],
-    };
   }
 
-  return { minLog, maxLog, ticks };
+  const finalLogs =
+    spacedLogs.length >= 2
+      ? spacedLogs
+      : [0.2, 0.5, 0.8].map((ratio) => minLog + totalSpan * ratio);
+
+  const values = finalLogs.map((lg) => 10 ** lg);
+  let chosenPrecision = 3;
+  let labels = values.map((v) => formatComputeTick(v, chosenPrecision));
+  while (new Set(labels).size < values.length && chosenPrecision < 8) {
+    chosenPrecision += 1;
+    labels = values.map((v) => formatComputeTick(v, chosenPrecision));
+  }
+
+  return {
+    minLog,
+    maxLog,
+    ticks: finalLogs.map((lg, idx) => ({
+      value: values[idx],
+      log: lg,
+      label: labels[idx],
+    })),
+  };
 }
 
 function renderMarker(
@@ -176,7 +199,20 @@ export function computeMetricDomain(
   values: readonly number[],
 ): [number, number] {
   if (metric.minDomain !== null && metric.maxDomain !== null) {
-    return [metric.minDomain, metric.maxDomain];
+    if (values.length === 0) {
+      return [metric.minDomain, metric.maxDomain];
+    }
+    const rawMin = Math.min(...values);
+    const rawMax = Math.max(...values);
+    if (rawMin >= metric.minDomain && rawMax <= metric.maxDomain) {
+      return [metric.minDomain, metric.maxDomain];
+    }
+    const effMin = Math.min(metric.minDomain, rawMin);
+    const effMax = Math.max(metric.maxDomain, rawMax);
+    const overflowPad = Math.max(1e-6, (effMax - effMin) * 0.08);
+    const lo = rawMin < metric.minDomain ? rawMin - overflowPad : metric.minDomain;
+    const hi = rawMax > metric.maxDomain ? rawMax + overflowPad : metric.maxDomain;
+    return [lo, hi];
   }
   const rawMin = values.length > 0 ? Math.min(...values) : 0;
   const rawMax = values.length > 0 ? Math.max(...values) : 100;
@@ -662,7 +698,7 @@ export function ComputeFrontierChart({
   const plotH = H - padT - padB;
 
   const xForLog = (lg: number) =>
-    padL + ((lg - minLog) / Math.max(0.1, maxLog - minLog)) * plotW;
+    padL + ((lg - minLog) / (maxLog - minLog)) * plotW;
   const yForVal = (v: number) => {
     const clamped = Math.min(yMax, Math.max(yMin, v));
     return padT + plotH - ((clamped - yMin) / (yMax - yMin)) * plotH;
@@ -718,9 +754,9 @@ export function ComputeFrontierChart({
           })}
 
           {xTicks.map((tk) => {
-            const x = xForLog(Math.log10(tk));
+            const x = xForLog(tk.log);
             return (
-              <g key={tk}>
+              <g key={tk.label}>
                 <line
                   x1={x}
                   y1={padT}
@@ -736,7 +772,7 @@ export function ComputeFrontierChart({
                   className="harness-svg-axis-label"
                   data-testid="frontier-x-tick"
                 >
-                  {formatComputeTick(tk)}
+                  {tk.label}
                 </text>
               </g>
             );

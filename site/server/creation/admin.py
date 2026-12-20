@@ -130,10 +130,7 @@ class SyncedSessionAdminForm(forms.ModelForm):
         else:
             if (
                 not wants_public
-                and (
-                    not bool(self.instance.requires_passcode)
-                    or not bool(self.instance.passcode_hash)
-                )
+                and not bool(self.instance.requires_passcode)
                 and not new_passcode
             ):
                 raise ValidationError(

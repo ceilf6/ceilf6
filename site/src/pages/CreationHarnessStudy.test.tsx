@@ -745,6 +745,265 @@ describe("CreationHarnessStudy 研究可视化看板页", () => {
     expect(screen.getByTestId("harness-master-table")).toHaveTextContent(
       "0.001",
     );
+
+    // 5. Dual-sided explicit [0, 60] domain expands cleanly when points reach 65 and 80,
+    //    close compute values [100, 100.1] and [1, 1.000001] stay inside plot viewport with distinct spaced labels,
+    //    and scaleId literally named "all" filters independently of "全部规模"!
+    const [expLo, expHi] = computeMetricDomain(
+      { ...baseMetric, minDomain: 0, maxDomain: 60 },
+      [10, 65, 80],
+    );
+    expect(expLo).toBe(0);
+    expect(expHi).toBeGreaterThan(80);
+
+    for (const pair of [
+      [Math.log10(100), Math.log10(100.1)],
+      [Math.log10(1), Math.log10(1.000001)],
+    ]) {
+      const ax = buildLogComputeAxis(pair);
+      expect(ax.ticks.length).toBeGreaterThanOrEqual(2);
+      const labels = ax.ticks.map((t) => t.label);
+      expect(new Set(labels).size).toBe(labels.length);
+      const plotL = 64;
+      const plotW = 760 - 64 - 26;
+      const xs = ax.ticks.map(
+        (t) => plotL + ((t.log - ax.minLog) / (ax.maxLog - ax.minLog)) * plotW,
+      );
+      for (const x of xs) {
+        expect(x).toBeGreaterThanOrEqual(plotL);
+        expect(x).toBeLessThanOrEqual(plotL + plotW);
+      }
+      for (let i = 1; i < xs.length; i += 1) {
+        expect(xs[i] - xs[i - 1]).toBeGreaterThanOrEqual(80);
+      }
+    }
+  });
+
+  it("覆盖首屏 /api/me/ 503 后退出登录清场、焦点慢重验与跨页广播交错、解锁成功慢拉取零二次提交窗口及规模 ID 为 all 的独立筛选", async () => {
+    let meFails503 = true;
+    let serverUnlocked = true;
+    let slowFocusProbePending = false;
+    let resolveSlowFocusProbe!: (res: Response) => void;
+    let slowPostUnlockLoad = false;
+    let resolveSlowPostUnlockLoad!: (res: Response) => void;
+
+    const allScaleReport = {
+      ...structuredClone(syntheticFixture),
+      metrics: [
+        {
+          ...syntheticFixture.metrics[0],
+          minDomain: 0,
+          maxDomain: 60,
+        },
+      ],
+      scales: [
+        { id: "all", label: "Scale-AllLiteral", archTag: "Dense", order: 1 },
+        { id: "Scale-S2", label: "Scale-S2", archTag: "Dense", order: 2 },
+      ],
+      conditions: [syntheticFixture.conditions[0]],
+      zones: [],
+      cells: [
+        {
+          scaleId: "all",
+          conditionId: "Cond-C0",
+          sampleCount: 10,
+          compute: 100,
+          values: { "Metric-M1": 65 },
+          stdDevs: {},
+          note: "",
+          tone: "neutral",
+        },
+        {
+          scaleId: "Scale-S2",
+          conditionId: "Cond-C0",
+          sampleCount: 10,
+          compute: 100.1,
+          values: { "Metric-M1": 80 },
+          stdDevs: {},
+          note: "",
+          tone: "positive",
+        },
+      ],
+      frontierCallouts: [],
+    };
+    expect(parseStudyReport(allScaleReport)).not.toBeNull();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        if (meFails503) {
+          return Promise.resolve(
+            new Response("<html>503</html>", {
+              status: 503,
+              headers: { "Content-Type": "text/html" },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              user: null,
+              csrfToken: "csrf-anon-recovered",
+              guestCommentsAllowed: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/harness-study/unlock/") {
+        serverUnlocked = true;
+        slowPostUnlockLoad = true;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson(),
+              steps: [],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 120,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: null,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/harness-study/report/") {
+        if (slowFocusProbePending) {
+          slowFocusProbePending = false;
+          return new Promise<Response>((res) => {
+            resolveSlowFocusProbe = res;
+          });
+        }
+        if (slowPostUnlockLoad) {
+          slowPostUnlockLoad = false;
+          return new Promise<Response>((res) => {
+            resolveSlowPostUnlockLoad = res;
+          });
+        }
+        if (!serverUnlocked) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                session: makeLockedSessionJson(),
+                report: null,
+                reportMeta: null,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson(),
+              report: allScaleReport,
+              reportMeta: makeReportMetaJson(11),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    renderHarnessRoute();
+    expect(await screen.findByTestId("harness-report-hero")).toHaveTextContent(
+      "Rev #11",
+    );
+
+    // 1) Scale ID literally named "all" filters independently of "全部规模" (`scale-filter-reset`),
+    //    and out-of-domain values 65 vs 80 on [0, 60] render at distinct `cy` positions!
+    const cy65 = Number(
+      screen
+        .getByTestId("scale-point-all-Cond-C0")
+        .querySelector("circle")
+        ?.getAttribute("cy"),
+    );
+    const cy80 = Number(
+      screen
+        .getByTestId("scale-point-Scale-S2-Cond-C0")
+        .querySelector("circle")
+        ?.getAttribute("cy"),
+    );
+    expect(cy65).toBeGreaterThan(cy80);
+
+    const resetBtn = screen.getByTestId("scale-filter-reset");
+    const literalAllBtn = screen.getByTestId("scale-filter-all");
+    expect(resetBtn.className).toContain("is-active");
+    expect(literalAllBtn.className).not.toContain("is-active");
+    fireEvent.click(literalAllBtn);
+    expect(literalAllBtn.className).toContain("is-active");
+    expect(resetBtn.className).not.toContain("is-active");
+    expect(
+      screen.getByTestId("harness-master-table").querySelectorAll("tbody tr"),
+    ).toHaveLength(1);
+
+    // 2) Initial `/api/me/` failed 503 (`unverified:error`), then user logs out and `/api/me/` recovers as anonymous (`ready:anon`)
+    //    -> MUST immediately clear confidential report and re-fetch `/report/` returning locked!
+    meFails503 = false;
+    serverUnlocked = false;
+    fireEvent.click(screen.getByTestId("test-refresh-viewer-session"));
+    expect(await screen.findByTestId("harness-locked-card")).toBeInTheDocument();
+    expect(screen.queryByTestId("harness-report-hero")).toBeNull();
+
+    // 3) Locked tab regains focus starting a slow GET (#focus), and while in-flight another tab unlocks and broadcasts!
+    //    Broadcast MUST NOT be dropped even when slow focus GET resolves stale `unlocked: false` afterwards!
+    slowFocusProbePending = true;
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    serverUnlocked = true;
+    act(() => {
+      notifyCreationSessionUnlocked("harness-study");
+    });
+    await act(async () => {
+      resolveSlowFocusProbe(
+        new Response(
+          JSON.stringify({
+            session: makeLockedSessionJson(),
+            report: null,
+            reportMeta: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+    expect(await screen.findByTestId("harness-report-hero")).toHaveTextContent(
+      "Rev #11",
+    );
+
+    // 4) Re-lock, then unlock while GET /report/ is slow: lock form MUST unmount immediately (zero duplicate submit window!)
+    serverUnlocked = false;
+    fireEvent.click(screen.getByTestId("harness-refresh-btn"));
+    expect(await screen.findByTestId("harness-locked-card")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("访问授权码"), {
+      target: { value: "SYNTHPASS234" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解锁看板" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("harness-locked-card")).toBeNull();
+    });
+    expect(screen.getByTestId("harness-loading")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSlowPostUnlockLoad(
+        new Response(
+          JSON.stringify({
+            session: makeUnlockedSessionJson(),
+            report: allScaleReport,
+            reportMeta: makeReportMetaJson(12),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+    expect(await screen.findByTestId("harness-report-hero")).toHaveTextContent(
+      "Rev #12",
+    );
   });
 
   it("账号身份切换、Nginx HTML 503、非 JSON 404 升级窗口与 JSON 404 not_found 均立即清空保密正文且丢弃旧身份晚到响应", async () => {

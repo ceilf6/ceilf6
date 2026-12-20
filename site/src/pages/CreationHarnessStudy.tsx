@@ -63,7 +63,11 @@ function formatUpdatedTime(iso: string | undefined): string {
 
 export default function CreationHarnessStudy() {
   const { showToast } = useToast();
-  const { session: viewerSession, refresh: refreshViewerSession } = useSession();
+  const {
+    status: sessionStatus,
+    session: viewerSession,
+    refresh: refreshViewerSession,
+  } = useSession();
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -85,18 +89,25 @@ export default function CreationHarnessStudy() {
   );
 
   const [selectedMetricKey, setSelectedMetricKey] = useState<string>("");
-  const [scaleFilter, setScaleFilter] = useState<string>("all");
+  const [scaleFilter, setScaleFilter] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const syncSenderIdRef = useRef(
+    `harness-${Math.random().toString(36).slice(2, 10)}`,
+  );
   const requestSeqRef = useRef(0);
   const unlockSeqRef = useRef(0);
+  const pendingUnlockRevalidateRef = useRef(false);
   const loadCtrlRef = useRef<AbortController | null>(null);
   const unlockCtrlRef = useRef<AbortController | null>(null);
 
-  const viewerIdentityKey = viewerSession?.user
-    ? `u:${viewerSession.user.id}`
-    : "anon";
-  const prevIdentityRef = useRef(viewerIdentityKey);
+  const viewerIdentityKey =
+    sessionStatus === "ready"
+      ? viewerSession?.user
+        ? `ready:u:${viewerSession.user.id}`
+        : "ready:anon"
+      : `unverified:${sessionStatus}`;
+  const lastFetchedIdentityRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -123,7 +134,7 @@ export default function CreationHarnessStudy() {
     setReport(null);
     setReportMeta(null);
     setSelectedMetricKey("");
-    setScaleFilter("all");
+    setScaleFilter(null);
   }, []);
 
   const loadReport = useCallback(
@@ -172,7 +183,7 @@ export default function CreationHarnessStudy() {
 
         if (!res.report) {
           setSelectedMetricKey("");
-          setScaleFilter("all");
+          setScaleFilter(null);
         } else {
           setSelectedMetricKey((prev) =>
             res.report!.metrics.some((m) => m.key === prev)
@@ -180,9 +191,9 @@ export default function CreationHarnessStudy() {
               : (res.report!.metrics[0]?.key ?? ""),
           );
           setScaleFilter((prev) =>
-            prev === "all" || res.report!.scales.some((s) => s.id === prev)
+            prev === null || res.report!.scales.some((s) => s.id === prev)
               ? prev
-              : "all",
+              : null,
           );
         }
       } catch (err) {
@@ -238,48 +249,71 @@ export default function CreationHarnessStudy() {
   );
 
   useEffect(() => {
+    if (sessionStatus === "loading") return;
+    const prev = lastFetchedIdentityRef.current;
+    if (prev === viewerIdentityKey) return;
+    lastFetchedIdentityRef.current = viewerIdentityKey;
+    if (prev !== null) {
+      requestSeqRef.current += 1;
+      unlockSeqRef.current += 1;
+      pendingUnlockRevalidateRef.current = false;
+      loadCtrlRef.current?.abort();
+      unlockCtrlRef.current?.abort();
+      clearConfidentialState();
+      setLockedCard(null);
+      setPasscodeInput("");
+      setPasscodeFieldError(null);
+      setUnlocking(false);
+      setNotFound(false);
+      setEndpointUpgrading(false);
+      setServiceUnavailable(false);
+      setLoadError(null);
+    }
     void loadReport(false);
-  }, [loadReport]);
+  }, [clearConfidentialState, loadReport, sessionStatus, viewerIdentityKey]);
 
-  useEffect(() => {
-    if (prevIdentityRef.current === viewerIdentityKey) return;
-    prevIdentityRef.current = viewerIdentityKey;
-    requestSeqRef.current += 1;
-    unlockSeqRef.current += 1;
-    loadCtrlRef.current?.abort();
-    unlockCtrlRef.current?.abort();
-    clearConfidentialState();
-    setLockedCard(null);
-    setPasscodeInput("");
-    setPasscodeFieldError(null);
-    setUnlocking(false);
-    setNotFound(false);
-    setEndpointUpgrading(false);
-    setServiceUnavailable(false);
-    setLoadError(null);
-    void loadReport(false);
-  }, [clearConfidentialState, loadReport, viewerIdentityKey]);
-
-  const isLockedView =
-    lockedCard !== null &&
-    unlockedSession === null &&
+  const canSyncAuthView =
+    (lockedCard !== null || unlockedSession !== null) &&
     !serviceUnavailable &&
     !notFound &&
     !endpointUpgrading;
+  const isUnlockedNow = unlockedSession !== null;
 
   useEffect(() => {
-    if (!isLockedView) return;
-    return subscribeCreationSessionUnlock(HARNESS_STUDY_SLUG, () => {
-      if (
-        !mountedRef.current ||
-        loadCtrlRef.current !== null ||
-        unlockCtrlRef.current !== null
-      ) {
-        return;
-      }
-      void loadReport(true);
-    });
-  }, [isLockedView, loadReport]);
+    if (!canSyncAuthView) return;
+    return subscribeCreationSessionUnlock(
+      HARNESS_STUDY_SLUG,
+      (reason) => {
+        if (!mountedRef.current) return;
+        if (reason === "unlock_broadcast") {
+          if (isUnlockedNow) return;
+          if (unlockCtrlRef.current !== null) {
+            pendingUnlockRevalidateRef.current = true;
+            return;
+          }
+          // Supersede any stale pre-unlock GET (e.g. from an earlier focus event) immediately!
+          pendingUnlockRevalidateRef.current = false;
+          void loadReport(true);
+          return;
+        }
+        // Focus / visibility recovery: recover unverified `/api/me/` and revalidate report access
+        if (sessionStatus === "error") {
+          void refreshViewerSession();
+        }
+        if (loadCtrlRef.current !== null || unlockCtrlRef.current !== null) {
+          return;
+        }
+        void loadReport(true);
+      },
+      { ignoreSenderId: syncSenderIdRef.current },
+    );
+  }, [
+    canSyncAuthView,
+    isUnlockedNow,
+    loadReport,
+    refreshViewerSession,
+    sessionStatus,
+  ]);
 
   const refreshCsrfToken = useCallback(async () => {
     const refreshed = await refreshViewerSession();
@@ -288,6 +322,7 @@ export default function CreationHarnessStudy() {
 
   const handleUnlockSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (unlocking) return;
     const trimmed = passcodeInput.trim();
     if (!trimmed) {
       setPasscodeFieldError("请输入 12 位访问授权码。");
@@ -296,6 +331,7 @@ export default function CreationHarnessStudy() {
 
     const seqAtSubmit = ++requestSeqRef.current;
     const unlockSeq = ++unlockSeqRef.current;
+    pendingUnlockRevalidateRef.current = false;
     loadCtrlRef.current?.abort();
     unlockCtrlRef.current?.abort();
     const ctrl = new AbortController();
@@ -303,6 +339,7 @@ export default function CreationHarnessStudy() {
 
     setUnlocking(true);
     setPasscodeFieldError(null);
+    let handedOffToLoad = false;
 
     try {
       await unlockCreationSession(HARNESS_STUDY_SLUG, trimmed, {
@@ -318,9 +355,15 @@ export default function CreationHarnessStudy() {
       ) {
         return;
       }
+      handedOffToLoad = true;
+      pendingUnlockRevalidateRef.current = false;
       setPasscodeInput("");
-      setUnlocking(false);
-      notifyCreationSessionUnlocked(HARNESS_STUDY_SLUG);
+      // Immediately exit the lock form into loading state so slow GET /report/ cannot be aborted by duplicate submit
+      setLockedCard(null);
+      notifyCreationSessionUnlocked(
+        HARNESS_STUDY_SLUG,
+        syncSenderIdRef.current,
+      );
       showToast({
         tone: "ok",
         text: "授权验证通过，实验看板与实时对话页已同步解锁。",
@@ -364,6 +407,10 @@ export default function CreationHarnessStudy() {
       }
       if (mountedRef.current && unlockSeq === unlockSeqRef.current) {
         setUnlocking(false);
+        if (!handedOffToLoad && pendingUnlockRevalidateRef.current) {
+          pendingUnlockRevalidateRef.current = false;
+          void loadReport(true);
+        }
       }
     }
   };
@@ -395,7 +442,7 @@ export default function CreationHarnessStudy() {
   const filteredTableCells = useMemo(() => {
     if (!report) return [];
     return [...report.cells]
-      .filter((cell) => scaleFilter === "all" || cell.scaleId === scaleFilter)
+      .filter((cell) => scaleFilter === null || cell.scaleId === scaleFilter)
       .sort((a, b) => {
         const sa = scaleById.get(a.scaleId)?.order ?? 0;
         const sb = scaleById.get(b.scaleId)?.order ?? 0;
@@ -807,11 +854,11 @@ export default function CreationHarnessStudy() {
                 >
                   <button
                     type="button"
-                    data-testid="scale-filter-all"
+                    data-testid="scale-filter-reset"
                     className={`harness-pill-btn${
-                      scaleFilter === "all" ? " is-active" : ""
+                      scaleFilter === null ? " is-active" : ""
                     }`}
-                    onClick={() => setScaleFilter("all")}
+                    onClick={() => setScaleFilter(null)}
                   >
                     全部规模（{report.cells.length}）
                   </button>

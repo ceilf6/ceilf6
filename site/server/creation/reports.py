@@ -83,11 +83,12 @@ def _fail_schema(detail: str) -> SyncRejectError:
 
 
 def _is_finite_number(val: object) -> bool:
-    return (
-        isinstance(val, (int, float))
-        and not isinstance(val, bool)
-        and math.isfinite(float(val))
-    )
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except OverflowError:
+        return False
 
 
 def _req_str(

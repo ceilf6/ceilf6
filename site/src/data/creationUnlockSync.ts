@@ -10,16 +10,24 @@
 const CHANNEL_NAME = "wjh_creation_unlock_v1";
 const STORAGE_PING_KEY = "wjh_creation_unlock_ping";
 const CUSTOM_EVENT_NAME = "wjh:creation-unlocked";
-const DEDUPE_WINDOW_MS = 150;
+const FOCUS_DEDUPE_WINDOW_MS = 150;
+const BROADCAST_DEDUPE_WINDOW_MS = 40;
 
-export function notifyCreationSessionUnlocked(slug: string): void {
+export type UnlockSyncReason = "unlock_broadcast" | "focus";
+
+export function notifyCreationSessionUnlocked(
+  slug: string,
+  senderId?: string,
+): void {
   const normalized = slug.trim();
   if (!normalized || typeof window === "undefined") return;
+
+  const eventId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
   if (typeof BroadcastChannel === "function") {
     try {
       const bc = new BroadcastChannel(CHANNEL_NAME);
-      bc.postMessage({ type: "unlocked", slug: normalized });
+      bc.postMessage({ type: "unlocked", slug: normalized, eventId, senderId });
       bc.close();
     } catch {
       // Ignore environments where BroadcastChannel construction is restricted.
@@ -31,8 +39,8 @@ export function notifyCreationSessionUnlocked(slug: string): void {
       STORAGE_PING_KEY,
       JSON.stringify({
         slug: normalized,
-        ts: Date.now(),
-        nonce: Math.random(),
+        eventId,
+        senderId,
       }),
     );
   } catch {
@@ -41,7 +49,9 @@ export function notifyCreationSessionUnlocked(slug: string): void {
 
   try {
     window.dispatchEvent(
-      new CustomEvent(CUSTOM_EVENT_NAME, { detail: { slug: normalized } }),
+      new CustomEvent(CUSTOM_EVENT_NAME, {
+        detail: { slug: normalized, eventId, senderId },
+      }),
     );
   } catch {
     // Ignore synthetic event errors.
@@ -50,19 +60,45 @@ export function notifyCreationSessionUnlocked(slug: string): void {
 
 export function subscribeCreationSessionUnlock(
   slug: string,
-  onShouldRevalidate: () => void,
+  onShouldRevalidate: (reason: UnlockSyncReason) => void,
+  options?: { ignoreSenderId?: string },
 ): () => void {
   const normalized = slug.trim();
   if (!normalized || typeof window === "undefined") {
     return () => {};
   }
 
-  let lastTriggerAt = 0;
-  const fire = () => {
+  const ignoreSenderId = options?.ignoreSenderId;
+  let lastFocusAt = 0;
+  let lastBroadcastAt = 0;
+  let lastEventId = "";
+
+  const fireBroadcast = (eventId?: unknown, senderId?: unknown) => {
+    if (
+      ignoreSenderId &&
+      typeof senderId === "string" &&
+      senderId === ignoreSenderId
+    ) {
+      return;
+    }
+    if (typeof eventId === "string" && eventId) {
+      if (eventId === lastEventId) return;
+      lastEventId = eventId;
+      lastBroadcastAt = Date.now();
+      onShouldRevalidate("unlock_broadcast");
+      return;
+    }
     const now = Date.now();
-    if (now - lastTriggerAt < DEDUPE_WINDOW_MS) return;
-    lastTriggerAt = now;
-    onShouldRevalidate();
+    if (now - lastBroadcastAt < BROADCAST_DEDUPE_WINDOW_MS) return;
+    lastBroadcastAt = now;
+    onShouldRevalidate("unlock_broadcast");
+  };
+
+  const fireFocus = () => {
+    const now = Date.now();
+    if (now - lastFocusAt < FOCUS_DEDUPE_WINDOW_MS) return;
+    lastFocusAt = now;
+    onShouldRevalidate("focus");
   };
 
   let bc: BroadcastChannel | null = null;
@@ -70,9 +106,14 @@ export function subscribeCreationSessionUnlock(
     try {
       bc = new BroadcastChannel(CHANNEL_NAME);
       bc.onmessage = (event: MessageEvent) => {
-        const data = event.data as { type?: unknown; slug?: unknown } | null;
+        const data = event.data as {
+          type?: unknown;
+          slug?: unknown;
+          eventId?: unknown;
+          senderId?: unknown;
+        } | null;
         if (data && data.type === "unlocked" && data.slug === normalized) {
-          fire();
+          fireBroadcast(data.eventId, data.senderId);
         }
       };
     } catch {
@@ -83,9 +124,13 @@ export function subscribeCreationSessionUnlock(
   const handleStorage = (event: StorageEvent) => {
     if (event.key !== STORAGE_PING_KEY || !event.newValue) return;
     try {
-      const parsed = JSON.parse(event.newValue) as { slug?: unknown };
+      const parsed = JSON.parse(event.newValue) as {
+        slug?: unknown;
+        eventId?: unknown;
+        senderId?: unknown;
+      };
       if (parsed && parsed.slug === normalized) {
-        fire();
+        fireBroadcast(parsed.eventId, parsed.senderId);
       }
     } catch {
       // Ignore malformed storage values.
@@ -93,20 +138,26 @@ export function subscribeCreationSessionUnlock(
   };
 
   const handleCustom = (event: Event) => {
-    const detail = (event as CustomEvent<{ slug?: unknown }>).detail;
+    const detail = (
+      event as CustomEvent<{
+        slug?: unknown;
+        eventId?: unknown;
+        senderId?: unknown;
+      }>
+    ).detail;
     if (detail && detail.slug === normalized) {
-      fire();
+      fireBroadcast(detail.eventId, detail.senderId);
     }
   };
 
   const handleVisibility = () => {
     if (typeof document !== "undefined" && document.visibilityState === "visible") {
-      fire();
+      fireFocus();
     }
   };
 
   const handleFocus = () => {
-    fire();
+    fireFocus();
   };
 
   window.addEventListener("storage", handleStorage);

@@ -856,8 +856,10 @@ describe("CreationSession 实时研究会话终端页", () => {
     ).toBe(true);
   });
 
-  it("跨页面同步解锁：锁定态下收到看板页解锁通知后自动重验服务端并切换为已解锁内容", async () => {
+  it("跨页面同步解锁：锁定态下焦点慢重验与看板页解锁广播交错时不会吞掉通知，自动重验切换为已解锁内容", async () => {
     let remoteUnlocked = false;
+    let slowFocusProbePending = false;
+    let resolveSlowFocusProbe!: (res: Response) => void;
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url === "/api/me/") {
@@ -873,6 +875,12 @@ describe("CreationSession 实时研究会话终端页", () => {
         );
       }
       if (url.startsWith("/api/creation/sessions/harness-study/?")) {
+        if (slowFocusProbePending) {
+          slowFocusProbePending = false;
+          return new Promise<Response>((res) => {
+            resolveSlowFocusProbe = res;
+          });
+        }
         if (!remoteUnlocked) {
           return Promise.resolve(
             new Response(
@@ -919,9 +927,37 @@ describe("CreationSession 实时研究会话终端页", () => {
     renderSessionRoute("/creation/online/harness-study");
     expect(await screen.findByLabelText("访问授权码")).toBeInTheDocument();
 
+    // Start slow focus probe while still locked, then broadcast unlock before slow probe resolves
+    slowFocusProbePending = true;
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
     remoteUnlocked = true;
     act(() => {
       notifyCreationSessionUnlocked("harness-study");
+    });
+    await act(async () => {
+      resolveSlowFocusProbe(
+        new Response(
+          JSON.stringify({
+            session: {
+              slug: "harness-study",
+              title: "Agent harness 研究",
+              subtitle: "",
+              sourceTool: "agy",
+              workspaceLabel: "",
+              effectiveStatus: "idle",
+              stepCount: 10,
+              lastHeartbeatAt: "2026-12-11T08:30:00Z",
+              lastActivityAt: "2026-12-11T08:30:00Z",
+              requiresPasscode: true,
+              unlocked: false,
+              unlockMethod: null,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
     });
 
     expect(
