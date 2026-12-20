@@ -208,6 +208,10 @@ describe("CreationHarnessStudy 研究可视化看板页", () => {
 
     const lockedCard = await screen.findByTestId("harness-locked-card");
     expect(lockedCard).toBeInTheDocument();
+    const loginLink = lockedCard.querySelector("a.session-md-link");
+    expect(loginLink).not.toBeNull();
+    expect(loginLink).toHaveTextContent("直接登录账号查看 →");
+    expect(lockedCard.querySelector(".creation-lock-alt")).not.toBeNull();
     expect(screen.queryByTestId("harness-report-hero")).toBeNull();
     expect(
       screen.getByTestId("harness-to-online-link"),

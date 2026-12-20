@@ -11,6 +11,11 @@ import { useIsPresent } from "framer-motion";
 import { Link, useParams, useSearchParams } from "react-router";
 import { PageTransition } from "../components/PageTransition";
 import { useToast } from "../components/ToastProvider";
+import {
+  CreationNotFoundCard,
+  CreationPasscodeGateCard,
+  CreationStatusBanner,
+} from "../components/creation/CreationAccessGate";
 import { SessionMarkdown } from "../components/creation/SessionMarkdown";
 import { isAbortLike } from "../data/comments";
 import {
@@ -1290,144 +1295,62 @@ export default function CreationSession() {
           </div>
 
           {serviceUnavailable && (
-            <div
-              className="creation-session-banner creation-session-banner--warn"
-              role="status"
-              data-testid="creation-session-maintenance-banner"
-            >
-              <strong>研究创作实时同步服务维护中</strong>
-              <span>
-                当前同步端点正在升级或临时热熔断维护，页面已安全清空缓存并将自动退避重连。
-              </span>
-              <button
-                type="button"
-                className="creation-online-retry-btn"
-                onClick={() => void loadInitialDetail(true)}
-              >
-                立即重试连接
-              </button>
-            </div>
+            <CreationStatusBanner
+              tone="warn"
+              title="研究创作实时同步服务维护中"
+              description="当前同步端点正在升级或临时热熔断维护，页面已安全清空缓存并将自动退避重连。"
+              actionLabel="立即重试连接"
+              onAction={() => void loadInitialDetail(true)}
+              testId="creation-session-maintenance-banner"
+            />
           )}
 
           {!serviceUnavailable && loadError && (
-            <div
-              className="creation-session-banner creation-session-banner--error"
-              role="alert"
-              data-testid="creation-session-load-error"
-            >
-              <strong>加载会话失败</strong>
-              <span>{loadError}</span>
-              <button
-                type="button"
-                className="creation-online-retry-btn"
-                onClick={() => void loadInitialDetail(false)}
-              >
-                重新连接
-              </button>
-            </div>
+            <CreationStatusBanner
+              tone="error"
+              title="加载会话失败"
+              description={loadError}
+              actionLabel="重新连接"
+              onAction={() => void loadInitialDetail(false)}
+              testId="creation-session-load-error"
+            />
           )}
 
           {!serviceUnavailable && notFound && (
-            <section
-              className="creation-notfound-card"
-              data-testid="creation-session-not-found"
-            >
-              <h1 className="creation-lock-title">未找到该研究会话</h1>
-              <p className="creation-lock-sub">
-                该会话不存在、尚未发布，或仅对特定授权账号开放。如持有专属授权账号，请先登录后访问。
-              </p>
-              <div>
-                {!viewerSession?.user ? (
-                  <a href={loginNextHref} className="creation-session-back">
-                    前往登录账号 →
-                  </a>
-                ) : (
-                  <Link to="/creation/online" className="creation-session-back">
-                    返回实时同步列表
-                  </Link>
-                )}
-              </div>
-            </section>
+            <CreationNotFoundCard
+              title="未找到该研究会话"
+              description="该会话不存在、尚未发布，或仅对特定授权账号开放。如持有专属授权账号，请先登录后访问。"
+              isAuthenticated={Boolean(viewerSession?.user)}
+              loginNextHref={loginNextHref}
+              backTo="/creation/online"
+              backLabel="返回实时同步列表"
+              testId="creation-session-not-found"
+            />
           )}
 
           {!serviceUnavailable && !notFound && lockedCard && !unlockedSession && (
-            <section
-              className="creation-lock-card"
-              data-testid="creation-session-locked"
-            >
-              {lockedCard.workspaceLabel && (
-                <div className="creation-session-badges">
-                  <span className="creation-session-mono">
-                    {lockedCard.workspaceLabel}
-                  </span>
-                </div>
-              )}
-
-              <h1 className="creation-lock-title">{lockedCard.title}</h1>
-              {lockedCard.subtitle && (
-                <p className="creation-lock-sub">{lockedCard.subtitle}</p>
-              )}
-              <p className="creation-lock-sub">
-                该会话当前包含 {lockedCard.stepCount} 步完整上下文记录，受访问授权保护。您可以直接输入访问授权码解锁，或登录已授权账号免输码直读。
-              </p>
-
-              <form
-                className="creation-lock-form"
-                onSubmit={(e) => void handleUnlockSubmit(e)}
-                noValidate
-              >
-                <label
-                  htmlFor="creation-passcode-input"
-                  className="creation-lock-label"
-                >
-                  访问授权码
-                </label>
-                <div className="creation-lock-input-row">
-                  <input
-                    id="creation-passcode-input"
-                    type="password"
-                    autoComplete="off"
-                    placeholder="输入 12 位授权码…"
-                    value={passcodeInput}
-                    aria-invalid={passcodeFieldError ? "true" : "false"}
-                    className={`creation-lock-input${
-                      passcodeFieldError ? " is-invalid" : ""
-                    }`}
-                    onChange={(e) => {
-                      setPasscodeInput(e.target.value);
-                      if (passcodeFieldError) {
-                        setPasscodeFieldError(null);
-                      }
-                    }}
-                  />
-                  <button
-                    type="submit"
-                    className="creation-lock-submit"
-                    disabled={unlocking}
-                  >
-                    {unlocking ? "验证中…" : "解锁会话"}
-                  </button>
-                </div>
-                {passcodeFieldError && (
-                  <p
-                    className="creation-field-error"
-                    role="alert"
-                    data-testid="creation-passcode-field-error"
-                  >
-                    {passcodeFieldError}
-                  </p>
-                )}
-              </form>
-
-              {!viewerSession?.user && (
-                <div className="creation-lock-alt">
-                  持有预先配置的专属账号？{" "}
-                  <a href={loginNextHref} className="session-md-link">
-                    直接登录账号查看 →
-                  </a>
-                </div>
-              )}
-            </section>
+            <CreationPasscodeGateCard
+              title={lockedCard.title}
+              subtitle={lockedCard.subtitle || undefined}
+              workspaceLabel={lockedCard.workspaceLabel || undefined}
+              description={`该会话当前包含 ${lockedCard.stepCount} 步完整上下文记录，受访问授权保护。您可以直接输入访问授权码解锁，或登录已授权账号免输码直读。`}
+              inputId="creation-passcode-input"
+              passcodeValue={passcodeInput}
+              onPasscodeChange={(val) => {
+                setPasscodeInput(val);
+                if (passcodeFieldError) {
+                  setPasscodeFieldError(null);
+                }
+              }}
+              onSubmit={(e) => void handleUnlockSubmit(e)}
+              unlocking={unlocking}
+              submitLabel="解锁会话"
+              fieldError={passcodeFieldError}
+              isAuthenticated={Boolean(viewerSession?.user)}
+              loginNextHref={loginNextHref}
+              cardTestId="creation-session-locked"
+              errorTestId="creation-passcode-field-error"
+            />
           )}
 
           {!serviceUnavailable && unlockedSession && (

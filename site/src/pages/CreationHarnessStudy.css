@@ -1,43 +1,12 @@
-.harness-study-page {
-  min-height: 100vh;
-  padding: calc(var(--site-header-h) + 32px) 1.5rem 5rem;
-  color: var(--text-main);
-}
-
-.harness-study-inner {
-  max-width: 1160px;
-  margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 1.75rem;
-}
-
-.harness-navrow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 0.75rem;
-}
-
-.harness-nav-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.6rem;
-}
-
 .harness-hero-card {
   position: relative;
   padding: 1.9rem 2rem;
-  border-radius: 18px;
-  background: linear-gradient(
-    162deg,
-    rgba(var(--card-top-rgb), 0.86) 0%,
-    rgba(var(--card-bottom-rgb), 0.76) 100%
-  );
+  border-radius: 20px;
+  background: var(--panel-bg);
   border: 1px solid var(--panel-border);
-  box-shadow: 0 18px 44px rgba(var(--shadow-rgb), 0.24);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--card-shadow);
   display: flex;
   flex-direction: column;
   gap: 1.25rem;
@@ -57,6 +26,7 @@
   gap: 0.45rem;
   padding: 0.26rem 0.72rem;
   border-radius: 999px;
+  font-family: "Azeret Mono", "Noto Sans SC", monospace;
   font-size: 0.75rem;
   font-weight: 600;
   letter-spacing: 0.06em;
@@ -68,13 +38,14 @@
 .harness-revision-tag {
   font-size: 0.78rem;
   color: var(--text-muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: "Azeret Mono", "Noto Sans SC", monospace;
 }
 
 .harness-title {
   margin: 0;
-  font-size: clamp(1.5rem, 2.7vw, 2.15rem);
-  line-height: 1.28;
+  font-family: "ZCOOL XiaoWei", "Noto Sans SC", serif;
+  font-size: clamp(1.55rem, 2.8vw, 2.15rem);
+  line-height: 1.3;
   letter-spacing: 0.01em;
   color: var(--text-main);
 }
@@ -237,10 +208,12 @@
 
 .harness-section {
   padding: 1.65rem 1.8rem;
-  border-radius: 18px;
+  border-radius: 20px;
   background: var(--panel-bg);
   border: 1px solid var(--panel-border);
-  box-shadow: 0 12px 32px rgba(var(--shadow-rgb), 0.18);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--card-shadow);
   display: flex;
   flex-direction: column;
   gap: 1.15rem;
@@ -254,16 +227,18 @@
 }
 
 .harness-section-kicker {
-  font-size: 0.74rem;
+  font-family: "Azeret Mono", monospace;
+  font-size: 0.73rem;
   font-weight: 600;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: var(--accent-gold-light);
+  color: var(--accent-cyan);
 }
 
 .harness-section-title {
   margin: 0;
-  font-size: 1.24rem;
+  font-family: "ZCOOL XiaoWei", "Noto Sans SC", serif;
+  font-size: 1.32rem;
   color: var(--text-main);
 }
 
@@ -336,7 +311,7 @@
 .harness-svg-axis-label {
   font-size: 11px;
   fill: var(--text-muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: "Azeret Mono", monospace;
 }
 
 .harness-svg-scale-label {
@@ -396,7 +371,7 @@
   font-size: 1.02rem;
   font-weight: 700;
   color: var(--accent-cyan);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: "Azeret Mono", "Noto Sans SC", monospace;
 }
 
 .harness-inspector-meta {
@@ -555,7 +530,7 @@
 }
 
 .harness-num-cell {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: "Azeret Mono", "Noto Sans SC", monospace;
   white-space: nowrap;
 }
 
@@ -673,7 +648,7 @@
 }
 
 .harness-audit-score {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: "Azeret Mono", "Noto Sans SC", monospace;
   color: var(--text-main);
 }
 
@@ -817,7 +792,7 @@
 }
 
 .harness-date-badge {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: "Azeret Mono", "Noto Sans SC", monospace;
   font-size: 0.78rem;
   font-weight: 700;
   color: var(--accent-cyan);

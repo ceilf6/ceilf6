@@ -10,6 +10,11 @@ import { Link } from "react-router";
 import { PageTransition } from "../components/PageTransition";
 import { useToast } from "../components/ToastProvider";
 import {
+  CreationNotFoundCard,
+  CreationPasscodeGateCard,
+  CreationStatusBanner,
+} from "../components/creation/CreationAccessGate";
+import {
   ComputeFrontierChart,
   QualityAuditBars,
   ScaleMechanismChart,
@@ -488,19 +493,19 @@ export default function CreationHarnessStudy() {
 
   return (
     <PageTransition testId="page-creation-harness-study">
-      <main className="harness-study-page">
-        <div className="harness-study-inner">
-          <div className="harness-navrow">
+      <main className="creation-session-page">
+        <div className="creation-session-inner">
+          <div className="creation-session-navrow">
             <Link to="/creation" className="creation-session-back">
               ← 返回研究创作
             </Link>
-            <div className="harness-nav-actions">
+            <div className="creation-session-nav-actions">
               {unlockedSession && (
                 <span
-                  className="creation-session-badge creation-session-badge--ok"
+                  className="creation-access-chip"
                   data-testid="harness-unlock-badge"
                 >
-                  ● {formatUnlockMethodLabel(unlockedSession.unlockMethod)}
+                  {formatUnlockMethodLabel(unlockedSession.unlockMethod)}
                 </span>
               )}
               {unlockedSession && !serviceUnavailable && (
@@ -525,59 +530,36 @@ export default function CreationHarnessStudy() {
           </div>
 
           {serviceUnavailable && (
-            <div
-              className="creation-session-banner creation-session-banner--warn"
-              role="status"
-              data-testid="harness-maintenance-banner"
-            >
-              <strong>研究创作服务维护中</strong>
-              <span>
-                当前看板服务处于临时升级或热熔断维护状态，页面已安全清空本地缓存数据。
-              </span>
-              <button
-                type="button"
-                className="creation-online-retry-btn"
-                onClick={() => void loadReport(false)}
-              >
-                立即重试连接
-              </button>
-            </div>
+            <CreationStatusBanner
+              tone="warn"
+              title="研究创作服务维护中"
+              description="当前看板服务处于临时升级或热熔断维护状态，页面已安全清空本地缓存数据。"
+              actionLabel="立即重试连接"
+              onAction={() => void loadReport(false)}
+              testId="harness-maintenance-banner"
+            />
           )}
 
           {!serviceUnavailable && endpointUpgrading && (
-            <div
-              className="creation-session-banner creation-session-banner--warn"
-              role="status"
-              data-testid="harness-upgrading-banner"
-            >
-              <strong>实验看板接口同步升级中</strong>
-              <span>后端新版本正在切换生效，请稍候片刻点击重试。</span>
-              <button
-                type="button"
-                className="creation-online-retry-btn"
-                onClick={() => void loadReport(false)}
-              >
-                重试加载
-              </button>
-            </div>
+            <CreationStatusBanner
+              tone="warn"
+              title="实验看板接口同步升级中"
+              description="后端新版本正在切换生效，请稍候片刻点击重试。"
+              actionLabel="重试加载"
+              onAction={() => void loadReport(false)}
+              testId="harness-upgrading-banner"
+            />
           )}
 
           {!serviceUnavailable && !endpointUpgrading && loadError && (
-            <div
-              className="creation-session-banner creation-session-banner--error"
-              role="alert"
-              data-testid="harness-load-error"
-            >
-              <strong>加载看板失败</strong>
-              <span>{loadError}</span>
-              <button
-                type="button"
-                className="creation-online-retry-btn"
-                onClick={() => void loadReport(false)}
-              >
-                重新连接
-              </button>
-            </div>
+            <CreationStatusBanner
+              tone="error"
+              title="加载看板失败"
+              description={loadError}
+              actionLabel="重新连接"
+              onAction={() => void loadReport(false)}
+              testId="harness-load-error"
+            />
           )}
 
           {loading && !unlockedSession && !lockedCard && !notFound && !serviceUnavailable && !endpointUpgrading && !loadError && (
@@ -587,93 +569,38 @@ export default function CreationHarnessStudy() {
           )}
 
           {!serviceUnavailable && !endpointUpgrading && notFound && (
-            <section
-              className="creation-notfound-card"
-              data-testid="harness-not-found"
-            >
-              <h1 className="creation-lock-title">未找到该研究看板</h1>
-              <p className="creation-lock-sub">
-                关联会话不存在、尚未发布，或仅对特定授权账号开放。如持有专属授权账号，请先登录后访问。
-              </p>
-              <div>
-                {!viewerSession?.user ? (
-                  <a href={loginNextHref} className="creation-session-back">
-                    前往登录账号 →
-                  </a>
-                ) : (
-                  <Link to="/creation" className="creation-session-back">
-                    返回研究创作
-                  </Link>
-                )}
-              </div>
-            </section>
+            <CreationNotFoundCard
+              title="未找到该研究看板"
+              description="关联会话不存在、尚未发布，或仅对特定授权账号开放。如持有专属授权账号，请先登录后访问。"
+              isAuthenticated={Boolean(viewerSession?.user)}
+              loginNextHref={loginNextHref}
+              backTo="/creation"
+              backLabel="返回研究创作"
+              testId="harness-not-found"
+            />
           )}
 
           {!serviceUnavailable && !endpointUpgrading && !notFound && lockedCard && !unlockedSession && (
-            <section
-              className="creation-lock-card"
-              data-testid="harness-locked-card"
-            >
-              <h1 className="creation-lock-title">{lockedCard.title}</h1>
-              <p className="creation-lock-sub">
-                该阶段实验数据与可视化看板受访问授权保护，与实时对话同步页共用同一访问授权码（任一页解锁一次，两页即刻同步直读）。您也可登录已获授权的账号免输码查看。
-              </p>
-
-              <form
-                className="creation-lock-form"
-                onSubmit={(e) => void handleUnlockSubmit(e)}
-                noValidate
-              >
-                <label
-                  htmlFor="harness-passcode-input"
-                  className="creation-lock-label"
-                >
-                  访问授权码
-                </label>
-                <div className="creation-lock-input-row">
-                  <input
-                    id="harness-passcode-input"
-                    type="password"
-                    autoComplete="off"
-                    placeholder="输入 12 位授权码…"
-                    value={passcodeInput}
-                    aria-invalid={passcodeFieldError ? "true" : "false"}
-                    className={`creation-lock-input${
-                      passcodeFieldError ? " is-invalid" : ""
-                    }`}
-                    onChange={(e) => {
-                      setPasscodeInput(e.target.value);
-                      if (passcodeFieldError) setPasscodeFieldError(null);
-                    }}
-                  />
-                  <button
-                    type="submit"
-                    className="creation-lock-submit"
-                    disabled={unlocking}
-                  >
-                    {unlocking ? "验证中…" : "解锁看板"}
-                  </button>
-                </div>
-                {passcodeFieldError && (
-                  <p
-                    className="creation-field-error"
-                    role="alert"
-                    data-testid="harness-passcode-error"
-                  >
-                    {passcodeFieldError}
-                  </p>
-                )}
-              </form>
-
-              {!viewerSession?.user && (
-                <p className="creation-lock-hint">
-                  持有专属查看账号？{" "}
-                  <a href={loginNextHref} className="creation-lock-login-link">
-                    登录账号直接查看 →
-                  </a>
-                </p>
-              )}
-            </section>
+            <CreationPasscodeGateCard
+              title={lockedCard.title}
+              subtitle={lockedCard.subtitle || undefined}
+              workspaceLabel={lockedCard.workspaceLabel || undefined}
+              description="该阶段实验数据与可视化看板受访问授权保护，与实时对话同步页共用同一访问授权码（任一页解锁一次，两页即刻同步直读）。您也可登录已获授权的账号免输码查看。"
+              inputId="harness-passcode-input"
+              passcodeValue={passcodeInput}
+              onPasscodeChange={(val) => {
+                setPasscodeInput(val);
+                if (passcodeFieldError) setPasscodeFieldError(null);
+              }}
+              onSubmit={(e) => void handleUnlockSubmit(e)}
+              unlocking={unlocking}
+              submitLabel="解锁看板"
+              fieldError={passcodeFieldError}
+              isAuthenticated={Boolean(viewerSession?.user)}
+              loginNextHref={loginNextHref}
+              cardTestId="harness-locked-card"
+              errorTestId="harness-passcode-error"
+            />
           )}
 
           {!serviceUnavailable && !endpointUpgrading && !notFound && unlockedSession && !report && (
@@ -685,7 +612,7 @@ export default function CreationHarnessStudy() {
               <p className="creation-lock-sub">
                 当前会话暂无已发布的研究看板数据（或上一版阶段报告已撤下等待更新）。您可以先前往实时对话页查看最新会话进展。
               </p>
-              <div className="harness-nav-actions">
+              <div className="creation-session-nav-actions">
                 <button
                   type="button"
                   className="creation-session-action-btn"
