@@ -20,6 +20,7 @@
 
 ## 前端交互规范
 
+- **优先复用公共组件与页面布局壳层，禁止手抄近似 JSX / CSS**：新增或扩展页面前，必须先检索 `site/src/components/`、同栏目既有页面布局壳层与 `site/src/styles/tokens.css`，能复用的组件与壳层样式一律直接复用（例如受保护页面的授权码门禁卡片、未找到态与状态横幅统一使用 `site/src/components/creation/CreationAccessGate.tsx`；同栏目外层容器宽度/内边距、顶栏导航、权限徽章及标题/等宽字体排版直接复用既有页面壳层类与配套样式表；富文本/链接样式按需复用 `SessionMarkdown.css`；配图灯箱复用 `ImageLightbox.tsx`）。若既有 UI 仍嵌在单页内但新需求有相同结构，**必须先抽离为公共组件并让新旧页面共用同一实例**，严禁复制粘贴 JSX 或另起炉灶重写容器宽度与类名导致样式分裂。
 - **系统通知类反馈统一使用 Toast**：全站瞬态操作与系统通知（如配置保存成功、密钥轮换成功、设备删除成功、复制失败、瞬态接口报错）统一通过顶部悬浮 Toast 展示（SPA 侧经 `site/src/components/ToastProvider.tsx` 的 `useToast()` 触发，账号中心服务端页面经 `account/base.html` 的 `.auth-toast` 展示）。Toast 由常驻 DOM 的 live region 容器承载（`polite` 用于成功/常规信息、`assertive` 用于错误），默认 `4500ms` 自动收起、悬停或键盘聚焦暂停、支持手动关闭与 `prefers-reduced-motion`、不改变页面文档流高度；层级高于顶栏（`z-index: 220` > `SiteHeader: 100`），开屏遮罩与全屏配图灯箱期间由其全屏层级覆盖。
 - **持久状态与字段校验保留内联**：后端维护横幅、账号停用警示、首屏加载失败重试区以及表单字段级即时校验提示必须保留内联渲染，不得使用自动消失的 Toast 掩盖持久上下文问题。
 
