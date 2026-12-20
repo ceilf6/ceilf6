@@ -44,7 +44,7 @@ beforeEach(() => {
               title: "Agent harness 研究",
               subtitle: "",
               sourceTool: "agy",
-              workspaceLabel: "~/Desktop/workspace/paper",
+              workspaceLabel: "~/Desktop/workspace/demo-project",
               effectiveStatus: "running",
               stepCount: 10,
               lastHeartbeatAt: "2026-12-11T08:00:00Z",
@@ -119,6 +119,12 @@ describe("routes", () => {
     const u3 = at("/creation/online/harness-study");
     expect(screen.getByTestId("page-creation-session")).toBeInTheDocument();
     u3.unmount();
+
+    const u3b = at("/creation/harness-study");
+    expect(
+      await screen.findByTestId("page-creation-harness-study"),
+    ).toBeInTheDocument();
+    u3b.unmount();
 
     const u4 = at("/creation/up-to-the-moon");
     expect(await screen.findByTestId("page-creation-work")).toBeInTheDocument();

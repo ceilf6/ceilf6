@@ -28,6 +28,10 @@ import {
   type UnlockedSessionDetail,
   type UnlockedSessionPayload,
 } from "../data/creation";
+import {
+  notifyCreationSessionUnlocked,
+  subscribeCreationSessionUnlock,
+} from "../data/creationUnlockSync";
 import { useSession } from "../session/SessionProvider";
 import "./CreationOnline.css";
 import "./CreationSession.css";
@@ -226,10 +230,16 @@ export default function CreationSession() {
   viewModeRef.current = viewMode;
 
   const mountedRef = useRef(true);
+  const syncSenderIdRef = useRef(
+    `session-${Math.random().toString(36).slice(2, 10)}`,
+  );
   const requestEpochRef = useRef(0);
   const activeCtrlRef = useRef<AbortController | null>(null);
   const pollCtrlRef = useRef<AbortController | null>(null);
   const unlockCtrlRef = useRef<AbortController | null>(null);
+  const probeCtrlRef = useRef<AbortController | null>(null);
+  const pendingUnlockSyncRef = useRef(false);
+  const runLockedUnlockProbeRef = useRef<(() => void) | null>(null);
   const pollInFlightRef = useRef(false);
   const pollTimerRef = useRef<number | null>(null);
   const maintTimerRef = useRef<number | null>(null);
@@ -282,6 +292,9 @@ export default function CreationSession() {
     pollCtrlRef.current = null;
     unlockCtrlRef.current?.abort();
     unlockCtrlRef.current = null;
+    probeCtrlRef.current?.abort();
+    probeCtrlRef.current = null;
+    pendingUnlockSyncRef.current = false;
     pollInFlightRef.current = false;
     clearTimers();
 
@@ -306,9 +319,11 @@ export default function CreationSession() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      lastFetchedContextRef.current = null;
       activeCtrlRef.current?.abort();
       pollCtrlRef.current?.abort();
       unlockCtrlRef.current?.abort();
+      probeCtrlRef.current?.abort();
       clearTimers();
     };
   }, [clearTimers]);
@@ -316,6 +331,9 @@ export default function CreationSession() {
   const applyUnlockedPayload = useCallback(
     (payload: UnlockedSessionPayload) => {
       clearTimers();
+      probeCtrlRef.current?.abort();
+      probeCtrlRef.current = null;
+      pendingUnlockSyncRef.current = false;
       maintAttemptRef.current = 0;
       serviceUnavailableRef.current = false;
       preWindowRevisionsRef.current.clear();
@@ -354,6 +372,8 @@ export default function CreationSession() {
       setNotFound(false);
       setLoadError(null);
       setLockedCard(null);
+      setPasscodeInput("");
+      setPasscodeFieldError(null);
       setUnlockedSession(payload.session);
       setStepsByIndex(nextMap);
       manualOffAtBottomRef.current = false;
@@ -480,6 +500,15 @@ export default function CreationSession() {
         } else if (mountedRef.current && epoch === requestEpochRef.current) {
           setLoadingInitial(false);
         }
+        if (
+          mountedRef.current &&
+          epoch === requestEpochRef.current &&
+          pendingUnlockSyncRef.current &&
+          loadedGenerationRef.current === null
+        ) {
+          pendingUnlockSyncRef.current = false;
+          runLockedUnlockProbeRef.current?.();
+        }
       }
     },
     [slug, resetLoadedSessionView, applyUnlockedPayload, enterServiceUnavailable],
@@ -516,6 +545,111 @@ export default function CreationSession() {
     }
     void loadInitialDetail(false, urlViewMode);
   }, [slug, sessionStatus, viewerUserId, urlViewMode, loadInitialDetail]);
+
+  const runLockedUnlockProbe = useCallback(() => {
+    if (
+      !mountedRef.current ||
+      !slug ||
+      loadedGenerationRef.current !== null ||
+      serviceUnavailableRef.current
+    ) {
+      return;
+    }
+    probeCtrlRef.current?.abort();
+    const epoch = requestEpochRef.current;
+    const ctrl = new AbortController();
+    probeCtrlRef.current = ctrl;
+    void fetchCreationSessionDetail(slug, {
+      mode: viewModeRef.current,
+      signal: ctrl.signal,
+    })
+      .then((detail) => {
+        if (
+          !mountedRef.current ||
+          ctrl.signal.aborted ||
+          epoch !== requestEpochRef.current
+        ) {
+          return;
+        }
+        if (!detail.unlocked) {
+          setLockedCard(detail.session);
+          return;
+        }
+        setPasscodeInput("");
+        setPasscodeFieldError(null);
+        applyUnlockedPayload({
+          session: detail.session,
+          steps: detail.steps,
+          pagination: detail.pagination,
+        });
+      })
+      .catch((err: unknown) => {
+        if (
+          !mountedRef.current ||
+          isAbortLike(err, ctrl.signal) ||
+          epoch !== requestEpochRef.current
+        ) {
+          return;
+        }
+        if (err instanceof CreationApiError && err.status === 404) {
+          resetLoadedSessionView();
+          setLockedCard(null);
+          setNotFound(true);
+          return;
+        }
+        if (isCreationServiceUnavailable(err)) {
+          enterServiceUnavailable();
+        }
+      })
+      .finally(() => {
+        if (probeCtrlRef.current === ctrl) {
+          probeCtrlRef.current = null;
+        }
+      });
+  }, [
+    slug,
+    applyUnlockedPayload,
+    enterServiceUnavailable,
+    resetLoadedSessionView,
+  ]);
+  runLockedUnlockProbeRef.current = runLockedUnlockProbe;
+
+  const isLockedSessionView =
+    Boolean(slug) &&
+    unlockedSession === null &&
+    !serviceUnavailable &&
+    !notFound;
+
+  useEffect(() => {
+    if (!isLockedSessionView || !slug) return;
+    return subscribeCreationSessionUnlock(
+      slug,
+      (reason) => {
+        if (!mountedRef.current) return;
+        if (reason === "unlock_broadcast") {
+          if (
+            activeCtrlRef.current !== null ||
+            unlockCtrlRef.current !== null
+          ) {
+            pendingUnlockSyncRef.current = true;
+            return;
+          }
+          pendingUnlockSyncRef.current = false;
+          runLockedUnlockProbe();
+          return;
+        }
+        if (
+          activeCtrlRef.current !== null ||
+          unlockCtrlRef.current !== null ||
+          probeCtrlRef.current !== null
+        ) {
+          return;
+        }
+        runLockedUnlockProbe();
+      },
+      { ignoreSenderId: syncSenderIdRef.current },
+    );
+  }, [isLockedSessionView, slug, runLockedUnlockProbe]);
 
   const handleToggleViewMode = useCallback(() => {
     const nextMode: CreationViewMode =
@@ -1055,6 +1189,7 @@ export default function CreationSession() {
       }
       setPasscodeInput("");
       applyUnlockedPayload(unlocked);
+      notifyCreationSessionUnlocked(slug, syncSenderIdRef.current);
       showToast({ tone: "ok", text: "已解锁实时研究会话" });
     } catch (err: unknown) {
       if (
@@ -1087,6 +1222,13 @@ export default function CreationSession() {
       }
       if (mountedRef.current && epochAtSubmit === requestEpochRef.current) {
         setUnlocking(false);
+        if (
+          pendingUnlockSyncRef.current &&
+          loadedGenerationRef.current === null
+        ) {
+          pendingUnlockSyncRef.current = false;
+          runLockedUnlockProbeRef.current?.();
+        }
       }
     }
   };
@@ -1107,26 +1249,42 @@ export default function CreationSession() {
             <Link to="/creation/online" className="creation-session-back">
               ← 返回会话列表
             </Link>
-            {unlockedSession && !serviceUnavailable && (
+            {(slug === "harness-study" ||
+              (unlockedSession && !serviceUnavailable)) && (
               <div className="creation-session-nav-actions">
-                <button
-                  type="button"
-                  className={`creation-session-action-btn${
-                    viewMode === "full" ? " is-active" : ""
-                  }`}
-                  aria-pressed={viewMode === "full"}
-                  data-testid="creation-view-mode-toggle"
-                  onClick={handleToggleViewMode}
-                >
-                  {viewMode === "full" ? "● 完整轨迹（切回纯对话）" : "查看完整轨迹"}
-                </button>
-                <button
-                  type="button"
-                  className="creation-session-action-btn"
-                  onClick={() => void runIncrementalPoll()}
-                >
-                  ↻ 立即拉取更新
-                </button>
+                {slug === "harness-study" && (
+                  <Link
+                    to="/creation/harness-study"
+                    className="creation-session-action-btn"
+                    data-testid="creation-to-harness-report-link"
+                  >
+                    实验数据看板 →
+                  </Link>
+                )}
+                {unlockedSession && !serviceUnavailable && (
+                  <>
+                    <button
+                      type="button"
+                      className={`creation-session-action-btn${
+                        viewMode === "full" ? " is-active" : ""
+                      }`}
+                      aria-pressed={viewMode === "full"}
+                      data-testid="creation-view-mode-toggle"
+                      onClick={handleToggleViewMode}
+                    >
+                      {viewMode === "full"
+                        ? "● 完整轨迹（切回纯对话）"
+                        : "查看完整轨迹"}
+                    </button>
+                    <button
+                      type="button"
+                      className="creation-session-action-btn"
+                      onClick={() => void runIncrementalPoll()}
+                    >
+                      ↻ 立即拉取更新
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>

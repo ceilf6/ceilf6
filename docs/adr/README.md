@@ -39,3 +39,4 @@
 | [0008](0008-private-user-tags.md) | 用户后台的私有标签 | 已采纳 | 2026-12-13 |
 | [0009](0009-comment-image-attachments.md) | 评论图片两阶段暂存绑定、重编码清洗、私有缓存与无损回滚契约 | 已采纳 | 2026-12-18 |
 | [0010](0010-large-static-assets-ecs-dir-vs-object-storage.md) | 大型静态资源托管边界（ECS 独立静态目录 vs 对象存储桶 OSS / TOS） | 已采纳 | 2026-12-18 |
+| [0011](0011-creation-protected-study-report-portal.md) | 受保护阶段研究可视化看板（`/creation/harness-study`）、同码会话鉴权共享与无损回滚边界 | 已采纳 | 2026-12-19 |

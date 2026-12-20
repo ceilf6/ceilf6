@@ -34,6 +34,17 @@ const CREATION_ENTRIES: readonly CreationEntry[] = [
     to: "/creation/online",
     actionLabel: "查看实时进展",
   },
+  {
+    id: "harness-study",
+    tag: "EMPIRICAL · ATLAS",
+    status: "阶段看板",
+    title: "阶段数据 · 实验可视化看板",
+    description:
+      "按日期持续沉淀阶段性实验数据、交互式对比图表、核心现象结论与后续候选研究方向，与对应实时会话共享同一访问授权保护。",
+    highlights: ["多指标交互图表", "消融与多维审计", "按日期持续追加", "同码双页互通"],
+    to: "/creation/harness-study",
+    actionLabel: "查看实验看板",
+  },
 ];
 
 const AUDIO_LOAD_ERROR_TEXT = "音频加载失败，请稍后重试";

@@ -4,6 +4,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { ToastProvider } from "../components/ToastProvider";
 import { SessionProvider } from "../session/SessionProvider";
 import type { SyncedStep } from "../data/creation";
+import { notifyCreationSessionUnlocked } from "../data/creationUnlockSync";
 import CreationSession from "./CreationSession";
 
 function makeStep(
@@ -36,7 +37,7 @@ function makeUnlockedSessionJson(overrides: Record<string, unknown> = {}) {
     title: "Agent harness 研究",
     subtitle: "",
     sourceTool: "agy",
-    workspaceLabel: "~/Desktop/workspace/paper",
+    workspaceLabel: "~/Desktop/workspace/demo-project",
     effectiveStatus: "running",
     stepCount: 200,
     lastHeartbeatAt: "2026-12-11T08:30:00Z",
@@ -53,7 +54,7 @@ function makeUnlockedSessionJson(overrides: Record<string, unknown> = {}) {
     runningTasks: [
       {
         id: "t1",
-        title: "python3 orchestrate_no_oracle_colab.py --gpu-tier 80gb",
+        title: "python3 run_benchmark_suite.py --workers 4",
         startedAt: "06:36:35",
         status: "running",
       },
@@ -134,7 +135,7 @@ describe("CreationSession 实时研究会话终端页", () => {
                 title: "Agent harness 研究",
                 subtitle: "受保护会话",
                 sourceTool: "agy",
-                workspaceLabel: "~/Desktop/workspace/paper",
+                workspaceLabel: "~/Desktop/workspace/demo-project",
                 effectiveStatus: "running",
                 stepCount: 12,
                 lastHeartbeatAt: "2026-12-11T08:30:00Z",
@@ -245,7 +246,7 @@ describe("CreationSession 实时研究会话终端页", () => {
 
     // 校验后台任务抽屉、omittedTaskCount 提示与 Thought 折叠展开
     expect(screen.getByTestId("creation-running-tasks-drawer")).toHaveTextContent(
-      "orchestrate_no_oracle_colab.py",
+      "run_benchmark_suite.py",
     );
     expect(screen.getByTestId("creation-omitted-tasks-notice")).toHaveTextContent(
       "另有 3 项后台任务已省略",
@@ -853,5 +854,114 @@ describe("CreationSession 实时研究会话终端页", () => {
     expect(
       requestedUrls.some((u) => u.includes("/api/creation/sessions/harness-study/?mode=full")),
     ).toBe(true);
+  });
+
+  it("跨页面同步解锁：锁定态下焦点慢重验与看板页解锁广播交错时不会吞掉通知，自动重验切换为已解锁内容", async () => {
+    let remoteUnlocked = false;
+    let slowFocusProbePending = false;
+    let resolveSlowFocusProbe!: (res: Response) => void;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              user: null,
+              csrfToken: "csrf-sync",
+              guestCommentsAllowed: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/?")) {
+        if (slowFocusProbePending) {
+          slowFocusProbePending = false;
+          return new Promise<Response>((res) => {
+            resolveSlowFocusProbe = res;
+          });
+        }
+        if (!remoteUnlocked) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                session: {
+                  slug: "harness-study",
+                  title: "Agent harness 研究",
+                  subtitle: "",
+                  sourceTool: "agy",
+                  workspaceLabel: "",
+                  effectiveStatus: "idle",
+                  stepCount: 10,
+                  lastHeartbeatAt: "2026-12-11T08:30:00Z",
+                  lastActivityAt: "2026-12-11T08:30:00Z",
+                  requiresPasscode: true,
+                  unlocked: false,
+                  unlockMethod: null,
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson(),
+              steps: [makeStep(1, 1, "跨标签页同步解锁成功展示正文")],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 1,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    renderSessionRoute("/creation/online/harness-study");
+    expect(await screen.findByLabelText("访问授权码")).toBeInTheDocument();
+
+    // Start slow focus probe while still locked, then broadcast unlock before slow probe resolves
+    slowFocusProbePending = true;
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    remoteUnlocked = true;
+    act(() => {
+      notifyCreationSessionUnlocked("harness-study");
+    });
+    await act(async () => {
+      resolveSlowFocusProbe(
+        new Response(
+          JSON.stringify({
+            session: {
+              slug: "harness-study",
+              title: "Agent harness 研究",
+              subtitle: "",
+              sourceTool: "agy",
+              workspaceLabel: "",
+              effectiveStatus: "idle",
+              stepCount: 10,
+              lastHeartbeatAt: "2026-12-11T08:30:00Z",
+              lastActivityAt: "2026-12-11T08:30:00Z",
+              requiresPasscode: true,
+              unlocked: false,
+              unlockMethod: null,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+
+    expect(
+      await screen.findByText("跨标签页同步解锁成功展示正文"),
+    ).toBeInTheDocument();
   });
 });

@@ -32,6 +32,10 @@ describe("Creation 研究创作总览页", () => {
     expect(onlineCard).toHaveAttribute("href", "/creation/online");
     expect(onlineCard).toHaveTextContent("实时同步");
 
+    const reportCard = screen.getByTestId("creation-card-harness-study");
+    expect(reportCard).toHaveAttribute("href", "/creation/harness-study");
+    expect(reportCard).toHaveTextContent("实验可视化看板");
+
     const musicCard = screen.getByTestId("creation-card-up-to-the-moon");
     expect(musicCard.tagName).toBe("ARTICLE");
     expect(musicCard).toHaveTextContent("2026-12-11");

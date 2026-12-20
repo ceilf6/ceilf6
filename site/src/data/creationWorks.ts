@@ -34,7 +34,10 @@ export interface CreationWork {
 }
 
 export const CREATION_COMMENT_SLUG_PREFIX = "creation-";
-export const RESERVED_CREATION_SLUGS: ReadonlySet<string> = new Set(["online"]);
+export const RESERVED_CREATION_SLUGS: ReadonlySet<string> = new Set([
+  "online",
+  "harness-study",
+]);
 const VALID_CREATION_STEM_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_CREATION_STEM_LENGTH = 120 - CREATION_COMMENT_SLUG_PREFIX.length;
 

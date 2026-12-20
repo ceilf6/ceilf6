@@ -19,7 +19,7 @@ const defaultAnalyticsManifestFile = new URL(
 );
 
 export const CREATION_COMMENT_SLUG_PREFIX = "creation-";
-export const RESERVED_CREATION_SLUGS = new Set(["online"]);
+export const RESERVED_CREATION_SLUGS = new Set(["online", "harness-study"]);
 
 // 与 site/src/data/notes.ts 的 slugFromPath(path) 保持 100% 一致
 export function slugFromNotePath(path) {

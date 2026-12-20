@@ -85,7 +85,7 @@ describe("creation API client", () => {
                 title: "Agent harness 研究",
                 subtitle: "",
                 sourceTool: "agy",
-                workspaceLabel: "~/Desktop/workspace/paper",
+                workspaceLabel: "~/Desktop/workspace/demo-project",
                 effectiveStatus: "running",
                 stepCount: 1,
                 lastHeartbeatAt: "2026-12-11T08:00:00Z",

@@ -378,3 +378,58 @@ class SyncedSessionAccess(models.Model):
     def __str__(self) -> str:
         mode = "permanent" if self.is_permanent else f"v{self.redeemed_passcode_version}"
         return f"{self.session.slug} -> user_id={self.user_id} ({mode})"
+
+
+class SyncedSessionReport(models.Model):
+    """Passcode-protected structured study report attached to a `SyncedSession`.
+
+    `session` uses `db_constraint=False` so `PRAGMA foreign_key_list` emits zero
+    inbound `NO ACTION` foreign keys against `creation_syncedsession`, keeping
+    code-only rollbacks (`verify-schema --allow-newer-migrations`) 100% lossless.
+    `is_deleted` and `delete_epoch` preserve monotonic revision & withdrawal CAS
+    watermarks across `delete-report` and public/private mode transitions within
+    the lifetime of a `SyncedSession` row.
+    """
+
+    session = models.OneToOneField(
+        SyncedSession,
+        on_delete=models.CASCADE,
+        db_constraint=False,
+        related_name="study_report",
+        verbose_name="所属会话",
+    )
+    session_generation = models.CharField(
+        max_length=16,
+        verbose_name="绑定会话代次",
+    )
+    report_revision = models.PositiveBigIntegerField(
+        default=1,
+        verbose_name="报告单调修订号",
+    )
+    delete_epoch = models.PositiveBigIntegerField(
+        default=0,
+        verbose_name="报告撤下代次",
+    )
+    is_deleted = models.BooleanField(
+        default=False,
+        verbose_name="已撤下墓碑态",
+    )
+    report_json = models.TextField(
+        blank=True,
+        default="",
+        verbose_name="规范化报告 JSON",
+    )
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="更新时间")
+
+    class Meta:
+        ordering = ("-updated_at",)
+        verbose_name = "会话研究看板报告"
+        verbose_name_plural = "会话研究看板报告"
+
+    def __str__(self) -> str:
+        state = "deleted" if self.is_deleted else "active"
+        return (
+            f"session_id={self.session_id} rev={self.report_revision} "
+            f"epoch={self.delete_epoch} ({state})"
+        )
+

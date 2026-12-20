@@ -228,6 +228,24 @@
 
   若本机同步守护进程因会话被站主删除（`410 session_deleted`）或来源冲突（`409 source_mismatch`）进入单会话暂停态（`haltedReason`），在排障或重建会话后可执行 `python3 ~/.local/share/agy-session-sync/agy_session_sync.py reset --slug <slug>`（加 `--full` 同时清空本地游标摘要缓存）恢复同步。
 
+  对于关联了阶段研究可视化看板（如 `/creation/harness-study`，详见 `docs/adr/0011-creation-protected-study-report-portal.md`）的受保护会话，可通过机器同步令牌 `Bearer csync_...` 先查询 `GET /api/creation/sessions/<slug>/report/meta/?source_tool=<tool>&source_session_id=<id>` 获取当前 `{generation, reportRevision, deleteEpoch}`，再以 `Content-Encoding: gzip` 调用 `POST /api/creation/sessions/<slug>/report/` 增量发布新阶段数据；亦可在源站以 `www-data` 身份执行管理命令导入或撤下报告（存在活跃报告时禁止直接将会话切换为 `--public`，须先执行 `delete-report`）：
+
+  ```bash
+  # 源站从标准输入导入或更新受保护研究报告
+  set -a && . /etc/wangjinghong/server.env && set +a && \
+    export DJANGO_DOTENV_PATH=/dev/null DJANGO_DEBUG=false \
+      SQLITE_PATH=/var/lib/wangjinghong/db.sqlite3 \
+      DJANGO_CACHE_PATH=/var/lib/wangjinghong/cache \
+      EMAIL_FILE_PATH=/var/lib/wangjinghong/mail && \
+    cd /opt/wangjinghong/current/server && \
+    sudo -E -u www-data /opt/wangjinghong/shared/venv/bin/python manage.py creation_admin upsert-report \
+      --slug "<slug>" --file - < /tmp/report-envelope.json
+
+  # 撤下阶段报告（保留版本水位并递增 delete_epoch 防止旧在途请求复活）
+  sudo -E -u www-data /opt/wangjinghong/shared/venv/bin/python manage.py creation_admin delete-report \
+    --slug "<slug>"
+  ```
+
 - **评论配图免重启秒级热熔断、访客发图开关与三方对账清理**：
 
   在生产目录布局下，未显式配置 `COMMENT_IMAGES_DISABLE_FILE` 时默认监测 `/opt/wangjinghong/shared/.comment-images-disabled`（`touch` / `rm -f` 即刻生效，无需重启 `wangjinghong-api`，纯文字评论发表与浏览零中断；若只需限制未登录访客发图而保留注册成员发图，可在 `/etc/wangjinghong/server.env` 设置 `ALLOW_GUEST_COMMENT_IMAGES=false` 并重启 `wangjinghong-api`）：

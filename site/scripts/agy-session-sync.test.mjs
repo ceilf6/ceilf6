@@ -384,7 +384,7 @@ try:
         "input_tokens": 12,
         "output_tokens": 64,
         "cache_read_tokens": 128,
-        "tokenizer": "Qwen/Qwen3-8B",
+        "tokenizer": "org/DemoModel-7B",
         "codebook": "vqvae_8192",
         "codec": "utf-8",
         "codepoint": 19968,
@@ -404,7 +404,7 @@ try:
         'token_count=4096, token_ids=[1,2,3], tokens_per_second=118.4, token_budget=8192, token_type="input"',
         '注意: 实验完成 https://example.com:8080/path input_tokens: 12 结论: 通过 解码: greedy',
         '校验授权码 passcode_version、60-bit 熵与 CreationSession.tsx',
-        'model="Qwen/Qwen3-8B", ckpt="runs/exp1/best.pt", dtype="torch.float16", name="eval", optimizer="AdamW", dataset="webarena", output_dir="runs/exp1"',
+        'model="org/DemoModel-7B", ckpt="runs/exp1/best.pt", dtype="torch.float16", name="eval", optimizer="AdamW", dataset="webarena", output_dir="runs/exp1"',
         '超参 lr=1e-4, batch_size=32; ckpt=runs/exp1/best.pt. 以及 (dtype=torch.float16, device=cuda:0)',
         'MAX_TOKENS=4096 TOKENIZERS_PARALLELISM=false NUM_TOKENS=512 python3 eval.py',
         'mysql -u root -p -h localhost',
@@ -412,11 +412,11 @@ try:
         '--per_device_train_batch_size=4 --max-tokens 4096',
         'requires_passcode=True',
         'session_name="wb_no_80g_chain_123" session_tag=80g_leg1 slot=1',
-        'tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")',
+        'tokenizer = AutoTokenizer.from_pretrained("org/DemoModel-7B")',
     ]
 
     # Build 7168 B exact ASCII/UTF-8 research prose for PEM left-anchored preservation test
-    prose_unit = "Research eval metric: pass_at_1=0.72, batch_size=32, Qwen3-8B harness line.\\n"
+    prose_unit = "Research eval metric: pass_at_1=0.72, batch_size=32, DemoModel-7B harness line.\\n"
     prose_7168 = ((prose_unit * 140).encode("utf-8")[:7168]).decode("utf-8", errors="ignore")
     assert len(prose_7168.encode("utf-8")) == 7168
     b64_line = "AbCdEfGh12345678" * 4
@@ -624,7 +624,7 @@ step_bytes = len(json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")
 assert step_bytes <= 24576, f"Step exceeded 24576 B: {step_bytes}"
 
 envelope_bytes = sync_mod.encode_sync_payload({
-    "session": {"slug": "harness-study", "sourceTool": "agy", "sourceSessionId": "128f6015-362e-4fdc-8f03-1a78a790ceb8"},
+    "session": {"slug": "harness-study", "sourceTool": "agy", "sourceSessionId": "00000000-0000-0000-0000-000000000001"},
     "prevAckStepIndex": -1,
     "batchEndStepIndex": 0,
     "steps": [sanitized],
@@ -643,7 +643,7 @@ forty_tasks = [
 ]
 rt = sync_mod.sanitize_and_truncate_runtime({
     "runtimeUpdatedNs": 123456,
-    "workspaceLabel": "/Users/alice/Desktop/workspace/paper",
+    "workspaceLabel": "/Users/alice/Desktop/workspace/demo-project",
     "gitBranch": "main",
     "activeModel": "gemini-4-carbon-high",
     "reportedState": "running",
@@ -653,7 +653,7 @@ rt = sync_mod.sanitize_and_truncate_runtime({
 })
 rt_bytes = len(json.dumps(rt, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 assert rt_bytes <= 12288, f"runtime exceeded 12288 B: {rt_bytes}"
-assert rt["workspaceLabel"] == "~/Desktop/workspace/paper"
+assert rt["workspaceLabel"] == "~/Desktop/workspace/demo-project"
 assert len(rt["runningTasks"]) + rt["omittedTaskCount"] == 40
 assert rt["omittedTaskCount"] >= 24
 `,
@@ -1427,7 +1427,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 "content": "launching slot",
                 "tool_calls": [{
                     "name": "run_command",
-                    "args": {"CommandLine": "set -euo pipefail\\npython3 -u experiments/webbench/orchestrate_no_oracle_colab.py --session-tag 80g_leg1"},
+                    "args": {"CommandLine": "set -euo pipefail\\npython3 -u benchmarks/run_benchmark_suite.py --session-tag slot_1"},
                 }],
             }) + "\\n" +
             json.dumps({
@@ -1442,14 +1442,14 @@ with tempfile.TemporaryDirectory() as tmp:
             (100, 1, "10:00", "agy --dangerously-skip-permissions --conversation=7eabb690-6324-404a-83b6-8f8aedf1f15f"),
             (101, 100, "00:15", "zsh -c set -euo pipefail\\\\012deploy_other_project.sh"),
             (200, 1, "20:00", "agy --dangerously-skip-permissions -c"),
-            (201, 200, "05:00", "zsh -c set -euo pipefail\\\\012python3 -u experiments/webbench/orchestrate_no_oracle_colab.py --session-tag 80g_leg1"),
+            (201, 200, "05:00", "zsh -c set -euo pipefail\\\\012python3 -u benchmarks/run_benchmark_suite.py --session-tag slot_1"),
         ]
         iso_adapter = sync_mod.AgyTranscriptAdapter(ps_provider=lambda: fake_ps)
         iso_res = iso_adapter.scan(
             {
                 "slug": "harness-study",
                 "source_tool": "agy",
-                "source_session_id": "128f6015-362e-4fdc-8f03-1a78a790ceb8",
+                "source_session_id": "00000000-0000-0000-0000-000000000001",
                 "transcript_path": str(tf_pid),
             },
             corrupt_first_seen={},
