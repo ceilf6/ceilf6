@@ -23,7 +23,23 @@ export const COMPACT_TOC_MEDIA_QUERY = "(max-width: 1199px)";
 const REDUCED_MOTION_MEDIA_QUERY = "(prefers-reduced-motion: reduce)";
 const DESKTOP_ACTIVATION_OFFSET_PX = 88;
 const COMPACT_ACTIVATION_OFFSET_PX = 132;
-const CLICK_LOCK_DURATION_MS = 800;
+const DESKTOP_SCROLL_MARGIN_TOP_PX = 80;
+const COMPACT_SCROLL_MARGIN_TOP_PX = 124;
+const INITIAL_NO_SCROLL_SETTLE_MS = 220;
+const SCROLL_IDLE_SETTLE_MS = 180;
+const MAX_SCROLL_FLIGHT_MS = 4000;
+const ARRIVAL_TOLERANCE_PX = 24;
+const PINNED_SCROLL_DRIFT_PX = 2;
+
+interface ProgrammaticScrollLock {
+  generation: number;
+  id: string;
+  kind: "heading" | "top";
+  phase: "scrolling" | "pinned";
+  settledScrollY: number;
+  settleTimer: number | null;
+  maxFlightTimer: number | null;
+}
 
 function prefersReducedMotionNow(): boolean {
   return (
@@ -96,9 +112,101 @@ export function useNoteTocController({
   const mobileListRef = useRef<HTMLDivElement | null>(null);
   const mobileToggleRef = useRef<HTMLButtonElement | null>(null);
 
-  const clickLockRef = useRef<{ id: string; expiresAt: number } | null>(null);
+  const scrollLockRef = useRef<ProgrammaticScrollLock | null>(null);
+  const lockGenRef = useRef(0);
+  const computeActiveRef = useRef<(() => void) | null>(null);
   const lastProgrammaticHashRef = useRef<string | null>(null);
   const initialHashHandledKeyRef = useRef<string | null>(null);
+
+  const clearProgrammaticLock = useCallback(() => {
+    const cur = scrollLockRef.current;
+    if (!cur) return;
+    if (cur.settleTimer !== null) {
+      window.clearTimeout(cur.settleTimer);
+    }
+    if (cur.maxFlightTimer !== null) {
+      window.clearTimeout(cur.maxFlightTimer);
+    }
+    scrollLockRef.current = null;
+  }, []);
+
+  const hasArrivedAtLockTarget = useCallback(
+    (lock: ProgrammaticScrollLock): boolean => {
+      if (lock.kind === "top") {
+        return window.scrollY <= 4;
+      }
+      const targetEl = findNoteHeadingById(bodyRef.current, lock.id);
+      if (!targetEl) return false;
+      const targetTop = targetEl.getBoundingClientRect().top;
+      const expectedMarginTop = readCompactViewportNow()
+        ? COMPACT_SCROLL_MARGIN_TOP_PX
+        : DESKTOP_SCROLL_MARGIN_TOP_PX;
+      if (Math.abs(targetTop - expectedMarginTop) <= ARRIVAL_TOLERANCE_PX) {
+        return true;
+      }
+      const docEl = document.documentElement;
+      const isAtPageBottom =
+        window.innerHeight + window.scrollY >= docEl.scrollHeight - 4;
+      return (
+        isAtPageBottom &&
+        targetTop > expectedMarginTop - 8 &&
+        targetTop < window.innerHeight
+      );
+    },
+    [bodyRef],
+  );
+
+  const settleProgrammaticLock = useCallback(
+    (generation: number) => {
+      const lock = scrollLockRef.current;
+      if (!lock || lock.generation !== generation) return;
+      if (lock.settleTimer !== null) {
+        window.clearTimeout(lock.settleTimer);
+        lock.settleTimer = null;
+      }
+      if (lock.maxFlightTimer !== null) {
+        window.clearTimeout(lock.maxFlightTimer);
+        lock.maxFlightTimer = null;
+      }
+      if (hasArrivedAtLockTarget(lock)) {
+        lock.phase = "pinned";
+        lock.settledScrollY = window.scrollY;
+      } else {
+        clearProgrammaticLock();
+        computeActiveRef.current?.();
+      }
+    },
+    [clearProgrammaticLock, hasArrivedAtLockTarget],
+  );
+
+  const startProgrammaticScrollLock = useCallback(
+    (id: string, kind: "heading" | "top") => {
+      clearProgrammaticLock();
+      const generation = ++lockGenRef.current;
+      const settleTimer = window.setTimeout(() => {
+        settleProgrammaticLock(generation);
+      }, INITIAL_NO_SCROLL_SETTLE_MS);
+      const maxFlightTimer = window.setTimeout(() => {
+        settleProgrammaticLock(generation);
+      }, MAX_SCROLL_FLIGHT_MS);
+      scrollLockRef.current = {
+        generation,
+        id,
+        kind,
+        phase: "scrolling",
+        settledScrollY: typeof window !== "undefined" ? window.scrollY : 0,
+        settleTimer,
+        maxFlightTimer,
+      };
+    },
+    [clearProgrammaticLock, settleProgrammaticLock],
+  );
+
+  useEffect(() => {
+    return () => {
+      clearProgrammaticLock();
+    };
+  }, [clearProgrammaticLock]);
 
   // 订阅紧凑视口媒体查询，确保桌面侧栏与窄屏胶囊在同一时刻只挂载唯一一套 <nav aria-label="文章目录">
   useEffect(() => {
@@ -123,7 +231,7 @@ export function useNoteTocController({
 
   // 正文挂载后提取目录树；切页 loading 或错误态立即清空，绝不残留上一篇目录
   useLayoutEffect(() => {
-    clickLockRef.current = null;
+    clearProgrammaticLock();
     lastProgrammaticHashRef.current = null;
     setMobileOpen(false);
 
@@ -136,7 +244,7 @@ export function useNoteTocController({
     const extracted = extractNoteTocItems(bodyRef.current);
     setItems(extracted);
     setActiveId(extracted[0]?.id ?? null);
-  }, [readyKey, bodyRef]);
+  }, [readyKey, bodyRef, clearProgrammaticLock]);
 
   const closeMobileOpen = useCallback((restoreFocus = false) => {
     setMobileOpen(false);
@@ -153,10 +261,7 @@ export function useNoteTocController({
     (id: string, behavior: ScrollBehavior, moveFocus: boolean) => {
       const target = findNoteHeadingById(bodyRef.current, id);
       if (!target) return false;
-      clickLockRef.current = {
-        id,
-        expiresAt: Date.now() + CLICK_LOCK_DURATION_MS,
-      };
+      startProgrammaticScrollLock(id, "heading");
       setActiveId(id);
       if (typeof target.scrollIntoView === "function") {
         target.scrollIntoView({ behavior, block: "start" });
@@ -169,7 +274,7 @@ export function useNoteTocController({
       }
       return true;
     },
-    [bodyRef],
+    [bodyRef, startProgrammaticScrollLock],
   );
 
   // 初始 #hash 深链定位与浏览器前进/后退（React Router location.hash 变化）
@@ -210,7 +315,7 @@ export function useNoteTocController({
     return () => window.removeEventListener("hashchange", onNativeHashChange);
   }, [readyKey, items, location.hash, scrollHeadingIntoPosition]);
 
-  // Scroll-Spy：rAF 节流监听滚动、尺寸变化与正文重排（图片加载/折叠），并在用户主动滚动时解除点击锁
+  // Scroll-Spy：rAF 节流监听滚动、尺寸变化与正文重排（图片加载/折叠），通过事件驱动两阶段锁覆盖任意时长平滑滚动
   useEffect(() => {
     if (!readyKey || items.length === 0) return;
 
@@ -222,11 +327,16 @@ export function useNoteTocController({
       const container = bodyRef.current;
       if (!container) return;
 
-      const lock = clickLockRef.current;
-      if (lock && Date.now() < lock.expiresAt) {
-        return;
+      const lock = scrollLockRef.current;
+      if (lock) {
+        if (lock.phase === "scrolling") {
+          return;
+        }
+        if (Math.abs(window.scrollY - lock.settledScrollY) <= PINNED_SCROLL_DRIFT_PX) {
+          return;
+        }
+        clearProgrammaticLock();
       }
-      clickLockRef.current = null;
 
       const samples: Array<{ id: string; top: number }> = [];
       for (const item of items) {
@@ -254,6 +364,8 @@ export function useNoteTocController({
       }
     };
 
+    computeActiveRef.current = computeActive;
+
     const scheduleCompute = () => {
       if (scheduled) return;
       scheduled = true;
@@ -263,8 +375,37 @@ export function useNoteTocController({
       }
     };
 
+    const resetScrollingIdleTimer = (lock: ProgrammaticScrollLock) => {
+      const gen = lock.generation;
+      if (lock.settleTimer !== null) {
+        window.clearTimeout(lock.settleTimer);
+      }
+      lock.settleTimer = window.setTimeout(() => {
+        settleProgrammaticLock(gen);
+      }, SCROLL_IDLE_SETTLE_MS);
+    };
+
+    const onScroll = () => {
+      const lock = scrollLockRef.current;
+      if (lock && lock.phase === "scrolling") {
+        resetScrollingIdleTimer(lock);
+      }
+      scheduleCompute();
+    };
+
+    const onScrollEnd = () => {
+      const lock = scrollLockRef.current;
+      if (!lock || lock.phase !== "scrolling") return;
+      if (hasArrivedAtLockTarget(lock)) {
+        settleProgrammaticLock(lock.generation);
+      } else {
+        // 防御快速改点 B 后收到前一次滚动 A 的迟到 scrollend：不立即清锁，交由静置定时器续期或收束
+        resetScrollingIdleTimer(lock);
+      }
+    };
+
     const clearLockOnManualInput = () => {
-      clickLockRef.current = null;
+      clearProgrammaticLock();
     };
     const clearLockOnScrollKeys = (e: KeyboardEvent) => {
       if (
@@ -276,11 +417,12 @@ export function useNoteTocController({
         e.key === "End" ||
         e.key === " "
       ) {
-        clickLockRef.current = null;
+        clearProgrammaticLock();
       }
     };
 
-    window.addEventListener("scroll", scheduleCompute, { passive: true });
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("scrollend", onScrollEnd, { passive: true });
     window.addEventListener("resize", scheduleCompute);
     window.addEventListener("wheel", clearLockOnManualInput, { passive: true });
     window.addEventListener("touchmove", clearLockOnManualInput, { passive: true });
@@ -293,15 +435,25 @@ export function useNoteTocController({
     }
 
     return () => {
+      computeActiveRef.current = null;
       if (rafId !== null) window.cancelAnimationFrame(rafId);
-      window.removeEventListener("scroll", scheduleCompute);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("scrollend", onScrollEnd);
       window.removeEventListener("resize", scheduleCompute);
       window.removeEventListener("wheel", clearLockOnManualInput);
       window.removeEventListener("touchmove", clearLockOnManualInput);
       window.removeEventListener("keydown", clearLockOnScrollKeys);
       ro?.disconnect();
     };
-  }, [readyKey, items, isCompactViewport, bodyRef]);
+  }, [
+    readyKey,
+    items,
+    isCompactViewport,
+    bodyRef,
+    clearProgrammaticLock,
+    hasArrivedAtLockTarget,
+    settleProgrammaticLock,
+  ]);
 
   // 同步左侧金色激活滑块几何与长目录容器自身 scrollTop（绝不调用 link.scrollIntoView 连带滚动窗口）
   useLayoutEffect(() => {
@@ -406,13 +558,15 @@ export function useNoteTocController({
 
   const handleScrollTop = useCallback(() => {
     setMobileOpen(false);
-    clickLockRef.current = null;
     if (items.length > 0) {
       setActiveId(items[0].id);
+      startProgrammaticScrollLock(items[0].id, "top");
+    } else {
+      clearProgrammaticLock();
     }
     const behavior: ScrollBehavior = prefersReducedMotionNow() ? "auto" : "smooth";
     window.scrollTo({ top: 0, behavior });
-  }, [items]);
+  }, [items, startProgrammaticScrollLock, clearProgrammaticLock]);
 
   const activeIndex = useMemo(() => {
     if (items.length === 0) return -1;
@@ -489,24 +643,18 @@ function TocItemList({
 
 export function NoteTocRail({ controller }: { controller: NoteTocController }) {
   if (controller.items.length === 0) return null;
-  const { items, activeIndex, handleScrollTop, desktopListRef } = controller;
+  const { items, activeIndex, desktopListRef } = controller;
   return (
     <aside className="note-toc-rail">
       <nav className="note-toc-card" aria-label="文章目录">
         <div className="note-toc-header">
-          <div className="note-toc-title-group">
-            <span className="note-toc-kicker">目录</span>
-            <span className="note-toc-count" aria-label={`当前第 ${activeIndex + 1} 节，共 ${items.length} 节`}>
-              {activeIndex + 1}/{items.length}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="note-toc-top-btn"
-            onClick={handleScrollTop}
+          <span className="note-toc-kicker">目录</span>
+          <span
+            className="note-toc-count"
+            aria-label={`当前第 ${activeIndex + 1} 节，共 ${items.length} 节`}
           >
-            顶部 ↑
-          </button>
+            {activeIndex + 1}/{items.length}
+          </span>
         </div>
         <TocItemList controller={controller} listRef={desktopListRef} />
       </nav>
@@ -573,7 +721,7 @@ export function NoteTocMobile({ controller }: { controller: NoteTocController })
           onClick={handleScrollTop}
           aria-label="回到顶部"
         >
-          顶部 ↑
+          ↑
         </button>
       </div>
       {mobileOpen && (
