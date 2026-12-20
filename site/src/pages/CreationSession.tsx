@@ -319,6 +319,7 @@ export default function CreationSession() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      lastFetchedContextRef.current = null;
       activeCtrlRef.current?.abort();
       pollCtrlRef.current?.abort();
       unlockCtrlRef.current?.abort();
@@ -371,6 +372,8 @@ export default function CreationSession() {
       setNotFound(false);
       setLoadError(null);
       setLockedCard(null);
+      setPasscodeInput("");
+      setPasscodeFieldError(null);
       setUnlockedSession(payload.session);
       setStepsByIndex(nextMap);
       manualOffAtBottomRef.current = false;
@@ -613,7 +616,6 @@ export default function CreationSession() {
 
   const isLockedSessionView =
     Boolean(slug) &&
-    lockedCard !== null &&
     unlockedSession === null &&
     !serviceUnavailable &&
     !notFound;

@@ -35,6 +35,27 @@ export function formatMetricValue(
   return metric.unit ? `${fixed}${metric.unit}` : fixed;
 }
 
+export function buildMetricYTicks(
+  yMin: number,
+  yMax: number,
+  metric: StudyMetricSpec,
+): Array<{ value: number; label: string }> {
+  const rawValues = [0, 0.25, 0.5, 0.75, 1].map(
+    (ratio) => yMin + (yMax - yMin) * ratio,
+  );
+  let prec = metric.precision;
+  const formatAt = (v: number, p: number) => {
+    const fixed = v.toFixed(p);
+    return metric.unit ? `${fixed}${metric.unit}` : fixed;
+  };
+  let labels = rawValues.map((v) => formatAt(v, prec));
+  while (new Set(labels).size < rawValues.length && prec < 6) {
+    prec += 1;
+    labels = rawValues.map((v) => formatAt(v, prec));
+  }
+  return rawValues.map((value, i) => ({ value, label: labels[i] }));
+}
+
 export function formatComputeValue(compute: number): string {
   if (!Number.isFinite(compute)) return "—";
   if (compute === 0) return "0";
@@ -274,6 +295,10 @@ export function ScaleMechanismChart({
     () => report.conditions.filter((c) => c.inMainChart),
     [report.conditions],
   );
+  const fullCondIdxById = useMemo(
+    () => new Map(report.conditions.map((c, idx) => [c.id, idx])),
+    [report.conditions],
+  );
 
   const cellMap = useMemo(() => {
     const map = new Map<string, StudyMatrixCell>();
@@ -295,7 +320,8 @@ export function ScaleMechanismChart({
       std: number | undefined;
     }> = [];
 
-    mainConditions.forEach((cond, condIdx) => {
+    mainConditions.forEach((cond) => {
+      const condIdx = fullCondIdxById.get(cond.id) ?? 0;
       orderedScales.forEach((scale, scaleIdx) => {
         const key = `${scale.id}::${cond.id}`;
         const cell = cellMap.get(key);
@@ -315,7 +341,7 @@ export function ScaleMechanismChart({
       });
     });
     return pts;
-  }, [cellMap, mainConditions, orderedScales, selectedMetric.key]);
+  }, [cellMap, fullCondIdxById, mainConditions, orderedScales, selectedMetric.key]);
 
   if (presentPoints.length === 0) {
     return (
@@ -357,9 +383,7 @@ export function ScaleMechanismChart({
     orderedScales.map((s, idx) => [s.id, idx]),
   );
 
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map(
-    (ratio) => yMin + (yMax - yMin) * ratio,
-  );
+  const yTicks = buildMetricYTicks(yMin, yMax, selectedMetric);
 
   const activePoint =
     presentPoints.find((p) => p.key === activeKey) ??
@@ -376,7 +400,8 @@ export function ScaleMechanismChart({
   return (
     <div className="harness-chart-wrap" data-testid="harness-scale-chart">
       <div className="harness-legend-row" aria-label="图表系列图例">
-        {mainConditions.map((cond, idx) => {
+        {mainConditions.map((cond) => {
+          const idx = fullCondIdxById.get(cond.id) ?? 0;
           const stroke = SERIES_STROKES[idx % SERIES_STROKES.length];
           const shape = SERIES_SHAPES[idx % SERIES_SHAPES.length];
           return (
@@ -459,8 +484,8 @@ export function ScaleMechanismChart({
             );
           })}
 
-          {yTicks.map((tv, idx) => {
-            const y = yForValue(tv);
+          {yTicks.map((yt, idx) => {
+            const y = yForValue(yt.value);
             return (
               <g key={idx}>
                 <line
@@ -477,7 +502,7 @@ export function ScaleMechanismChart({
                   textAnchor="end"
                   className="harness-svg-axis-label"
                 >
-                  {formatMetricValue(tv, selectedMetric)}
+                  {yt.label}
                 </text>
               </g>
             );
@@ -517,7 +542,8 @@ export function ScaleMechanismChart({
             );
           })}
 
-          {mainConditions.map((cond, condIdx) => {
+          {mainConditions.map((cond) => {
+            const condIdx = fullCondIdxById.get(cond.id) ?? 0;
             const stroke = SERIES_STROKES[condIdx % SERIES_STROKES.length];
             const seriesPts = presentPoints
               .filter((p) => p.cond.id === cond.id)
@@ -704,7 +730,7 @@ export function ComputeFrontierChart({
     return padT + plotH - ((clamped - yMin) / (yMax - yMin)) * plotH;
   };
 
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((r) => yMin + (yMax - yMin) * r);
+  const yTicks = buildMetricYTicks(yMin, yMax, selectedMetric);
 
   const activePair =
     highlightedPair && points.some((p) => p.pairKey === highlightedPair)
@@ -730,8 +756,8 @@ export function ComputeFrontierChart({
             性价比分布图
           </title>
 
-          {yTicks.map((tv, idx) => {
-            const y = yForVal(tv);
+          {yTicks.map((yt, idx) => {
+            const y = yForVal(yt.value);
             return (
               <g key={idx}>
                 <line
@@ -747,7 +773,7 @@ export function ComputeFrontierChart({
                   textAnchor="end"
                   className="harness-svg-axis-label"
                 >
-                  {formatMetricValue(tv, selectedMetric)}
+                  {yt.label}
                 </text>
               </g>
             );

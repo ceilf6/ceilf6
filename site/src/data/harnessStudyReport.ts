@@ -1062,6 +1062,12 @@ export function parseStudyReport(raw: unknown): StudyReportV1 | null {
     seenMs.add(id);
     milestones.push({ id, date, badge, title, summary, highlights });
   }
+  const orderedMilestones = milestones
+    .map((m, idx) => ({ m, idx }))
+    .sort((a, b) =>
+      a.m.date !== b.m.date ? (b.m.date > a.m.date ? 1 : -1) : a.idx - b.idx,
+    )
+    .map((entry) => entry.m);
 
   return {
     schemaVersion: 1,
@@ -1090,7 +1096,7 @@ export function parseStudyReport(raw: unknown): StudyReportV1 | null {
     findings,
     nextDirections,
     feedbackTimeline,
-    milestones,
+    milestones: orderedMilestones,
   };
 }
 

@@ -101,18 +101,26 @@ export default function CreationHarnessStudy() {
   const loadCtrlRef = useRef<AbortController | null>(null);
   const unlockCtrlRef = useRef<AbortController | null>(null);
 
+  const viewerUserId = viewerSession?.user?.id ?? null;
   const viewerIdentityKey =
     sessionStatus === "ready"
-      ? viewerSession?.user
-        ? `ready:u:${viewerSession.user.id}`
+      ? viewerUserId !== null
+        ? `ready:u:${viewerUserId}`
         : "ready:anon"
       : `unverified:${sessionStatus}`;
-  const lastFetchedIdentityRef = useRef<string | null>(null);
+  const lastFetchedIdentityRef = useRef<{
+    key: string;
+    userId: number | null;
+    status: string;
+  } | null>(null);
+  const unlockActiveRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      lastFetchedIdentityRef.current = null;
+      unlockActiveRef.current = false;
       requestSeqRef.current += 1;
       unlockSeqRef.current += 1;
       loadCtrlRef.current?.abort();
@@ -177,6 +185,8 @@ export default function CreationHarnessStudy() {
         }
 
         setLockedCard(null);
+        setPasscodeInput("");
+        setPasscodeFieldError(null);
         setUnlockedSession(res.session);
         setReport(res.report);
         setReportMeta(res.reportMeta);
@@ -251,11 +261,25 @@ export default function CreationHarnessStudy() {
   useEffect(() => {
     if (sessionStatus === "loading") return;
     const prev = lastFetchedIdentityRef.current;
-    if (prev === viewerIdentityKey) return;
-    lastFetchedIdentityRef.current = viewerIdentityKey;
+    if (prev && prev.key === viewerIdentityKey) return;
+    lastFetchedIdentityRef.current = {
+      key: viewerIdentityKey,
+      userId: viewerUserId,
+      status: sessionStatus,
+    };
+    if (
+      prev !== null &&
+      unlockActiveRef.current &&
+      prev.userId === null &&
+      viewerUserId === null
+    ) {
+      // Self-triggered anonymous CSRF recovery during passcode unlock: do not abort active unlock
+      return;
+    }
     if (prev !== null) {
       requestSeqRef.current += 1;
       unlockSeqRef.current += 1;
+      unlockActiveRef.current = false;
       pendingUnlockRevalidateRef.current = false;
       loadCtrlRef.current?.abort();
       unlockCtrlRef.current?.abort();
@@ -270,45 +294,49 @@ export default function CreationHarnessStudy() {
       setLoadError(null);
     }
     void loadReport(false);
-  }, [clearConfidentialState, loadReport, sessionStatus, viewerIdentityKey]);
+  }, [
+    clearConfidentialState,
+    loadReport,
+    sessionStatus,
+    viewerIdentityKey,
+    viewerUserId,
+  ]);
 
   const canSyncAuthView =
-    (lockedCard !== null || unlockedSession !== null) &&
-    !serviceUnavailable &&
-    !notFound &&
-    !endpointUpgrading;
+    !serviceUnavailable && !notFound && !endpointUpgrading;
   const isUnlockedNow = unlockedSession !== null;
+  const hasVisibleView = lockedCard !== null || unlockedSession !== null;
 
   useEffect(() => {
     if (!canSyncAuthView) return;
     return subscribeCreationSessionUnlock(
       HARNESS_STUDY_SLUG,
       (reason) => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || sessionStatus === "loading") return;
         if (reason === "unlock_broadcast") {
           if (isUnlockedNow) return;
-          if (unlockCtrlRef.current !== null) {
+          if (unlockCtrlRef.current !== null || unlockActiveRef.current) {
             pendingUnlockRevalidateRef.current = true;
             return;
           }
-          // Supersede any stale pre-unlock GET (e.g. from an earlier focus event) immediately!
           pendingUnlockRevalidateRef.current = false;
-          void loadReport(true);
+          void loadReport(hasVisibleView);
           return;
         }
-        // Focus / visibility recovery: recover unverified `/api/me/` and revalidate report access
         if (sessionStatus === "error") {
           void refreshViewerSession();
         }
-        if (loadCtrlRef.current !== null || unlockCtrlRef.current !== null) {
+        if (unlockCtrlRef.current !== null || unlockActiveRef.current) {
+          pendingUnlockRevalidateRef.current = true;
           return;
         }
-        void loadReport(true);
+        void loadReport(hasVisibleView);
       },
       { ignoreSenderId: syncSenderIdRef.current },
     );
   }, [
     canSyncAuthView,
+    hasVisibleView,
     isUnlockedNow,
     loadReport,
     refreshViewerSession,
@@ -329,6 +357,9 @@ export default function CreationHarnessStudy() {
       return;
     }
 
+    setUnlocking(true);
+    setPasscodeFieldError(null);
+    unlockActiveRef.current = true;
     const seqAtSubmit = ++requestSeqRef.current;
     const unlockSeq = ++unlockSeqRef.current;
     pendingUnlockRevalidateRef.current = false;
@@ -336,9 +367,6 @@ export default function CreationHarnessStudy() {
     unlockCtrlRef.current?.abort();
     const ctrl = new AbortController();
     unlockCtrlRef.current = ctrl;
-
-    setUnlocking(true);
-    setPasscodeFieldError(null);
     let handedOffToLoad = false;
 
     try {
@@ -406,6 +434,7 @@ export default function CreationHarnessStudy() {
         unlockCtrlRef.current = null;
       }
       if (mountedRef.current && unlockSeq === unlockSeqRef.current) {
+        unlockActiveRef.current = false;
         setUnlocking(false);
         if (!handedOffToLoad && pendingUnlockRevalidateRef.current) {
           pendingUnlockRevalidateRef.current = false;

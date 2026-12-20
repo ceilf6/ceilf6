@@ -889,6 +889,7 @@ def validate_and_normalize_report_payload(raw_report: object) -> dict[str, Any]:
                 "highlights": hl_out,
             }
         )
+    ms_out.sort(key=lambda m: m["date"], reverse=True)
 
     return {
         "schemaVersion": 1,
