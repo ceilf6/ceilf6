@@ -130,6 +130,30 @@ describe("randomInspiration 开放世界随机灵感清洗、码点预算与竞�
       }),
     ).toBe("夏天的海");
     expect(
+      extractPromptBody("中文,  — 夏天的海", ["中文", "欢快"], {
+        hadSeparator: true,
+        previousBody: "夏天的海",
+      }),
+    ).toBe("夏天的海");
+    expect(
+      extractPromptBody(", 欢快 — 夏天的海", ["中文", "欢快"], {
+        hadSeparator: true,
+        previousBody: "夏天的海",
+      }),
+    ).toBe("夏天的海");
+    expect(
+      extractPromptBody("中文, , 松弛 — 夏天的海", ["中文", "欢快", "松弛"], {
+        hadSeparator: true,
+        previousBody: "夏天的海",
+      }),
+    ).toBe("夏天的海");
+    expect(
+      extractPromptBody("回声 — 山谷与海", ["回声"], {
+        hadSeparator: true,
+        previousBody: "回声 — 山谷",
+      }),
+    ).toBe("回声 — 山谷与海");
+    expect(
       extractPromptBody("中文", ["中文", "欢快"], { hadSeparator: false }),
     ).toBe("");
     expect(

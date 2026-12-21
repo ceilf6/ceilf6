@@ -536,6 +536,78 @@ describe("CreationRandom 随机灵感工作台", () => {
     fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
     expect(textarea.value).toBe("中文");
+
+    // 6. 仅双击删除首个或末个标签文字而保留逗号（`中文,  — ...` / `, 欢快 — ...`）-> 不叠加旧标签且出处栏持续可见
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
+    await waitFor(() => {
+      expect(textarea.value).toBe("中文, 欢快 — 夏天的海风吹过灯塔。");
+    });
+    fireEvent.change(textarea, {
+      target: { value: "中文,  — 夏天的海风吹过灯塔。" },
+    });
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "海风灯塔",
+    );
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("中文 — 夏天的海风吹过灯塔。");
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "海风灯塔",
+    );
+
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    expect(textarea.value).toBe("中文, 欢快 — 夏天的海风吹过灯塔。");
+    fireEvent.change(textarea, {
+      target: { value: ", 欢快 — 夏天的海风吹过灯塔。" },
+    });
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "海风灯塔",
+    );
+    fireEvent.click(screen.getByTestId("creation-random-tag-中文"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("欢快 — 夏天的海风吹过灯塔。");
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "海风灯塔",
+    );
+
+    // 7. 全选剪切后原样粘贴（或撤销清空）-> 自动恢复出处栏与已同步状态，切换互斥标签绝不叠加旧标签
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    fireEvent.click(screen.getByTestId("creation-random-tag-中文"));
+    expect(textarea.value).toBe("中文 — 夏天的海风吹过灯塔。");
+    fireEvent.change(textarea, { target: { value: "" } });
+    expect(
+      screen.queryByTestId("creation-random-source-meta"),
+    ).not.toBeInTheDocument();
+    fireEvent.change(textarea, {
+      target: { value: "中文 — 夏天的海风吹过灯塔。" },
+    });
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "海风灯塔",
+    );
+    expect(
+      screen.queryByTestId("creation-random-recompose-bar"),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("creation-random-tag-纯音乐"));
+    expect(textarea.value).toBe("纯音乐 — 夏天的海风吹过灯塔。");
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "海风灯塔",
+    );
+
+    // 8. 删除首段同名标签前缀后继续编辑正文（`回声 — 回声 — 山谷` -> `回声 — 山谷` -> `回声 — 山谷与海`），清空标签并重新应用 -> 完整保留 `回声 — 山谷与海`
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    fireEvent.change(textarea, { target: { value: "回声 — 山谷" } });
+    const customInput = screen.getByTestId("creation-random-custom-input");
+    fireEvent.change(customInput, { target: { value: "回声" } });
+    fireEvent.submit(customInput.closest("form")!);
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("回声 — 回声 — 山谷");
+
+    fireEvent.change(textarea, { target: { value: "回声 — 山谷" } });
+    fireEvent.change(textarea, { target: { value: "回声 — 山谷与海" } });
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("回声 — 山谷与海");
   });
 
   it("竞态保护：抽卡途中切换标签、手动编辑、恢复历史、复制期间正文变更及组件卸载均严密隔离过期回调", async () => {

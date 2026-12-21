@@ -113,6 +113,12 @@ export default function CreationRandom() {
   const [lastDisplayedBody, setLastDisplayedBody] = useState("");
   const lastDisplayedBodyRef = useRef("");
   lastDisplayedBodyRef.current = lastDisplayedBody;
+  const [lastComposedPrompt, setLastComposedPrompt] = useState("");
+  const lastComposedPromptRef = useRef("");
+  lastComposedPromptRef.current = lastComposedPrompt;
+  const [manualPrefixStripped, setManualPrefixStripped] = useState(false);
+  const manualPrefixStrippedRef = useRef(false);
+  manualPrefixStrippedRef.current = manualPrefixStripped;
 
   const [customTagInput, setCustomTagInput] = useState("");
   const [currentSparkText, setCurrentSparkText] = useState("");
@@ -168,22 +174,39 @@ export default function CreationRandom() {
       activeTagsRef.current = nextTags;
       setActiveTags(nextTags);
       resetCopiedState();
-      if (!isManuallyEdited || (nextTags.length === 0 && promptText.trim() === "")) {
+      const isFreshTagOnClearedZeroTagPrompt =
+        promptText.trim() === "" && lastAppliedTagsRef.current.length === 0;
+      if (!isManuallyEdited || isFreshTagOnClearedZeroTagPrompt) {
+        const baseSparkText = isFreshTagOnClearedZeroTagPrompt
+          ? ""
+          : currentSparkText;
+        const baseVerbatim = isFreshTagOnClearedZeroTagPrompt
+          ? false
+          : sparkIsVerbatim;
+        if (isFreshTagOnClearedZeroTagPrompt) {
+          setCurrentSparkText("");
+          setCurrentSourceMeta(null);
+          setSparkIsVerbatim(false);
+        }
         const applied = [...nextTags];
-        const nextComposed = sparkIsVerbatim
-          ? composeVerbatimPrompt(currentSparkText, applied)
-          : composeSunoSimplePrompt(currentSparkText, applied);
+        const nextComposed = baseVerbatim
+          ? composeVerbatimPrompt(baseSparkText, applied)
+          : composeSunoSimplePrompt(baseSparkText, applied);
         const hadSep =
-          applied.length > 0 && currentSparkText.trim().length > 0;
+          applied.length > 0 && baseSparkText.trim().length > 0;
         const nextDisplayedBody = extractPromptBody(nextComposed, applied, {
           hadSeparator: hadSep,
         });
         lastAppliedTagsRef.current = applied;
         lastAppliedHadSeparatorRef.current = hadSep;
         lastDisplayedBodyRef.current = nextDisplayedBody;
+        lastComposedPromptRef.current = nextComposed;
+        manualPrefixStrippedRef.current = false;
         setLastAppliedTags(applied);
         setLastAppliedHadSeparator(hadSep);
         setLastDisplayedBody(nextDisplayedBody);
+        setLastComposedPrompt(nextComposed);
+        setManualPrefixStripped(false);
         setIsManuallyEdited(false);
         setPromptText(nextComposed);
       }
@@ -226,10 +249,16 @@ export default function CreationRandom() {
     cancelInFlightDraw();
     setDrawError(null);
     const latestTags = [...activeTagsRef.current];
+    const effectiveLastTags = manualPrefixStrippedRef.current
+      ? []
+      : lastAppliedTagsRef.current;
+    const effectiveHadSep = manualPrefixStrippedRef.current
+      ? false
+      : lastAppliedHadSeparatorRef.current;
     const recomposed = computeRecomposedPromptState({
       promptText,
-      lastAppliedTags: lastAppliedTagsRef.current,
-      lastAppliedHadSeparator: lastAppliedHadSeparatorRef.current,
+      lastAppliedTags: effectiveLastTags,
+      lastAppliedHadSeparator: effectiveHadSep,
       prevDisplayedBody: lastDisplayedBodyRef.current,
       targetTags: latestTags,
       currentSparkText,
@@ -239,9 +268,13 @@ export default function CreationRandom() {
     lastAppliedTagsRef.current = latestTags;
     lastAppliedHadSeparatorRef.current = recomposed.hadSep;
     lastDisplayedBodyRef.current = recomposed.nextDisplayedBody;
+    lastComposedPromptRef.current = recomposed.nextComposed;
+    manualPrefixStrippedRef.current = false;
     setLastAppliedTags(latestTags);
     setLastAppliedHadSeparator(recomposed.hadSep);
     setLastDisplayedBody(recomposed.nextDisplayedBody);
+    setLastComposedPrompt(recomposed.nextComposed);
+    setManualPrefixStripped(false);
 
     if (!recomposed.bodyUnchangedFromDisplayed) {
       setCurrentSourceMeta(null);
@@ -266,19 +299,39 @@ export default function CreationRandom() {
       resetCopiedState();
       setPromptText(nextValue);
 
-      if (nextValue.trim() === "") {
-        lastAppliedTagsRef.current = [];
-        lastAppliedHadSeparatorRef.current = false;
-        lastDisplayedBodyRef.current = "";
-        setLastAppliedTags([]);
-        setLastAppliedHadSeparator(false);
-        setLastDisplayedBody("");
-        setIsManuallyEdited(activeTagsRef.current.length > 0);
-        setSparkIsVerbatim(false);
-        setCurrentSparkText("");
-        setCurrentSourceMeta(null);
-      } else {
-        setIsManuallyEdited(true);
+      const trimmed = nextValue.trim();
+      if (trimmed === "") {
+        setIsManuallyEdited(
+          Boolean(lastComposedPromptRef.current) ||
+            activeTagsRef.current.length > 0 ||
+            lastAppliedTagsRef.current.length > 0,
+        );
+        return;
+      }
+
+      if (
+        lastComposedPromptRef.current &&
+        trimmed === lastComposedPromptRef.current
+      ) {
+        manualPrefixStrippedRef.current = false;
+        setManualPrefixStripped(false);
+        const tagsUnchanged =
+          activeTagsRef.current.length === lastAppliedTagsRef.current.length &&
+          activeTagsRef.current.every(
+            (t, idx) => t === lastAppliedTagsRef.current[idx],
+          );
+        setIsManuallyEdited(!tagsUnchanged);
+        return;
+      }
+
+      setIsManuallyEdited(true);
+      if (
+        lastAppliedHadSeparatorRef.current &&
+        lastDisplayedBodyRef.current &&
+        trimmed === lastDisplayedBodyRef.current
+      ) {
+        manualPrefixStrippedRef.current = true;
+        setManualPrefixStripped(true);
       }
     },
     [cancelInFlightDraw, resetCopiedState],
@@ -318,9 +371,13 @@ export default function CreationRandom() {
       lastAppliedTagsRef.current = latestTags;
       lastAppliedHadSeparatorRef.current = hadSep;
       lastDisplayedBodyRef.current = displayedBody;
+      lastComposedPromptRef.current = composed;
+      manualPrefixStrippedRef.current = false;
       setLastAppliedTags(latestTags);
       setLastAppliedHadSeparator(hadSep);
       setLastDisplayedBody(displayedBody);
+      setLastComposedPrompt(composed);
+      setManualPrefixStripped(false);
       setCurrentSparkText(spark.text);
       setSparkIsVerbatim(false);
       setCurrentSourceMeta(spark.sourceMeta);
@@ -386,10 +443,14 @@ export default function CreationRandom() {
       lastAppliedTagsRef.current = restoredTags;
       lastAppliedHadSeparatorRef.current = hadSep;
       lastDisplayedBodyRef.current = displayedBody;
+      lastComposedPromptRef.current = item.promptSnapshot;
+      manualPrefixStrippedRef.current = false;
       setActiveTags(restoredTags);
       setLastAppliedTags(restoredTags);
       setLastAppliedHadSeparator(hadSep);
       setLastDisplayedBody(displayedBody);
+      setLastComposedPrompt(item.promptSnapshot);
+      setManualPrefixStripped(false);
       setCurrentSparkText(item.sparkText);
       setSparkIsVerbatim(false);
       setCurrentSourceMeta(item.sourceMeta);
@@ -443,11 +504,17 @@ export default function CreationRandom() {
   const tagsChangedSinceApply =
     activeTags.length !== lastAppliedTags.length ||
     activeTags.some((tag, idx) => tag !== lastAppliedTags[idx]);
+  const effectiveAppliedTagsForRead = manualPrefixStripped
+    ? []
+    : lastAppliedTags;
+  const effectiveHadSepForRead = manualPrefixStripped
+    ? false
+    : lastAppliedHadSeparator;
   const recomposePreview = isManuallyEdited
     ? computeRecomposedPromptState({
         promptText,
-        lastAppliedTags,
-        lastAppliedHadSeparator,
+        lastAppliedTags: effectiveAppliedTagsForRead,
+        lastAppliedHadSeparator: effectiveHadSepForRead,
         prevDisplayedBody: lastDisplayedBody,
         targetTags: activeTags,
         currentSparkText,
@@ -465,8 +532,8 @@ export default function CreationRandom() {
     (!isManuallyEdited
       ? lastDisplayedBody.length > 0
       : lastDisplayedBody.length > 0 &&
-        extractPromptBody(promptText, lastAppliedTags, {
-          hadSeparator: lastAppliedHadSeparator,
+        extractPromptBody(promptText, effectiveAppliedTagsForRead, {
+          hadSeparator: effectiveHadSepForRead,
           previousBody: lastDisplayedBody,
         }) === lastDisplayedBody)
       ? currentSourceMeta

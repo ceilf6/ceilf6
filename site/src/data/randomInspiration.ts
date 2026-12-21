@@ -337,12 +337,68 @@ export interface ExtractPromptBodyOptions {
   readonly previousBody?: string;
 }
 
-const INTER_TAG_SEP_RE = /^(?:\s*[,，、;；]\s*|\s+)/;
+const INTER_TAG_SEP_RE = /^(?:(?:\s*[,，、;；])+\s*|\s+)/;
+const LEADING_DANGLING_TAG_PUNCT_RE = /^(?:[,，、;；]\s*)+/;
+const ORPHAN_SEPARATOR_PREFIX_RE = /^(?:[,，、;；]\s*)*[—–]+\s*/;
+
+function matchTagPrefixChain(
+  text: string,
+  cleanPrevTags: readonly string[],
+  hadSeparator: boolean,
+): string | null {
+  if (cleanPrevTags.length === 0) {
+    return null;
+  }
+  // 无论上次是否带 ` — ` 分隔符，连接单词的单个英文连字符（如 Love-struck / Lo-fi / 8-bit）均不视作标签分隔符；
+  // 同时容忍用户仅双击删掉标签文字后在标签链首、中、尾残留的逗号与空白（如 `中文,  — ` / `, 欢快 — ` / `中文, , 松弛 — `）。
+  const sepRe = hadSeparator
+    ? /^[\s,，、;；]*[—–]+\s*/
+    : /^(?:[\s,，、;；]*[—–]+\s*|\s+-+\s*|\s*-{2,}\s*|-+(?:\s+|$)|(?:\s*[,，、;；:：])+\s*|\s+)/;
+
+  const leadingPunct = LEADING_DANGLING_TAG_PUNCT_RE.exec(text);
+  const remaining = [...cleanPrevTags].sort((a, b) => b.length - a.length);
+  let pos = leadingPunct ? leadingPunct[0].length : 0;
+  let matchedCount = 0;
+  let lastValidBody: string | null = null;
+
+  while (remaining.length > 0) {
+    let stepPos = pos;
+    if (matchedCount > 0) {
+      const interMatch = INTER_TAG_SEP_RE.exec(text.slice(stepPos));
+      if (!interMatch) {
+        break;
+      }
+      stepPos += interMatch[0].length;
+    }
+
+    const tagIdx = remaining.findIndex((tag) => text.startsWith(tag, stepPos));
+    if (tagIdx === -1) {
+      break;
+    }
+
+    const matchedTag = remaining[tagIdx];
+    remaining.splice(tagIdx, 1);
+    pos = stepPos + matchedTag.length;
+    matchedCount += 1;
+
+    const rest = text.slice(pos);
+    if (!rest) {
+      lastValidBody = "";
+      break;
+    }
+    const sepMatch = sepRe.exec(rest);
+    if (sepMatch) {
+      lastValidBody = rest.slice(sepMatch[0].length).trim();
+    }
+  }
+
+  return lastValidBody;
+}
 
 /**
  * 从当前提示词文本框中剥离上一次已应用的标签前缀：
- * - 若上次拼装带了 ` — ` 分隔符（`hadSeparator === true`），识别开头由上次已应用标签（完整集合或用户手工删减后的任意非空子集）加 ` — ` 构成的前缀；
- *   若用户已手动删去整段 `标签 — ` 前缀（即便正文首词或全文恰好与旧标签同名，如 `Love` / `回声 — 山谷`），完整保留正文不误删；
+ * - 若上次拼装带了 ` — ` 分隔符（`hadSeparator === true`），识别开头由上次已应用标签（完整集合、任意非空子集或残留逗号）加 ` — ` 构成的前缀；
+ *   若用户已手动删去整段 `标签 — ` 前缀（即便正文首词或全文恰好与旧标签同名并继续续写，如 `回声 — 山谷与海`），完整保留正文不误删；
  * - 若上次拼装仅有纯标签（`hadSeparator === false`），识别旧标签（或子集）及紧随显式分隔符，同时保护英文连字符合成词（如 `Lo-fi` / `8-bit`）。
  */
 export function extractPromptBody(
@@ -354,67 +410,44 @@ export function extractPromptBody(
   if (!trimmed) {
     return "";
   }
-  const prevBodyTrimmed = options.previousBody?.trim() ?? "";
-  if (
-    options.hadSeparator &&
-    prevBodyTrimmed &&
-    trimmed === prevBodyTrimmed
-  ) {
-    return prevBodyTrimmed;
-  }
-
   const cleanPrevTags = Array.from(
     new Set(previousAppliedTags.map((t) => t.trim()).filter(Boolean)),
   );
-  if (cleanPrevTags.length > 0) {
-    // 无论上次是否带 ` — ` 分隔符，连接单词的单个英文连字符（如 Love-struck / Lo-fi / 8-bit）均不视作标签分隔符；
-    // 纯标签续写路径仅识别长短破折号、带空白或双连字符（` - ` / `--` / 末尾 `-`）、中英文标点或空白分隔。
-    const sepRe = options.hadSeparator
-      ? /^\s*[—–]+\s*/
-      : /^(?:\s*[—–]+\s*|\s+-+\s*|\s*-{2,}\s*|-+(?:\s+|$)|\s*[,，、;；:：]\s*|\s+)/;
-
-    const remaining = [...cleanPrevTags].sort((a, b) => b.length - a.length);
-    let pos = 0;
-    let matchedCount = 0;
-    let lastValidBody: string | null = null;
-
-    while (remaining.length > 0) {
-      let stepPos = pos;
-      if (matchedCount > 0) {
-        const interMatch = INTER_TAG_SEP_RE.exec(trimmed.slice(stepPos));
-        if (!interMatch) {
-          break;
-        }
-        stepPos += interMatch[0].length;
-      }
-
-      const tagIdx = remaining.findIndex((tag) =>
-        trimmed.startsWith(tag, stepPos),
-      );
-      if (tagIdx === -1) {
-        break;
-      }
-
-      const matchedTag = remaining[tagIdx];
-      remaining.splice(tagIdx, 1);
-      pos = stepPos + matchedTag.length;
-      matchedCount += 1;
-
-      const rest = trimmed.slice(pos);
-      if (!rest) {
-        lastValidBody = "";
-        break;
-      }
-      const sepMatch = sepRe.exec(rest);
-      if (sepMatch) {
-        lastValidBody = rest.slice(sepMatch[0].length).trim();
-      }
+  const prevBodyTrimmed = options.previousBody?.trim() ?? "";
+  if (options.hadSeparator && prevBodyTrimmed) {
+    if (trimmed === prevBodyTrimmed) {
+      return prevBodyTrimmed;
     }
-
-    if (lastValidBody !== null) {
-      return lastValidBody;
+    if (
+      cleanPrevTags.length > 0 &&
+      trimmed.startsWith(prevBodyTrimmed) &&
+      matchTagPrefixChain(prevBodyTrimmed, cleanPrevTags, true) !== null &&
+      !/^[\s,，、;；]*[—–]+/.test(trimmed.slice(prevBodyTrimmed.length))
+    ) {
+      return trimmed;
     }
   }
+
+  const stripped = matchTagPrefixChain(
+    trimmed,
+    cleanPrevTags,
+    Boolean(options.hadSeparator),
+  );
+  if (stripped !== null) {
+    return stripped;
+  }
+
+  if (
+    options.hadSeparator &&
+    cleanPrevTags.length > 0 &&
+    !ORPHAN_SEPARATOR_PREFIX_RE.test(prevBodyTrimmed)
+  ) {
+    const orphanSep = ORPHAN_SEPARATOR_PREFIX_RE.exec(trimmed);
+    if (orphanSep) {
+      return trimmed.slice(orphanSep[0].length).trim();
+    }
+  }
+
   return trimmed;
 }
 
