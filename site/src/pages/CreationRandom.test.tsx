@@ -335,6 +335,31 @@ describe("CreationRandom 随机灵感工作台", () => {
     fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
     expect(textarea.value).toBe("中文 — 夏天的海");
+
+    // 正文首词或全文与旧标签同名时（如 Love — Love is in the air 或 回声 — 回声），手动删去前缀后清空标签并重新应用 -> 绝不误删同名正文！
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    fireEvent.change(textarea, { target: { value: "Love is in the air" } });
+    const customInput = screen.getByTestId("creation-random-custom-input");
+    fireEvent.change(customInput, { target: { value: "Love" } });
+    fireEvent.submit(customInput.closest("form")!);
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("Love — Love is in the air");
+
+    fireEvent.change(textarea, { target: { value: "Love is in the air" } });
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("Love is in the air");
+
+    fireEvent.change(textarea, { target: { value: "回声" } });
+    fireEvent.change(customInput, { target: { value: "回声" } });
+    fireEvent.submit(customInput.closest("form")!);
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("回声 — 回声");
+
+    fireEvent.change(textarea, { target: { value: "回声" } });
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("回声");
   });
 
   it("竞态保护：抽卡途中切换标签、手动编辑、恢复历史、复制期间正文变更及组件卸载均严密隔离过期回调", async () => {
@@ -468,12 +493,20 @@ describe("CreationRandom 随机灵感工作台", () => {
     fireEvent.click(screen.getByTestId("creation-random-tag-中文"));
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
     expect(textarea.value).toBe("中文 — 我手写的歌词");
+    // 整段抽卡正文已被用户改写并重新应用后，旧抽卡出处栏自动清除，避免张冠李戴
+    expect(
+      screen.queryByTestId("creation-random-source-meta"),
+    ).not.toBeInTheDocument();
     await act(async () => {
       pendingRequests[4].resolve(
         buildSourceResponse(pendingRequests[4].url, "不应覆盖手稿的迟到抽卡"),
       );
     });
     expect(textarea.value).toBe("中文 — 我手写的歌词");
+    // 整段抽卡正文已被用户改写并重新应用后，旧抽卡出处栏自动清除，避免张冠李戴
+    expect(
+      screen.queryByTestId("creation-random-source-meta"),
+    ).not.toBeInTheDocument();
 
     // 5. 复制 Promise 挂起期间卸载组件，迟到失败不向全局 Toast 弹过期错误
     let rejectCopy: ((e: Error) => void) | null = null;

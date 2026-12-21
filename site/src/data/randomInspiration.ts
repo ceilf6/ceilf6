@@ -330,13 +330,23 @@ export function composeVerbatimPrompt(
   return `${cleanTags.join(", ")} — ${trimmedBody}`;
 }
 
+export interface ExtractPromptBodyOptions {
+  /** 上一次自动拼装时是否实际带了 ` — ` 分隔符（即当时存在非空正文且有激活标签）。 */
+  readonly hadSeparator?: boolean;
+  /** 上一次已知的正文快照（用于区分“正文恰好等于标签名”与“删掉正文只剩标签名”）。 */
+  readonly previousBody?: string;
+}
+
 /**
- * 从当前提示词文本框中剥离上一次已应用的标签前缀（兼容 `标签`、`标签 —`、`标签 — 正文` 及紧接 `标签，正文` 续写），
- * 原样保留剩余手写/微调正文；若用户主动删空了正文则返回 `""`，绝不回退恢复已删旧正文。
+ * 从当前提示词文本框中剥离上一次已应用的标签前缀：
+ * - 若上次拼装带了 ` — ` 分隔符（`hadSeparator === true`），仅当开头仍保留 `标签 —`（或文本仅剩标签且原正文不等于该标签）时才剥离前缀；
+ *   若用户已手动删去 `标签 — ` 前缀（即便正文首词或全文恰好与旧标签同名，如 `Love` / `回声`），完整保留正文不误删；
+ * - 若上次拼装仅有纯标签（`hadSeparator === false`，未抽卡先选标签后直接用逗号/空格续写），剥离标签前缀及紧随分隔符。
  */
 export function extractPromptBody(
   currentPrompt: string,
   previousAppliedTags: readonly string[],
+  options: ExtractPromptBodyOptions = {},
 ): string {
   const trimmed = currentPrompt.trim();
   if (!trimmed) {
@@ -350,9 +360,19 @@ export function extractPromptBody(
     if (trimmed.startsWith(tagListOnly)) {
       const rest = trimmed.slice(tagListOnly.length);
       if (!rest) {
+        if (
+          options.hadSeparator &&
+          options.previousBody &&
+          options.previousBody.trim() === tagListOnly
+        ) {
+          return tagListOnly;
+        }
         return "";
       }
-      const sepMatch = /^(?:\s*[—–-]+\s*|\s*[,，;；:：]\s*|\s+)/.exec(rest);
+      const sepRe = options.hadSeparator
+        ? /^\s*[—–-]+\s*/
+        : /^(?:\s*[—–-]+\s*|\s*[,，;；:：]\s*|\s+)/;
+      const sepMatch = sepRe.exec(rest);
       if (sepMatch) {
         return rest.slice(sepMatch[0].length).trim();
       }

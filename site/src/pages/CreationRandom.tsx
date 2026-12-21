@@ -58,6 +58,7 @@ export default function CreationRandom() {
   const [lastAppliedTags, setLastAppliedTags] = useState<string[]>([]);
   const lastAppliedTagsRef = useRef<string[]>([]);
   lastAppliedTagsRef.current = lastAppliedTags;
+  const lastAppliedHadSeparatorRef = useRef(false);
 
   const [customTagInput, setCustomTagInput] = useState("");
   const [currentSparkText, setCurrentSparkText] = useState("");
@@ -116,6 +117,8 @@ export default function CreationRandom() {
       if (!isManuallyEdited) {
         const applied = [...nextTags];
         lastAppliedTagsRef.current = applied;
+        lastAppliedHadSeparatorRef.current =
+          applied.length > 0 && currentSparkText.trim().length > 0;
         setLastAppliedTags(applied);
         setPromptText(
           sparkIsVerbatim
@@ -158,19 +161,25 @@ export default function CreationRandom() {
     const preservedBody = extractPromptBody(
       promptText,
       lastAppliedTagsRef.current,
+      {
+        hadSeparator: lastAppliedHadSeparatorRef.current,
+        previousBody: currentSparkText,
+      },
     );
     const latestTags = [...activeTagsRef.current];
     lastAppliedTagsRef.current = latestTags;
+    lastAppliedHadSeparatorRef.current =
+      latestTags.length > 0 && preservedBody.trim().length > 0;
     setLastAppliedTags(latestTags);
-    setCurrentSparkText(preservedBody);
-    setSparkIsVerbatim(Boolean(preservedBody));
-    if (!preservedBody) {
+    if (!preservedBody || preservedBody !== currentSparkText.trim()) {
       setCurrentSourceMeta(null);
     }
+    setCurrentSparkText(preservedBody);
+    setSparkIsVerbatim(Boolean(preservedBody));
     setIsManuallyEdited(false);
     resetCopiedState();
     setPromptText(composeVerbatimPrompt(preservedBody, latestTags));
-  }, [cancelInFlightDraw, promptText, resetCopiedState]);
+  }, [cancelInFlightDraw, currentSparkText, promptText, resetCopiedState]);
 
   const handleTextareaChange = useCallback(
     (nextValue: string) => {
@@ -181,6 +190,7 @@ export default function CreationRandom() {
 
       if (nextValue.trim() === "") {
         lastAppliedTagsRef.current = [];
+        lastAppliedHadSeparatorRef.current = false;
         setLastAppliedTags([]);
         setIsManuallyEdited(false);
         setSparkIsVerbatim(false);
@@ -221,6 +231,8 @@ export default function CreationRandom() {
 
       resetCopiedState();
       lastAppliedTagsRef.current = latestTags;
+      lastAppliedHadSeparatorRef.current =
+        latestTags.length > 0 && spark.text.trim().length > 0;
       setLastAppliedTags(latestTags);
       setCurrentSparkText(spark.text);
       setSparkIsVerbatim(false);
@@ -278,6 +290,8 @@ export default function CreationRandom() {
       const restoredTags = [...item.tagsSnapshot];
       activeTagsRef.current = restoredTags;
       lastAppliedTagsRef.current = restoredTags;
+      lastAppliedHadSeparatorRef.current =
+        restoredTags.length > 0 && item.sparkText.trim().length > 0;
       setActiveTags(restoredTags);
       setLastAppliedTags(restoredTags);
       setCurrentSparkText(item.sparkText);
