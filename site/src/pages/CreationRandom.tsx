@@ -44,6 +44,7 @@ export default function CreationRandom() {
 
   const mountedRef = useRef(true);
   const drawSeqRef = useRef(0);
+  const copySeqRef = useRef(0);
   const drawAbortRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionRef = useRef(createInspirationSessionState());
@@ -82,6 +83,7 @@ export default function CreationRandom() {
     return () => {
       mountedRef.current = false;
       drawSeqRef.current += 1;
+      copySeqRef.current += 1;
       drawAbortRef.current?.abort();
       drawAbortRef.current = null;
       if (copyTimerRef.current !== null) {
@@ -92,6 +94,7 @@ export default function CreationRandom() {
   }, []);
 
   const resetCopiedState = useCallback(() => {
+    copySeqRef.current += 1;
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -194,6 +197,7 @@ export default function CreationRandom() {
       const latestTags = [...activeTagsRef.current];
       const composed = composeSunoSimplePrompt(spark.text, latestTags);
 
+      resetCopiedState();
       setCurrentSparkText(spark.text);
       setCurrentSourceMeta(spark.sourceMeta);
       setPromptText(composed);
@@ -260,8 +264,9 @@ export default function CreationRandom() {
   const handleCopyPrompt = useCallback(async () => {
     const targetText = promptText.trim();
     if (!targetText) return;
+    const copySeq = ++copySeqRef.current;
     const ok = await copyText(targetText);
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || copySeq !== copySeqRef.current) return;
 
     if (ok) {
       if (copyTimerRef.current !== null) {
@@ -269,7 +274,7 @@ export default function CreationRandom() {
       }
       setCopied(true);
       copyTimerRef.current = setTimeout(() => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || copySeq !== copySeqRef.current) return;
         setCopied(false);
         copyTimerRef.current = null;
       }, 2000);

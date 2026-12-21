@@ -11,6 +11,40 @@ function jsonResp(body: unknown, status = 200): Response {
   });
 }
 
+/**
+ * 按实际请求 URL 生成对应契约的全新 Response（PoetryDB 返回数组，其余四路返回对象），
+ * 确保任意密码学洗牌排列下均 100% 确定性通过、不复用已消费 Response 流。
+ */
+function buildSourceResponse(
+  url: string,
+  text: string,
+  title = "使至塞上",
+): Response {
+  if (url.includes("poetrydb.org")) {
+    return jsonResp([
+      {
+        title,
+        author: "王维",
+        lines: [text],
+      },
+    ]);
+  }
+  return jsonResp({
+    type: "standard",
+    title,
+    extract: text,
+    content: text,
+    hitokoto: text,
+    author: "王维",
+    origin: title,
+    from_who: "王维",
+    from: title,
+    content_urls: {
+      desktop: { page: "https://zh.wikipedia.org/wiki/%E6%9E%81%E5%85%89" },
+    },
+  });
+}
+
 function renderRandomPage() {
   return render(
     <MemoryRouter initialEntries={["/creation/random"]}>
@@ -41,19 +75,15 @@ describe("CreationRandom 随机灵感工作台", () => {
       value: { writeText },
     });
 
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      jsonResp({
-        type: "standard",
-        title: "极光",
-        extract: "极光是高能带电粒子沉降进入极区高层大气激发的发光现象。",
-        content_urls: {
-          desktop: { page: "https://zh.wikipedia.org/wiki/%E6%9E%81%E5%85%89" },
-        },
-        content: "极光是高能带电粒子沉降进入极区高层大气激发的发光现象。",
-        hitokoto: "极光是高能带电粒子沉降进入极区高层大气激发的发光现象。",
-        lines: ["极光是高能带电粒子沉降进入极区高层大气激发的发光现象。"],
-      }),
-    );
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input) =>
+        buildSourceResponse(
+          String(input),
+          "极光是高能带电粒子沉降进入极区高层大气激发的发光现象。",
+          "极光",
+        ),
+      );
 
     renderRandomPage();
 
@@ -84,7 +114,7 @@ describe("CreationRandom 随机灵感工作台", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
     const sourceBar = screen.getByTestId("creation-random-source-meta");
-    expect(sourceBar).toBeInTheDocument();
+    expect(sourceBar).toHaveTextContent("极光");
 
     // 复制提示词 -> 仅复制文本框内容（不含出处栏文字），切换 .is-copied 并触发 ok Toast
     const copyBtn = screen.getByTestId("creation-random-copy-btn");
@@ -99,7 +129,38 @@ describe("CreationRandom 随机灵感工作台", () => {
     expect(toast).toHaveAttribute("data-toast-tone", "ok");
   });
 
-  it("支持预设多选、纯音乐与语种互斥、自由自定义标签增删、超 500 字符提醒及复制失败错误 Toast", async () => {
+  it("PoetryDB 作为唯一可达源返回数组格式时页面正常解析展示，其余源 503 自动故障切换", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("poetrydb.org")) {
+        return jsonResp([
+          {
+            title: "Bright Star",
+            author: "John Keats",
+            lines: ["Bright star, would I were stedfast as thou art"],
+          },
+        ]);
+      }
+      return new Response("down", { status: 503 });
+    });
+
+    renderRandomPage();
+    fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
+
+    const textarea = screen.getByTestId(
+      "creation-random-textarea",
+    ) as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(textarea.value).toBe(
+        "Bright star, would I were stedfast as thou art",
+      );
+    });
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "John Keats · Bright Star",
+    );
+  });
+
+  it("支持预设多选、纯音乐与语种互斥、自由自定义标签增删（含截断边界）、超 500 字符提醒及复制失败错误 Toast", async () => {
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: {
@@ -125,13 +186,17 @@ describe("CreationRandom 随机灵感工作台", () => {
       "false",
     );
 
-    // 自由添加自定义标签并支持点击移除与超过 500 字符内联警告
+    // 自由添加含截断边界连字符的自定义标签，点击可干净移除而不反增新标签
     const customInput = screen.getByTestId("creation-random-custom-input");
-    fireEvent.change(customInput, { target: { value: "唢呐" } });
+    const edgeTagRaw = `${"甲".repeat(31)}-乙`;
+    const expectedStoredTag = "甲".repeat(31);
+    fireEvent.change(customInput, { target: { value: edgeTagRaw } });
     fireEvent.submit(customInput.closest("form")!);
-    expect(textarea.value).toBe("纯音乐, 唢呐");
+    expect(textarea.value).toBe(`纯音乐, ${expectedStoredTag}`);
 
-    fireEvent.click(screen.getByTestId("creation-random-custom-tag-唢呐"));
+    fireEvent.click(
+      screen.getByTestId(`creation-random-custom-tag-${expectedStoredTag}`),
+    );
     expect(textarea.value).toBe("纯音乐");
 
     // 手动输入超 500 字符 -> 显示内联语义黄提醒
@@ -146,8 +211,8 @@ describe("CreationRandom 随机灵感工作台", () => {
   });
 
   it("首次抽卡五路全败时展示内联重试横幅，文本框保持可编辑可复制且无悬空破折号，失败不破坏已有手改状态", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response("upstream down", { status: 503 }),
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () => new Response("upstream down", { status: 503 }),
     );
 
     renderRandomPage();
@@ -179,13 +244,16 @@ describe("CreationRandom 随机灵感工作台", () => {
     expect(textarea.value).toBe("中文, 松弛");
   });
 
-  it("竞态保护：抽卡途中切换标签读取最新标签，抽卡途中手动编辑、恢复历史或卸载立即作废忽略取消的晚到响应", async () => {
-    const pendingResolvers: Array<(resp: Response) => void> = [];
+  it("竞态保护：抽卡途中切换标签、手动编辑、恢复历史、复制期间正文变更及组件卸载均严密隔离过期回调", async () => {
+    const pendingRequests: Array<{
+      url: string;
+      resolve: (resp: Response) => void;
+    }> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(
-      () =>
+      (input) =>
         new Promise<Response>((resolve) => {
           // 故意忽略 signal，模拟晚到响应
-          pendingResolvers.push(resolve);
+          pendingRequests.push({ url: String(input), resolve });
         }),
     );
 
@@ -193,47 +261,50 @@ describe("CreationRandom 随机灵感工作台", () => {
     const textarea = screen.getByTestId(
       "creation-random-textarea",
     ) as HTMLTextAreaElement;
+    const copyBtn = screen.getByTestId("creation-random-copy-btn");
 
     // 1. 先勾选「中文」发起第 1 次抽卡，等待期间切换为「纯音乐」-> 响应到达时必须使用最新「纯音乐」且与历史一致
     fireEvent.click(screen.getByTestId("creation-random-tag-中文"));
     fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
-    expect(pendingResolvers).toHaveLength(1);
+    expect(pendingRequests).toHaveLength(1);
 
     fireEvent.click(screen.getByTestId("creation-random-tag-纯音乐"));
     await act(async () => {
-      pendingResolvers[0](
-        jsonResp({
-          content: "大漠孤烟直，长河落日圆。",
-          hitokoto: "大漠孤烟直，长河落日圆。",
-          extract: "大漠孤烟直，长河落日圆。",
-          type: "standard",
-          title: "使至塞上",
-          author: "王维",
-          origin: "使至塞上",
-          from: "使至塞上",
-          lines: ["大漠孤烟直，长河落日圆。"],
-        }),
+      pendingRequests[0].resolve(
+        buildSourceResponse(
+          pendingRequests[0].url,
+          "大漠孤烟直，长河落日圆。",
+          "使至塞上",
+        ),
       );
     });
     expect(textarea.value).toBe("纯音乐 — 大漠孤烟直，长河落日圆。");
 
-    // 2. 发起第 2 次成功抽卡以产生第 2 条历史记录
+    // 2. 复制 A 尚未完成时发起第 2 次抽卡并成功替换为 B，或复制完成前编辑正文 -> 旧复制结果绝不把新正文标为 .is-copied
+    let resolveCopyA: (() => void) | null = null;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn(
+          () =>
+            new Promise<void>((res) => {
+              resolveCopyA = res;
+            }),
+        ),
+      },
+    });
+    fireEvent.click(copyBtn);
+
     fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
     fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
-    expect(pendingResolvers).toHaveLength(2);
+    expect(pendingRequests).toHaveLength(2);
     await act(async () => {
-      pendingResolvers[1](
-        jsonResp({
-          content: "海上生明月，天涯共此时。",
-          hitokoto: "海上生明月，天涯共此时。",
-          extract: "海上生明月，天涯共此时。",
-          type: "standard",
-          title: "望月怀远",
-          author: "张九龄",
-          origin: "望月怀远",
-          from: "望月怀远",
-          lines: ["海上生明月，天涯共此时。"],
-        }),
+      pendingRequests[1].resolve(
+        buildSourceResponse(
+          pendingRequests[1].url,
+          "海上生明月，天涯共此时。",
+          "望月怀远",
+        ),
       );
     });
     expect(textarea.value).toBe("海上生明月，天涯共此时。");
@@ -241,26 +312,43 @@ describe("CreationRandom 随机灵感工作台", () => {
       "望月怀远",
     );
 
-    // 3. 发起第 3 次抽卡，在途时用户手动编辑文本框 -> 晚到响应不得覆盖手改内容
+    // 此时旧的 Copy A 才迟到完成 -> 不得将新提示词 B 错误标为 .is-copied！
+    await act(async () => {
+      resolveCopyA?.();
+    });
+    expect(copyBtn).not.toHaveClass("is-copied");
+
+    // 再次点击复制 B（挂起），在完成前用户手动编辑正文 -> 迟到完成同样不得标为 .is-copied
+    let resolveCopyB: (() => void) | null = null;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn(
+          () =>
+            new Promise<void>((res) => {
+              resolveCopyB = res;
+            }),
+        ),
+      },
+    });
+    fireEvent.click(copyBtn);
+
+    // 3. 发起第 3 次抽卡，在途时用户手动编辑文本框 -> 晚到响应不得覆盖手改内容，且之前挂起的 Copy B 迟到完成也不得标为 .is-copied
     fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
-    expect(pendingResolvers).toHaveLength(3);
+    expect(pendingRequests).toHaveLength(3);
     fireEvent.change(textarea, { target: { value: "手改保护中的灵感文本" } });
     await act(async () => {
-      pendingResolvers[2](
-        jsonResp({
-          content: "不应出现的晚到响应A",
-          hitokoto: "不应出现的晚到响应A",
-          extract: "不应出现的晚到响应A",
-          type: "standard",
-          lines: ["不应出现的晚到响应A"],
-        }),
+      resolveCopyB?.();
+      pendingRequests[2].resolve(
+        buildSourceResponse(pendingRequests[2].url, "不应出现的晚到响应A"),
       );
     });
     expect(textarea.value).toBe("手改保护中的灵感文本");
+    expect(copyBtn).not.toHaveClass("is-copied");
 
-    // 4. 发起第 4 次抽卡，在途时点击第 1 条历史胶囊恢复 -> 同步恢复第 1 条提示词与出处，且晚到失败响应不得挂出错误横幅
+    // 4. 发起第 4 次抽卡，在途时点击历史胶囊恢复第 1 条 -> 同步恢复提示词与出处，且晚到失败响应不得挂出错误横幅
     fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
-    expect(pendingResolvers).toHaveLength(4);
+    expect(pendingRequests).toHaveLength(4);
     const historyButtons = screen
       .getByTestId("creation-random-history")
       .querySelectorAll("button");
@@ -273,7 +361,7 @@ describe("CreationRandom 随机灵感工作台", () => {
     );
 
     await act(async () => {
-      pendingResolvers[3](new Response("late fail", { status: 500 }));
+      pendingRequests[3].resolve(new Response("late fail", { status: 500 }));
     });
     expect(
       screen.queryByTestId("creation-random-error-banner"),
@@ -294,7 +382,7 @@ describe("CreationRandom 随机灵感工作台", () => {
       },
     });
     document.execCommand = vi.fn(() => false);
-    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+    fireEvent.click(copyBtn);
     view.unmount();
     await act(async () => {
       rejectCopy?.(new Error("late copy failure"));

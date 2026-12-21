@@ -56,6 +56,18 @@ describe("randomInspiration 开放世界随机灵感清洗、码点预算与竞�
 
     tags = toggleInspirationTag(tags, "唢呐独奏");
     expect(tags).not.toContain("唢呐独奏");
+
+    // 截断边界落在分隔符上（如第 32 码点为 '-'）或末尾带多余逗号时：幂等清洗，点击移除可 100% 干净删除而非反增新标签
+    const edgeHyphenInput = `${"甲".repeat(31)}-乙`;
+    const addedEdge = addCustomInspirationTag([], edgeHyphenInput);
+    expect(addedEdge).toEqual(["甲".repeat(31)]);
+    expect(toggleInspirationTag(addedEdge, addedEdge[0])).toEqual([]);
+
+    const trailingCommaAdded = addCustomInspirationTag([], "ambient, ,");
+    expect(trailingCommaAdded).toEqual(["ambient"]);
+    expect(
+      toggleInspirationTag(trailingCommaAdded, trailingCommaAdded[0]),
+    ).toEqual([]);
   });
 
   it("composeSunoSimplePrompt 零标签时原样输出、空正文时零悬空破折号、超长标签与早期句号下严格保底 >= min(120, 原文码点)", () => {
@@ -265,6 +277,20 @@ describe("randomInspiration 开放世界随机灵感清洗、码点预算与竞�
       }) as unknown as typeof fetch,
     });
     expect(spark.text).toBe("全新的野生句子");
+
+    // 当可达源均仅返回已见过的重复句（其余源不可用）时，兜底返回已成功响应的灵感而非误报网络断连
+    const onlyDuplicateSpark = await drawOpenWorldInspiration({
+      sources: twoSources,
+      session,
+      rng: () => 0.999,
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        if (String(input).includes("jinrishici")) {
+          return jsonResp({ content: "已抽过的句子" });
+        }
+        return new Response("err", { status: 502 });
+      }) as unknown as typeof fetch,
+    });
+    expect(onlyDuplicateSpark.text).toBe("已抽过的句子");
 
     await expect(
       drawOpenWorldInspiration({

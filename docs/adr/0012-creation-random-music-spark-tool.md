@@ -36,7 +36,8 @@
      - `v1.hitokoto.cn`（全开放句子库，大陆直连可达）；
      - `poetrydb.org`（世界诗歌库，大陆直连可达）；
      - `zh.wikipedia.org` / `en.wikipedia.org`（全领域百科随机词条摘要，国际网络/代理环境可达；大陆直连超时 `1400ms` 后自动顺延至可达源，并在当前页面会话内将超时源排至健康源之后避免重复等待，绝不永久封禁）；
-   - 出处与维基百科词条署名链接（CC BY-SA）在工作区静态辅助栏展示并随历史记录同步恢复，不强制注入剪贴板正文。
+   - 出处与维基百科词条署名链接（CC BY-SA）在工作区静态辅助栏展示并随历史记录同步恢复，不强制注入剪贴板正文；
+   - 当五路跨域名随机源同时不可达时，属于客户端离线或受限网络等持续性连通异常（而非单接口瞬态抖动），因此在工作区内保留持久可重试的 `CreationStatusBanner`（对齐 `AGENTS.md` 持久上下文状态保留内联规范），避免自动收起的 Toast 消失后丢失重试上下文。
 3. **公共组件抽离复用**：
    - 抽离 `site/src/utils/clipboard.ts`（`copyText`，`finally` 无条件清空并移除回退 `<textarea>`），由 `/workshop/tokensig` 与 `/creation/random` 共用；
    - 抽离 `site/src/components/creation/CreationPageShell.tsx`（含独立 `CreationPageShell.css`），由 `/creation/online/:slug`、`/creation/harness-study` 与 `/creation/random` 三页共用。

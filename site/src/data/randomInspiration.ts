@@ -170,14 +170,19 @@ export function cleanOpenWorldText(raw: string): string {
 }
 
 export function sanitizeTagText(raw: string): string {
-  const cleaned = cleanOpenWorldText(raw).replace(/^[,，;；—–-]+|[,，;；—–-]+$/g, "").trim();
+  const stripEdgeDelimiters = (val: string) =>
+    val.replace(/^[,，;；—–-\s]+|[,，;；—–-\s]+$/g, "").trim();
+
+  const cleaned = stripEdgeDelimiters(cleanOpenWorldText(raw));
   if (!cleaned) {
     return "";
   }
   const cps = Array.from(cleaned);
-  return cps.length <= MAX_CUSTOM_TAG_CHARS
-    ? cleaned
-    : cps.slice(0, MAX_CUSTOM_TAG_CHARS).join("").trim();
+  const sliced =
+    cps.length <= MAX_CUSTOM_TAG_CHARS
+      ? cleaned
+      : cps.slice(0, MAX_CUSTOM_TAG_CHARS).join("");
+  return stripEdgeDelimiters(sliced);
 }
 
 function applyVocalMutualExclusion(
@@ -197,6 +202,9 @@ export function toggleInspirationTag(
   activeTags: readonly string[],
   rawTag: string,
 ): string[] {
+  if (activeTags.includes(rawTag)) {
+    return activeTags.filter((item) => item !== rawTag);
+  }
   const tag = sanitizeTagText(rawTag);
   if (!tag) {
     return [...activeTags];
@@ -581,6 +589,8 @@ export async function drawOpenWorldInspiration(
     ...cryptoShuffle(degraded, rng),
   ];
 
+  let duplicateFallback: OpenWorldSpark | null = null;
+
   for (const source of ordered) {
     if (signal?.aborted) {
       throw createAbortError();
@@ -614,17 +624,7 @@ export async function drawOpenWorldInspiration(
       continue;
     }
 
-    const dedupeKey = parsed.text.toLowerCase();
-    if (session.seenKeys.includes(dedupeKey)) {
-      continue;
-    }
-
-    session.seenKeys.push(dedupeKey);
-    while (session.seenKeys.length > SEEN_RING_CAPACITY) {
-      session.seenKeys.shift();
-    }
-
-    return {
+    const candidateSpark: OpenWorldSpark = {
       id: nextSparkId(source.id),
       text: parsed.text,
       sourceMeta: {
@@ -634,10 +634,28 @@ export async function drawOpenWorldInspiration(
         url: parsed.url,
       },
     };
+
+    const dedupeKey = parsed.text.toLowerCase();
+    if (session.seenKeys.includes(dedupeKey)) {
+      if (duplicateFallback === null) {
+        duplicateFallback = candidateSpark;
+      }
+      continue;
+    }
+
+    session.seenKeys.push(dedupeKey);
+    while (session.seenKeys.length > SEEN_RING_CAPACITY) {
+      session.seenKeys.shift();
+    }
+
+    return candidateSpark;
   }
 
   if (signal?.aborted) {
     throw createAbortError();
+  }
+  if (duplicateFallback !== null) {
+    return duplicateFallback;
   }
   throw new AllInspirationSourcesFailedError();
 }
