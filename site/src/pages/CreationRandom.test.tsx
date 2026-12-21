@@ -387,6 +387,88 @@ describe("CreationRandom 随机灵感工作台", () => {
     fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
     expect(textarea.value).toBe("回声 — 山谷");
+
+    // 未抽卡纯标签态下：先添加自定义标签 `Lo`，手写改为连字符合成词 `Lo-fi beats`，清空标签后重新应用 -> 完整保留 `Lo-fi beats` 不误删前半词
+    fireEvent.change(textarea, { target: { value: "" } });
+    fireEvent.change(customInput, { target: { value: "Lo" } });
+    fireEvent.submit(customInput.closest("form")!);
+    expect(textarea.value).toBe("Lo");
+    fireEvent.change(textarea, { target: { value: "Lo-fi beats" } });
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("Lo-fi beats");
+  });
+
+  it("跨句读码点预算重新应用标签时同步更新展示正文快照：保留未改动抽卡出处，且后续手动删段不会复活已删句", async () => {
+    const firstSentence = `${"星".repeat(199)}。`;
+    const secondSentence = `${"海".repeat(253)}。`;
+    const thirdSentence = `${"月".repeat(62)}`;
+    const multiSentenceWiki = `${firstSentence}${secondSentence}${thirdSentence}`;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (!String(input).includes("zh.wikipedia.org")) {
+        return new Response("skip", { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({
+          type: "standard",
+          title: "深空星海",
+          extract: multiSentenceWiki,
+          content_urls: {
+            desktop: {
+              page: "https://zh.wikipedia.org/wiki/%E6%B7%B1%E7%A9%BA",
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    renderRandomPage();
+    const textarea = screen.getByTestId(
+      "creation-random-textarea",
+    ) as HTMLTextAreaElement;
+
+    // 1. 勾选「中文」「欢快」（前缀 9 码点，预算 451 < 454）后抽卡 -> 展示首句 200 字
+    fireEvent.click(screen.getByTestId("creation-random-tag-中文"));
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
+
+    await waitFor(() => {
+      expect(textarea.value).toBe(`中文, 欢快 — ${firstSentence}`);
+    });
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "深空星海",
+    );
+
+    // 2. 手动删去标签前缀（未改动 200 字展示正文），取消「欢快」（预算扩至 455 >= 454）并重新应用 -> 扩展为前两句 454 字且出处栏保持展示
+    fireEvent.change(textarea, { target: { value: firstSentence } });
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe(`中文 — ${firstSentence}${secondSentence}`);
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "深空星海",
+    );
+
+    // 3. 此时再次仅手动删去「中文 — 」前缀 -> 因 lastDisplayedBody 已同步更新为 454 字，出处栏依然准确保留
+    fireEvent.change(textarea, {
+      target: { value: `${firstSentence}${secondSentence}` },
+    });
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "深空星海",
+    );
+
+    // 4. 用户手动删掉第二句（改回仅剩首句 200 字），清空标签并重新应用 -> 严格保留用户删减后的 200 字，绝不复活已删的第二句，且清除旧维基出处
+    fireEvent.change(textarea, { target: { value: firstSentence } });
+    expect(
+      screen.queryByTestId("creation-random-source-meta"),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe(firstSentence);
+    expect(
+      screen.queryByTestId("creation-random-source-meta"),
+    ).not.toBeInTheDocument();
   });
 
   it("竞态保护：抽卡途中切换标签、手动编辑、恢复历史、复制期间正文变更及组件卸载均严密隔离过期回调", async () => {

@@ -113,10 +113,23 @@ describe("randomInspiration 开放世界随机灵感清洗、码点预算与竞�
       ),
     ).toBe(false);
 
-    // 5. extractPromptBody & composeVerbatimPrompt：支持紧接标签逗号续写、仅剩标签/破折号删除正文不回退，且 480 字含早期句号手写稿 100% 完整保留不截断
+    // 5. extractPromptBody & composeVerbatimPrompt：支持紧接标签逗号/空白/显式破折号续写、保护连字符合成词（如 Lo-fi / 8-bit）、仅剩标签/破折号删除正文不回退，且 480 字含早期句号手写稿 100% 完整保留不截断
     expect(extractPromptBody("中文, 欢快，夏天的海", ["中文", "欢快"])).toBe(
       "夏天的海",
     );
+    expect(extractPromptBody("Lo - midnight rain", ["Lo"])).toBe(
+      "midnight rain",
+    );
+    expect(extractPromptBody("Lo--midnight rain", ["Lo"])).toBe(
+      "midnight rain",
+    );
+    expect(
+      extractPromptBody("Lo-fi beats", ["Lo"], { hadSeparator: false }),
+    ).toBe("Lo-fi beats");
+    expect(
+      extractPromptBody("8-bit chiptune", ["8"], { hadSeparator: false }),
+    ).toBe("8-bit chiptune");
+    expect(extractPromptBody("Lo-", ["Lo"], { hadSeparator: false })).toBe("");
     expect(extractPromptBody("中文 — ", ["中文"])).toBe("");
     expect(extractPromptBody("中文", ["中文"])).toBe("");
     const longHandwritten = `${"风".repeat(119)}。${"海".repeat(359)}夜`;

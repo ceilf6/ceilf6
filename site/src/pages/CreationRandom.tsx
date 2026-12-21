@@ -179,16 +179,28 @@ export default function CreationRandom() {
       },
     );
     const latestTags = [...activeTagsRef.current];
-    const hadSep = latestTags.length > 0 && preservedBody.trim().length > 0;
     const bodyUnchangedFromDisplayed =
       Boolean(preservedBody) && preservedBody === prevDisplayed;
+    const useAutoBudgetFromSpark =
+      bodyUnchangedFromDisplayed && !sparkIsVerbatim;
+    const nextComposed = useAutoBudgetFromSpark
+      ? composeSunoSimplePrompt(currentSparkText, latestTags)
+      : composeVerbatimPrompt(preservedBody, latestTags);
+    const effectiveSourceBody = useAutoBudgetFromSpark
+      ? currentSparkText
+      : preservedBody;
+    const hadSep =
+      latestTags.length > 0 && effectiveSourceBody.trim().length > 0;
+    const nextDisplayedBody = extractPromptBody(nextComposed, latestTags, {
+      hadSeparator: hadSep,
+    });
 
     lastAppliedTagsRef.current = latestTags;
     lastAppliedHadSeparatorRef.current = hadSep;
-    lastDisplayedBodyRef.current = preservedBody;
+    lastDisplayedBodyRef.current = nextDisplayedBody;
     setLastAppliedTags(latestTags);
     setLastAppliedHadSeparator(hadSep);
-    setLastDisplayedBody(preservedBody);
+    setLastDisplayedBody(nextDisplayedBody);
 
     if (!bodyUnchangedFromDisplayed) {
       setCurrentSourceMeta(null);
@@ -197,11 +209,7 @@ export default function CreationRandom() {
     }
     setIsManuallyEdited(false);
     resetCopiedState();
-    setPromptText(
-      bodyUnchangedFromDisplayed && !sparkIsVerbatim
-        ? composeSunoSimplePrompt(currentSparkText, latestTags)
-        : composeVerbatimPrompt(preservedBody, latestTags),
-    );
+    setPromptText(nextComposed);
   }, [
     cancelInFlightDraw,
     currentSparkText,

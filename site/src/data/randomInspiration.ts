@@ -371,10 +371,11 @@ export function extractPromptBody(
       if (!rest) {
         return "";
       }
-      // hadSeparator 为真时上次合成使用的是长破折号 ` — `，排除英文连字符词（如 Love-struck）误命中
+      // 无论上次是否带 ` — ` 分隔符，连接单词的单个英文连字符（如 Love-struck / Lo-fi / 8-bit）均不视作标签分隔符；
+      // 纯标签续写路径仅识别长短破折号、带空白或双连字符（` - ` / `--` / 末尾 `-`）、中英文标点或空白分隔。
       const sepRe = options.hadSeparator
         ? /^\s*[—–]+\s*/
-        : /^(?:\s*[—–-]+\s*|\s*[,，;；:：]\s*|\s+)/;
+        : /^(?:\s*[—–]+\s*|\s+-+\s*|\s*-{2,}\s*|-+(?:\s+|$)|\s*[,，;；:：]\s*|\s+)/;
       const sepMatch = sepRe.exec(rest);
       if (sepMatch) {
         return rest.slice(sepMatch[0].length).trim();
