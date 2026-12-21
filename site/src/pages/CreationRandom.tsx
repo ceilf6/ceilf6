@@ -18,6 +18,7 @@ import {
   composeSunoSimplePrompt,
   createInspirationSessionState,
   drawOpenWorldInspiration,
+  extractPromptBody,
   toggleInspirationTag,
   type InspirationSourceMeta,
 } from "../data/randomInspiration";
@@ -40,11 +41,12 @@ interface InspirationHistoryItem {
 }
 
 export default function CreationRandom() {
-  const { showToast } = useToast();
+  const { showToast, dismissToast } = useToast();
 
   const mountedRef = useRef(true);
   const drawSeqRef = useRef(0);
   const copySeqRef = useRef(0);
+  const lastCopyToastIdRef = useRef<string | null>(null);
   const drawAbortRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionRef = useRef(createInspirationSessionState());
@@ -52,6 +54,7 @@ export default function CreationRandom() {
   const [activeTags, setActiveTags] = useState<string[]>([]);
   const activeTagsRef = useRef<string[]>([]);
   activeTagsRef.current = activeTags;
+  const lastAppliedTagsRef = useRef<string[]>([]);
 
   const [customTagInput, setCustomTagInput] = useState("");
   const [currentSparkText, setCurrentSparkText] = useState("");
@@ -108,6 +111,7 @@ export default function CreationRandom() {
       setActiveTags(nextTags);
       resetCopiedState();
       if (!isManuallyEdited) {
+        lastAppliedTagsRef.current = [...nextTags];
         setPromptText(composeSunoSimplePrompt(currentSparkText, nextTags));
         setHasPendingTagSync(false);
       } else {
@@ -143,13 +147,17 @@ export default function CreationRandom() {
   }, [applyNextTags]);
 
   const handleRecomposeWithTags = useCallback(() => {
+    const preservedBody =
+      extractPromptBody(promptText, lastAppliedTagsRef.current) ||
+      currentSparkText;
+    const latestTags = [...activeTagsRef.current];
+    lastAppliedTagsRef.current = latestTags;
+    setCurrentSparkText(preservedBody);
     setIsManuallyEdited(false);
     setHasPendingTagSync(false);
     resetCopiedState();
-    setPromptText(
-      composeSunoSimplePrompt(currentSparkText, activeTagsRef.current),
-    );
-  }, [currentSparkText, resetCopiedState]);
+    setPromptText(composeSunoSimplePrompt(preservedBody, latestTags));
+  }, [currentSparkText, promptText, resetCopiedState]);
 
   const handleTextareaChange = useCallback(
     (nextValue: string) => {
@@ -159,6 +167,7 @@ export default function CreationRandom() {
       setPromptText(nextValue);
 
       if (nextValue.trim() === "") {
+        lastAppliedTagsRef.current = [];
         setIsManuallyEdited(false);
         setHasPendingTagSync(false);
         setCurrentSparkText("");
@@ -198,6 +207,7 @@ export default function CreationRandom() {
       const composed = composeSunoSimplePrompt(spark.text, latestTags);
 
       resetCopiedState();
+      lastAppliedTagsRef.current = latestTags;
       setCurrentSparkText(spark.text);
       setCurrentSourceMeta(spark.sourceMeta);
       setPromptText(composed);
@@ -214,10 +224,13 @@ export default function CreationRandom() {
           tagsSnapshot: latestTags,
           promptSnapshot: composed,
         };
-        return [entry, ...prev.filter((item) => item.id !== spark.id)].slice(
-          0,
-          MAX_HISTORY_ITEMS,
-        );
+        return [
+          entry,
+          ...prev.filter(
+            (item) =>
+              item.id !== spark.id && item.promptSnapshot !== composed,
+          ),
+        ].slice(0, MAX_HISTORY_ITEMS);
       });
     } catch (err) {
       if (
@@ -250,6 +263,7 @@ export default function CreationRandom() {
       resetCopiedState();
       const restoredTags = [...item.tagsSnapshot];
       activeTagsRef.current = restoredTags;
+      lastAppliedTagsRef.current = restoredTags;
       setActiveTags(restoredTags);
       setCurrentSparkText(item.sparkText);
       setCurrentSourceMeta(item.sourceMeta);
@@ -273,6 +287,11 @@ export default function CreationRandom() {
     });
     if (!isStillCurrent()) return;
 
+    if (lastCopyToastIdRef.current) {
+      dismissToast(lastCopyToastIdRef.current);
+      lastCopyToastIdRef.current = null;
+    }
+
     if (ok) {
       setCopied(true);
       copyTimerRef.current = setTimeout(() => {
@@ -280,18 +299,20 @@ export default function CreationRandom() {
         setCopied(false);
         copyTimerRef.current = null;
       }, 2000);
-      showToast({
-        tone: "ok",
-        text: "提示词已复制，可直接前往粘贴生成。",
-      });
+      lastCopyToastIdRef.current =
+        showToast({
+          tone: "ok",
+          text: "提示词已复制，可直接前往粘贴生成。",
+        }) || null;
     } else {
       setCopied(false);
-      showToast({
-        tone: "error",
-        text: "复制失败，请手动选中文本框内容复制。",
-      });
+      lastCopyToastIdRef.current =
+        showToast({
+          tone: "error",
+          text: "复制失败，请手动选中文本框内容复制。",
+        }) || null;
     }
-  }, [promptText, resetCopiedState, showToast]);
+  }, [dismissToast, promptText, resetCopiedState, showToast]);
 
   const customTags = activeTags.filter((tag) => !PRESET_TAG_SET.has(tag));
   const charCount = codePointLength(promptText);

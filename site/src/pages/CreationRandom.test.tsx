@@ -247,19 +247,24 @@ describe("CreationRandom 随机灵感工作台", () => {
     });
 
     // 此时旧复制 A 迟到拒绝（即使 execCommand 可返回 true，也绝不得执行回退覆盖已复制成功的 B！）
-    execSpy.mockReturnValueOnce(true);
+    execSpy.mockReturnValue(true);
     await act(async () => {
       rejectStaleCopyA?.(new Error("stale A rejected"));
     });
     expect(execSpy).not.toHaveBeenCalled();
     expect(copyBtn).toHaveClass("is-copied");
 
-    // 2. 在 2 秒内再次点击复制且本次失败 -> 立即清除 .is-copied，绝不永久残留「✓ 已复制」
+    // 2. 在 2 秒内再次点击复制且本次真正走入失败分支（clipboard 拒绝 + execCommand 返回 false）-> 清理旧 ok Toast、弹出唯一错误 Toast 且 .is-copied 被持久清除
+    execSpy.mockReset();
     execSpy.mockReturnValueOnce(false);
     fireEvent.click(copyBtn);
     await waitFor(() => {
-      expect(copyBtn).not.toHaveClass("is-copied");
+      const errToast = screen.getByTestId("site-toast");
+      expect(errToast).toHaveAttribute("data-toast-tone", "error");
+      expect(errToast).toHaveTextContent("复制失败");
     });
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    expect(copyBtn).not.toHaveClass("is-copied");
   });
 
   it("首次抽卡五路全败时展示内联重试横幅，文本框保持可编辑可复制且无悬空破折号，失败不破坏已有手改状态", async () => {
@@ -286,14 +291,22 @@ describe("CreationRandom 随机灵感工作台", () => {
     await screen.findByTestId("creation-random-error-banner");
     expect(textarea.value).toBe("我自己手写的午夜火车灵感");
 
-    // 手改状态下切换标签不悄悄冲掉手改内容，而是给出显式重新合成入口
+    // 手改状态下切换标签不悄悄冲掉手改内容；点击「重新应用当前标签」会基于手写正文拼装（即使从未成功抽卡或随后清空全部标签也绝不丢失手写正文！）
     fireEvent.click(screen.getByTestId("creation-random-tag-松弛"));
     expect(textarea.value).toBe("我自己手写的午夜火车灵感");
     expect(
       screen.getByTestId("creation-random-recompose-bar"),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
-    expect(textarea.value).toBe("中文, 松弛");
+    expect(textarea.value).toBe("中文, 松弛 — 我自己手写的午夜火车灵感");
+
+    // 随后再次微调手写正文并点击「清空标签」+「重新应用当前标签」-> 完整保留微调后的纯手写正文
+    fireEvent.change(textarea, {
+      target: { value: "中文, 松弛 — 我微调后的午夜火车灵感" },
+    });
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("我微调后的午夜火车灵感");
   });
 
   it("竞态保护：抽卡途中切换标签、手动编辑、恢复历史、复制期间正文变更及组件卸载均严密隔离过期回调", async () => {

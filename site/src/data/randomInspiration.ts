@@ -311,6 +311,34 @@ export function composeSunoSimplePrompt(
   return `${prefix}${fitTextToCodePointBudget(trimmedSpark, sparkBudget)}`;
 }
 
+/**
+ * 从当前提示词文本框中剥离上一次自动合成所应用的标签前缀，保留用户手写或微调过的正文。
+ * 确保未抽卡直接自由编写、或抽卡后微调正文再点击「重新应用当前标签」时绝不丢失手写正文。
+ */
+export function extractPromptBody(
+  currentPrompt: string,
+  previousAppliedTags: readonly string[],
+): string {
+  const trimmed = currentPrompt.trim();
+  if (!trimmed) {
+    return "";
+  }
+  const cleanPrevTags = previousAppliedTags
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (cleanPrevTags.length > 0) {
+    const tagListOnly = cleanPrevTags.join(", ");
+    if (trimmed === tagListOnly) {
+      return "";
+    }
+    const prevPrefix = `${tagListOnly} — `;
+    if (trimmed.startsWith(prevPrefix)) {
+      return trimmed.slice(prevPrefix.length).trim();
+    }
+  }
+  return trimmed;
+}
+
 interface OpenWorldSourceSpec {
   readonly id: InspirationSourceId;
   readonly label: string;
