@@ -168,10 +168,24 @@ test("assertAudioLazyLoadProbe 放行合法冷启动零预取+点击触发报告
         ...validReport,
         goldenMilesWork: {
           ...validReport.goldenMilesWork,
-          commentApiPaths: ["/api/notes/creation-up-to-the-moon/comments/"],
+          commentApiPaths: [
+            "/api/notes/creation-golden-miles/comments/",
+            "/api/notes/creation-up-to-the-moon/comments/",
+          ],
         },
       }),
-    /creation-golden-miles/,
+    /评论接口请求路径异常或存在串页/,
+  );
+  assert.throws(
+    () =>
+      assertAudioLazyLoadProbe({
+        ...validReport,
+        creationWork: {
+          ...validReport.creationWork,
+          commentApiPaths: undefined,
+        },
+      }),
+    /缺少评论接口请求路径采集数组/,
   );
 
   // 反例 1：首屏点击前偷跑 .m4a 请求必须失败

@@ -18,6 +18,24 @@ import "./CreationWork.css";
 
 const AUDIO_LOAD_ERROR_TEXT = "音频加载失败，请稍后重试";
 
+const CN_STAGE_COUNT_LABELS: Readonly<Record<number, string>> = {
+  2: "两轮",
+  3: "三轮",
+  4: "四轮",
+  5: "五轮",
+  6: "六轮",
+  7: "七轮",
+  8: "八轮",
+  9: "九轮",
+  10: "十轮",
+};
+
+function formatStagesHeading(stageCount: number): string {
+  if (stageCount <= 1) return "听感记录与创作历程";
+  const prefix = CN_STAGE_COUNT_LABELS[stageCount] ?? `${stageCount} 轮`;
+  return `${prefix}听感演进与创作历程`;
+}
+
 export default function CreationWork() {
   const { slug } = useParams();
   const work = getCreationWorkDetailBySlug(slug);
@@ -372,7 +390,7 @@ export default function CreationWork() {
                 id="creation-stages-heading"
                 className="creation-section-title"
               >
-                四轮听感演进与创作历程
+                {formatStagesHeading(work.stages.length)}
               </h2>
               <span className="creation-section-hint">
                 点击任一版本试听对比（自动互斥切歌）

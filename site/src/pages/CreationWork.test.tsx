@@ -34,7 +34,10 @@ describe("CreationWork 音乐创作历程详情页", () => {
           ),
         );
       }
-      if (url === "/api/notes/creation-up-to-the-moon/comments/") {
+      if (
+        url === "/api/notes/creation-up-to-the-moon/comments/" ||
+        url === "/api/notes/creation-golden-miles/comments/"
+      ) {
         return Promise.resolve(
           new Response(
             JSON.stringify({ items: [], nextBefore: null, repliesEnabled: true }),
@@ -100,6 +103,37 @@ describe("CreationWork 音乐创作历程详情页", () => {
     expect(screen.getByRole("link", { name: "登录" })).toHaveAttribute(
       "href",
       "/accounts/login/?next=%2Fcreation%2Fup-to-the-moon",
+    );
+    expect(
+      screen.getByRole("heading", { level: 2, name: "四轮听感演进与创作历程" }),
+    ).toBeInTheDocument();
+  });
+
+  it("两阶段作品 /creation/golden-miles 动态生成“两轮听感演进与创作历程”标题、43 句双语歌词与对应评论回跳路径", async () => {
+    const { container } = renderCreationWork("/creation/golden-miles");
+
+    expect(document.title).toBe("王景宏 · 研究创作 · Golden Miles");
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Golden Miles" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "两轮听感演进与创作历程" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/四轮听感演进/)).toBeNull();
+
+    expect(screen.getByRole("link", { name: /网易云音乐/ })).toHaveAttribute(
+      "href",
+      "https://music.163.com/song?id=3675969707",
+    );
+    expect(container.querySelectorAll('[data-testid^="creation-stage-stage-"]')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-testid^="creation-lyric-"]')).toHaveLength(43);
+
+    expect(
+      await screen.findByText("还没有评论，欢迎留下第一条讨论。"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "登录" })).toHaveAttribute(
+      "href",
+      "/accounts/login/?next=%2Fcreation%2Fgolden-miles",
     );
   });
 

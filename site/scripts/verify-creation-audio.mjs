@@ -226,12 +226,15 @@ export function assertAudioLazyLoadProbe(report) {
   assert.equal(work.stageCount, 4, `详情页演进阶段数量异常: ${work.stageCount}`);
   assert.equal(work.lyricsCount, 27, `详情页双语歌词行数异常: ${work.lyricsCount}`);
   assert.equal(work.commentsReady, true, "详情页评论区未就绪");
-  if (Array.isArray(work.commentApiPaths)) {
-    assert.ok(
-      work.commentApiPaths.includes("/api/notes/creation-up-to-the-moon/comments/"),
-      `Up to the Moon 未请求预期评论接口: ${JSON.stringify(work.commentApiPaths)}`,
-    );
-  }
+  assert.ok(
+    Array.isArray(work.commentApiPaths),
+    "Up to the Moon 缺少评论接口请求路径采集数组",
+  );
+  assert.deepEqual(
+    [...new Set(work.commentApiPaths)],
+    ["/api/notes/creation-up-to-the-moon/comments/"],
+    `Up to the Moon 评论接口请求路径异常或存在串页: ${JSON.stringify(work.commentApiPaths)}`,
+  );
   assert.deepEqual(work.consoleErrors, [], `详情页控制台报错: ${JSON.stringify(work.consoleErrors)}`);
   assert.deepEqual(work.pageErrors, [], `详情页未捕获异常: ${JSON.stringify(work.pageErrors)}`);
   assert.equal(
@@ -262,9 +265,13 @@ export function assertAudioLazyLoadProbe(report) {
   assert.equal(gm.lyricsCount, 43, `Golden Miles 双语歌词行数异常: ${gm.lyricsCount}`);
   assert.equal(gm.commentsReady, true, "Golden Miles 评论区未就绪");
   assert.ok(
-    Array.isArray(gm.commentApiPaths) &&
-      gm.commentApiPaths.includes("/api/notes/creation-golden-miles/comments/"),
-    `Golden Miles 未请求预期评论接口 /api/notes/creation-golden-miles/comments/: ${JSON.stringify(gm.commentApiPaths)}`,
+    Array.isArray(gm.commentApiPaths),
+    "Golden Miles 缺少评论接口请求路径采集数组",
+  );
+  assert.deepEqual(
+    [...new Set(gm.commentApiPaths)],
+    ["/api/notes/creation-golden-miles/comments/"],
+    `Golden Miles 评论接口请求路径异常或存在串页: ${JSON.stringify(gm.commentApiPaths)}`,
   );
   assert.deepEqual(gm.consoleErrors, [], `Golden Miles 控制台报错: ${JSON.stringify(gm.consoleErrors)}`);
   assert.deepEqual(gm.pageErrors, [], `Golden Miles 未捕获异常: ${JSON.stringify(gm.pageErrors)}`);

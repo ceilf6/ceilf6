@@ -117,7 +117,7 @@ site/
 │   └── pages/
 │       ├── Home.tsx                      # 主页长卷（名片粒子首屏、证书画廊与博客论坛居中标题跳转）
 │       ├── Creation.tsx                  # 研究创作总览页（/creation，含实时同步会话入口与音乐作品卡片原地内联试听）
-│       ├── CreationWork.tsx              # 研究创作音乐作品演进历程详情页（/creation/:slug，定稿主播放器、双语同步歌词、四轮演进试听与评论复用）
+│       ├── CreationWork.tsx              # 研究创作音乐作品演进历程详情页（/creation/:slug，定稿主播放器、双语同步歌词、多阶段演进试听与评论复用）
 │       ├── CreationOnline.tsx            # 多会话实时与历史归档列表页（/creation/online）
 │       ├── CreationSession.tsx           # 单会话实时进展终端、后台任务抽屉与历史连续翻页页（/creation/online/:slug）
 │       ├── Awards.tsx                    # 证书画廊独立页（/awards）
