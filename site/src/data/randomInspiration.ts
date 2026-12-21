@@ -312,8 +312,27 @@ export function composeSunoSimplePrompt(
 }
 
 /**
- * 从当前提示词文本框中剥离上一次自动合成所应用的标签前缀，保留用户手写或微调过的正文。
- * 确保未抽卡直接自由编写、或抽卡后微调正文再点击「重新应用当前标签」时绝不丢失手写正文。
+ * 面向用户手动编辑/手写后的「重新应用当前标签」拼装：
+ * 100% 保留用户手写或微调后的完整正文（不做 460 码点自动裁剪，超 500 字符交由界面内联提醒）。
+ */
+export function composeVerbatimPrompt(
+  bodyText: string,
+  activeTags: readonly string[],
+): string {
+  const trimmedBody = bodyText.trim();
+  const cleanTags = activeTags.map((t) => t.trim()).filter(Boolean);
+  if (!trimmedBody) {
+    return cleanTags.join(", ");
+  }
+  if (cleanTags.length === 0) {
+    return trimmedBody;
+  }
+  return `${cleanTags.join(", ")} — ${trimmedBody}`;
+}
+
+/**
+ * 从当前提示词文本框中剥离上一次已应用的标签前缀（兼容 `标签`、`标签 —`、`标签 — 正文` 及紧接 `标签，正文` 续写），
+ * 原样保留剩余手写/微调正文；若用户主动删空了正文则返回 `""`，绝不回退恢复已删旧正文。
  */
 export function extractPromptBody(
   currentPrompt: string,
@@ -328,12 +347,15 @@ export function extractPromptBody(
     .filter(Boolean);
   if (cleanPrevTags.length > 0) {
     const tagListOnly = cleanPrevTags.join(", ");
-    if (trimmed === tagListOnly) {
-      return "";
-    }
-    const prevPrefix = `${tagListOnly} — `;
-    if (trimmed.startsWith(prevPrefix)) {
-      return trimmed.slice(prevPrefix.length).trim();
+    if (trimmed.startsWith(tagListOnly)) {
+      const rest = trimmed.slice(tagListOnly.length);
+      if (!rest) {
+        return "";
+      }
+      const sepMatch = /^(?:\s*[—–-]+\s*|\s*[,，;；:：]\s*|\s+)/.exec(rest);
+      if (sepMatch) {
+        return rest.slice(sepMatch[0].length).trim();
+      }
     }
   }
   return trimmed;

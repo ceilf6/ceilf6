@@ -291,22 +291,41 @@ describe("CreationRandom 随机灵感工作台", () => {
     await screen.findByTestId("creation-random-error-banner");
     expect(textarea.value).toBe("我自己手写的午夜火车灵感");
 
-    // 手改状态下切换标签不悄悄冲掉手改内容；点击「重新应用当前标签」会基于手写正文拼装（即使从未成功抽卡或随后清空全部标签也绝不丢失手写正文！）
+    // 手改状态下切换标签不悄悄冲掉手改内容；即使继续打字编辑，「重新应用当前标签」入口依然保持可见
     fireEvent.click(screen.getByTestId("creation-random-tag-松弛"));
     expect(textarea.value).toBe("我自己手写的午夜火车灵感");
     expect(
       screen.getByTestId("creation-random-recompose-bar"),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
-    expect(textarea.value).toBe("中文, 松弛 — 我自己手写的午夜火车灵感");
-
-    // 随后再次微调手写正文并点击「清空标签」+「重新应用当前标签」-> 完整保留微调后的纯手写正文
     fireEvent.change(textarea, {
-      target: { value: "中文, 松弛 — 我微调后的午夜火车灵感" },
+      target: { value: "我自己手写的午夜火车灵感续写" },
     });
-    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    expect(
+      screen.getByTestId("creation-random-recompose-bar"),
+    ).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
-    expect(textarea.value).toBe("我微调后的午夜火车灵感");
+    expect(textarea.value).toBe("中文, 松弛 — 我自己手写的午夜火车灵感续写");
+
+    // 480 字含第 120 字早期句号的手写长正文（总长 485 <= 500）重新应用标签时 100% 完整保留，绝不被静默截断为 120 字
+    const handwritten480 = `${"风".repeat(119)}。${"海".repeat(359)}夜`;
+    fireEvent.change(textarea, {
+      target: { value: `中文, 松弛 — ${handwritten480}` },
+    });
+    fireEvent.click(screen.getByTestId("creation-random-tag-松弛"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe(`中文 — ${handwritten480}`);
+
+    // 手动删去抽卡/手写正文仅剩标签或「标签 — 」后重新应用新标签 -> 尊重删除意图输出纯新标签列表，绝不复活旧正文或重复旧标签
+    fireEvent.change(textarea, { target: { value: "中文 — " } });
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("中文, 欢快");
+
+    // 在标签后直接用全角逗号续写「中文, 欢快，夏天的海」，取消「欢快」重新应用 -> 干净剥离旧标签前缀不重复
+    fireEvent.change(textarea, { target: { value: "中文, 欢快，夏天的海" } });
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("中文 — 夏天的海");
   });
 
   it("竞态保护：抽卡途中切换标签、手动编辑、恢复历史、复制期间正文变更及组件卸载均严密隔离过期回调", async () => {

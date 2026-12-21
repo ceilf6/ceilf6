@@ -10,8 +10,10 @@ import {
   cleanOpenWorldText,
   codePointLength,
   composeSunoSimplePrompt,
+  composeVerbatimPrompt,
   createInspirationSessionState,
   drawOpenWorldInspiration,
+  extractPromptBody,
   fitTextToCodePointBudget,
   toggleInspirationTag,
 } from "./randomInspiration";
@@ -110,6 +112,18 @@ describe("randomInspiration 开放世界随机灵感清洗、码点预算与竞�
         fittedEmoji,
       ),
     ).toBe(false);
+
+    // 5. extractPromptBody & composeVerbatimPrompt：支持紧接标签逗号续写、仅剩标签/破折号删除正文不回退，且 480 字含早期句号手写稿 100% 完整保留不截断
+    expect(extractPromptBody("中文, 欢快，夏天的海", ["中文", "欢快"])).toBe(
+      "夏天的海",
+    );
+    expect(extractPromptBody("中文 — ", ["中文"])).toBe("");
+    expect(extractPromptBody("中文", ["中文"])).toBe("");
+    const longHandwritten = `${"风".repeat(119)}。${"海".repeat(359)}夜`;
+    expect(codePointLength(longHandwritten)).toBe(480);
+    const verbatimRecomposed = composeVerbatimPrompt(longHandwritten, ["中文"]);
+    expect(verbatimRecomposed).toBe(`中文 — ${longHandwritten}`);
+    expect(codePointLength(verbatimRecomposed)).toBe(485);
   });
 
   it("解析五路开放随机源（含 PoetryDB 多行拼接与 Wikipedia CC BY-SA https 词条链接校验）", async () => {

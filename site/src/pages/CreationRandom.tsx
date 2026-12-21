@@ -16,6 +16,7 @@ import {
   addCustomInspirationTag,
   codePointLength,
   composeSunoSimplePrompt,
+  composeVerbatimPrompt,
   createInspirationSessionState,
   drawOpenWorldInspiration,
   extractPromptBody,
@@ -54,7 +55,9 @@ export default function CreationRandom() {
   const [activeTags, setActiveTags] = useState<string[]>([]);
   const activeTagsRef = useRef<string[]>([]);
   activeTagsRef.current = activeTags;
+  const [lastAppliedTags, setLastAppliedTags] = useState<string[]>([]);
   const lastAppliedTagsRef = useRef<string[]>([]);
+  lastAppliedTagsRef.current = lastAppliedTags;
 
   const [customTagInput, setCustomTagInput] = useState("");
   const [currentSparkText, setCurrentSparkText] = useState("");
@@ -62,7 +65,6 @@ export default function CreationRandom() {
     useState<InspirationSourceMeta | null>(null);
   const [promptText, setPromptText] = useState("");
   const [isManuallyEdited, setIsManuallyEdited] = useState(false);
-  const [hasPendingTagSync, setHasPendingTagSync] = useState(false);
 
   const [drawing, setDrawing] = useState(false);
   const [hasDrawnOnce, setHasDrawnOnce] = useState(false);
@@ -111,11 +113,10 @@ export default function CreationRandom() {
       setActiveTags(nextTags);
       resetCopiedState();
       if (!isManuallyEdited) {
-        lastAppliedTagsRef.current = [...nextTags];
+        const applied = [...nextTags];
+        lastAppliedTagsRef.current = applied;
+        setLastAppliedTags(applied);
         setPromptText(composeSunoSimplePrompt(currentSparkText, nextTags));
-        setHasPendingTagSync(false);
-      } else {
-        setHasPendingTagSync(true);
       }
     },
     [currentSparkText, isManuallyEdited, resetCopiedState],
@@ -147,17 +148,21 @@ export default function CreationRandom() {
   }, [applyNextTags]);
 
   const handleRecomposeWithTags = useCallback(() => {
-    const preservedBody =
-      extractPromptBody(promptText, lastAppliedTagsRef.current) ||
-      currentSparkText;
+    const preservedBody = extractPromptBody(
+      promptText,
+      lastAppliedTagsRef.current,
+    );
     const latestTags = [...activeTagsRef.current];
     lastAppliedTagsRef.current = latestTags;
+    setLastAppliedTags(latestTags);
     setCurrentSparkText(preservedBody);
+    if (!preservedBody) {
+      setCurrentSourceMeta(null);
+    }
     setIsManuallyEdited(false);
-    setHasPendingTagSync(false);
     resetCopiedState();
-    setPromptText(composeSunoSimplePrompt(preservedBody, latestTags));
-  }, [currentSparkText, promptText, resetCopiedState]);
+    setPromptText(composeVerbatimPrompt(preservedBody, latestTags));
+  }, [promptText, resetCopiedState]);
 
   const handleTextareaChange = useCallback(
     (nextValue: string) => {
@@ -168,13 +173,12 @@ export default function CreationRandom() {
 
       if (nextValue.trim() === "") {
         lastAppliedTagsRef.current = [];
+        setLastAppliedTags([]);
         setIsManuallyEdited(false);
-        setHasPendingTagSync(false);
         setCurrentSparkText("");
         setCurrentSourceMeta(null);
       } else {
         setIsManuallyEdited(true);
-        setHasPendingTagSync(false);
       }
     },
     [cancelInFlightDraw, resetCopiedState],
@@ -208,11 +212,11 @@ export default function CreationRandom() {
 
       resetCopiedState();
       lastAppliedTagsRef.current = latestTags;
+      setLastAppliedTags(latestTags);
       setCurrentSparkText(spark.text);
       setCurrentSourceMeta(spark.sourceMeta);
       setPromptText(composed);
       setIsManuallyEdited(false);
-      setHasPendingTagSync(false);
       setHasDrawnOnce(true);
       setDrawError(null);
 
@@ -265,11 +269,11 @@ export default function CreationRandom() {
       activeTagsRef.current = restoredTags;
       lastAppliedTagsRef.current = restoredTags;
       setActiveTags(restoredTags);
+      setLastAppliedTags(restoredTags);
       setCurrentSparkText(item.sparkText);
       setCurrentSourceMeta(item.sourceMeta);
       setPromptText(item.promptSnapshot);
       setIsManuallyEdited(false);
-      setHasPendingTagSync(false);
       setHasDrawnOnce(true);
     },
     [cancelInFlightDraw, resetCopiedState],
@@ -315,6 +319,10 @@ export default function CreationRandom() {
   }, [dismissToast, promptText, resetCopiedState, showToast]);
 
   const customTags = activeTags.filter((tag) => !PRESET_TAG_SET.has(tag));
+  const hasPendingTagSync =
+    isManuallyEdited &&
+    (activeTags.length !== lastAppliedTags.length ||
+      activeTags.some((tag, idx) => tag !== lastAppliedTags[idx]));
   const charCount = codePointLength(promptText);
   const isOverLimit = charCount > SUNO_SIMPLE_MAX_CHARS;
   const isCopyDisabled = promptText.trim().length === 0;
