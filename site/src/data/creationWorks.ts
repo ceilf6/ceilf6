@@ -184,9 +184,12 @@ export function parseCreationWorkRecord(
   };
 }
 
+// 主包仅通过 ?meta 加载卡片与路由摘要（剥离长篇 stages[].story 与双语 lyrics）；
+// 完整详情仅在懒加载路由 CreationWork 中经 creationWorksDetail.ts 按需拆包引入。
 const rawCreationModules = import.meta.glob("../../content/creations/*.json", {
   eager: true,
   import: "default",
+  query: "?meta",
 });
 
 export const CREATION_WORKS: readonly CreationWork[] = Object.entries(

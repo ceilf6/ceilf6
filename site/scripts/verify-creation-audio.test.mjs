@@ -73,6 +73,11 @@ test("startCreationDistServer 对 .m4a 返回 audio/mp4 与 HTTP 206 Range 切�
       const commentsJson = await commentsRes.json();
       assert.equal(commentsJson.repliesEnabled, true);
 
+      const gmCommentsRes = await fetch(
+        `${srv.origin}/api/notes/creation-golden-miles/comments/`,
+      );
+      assert.equal(gmCommentsRes.status, 200);
+
       const rangeRes = await fetch(`${srv.origin}/sample.v1.m4a`, {
         headers: { Range: "bytes=4-11" },
       });
@@ -112,6 +117,7 @@ test("assertAudioLazyLoadProbe 放行合法冷启动零预取+点击触发报告
       stageCount: 4,
       lyricsCount: 27,
       commentsReady: true,
+      commentApiPaths: ["/api/notes/creation-up-to-the-moon/comments/"],
       consoleErrors: [],
       pageErrors: [],
       m4aRequestsBeforeClick: [],
@@ -124,9 +130,63 @@ test("assertAudioLazyLoadProbe 放行合法冷启动零预取+点击触发报告
       ],
       errorToastCount: 0,
     },
+    goldenMilesWork: {
+      pathname: "/creation/golden-miles",
+      heroPlayerMounted: true,
+      stageCount: 2,
+      lyricsCount: 43,
+      commentsReady: true,
+      commentApiPaths: ["/api/notes/creation-golden-miles/comments/"],
+      consoleErrors: [],
+      pageErrors: [],
+      m4aRequestsBeforeClick: [],
+      m4aRequestsAfterClick: [
+        {
+          url: "http://127.0.0.1:9999/creation-media/golden-miles/stage-01-motown-brass.v1.m4a",
+          status: 206,
+          mimeType: "audio/mp4",
+        },
+      ],
+      errorToastCount: 0,
+    },
   };
 
   assert.doesNotThrow(() => assertAudioLazyLoadProbe(validReport));
+
+  // 反例 0：缺少 goldenMilesWork 或评论 slug 串页必须失败
+  assert.throws(
+    () =>
+      assertAudioLazyLoadProbe({
+        ...validReport,
+        goldenMilesWork: undefined,
+      }),
+    /golden-miles/,
+  );
+  assert.throws(
+    () =>
+      assertAudioLazyLoadProbe({
+        ...validReport,
+        goldenMilesWork: {
+          ...validReport.goldenMilesWork,
+          commentApiPaths: [
+            "/api/notes/creation-golden-miles/comments/",
+            "/api/notes/creation-up-to-the-moon/comments/",
+          ],
+        },
+      }),
+    /评论接口请求路径异常或存在串页/,
+  );
+  assert.throws(
+    () =>
+      assertAudioLazyLoadProbe({
+        ...validReport,
+        creationWork: {
+          ...validReport.creationWork,
+          commentApiPaths: undefined,
+        },
+      }),
+    /缺少评论接口请求路径采集数组/,
+  );
 
   // 反例 1：首屏点击前偷跑 .m4a 请求必须失败
   assert.throws(

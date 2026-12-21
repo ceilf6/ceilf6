@@ -402,7 +402,7 @@
   color: var(--text-main);
 }
 
-/* 四轮听感演进时间轴卡片 */
+/* 多阶段听感演进时间轴卡片 */
 .creation-stages-list {
   list-style: none;
   margin: 0;

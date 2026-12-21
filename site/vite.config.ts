@@ -4,6 +4,7 @@ import { loadEnv } from "vite";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import { buildSiteProxy } from "./scripts/vite-local-proxy.mjs";
+import { creationWorksMeta } from "./scripts/vite-creation-works.mjs";
 import { mdNotes } from "./scripts/vite-md-notes.mjs";
 
 export default defineConfig(({ mode }) => {
@@ -16,7 +17,7 @@ export default defineConfig(({ mode }) => {
   const proxy = buildSiteProxy({ ...serverAdminEnv, ...fileEnv, ...process.env });
 
   return {
-    plugins: [react(), mdNotes()],
+    plugins: [react(), mdNotes(), creationWorksMeta()],
     // 哈希产物收进 /static/，把 /assets/ 留给 README stats 卡片（bot 持续更新，Nginx 短缓存）
     build: { assetsDir: "static" },
     // 开发期与 preview 共用同源代理：/assets 走线上卡片，/api、/accounts、/django-static 与后台走本地 Django

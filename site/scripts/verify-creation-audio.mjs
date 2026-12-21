@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * 研究创作音乐作品页（/creation 与 /creation/up-to-the-moon）真实无头 Chrome CDP 门禁：
+ * 研究创作音乐作品页（/creation、/creation/up-to-the-moon 与 /creation/golden-miles）真实无头 Chrome CDP 门禁：
  * 1. 构建产物本地 HTTP 服务器原生支持 `.m4a` -> `audio/mp4` 与 HTTP `206 Partial Content`（`Range: bytes=...`），
- *    并模拟同源 `/api/me/` 与 `/api/notes/creation-up-to-the-moon/comments/` 合法 200 JSON；
+ *    并模拟同源 `/api/me/` 与 `/api/notes/creation-<slug>/comments/` 合法 200 JSON；
  * 2. 在 `Page.navigate` 之前开启 `Network.enable` 收集网络请求：
  *    - 冷启动 `/creation`：确认音乐卡片与试听按钮挂载、点击前 `.m4a` 请求数为 0；点击试听按钮后正向断言真实触发 `stage-04-up-to-the-moon.v1.m4a` 请求且无错误 Toast；
- *    - 独立隔离上下文冷启动 `/creation/up-to-the-moon`：确认主播放器、4 张演进卡片、27 句双语歌词与评论区就绪态全部挂载且点击前 `.m4a` 请求数为 0；点击第 1 版试听按钮后正向断言触发 `stage-01-tipsy-v1.v1.m4a` 请求（`audio/mp4`）且无错误 Toast。
+ *    - 独立隔离上下文冷启动 `/creation/up-to-the-moon` 与 `/creation/golden-miles`：确认主播放器、演进卡片、双语歌词与对应 `creation-<slug>` 评论区 API 请求全部就绪且点击前 `.m4a` 请求数为 0；点击第 1 版试听按钮后正向断言触发对应第 1 版 `.m4a` 请求（`audio/mp4`）且无错误 Toast。
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -112,7 +112,7 @@ export function startCreationDistServer(distDir = DEFAULT_DIST_DIR) {
       );
       return;
     }
-    if (urlObj.pathname === "/api/notes/creation-up-to-the-moon/comments/") {
+    if (/^\/api\/notes\/creation-[a-z0-9-]+\/comments\/$/.test(urlObj.pathname)) {
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       res.end(
         JSON.stringify({
@@ -226,6 +226,15 @@ export function assertAudioLazyLoadProbe(report) {
   assert.equal(work.stageCount, 4, `详情页演进阶段数量异常: ${work.stageCount}`);
   assert.equal(work.lyricsCount, 27, `详情页双语歌词行数异常: ${work.lyricsCount}`);
   assert.equal(work.commentsReady, true, "详情页评论区未就绪");
+  assert.ok(
+    Array.isArray(work.commentApiPaths),
+    "Up to the Moon 缺少评论接口请求路径采集数组",
+  );
+  assert.deepEqual(
+    [...new Set(work.commentApiPaths)],
+    ["/api/notes/creation-up-to-the-moon/comments/"],
+    `Up to the Moon 评论接口请求路径异常或存在串页: ${JSON.stringify(work.commentApiPaths)}`,
+  );
   assert.deepEqual(work.consoleErrors, [], `详情页控制台报错: ${JSON.stringify(work.consoleErrors)}`);
   assert.deepEqual(work.pageErrors, [], `详情页未捕获异常: ${JSON.stringify(work.pageErrors)}`);
   assert.equal(
@@ -243,6 +252,44 @@ export function assertAudioLazyLoadProbe(report) {
     `详情页点击第 1 版试听后未捕获合法 stage-01-tipsy-v1.v1.m4a (audio/mp4) 响应: ${JSON.stringify(work.m4aRequestsAfterClick)}`,
   );
   assert.equal(work.errorToastCount, 0, "详情页点击试听后不应触发错误 Toast");
+
+  const gm = report.goldenMilesWork;
+  assert.ok(gm, "缺少 /creation/golden-miles 探测结果");
+  assert.equal(
+    gm.pathname,
+    "/creation/golden-miles",
+    `/creation/golden-miles 路径异常: ${gm.pathname}`,
+  );
+  assert.equal(gm.heroPlayerMounted, true, "Golden Miles 主播放器未挂载");
+  assert.equal(gm.stageCount, 2, `Golden Miles 演进阶段数量异常: ${gm.stageCount}`);
+  assert.equal(gm.lyricsCount, 43, `Golden Miles 双语歌词行数异常: ${gm.lyricsCount}`);
+  assert.equal(gm.commentsReady, true, "Golden Miles 评论区未就绪");
+  assert.ok(
+    Array.isArray(gm.commentApiPaths),
+    "Golden Miles 缺少评论接口请求路径采集数组",
+  );
+  assert.deepEqual(
+    [...new Set(gm.commentApiPaths)],
+    ["/api/notes/creation-golden-miles/comments/"],
+    `Golden Miles 评论接口请求路径异常或存在串页: ${JSON.stringify(gm.commentApiPaths)}`,
+  );
+  assert.deepEqual(gm.consoleErrors, [], `Golden Miles 控制台报错: ${JSON.stringify(gm.consoleErrors)}`);
+  assert.deepEqual(gm.pageErrors, [], `Golden Miles 未捕获异常: ${JSON.stringify(gm.pageErrors)}`);
+  assert.equal(
+    gm.m4aRequestsBeforeClick.length,
+    0,
+    `Golden Miles 首屏点击前出现意外音频请求: ${JSON.stringify(gm.m4aRequestsBeforeClick)}`,
+  );
+  assert.ok(
+    gm.m4aRequestsAfterClick.some(
+      (r) =>
+        r.url.includes("/creation-media/golden-miles/stage-01-motown-brass.v1.m4a") &&
+        (r.status === 200 || r.status === 206) &&
+        r.mimeType === "audio/mp4",
+    ),
+    `Golden Miles 点击第 1 版试听后未捕获合法 stage-01-motown-brass.v1.m4a 响应: ${JSON.stringify(gm.m4aRequestsAfterClick)}`,
+  );
+  assert.equal(gm.errorToastCount, 0, "Golden Miles 点击试听后不应触发错误 Toast");
 }
 
 function launchAudioProbeChrome({ headless = true } = {}) {
@@ -338,6 +385,7 @@ async function probeSingleRoute({
 
   const sentM4aUrls = [];
   const receivedM4aResponses = [];
+  const commentApiPaths = [];
   const consoleErrors = [];
   const pageErrors = [];
 
@@ -353,6 +401,14 @@ async function probeSingleRoute({
       const reqUrl = String(msg.params?.request?.url ?? "");
       if (reqUrl.includes(".m4a")) {
         sentM4aUrls.push(reqUrl);
+      }
+      try {
+        const parsedPath = new URL(reqUrl).pathname;
+        if (parsedPath.startsWith("/api/notes/") && parsedPath.endsWith("/comments/")) {
+          commentApiPaths.push(parsedPath);
+        }
+      } catch {
+        // ignore non-HTTP URLs
       }
     } else if (msg.method === "Network.responseReceived") {
       const resUrl = String(msg.params?.response?.url ?? "");
@@ -447,6 +503,7 @@ async function probeSingleRoute({
 
     return {
       ...domSnapshot,
+      commentApiPaths: [...commentApiPaths],
       consoleErrors,
       pageErrors,
       m4aRequestsBeforeClick,
@@ -527,7 +584,33 @@ export async function runCreationAudioVerification({
         "/creation-media/up-to-the-moon/stage-01-tipsy-v1.v1.m4a",
     });
 
-    const report = { creationIndex, creationWork };
+    const report = {
+      creationIndex,
+      creationWork,
+      goldenMilesWork: await probeSingleRoute({
+        ws,
+        rpc,
+        url: `${srv.origin}/creation/golden-miles`,
+        waitReadyExpr: `(() => {
+          const page = document.querySelector('[data-testid="page-creation-work"]');
+          const hero = document.querySelector('[data-testid="creation-hero-play-btn"]');
+          const stages = document.querySelectorAll('[data-testid^="creation-stage-stage-"]');
+          const lyrics = document.querySelectorAll('[data-testid^="creation-lyric-"]');
+          const emptyComments = document.querySelector(".note-comments-empty");
+          if (!page || !hero || stages.length < 2 || !emptyComments) return null;
+          return {
+            pathname: location.pathname,
+            heroPlayerMounted: true,
+            stageCount: stages.length,
+            lyricsCount: lyrics.length,
+            commentsReady: true,
+          };
+        })()`,
+        clickButtonSelector: '[data-testid="creation-stage-play-stage-01"]',
+        expectedAudioSubstr:
+          "/creation-media/golden-miles/stage-01-motown-brass.v1.m4a",
+      }),
+    };
     assertAudioLazyLoadProbe(report);
     return report;
   } finally {
@@ -547,6 +630,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
             ok: true,
             creationIndexAfterClick: report.creationIndex.m4aRequestsAfterClick,
             creationWorkAfterClick: report.creationWork.m4aRequestsAfterClick,
+            goldenMilesWorkAfterClick: report.goldenMilesWork.m4aRequestsAfterClick,
           },
           null,
           2,

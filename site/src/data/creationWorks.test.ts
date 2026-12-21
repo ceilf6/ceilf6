@@ -10,6 +10,10 @@ import {
   getCreationWorkBySlug,
   parseCreationWorkRecord,
 } from "./creationWorks";
+import {
+  CREATION_WORKS_FULL,
+  getCreationWorkDetailBySlug,
+} from "./creationWorksDetail";
 
 function resolveSiteDir(): string {
   const cwd = process.cwd();
@@ -42,6 +46,7 @@ describe("creationWorks 研究创作作品真值源与静态目录防冲突守�
 
     expect(diskJsonFiles.length).toBeGreaterThan(0);
     expect(CREATION_WORKS.map((w) => w.slug).sort()).toEqual(diskJsonFiles);
+    expect(CREATION_WORKS_FULL.map((w) => w.slug).sort()).toEqual(diskJsonFiles);
 
     const backendWhitelist = new Set<string>(
       JSON.parse(readFileSync(NOTE_SLUGS_PATH, "utf8")) as string[],
@@ -54,17 +59,28 @@ describe("creationWorks 研究创作作品真值源与静态目录防冲突守�
       expect(CREATION_WORK_SLUGS.has(work.slug)).toBe(true);
       expect(work.commentSlug).toBe(deriveCreationCommentSlug(work.slug));
       expect(backendWhitelist.has(work.commentSlug)).toBe(true);
+      expect(work.lyrics).toHaveLength(0);
+      expect(work.stages).toHaveLength(1);
+      expect(work.finalStage.audioSrc.startsWith(`/creation-media/${work.slug}/`)).toBe(true);
     }
 
-    const moon = getCreationWorkBySlug("up-to-the-moon");
-    expect(moon).toBeDefined();
+    const moonSummary = getCreationWorkBySlug("up-to-the-moon");
+    expect(moonSummary).toBeDefined();
     expect(getCreationWorkBySlug("Up-To-The-Moon")?.slug).toBe("up-to-the-moon");
     expect(getCreationWorkBySlug("online")).toBeUndefined();
     expect(getCreationWorkBySlug("non-existent")).toBeUndefined();
+
+    const moon = getCreationWorkDetailBySlug("up-to-the-moon");
     expect(moon?.createdAt).toBe("2026-12-11");
     expect(moon?.stages).toHaveLength(4);
     expect(moon?.finalStage.id).toBe("stage-04");
     expect(moon?.lyrics).toHaveLength(27);
+
+    const golden = getCreationWorkDetailBySlug("golden-miles");
+    expect(golden?.createdAt).toBe("2026-12-20");
+    expect(golden?.stages).toHaveLength(2);
+    expect(golden?.finalStage.id).toBe("stage-02");
+    expect(golden?.lyrics).toHaveLength(43);
   });
 
   it("site/public 下严禁建立与 SPA 路由同名的目录（防 Nginx try_files $uri/ 301/403），且全部作品媒体文件真实存在非空", () => {
@@ -72,7 +88,7 @@ describe("creationWorks 研究创作作品真值源与静态目录防冲突守�
       expect(existsSync(resolve(PUBLIC_DIR, forbidden))).toBe(false);
     }
 
-    for (const work of CREATION_WORKS) {
+    for (const work of CREATION_WORKS_FULL) {
       const expectedPrefix = `/creation-media/${work.slug}/`;
       expect(work.coverSrc.startsWith(expectedPrefix)).toBe(true);
       const coverDiskPath = resolve(PUBLIC_DIR, work.coverSrc.slice(1));
