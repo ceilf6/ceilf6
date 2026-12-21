@@ -45,13 +45,14 @@ export function isCreationWorkPath(pathname: string): boolean {
   return CREATION_WORK_SLUGS.has(match[1]);
 }
 
-/** 研究创作栏目路由：/creation、/creation/online、/creation/harness-study、/creation/online/:slug 与已知作品 /creation/:slug */
+/** 研究创作栏目路由：/creation、/creation/online、/creation/harness-study、/creation/random、/creation/online/:slug 与已知作品 /creation/:slug */
 export function isCreationPath(pathname: string): boolean {
   const p = normalizePath(pathname);
   return (
     p === "/creation" ||
     p === "/creation/online" ||
     p === "/creation/harness-study" ||
+    p === "/creation/random" ||
     /^\/creation\/online\/[^/]+$/.test(p) ||
     isCreationWorkPath(pathname)
   );

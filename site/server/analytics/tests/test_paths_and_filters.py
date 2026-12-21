@@ -39,6 +39,7 @@ class PathNormalizationAndClassificationTests(TestCase):
             ("/blog/post--2#anchor?x=1", "/blog/post--2"),
             ("/Creation/up-to-the-moon/", "/creation/up-to-the-moon"),
             ("/Creation/Harness-Study/", "/creation/harness-study"),
+            ("/Creation/Random/", "/creation/random"),
             ("/Creation/Online/session-1/", "/creation/online/session-1"),
             ("/WORKSHOP/TokenSig/", "/workshop/tokensig"),
         )
@@ -58,6 +59,7 @@ class PathNormalizationAndClassificationTests(TestCase):
             "/creation",
             "/creation/online",
             "/creation/harness-study",
+            "/creation/random",
         ):
             with self.subTest(allowed=allowed):
                 self.assertIn(allowed, STATIC_WHITELIST_PATHS)

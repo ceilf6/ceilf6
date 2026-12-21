@@ -29,6 +29,7 @@ import CreationSession from "./pages/CreationSession";
 const Note = lazy(() => import("./pages/Note"));
 const CreationWork = lazy(() => import("./pages/CreationWork"));
 const CreationHarnessStudy = lazy(() => import("./pages/CreationHarnessStudy"));
+const CreationRandom = lazy(() => import("./pages/CreationRandom"));
 
 /** 兼容旧看图路径（/viewer、/viewer.html），透传 query、hash 与来源 state */
 function LegacyViewerRedirect() {
@@ -58,6 +59,14 @@ export function AppRoutes({ location }: { location?: Location }) {
         element={
           <Suspense fallback={<div className="route-loading" aria-hidden="true" />}>
             <CreationHarnessStudy />
+          </Suspense>
+        }
+      />
+      <Route
+        path="/creation/random"
+        element={
+          <Suspense fallback={<div className="route-loading" aria-hidden="true" />}>
+            <CreationRandom />
           </Suspense>
         }
       />

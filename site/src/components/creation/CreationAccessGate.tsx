@@ -2,6 +2,7 @@ import type { FormEvent } from "react";
 import { Link } from "react-router";
 import "../../pages/CreationOnline.css";
 import "../../pages/CreationSession.css";
+import "./CreationPageShell.css";
 import "./SessionMarkdown.css";
 
 export interface CreationStatusBannerProps {

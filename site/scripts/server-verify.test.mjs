@@ -370,6 +370,8 @@ test("update-note-slugs.mjs 保持 comments/note_slugs.json 与 content/notes/*.
       ["bad.dot.json", '{"slug":"bad.dot"}', /Invalid creation slug/],
       [`${"a".repeat(112)}.json`, JSON.stringify({ slug: "a".repeat(112) }), /Invalid creation slug/],
       ["online.json", '{"slug":"online"}', /Reserved creation slug/],
+      ["harness-study.json", '{"slug":"harness-study"}', /Reserved creation slug/],
+      ["random.json", '{"slug":"random"}', /Reserved creation slug/],
       ["broken.json", "{not-json", /Invalid JSON/],
       ["mismatch.json", '{"slug":"other-slug"}', /does not match filename/],
     ]) {

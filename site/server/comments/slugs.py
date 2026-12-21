@@ -20,7 +20,7 @@ DEFAULT_CONTENT_NOTES_DIR = (
 
 CREATION_COMMENT_SLUG_PREFIX = "creation-"
 RESERVED_CREATION_SLUGS: frozenset[str] = frozenset(
-    {"online", "harness-study"}
+    {"online", "harness-study", "random"}
 )
 VALID_CREATION_STEM_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 MAX_CREATION_STEM_LENGTH = MAX_NOTE_SLUG_LENGTH - len(

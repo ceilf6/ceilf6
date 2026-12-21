@@ -128,6 +128,7 @@ describe("analytics/track", () => {
     expect(normalizePath("/Creation/Harness-Study/")).toBe(
       "/creation/harness-study",
     );
+    expect(normalizePath("/Creation/Random/")).toBe("/creation/random");
     expect(normalizePath("/Blog/Demo_Post-1/")).toBe("/blog/Demo_Post-1");
     expect(normalizePath("/Creation/up-to-the-moon/")).toBe(
       "/creation/up-to-the-moon",
@@ -167,6 +168,7 @@ describe("analytics/track", () => {
       "/Workshop/TokenSig/",
       "/Creation/Online/",
       "/Creation/Harness-Study/",
+      "/Creation/Random/",
       ...notes.map((n) => `/blog/${n.slug}`),
       ...CREATION_WORKS.map((w) => `/creation/${w.slug}`),
       ...CREATION_WORKS.map((w) => `/Creation/${w.slug.toUpperCase()}`),
@@ -274,6 +276,8 @@ describe("analytics/track", () => {
       "/workshop/tokensig",
       "/creation",
       "/creation/online",
+      "/creation/harness-study",
+      "/creation/random",
     ]) {
       expect(isTrackablePath(p)).toBe(true);
     }

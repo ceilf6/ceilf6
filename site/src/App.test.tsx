@@ -126,6 +126,16 @@ describe("routes", () => {
     ).toBeInTheDocument();
     u3b.unmount();
 
+    const u3c = at("/creation/random");
+    expect(
+      await screen.findByTestId("page-creation-random"),
+    ).toBeInTheDocument();
+    expect(document.title).toBe("王景宏 · 随机灵感");
+    expect(
+      screen.queryByTestId("page-creation-work"),
+    ).not.toBeInTheDocument();
+    u3c.unmount();
+
     const u4 = at("/creation/up-to-the-moon");
     expect(await screen.findByTestId("page-creation-work")).toBeInTheDocument();
     u4.unmount();
@@ -345,6 +355,7 @@ describe("全站顶栏挂载边界与会话同步", () => {
       "/",
       "/creation",
       "/creation/online",
+      "/creation/random",
       "/blog",
       "/vlog",
       "/awards",

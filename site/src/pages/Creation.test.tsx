@@ -36,6 +36,23 @@ describe("Creation 研究创作总览页", () => {
     expect(reportCard).toHaveAttribute("href", "/creation/harness-study");
     expect(reportCard).toHaveTextContent("实验可视化看板");
 
+    const randomCard = screen.getByTestId("creation-card-random");
+    expect(randomCard).toHaveAttribute("href", "/creation/random");
+    expect(randomCard).toHaveTextContent("随机灵感");
+
+    // 置顶顺序契约：实时同步 -> 阶段数据 -> 随机灵感 -> 音乐单曲列表
+    const grid = screen.getByLabelText("研究创作入口列表");
+    const cardIds = Array.from(grid.children).map((el) =>
+      el.getAttribute("data-testid"),
+    );
+    expect(cardIds.slice(0, 3)).toEqual([
+      "creation-card-online",
+      "creation-card-harness-study",
+      "creation-card-random",
+    ]);
+    expect(cardIds.length).toBeGreaterThan(3);
+    expect(grid.children[3].tagName).toBe("ARTICLE");
+
     const musicCard = screen.getByTestId("creation-card-up-to-the-moon");
     expect(musicCard.tagName).toBe("ARTICLE");
     expect(musicCard).toHaveTextContent("2026-12-11");

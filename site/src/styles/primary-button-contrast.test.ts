@@ -352,6 +352,7 @@ describe("主操作按钮金属渐变与纯色令牌对比度及过渡契约门�
     const tokenSigCss = readFileSync(resolve(SITE_DIR, "src/pages/TokenSig.css"), "utf8");
     const creationWorkCss = readFileSync(resolve(SITE_DIR, "src/pages/CreationWork.css"), "utf8");
     const creationSessionCss = readFileSync(resolve(SITE_DIR, "src/pages/CreationSession.css"), "utf8");
+    const creationRandomCss = readFileSync(resolve(SITE_DIR, "src/pages/CreationRandom.css"), "utf8");
 
     expect(tokenSigCss).toMatch(/\.tokensig-btn\s*\{[^}]*background-color\s+0\.18s\s+ease/);
     expect(tokenSigCss).toMatch(
@@ -373,6 +374,13 @@ describe("主操作按钮金属渐变与纯色令牌对比度及过渡契约门�
     );
     expect(creationSessionCss).toMatch(
       /\.creation-lock-submit:hover:not\(:disabled\),\s*\.creation-lock-submit:focus-visible:not\(:disabled\)\s*\{[^}]*background:\s*var\(--btn-primary-hover-bg\);/,
+    );
+
+    expect(creationRandomCss).toMatch(
+      /\.creation-random-draw-btn\s*\{[^}]*background:\s*var\(--btn-primary-bg\);[^}]*box-shadow:\s*var\(--btn-primary-shadow\);[^}]*transition:\s*background-color\s+0\.18s\s+ease;/,
+    );
+    expect(creationRandomCss).toMatch(
+      /\.creation-random-draw-btn:hover:not\(:disabled\),\s*\.creation-random-draw-btn:focus-visible:not\(:disabled\)\s*\{[^}]*background:\s*var\(--btn-primary-hover-bg\);/,
     );
 
     const cssFiles = collectFiles(resolve(SITE_DIR, "src"), (name) => name.endsWith(".css"));

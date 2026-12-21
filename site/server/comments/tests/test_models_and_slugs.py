@@ -215,6 +215,8 @@ class NoteSlugManifestTests(TestCase):
                 ("bad.dot.json", '{"slug": "bad.dot"}'),
                 (f"{'a' * 112}.json", json.dumps({"slug": "a" * 112})),
                 ("online.json", '{"slug": "online"}'),
+                ("harness-study.json", '{"slug": "harness-study"}'),
+                ("random.json", '{"slug": "random"}'),
                 ("broken.json", "{not-json"),
                 ("mismatch.json", '{"slug": "different"}'),
             ]

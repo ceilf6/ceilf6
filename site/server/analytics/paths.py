@@ -44,6 +44,7 @@ STATIC_WHITELIST_PATHS: frozenset[str] = frozenset(
         "/creation",
         "/creation/online",
         "/creation/harness-study",
+        "/creation/random",
     }
 )
 
@@ -180,7 +181,7 @@ def normalize_path(raw_path: str) -> str:
         if first == "blog":
             return f"/blog/{second}"
         if first == "creation":
-            if second.lower() in ("online", "harness-study"):
+            if second.lower() in ("online", "harness-study", "random"):
                 return f"/creation/{second.lower()}"
             return f"/creation/{second}"
         return f"/{first}/{second.lower()}"
