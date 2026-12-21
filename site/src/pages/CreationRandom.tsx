@@ -41,6 +41,55 @@ interface InspirationHistoryItem {
   readonly promptSnapshot: string;
 }
 
+interface RecomposeComputation {
+  readonly preservedBody: string;
+  readonly bodyUnchangedFromDisplayed: boolean;
+  readonly nextComposed: string;
+  readonly hadSep: boolean;
+  readonly nextDisplayedBody: string;
+}
+
+function computeRecomposedPromptState(params: {
+  readonly promptText: string;
+  readonly lastAppliedTags: readonly string[];
+  readonly lastAppliedHadSeparator: boolean;
+  readonly prevDisplayedBody: string;
+  readonly targetTags: readonly string[];
+  readonly currentSparkText: string;
+  readonly sparkIsVerbatim: boolean;
+}): RecomposeComputation {
+  const preservedBody = extractPromptBody(
+    params.promptText,
+    params.lastAppliedTags,
+    {
+      hadSeparator: params.lastAppliedHadSeparator,
+      previousBody: params.prevDisplayedBody,
+    },
+  );
+  const bodyUnchangedFromDisplayed =
+    Boolean(preservedBody) && preservedBody === params.prevDisplayedBody;
+  const useAutoBudgetFromSpark =
+    bodyUnchangedFromDisplayed && !params.sparkIsVerbatim;
+  const nextComposed = useAutoBudgetFromSpark
+    ? composeSunoSimplePrompt(params.currentSparkText, params.targetTags)
+    : composeVerbatimPrompt(preservedBody, params.targetTags);
+  const effectiveSourceBody = useAutoBudgetFromSpark
+    ? params.currentSparkText
+    : preservedBody;
+  const hadSep =
+    params.targetTags.length > 0 && effectiveSourceBody.trim().length > 0;
+  const nextDisplayedBody = extractPromptBody(nextComposed, params.targetTags, {
+    hadSeparator: hadSep,
+  });
+  return {
+    preservedBody,
+    bodyUnchangedFromDisplayed,
+    nextComposed,
+    hadSep,
+    nextDisplayedBody,
+  };
+}
+
 export default function CreationRandom() {
   const { showToast, dismissToast } = useToast();
 
@@ -119,7 +168,7 @@ export default function CreationRandom() {
       activeTagsRef.current = nextTags;
       setActiveTags(nextTags);
       resetCopiedState();
-      if (!isManuallyEdited) {
+      if (!isManuallyEdited || (nextTags.length === 0 && promptText.trim() === "")) {
         const applied = [...nextTags];
         const nextComposed = sparkIsVerbatim
           ? composeVerbatimPrompt(currentSparkText, applied)
@@ -135,10 +184,17 @@ export default function CreationRandom() {
         setLastAppliedTags(applied);
         setLastAppliedHadSeparator(hadSep);
         setLastDisplayedBody(nextDisplayedBody);
+        setIsManuallyEdited(false);
         setPromptText(nextComposed);
       }
     },
-    [currentSparkText, isManuallyEdited, resetCopiedState, sparkIsVerbatim],
+    [
+      currentSparkText,
+      isManuallyEdited,
+      promptText,
+      resetCopiedState,
+      sparkIsVerbatim,
+    ],
   );
 
   const handleToggleTag = useCallback(
@@ -169,47 +225,32 @@ export default function CreationRandom() {
   const handleRecomposeWithTags = useCallback(() => {
     cancelInFlightDraw();
     setDrawError(null);
-    const prevDisplayed = lastDisplayedBodyRef.current;
-    const preservedBody = extractPromptBody(
-      promptText,
-      lastAppliedTagsRef.current,
-      {
-        hadSeparator: lastAppliedHadSeparatorRef.current,
-        previousBody: prevDisplayed,
-      },
-    );
     const latestTags = [...activeTagsRef.current];
-    const bodyUnchangedFromDisplayed =
-      Boolean(preservedBody) && preservedBody === prevDisplayed;
-    const useAutoBudgetFromSpark =
-      bodyUnchangedFromDisplayed && !sparkIsVerbatim;
-    const nextComposed = useAutoBudgetFromSpark
-      ? composeSunoSimplePrompt(currentSparkText, latestTags)
-      : composeVerbatimPrompt(preservedBody, latestTags);
-    const effectiveSourceBody = useAutoBudgetFromSpark
-      ? currentSparkText
-      : preservedBody;
-    const hadSep =
-      latestTags.length > 0 && effectiveSourceBody.trim().length > 0;
-    const nextDisplayedBody = extractPromptBody(nextComposed, latestTags, {
-      hadSeparator: hadSep,
+    const recomposed = computeRecomposedPromptState({
+      promptText,
+      lastAppliedTags: lastAppliedTagsRef.current,
+      lastAppliedHadSeparator: lastAppliedHadSeparatorRef.current,
+      prevDisplayedBody: lastDisplayedBodyRef.current,
+      targetTags: latestTags,
+      currentSparkText,
+      sparkIsVerbatim,
     });
 
     lastAppliedTagsRef.current = latestTags;
-    lastAppliedHadSeparatorRef.current = hadSep;
-    lastDisplayedBodyRef.current = nextDisplayedBody;
+    lastAppliedHadSeparatorRef.current = recomposed.hadSep;
+    lastDisplayedBodyRef.current = recomposed.nextDisplayedBody;
     setLastAppliedTags(latestTags);
-    setLastAppliedHadSeparator(hadSep);
-    setLastDisplayedBody(nextDisplayedBody);
+    setLastAppliedHadSeparator(recomposed.hadSep);
+    setLastDisplayedBody(recomposed.nextDisplayedBody);
 
-    if (!bodyUnchangedFromDisplayed) {
+    if (!recomposed.bodyUnchangedFromDisplayed) {
       setCurrentSourceMeta(null);
-      setCurrentSparkText(preservedBody);
-      setSparkIsVerbatim(Boolean(preservedBody));
+      setCurrentSparkText(recomposed.preservedBody);
+      setSparkIsVerbatim(Boolean(recomposed.preservedBody));
     }
     setIsManuallyEdited(false);
     resetCopiedState();
-    setPromptText(nextComposed);
+    setPromptText(recomposed.nextComposed);
   }, [
     cancelInFlightDraw,
     currentSparkText,
@@ -232,7 +273,7 @@ export default function CreationRandom() {
         setLastAppliedTags([]);
         setLastAppliedHadSeparator(false);
         setLastDisplayedBody("");
-        setIsManuallyEdited(false);
+        setIsManuallyEdited(activeTagsRef.current.length > 0);
         setSparkIsVerbatim(false);
         setCurrentSparkText("");
         setCurrentSourceMeta(null);
@@ -399,10 +440,26 @@ export default function CreationRandom() {
   }, [dismissToast, promptText, resetCopiedState, showToast]);
 
   const customTags = activeTags.filter((tag) => !PRESET_TAG_SET.has(tag));
+  const tagsChangedSinceApply =
+    activeTags.length !== lastAppliedTags.length ||
+    activeTags.some((tag, idx) => tag !== lastAppliedTags[idx]);
+  const recomposePreview = isManuallyEdited
+    ? computeRecomposedPromptState({
+        promptText,
+        lastAppliedTags,
+        lastAppliedHadSeparator,
+        prevDisplayedBody: lastDisplayedBody,
+        targetTags: activeTags,
+        currentSparkText,
+        sparkIsVerbatim,
+      })
+    : null;
   const hasPendingTagSync =
     isManuallyEdited &&
-    (activeTags.length !== lastAppliedTags.length ||
-      activeTags.some((tag, idx) => tag !== lastAppliedTags[idx]));
+    (tagsChangedSinceApply ||
+      (activeTags.length > 0 &&
+        recomposePreview !== null &&
+        recomposePreview.nextComposed !== promptText.trim()));
   const visibleSourceMeta =
     currentSourceMeta !== null &&
     (!isManuallyEdited
@@ -541,7 +598,11 @@ export default function CreationRandom() {
               className="creation-random-edited-notice"
               data-testid="creation-random-recompose-bar"
             >
-              <span>当前提示词已手动微调，标签变更未自动覆盖手改内容。</span>
+              <span>
+                {tagsChangedSinceApply
+                  ? "当前提示词已手动微调，标签变更未自动覆盖手改内容。"
+                  : "当前提示词已手动微调，可一键将已选标签重新同步至文本框。"}
+              </span>
               <button
                 type="button"
                 className="creation-random-recompose-btn"

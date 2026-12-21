@@ -471,6 +471,73 @@ describe("CreationRandom 随机灵感工作台", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("手动删除部分标签前缀或删除整段前缀后，既能不叠加旧标签且保留出处，也能直接重新应用原标签组合", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      buildSourceResponse(String(input), "夏天的海风吹过灯塔。", "海风灯塔"),
+    );
+
+    renderRandomPage();
+    const textarea = screen.getByTestId(
+      "creation-random-textarea",
+    ) as HTMLTextAreaElement;
+
+    // 1. 勾选「中文」「欢快」抽卡
+    fireEvent.click(screen.getByTestId("creation-random-tag-中文"));
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
+    await waitFor(() => {
+      expect(textarea.value).toBe("中文, 欢快 — 夏天的海风吹过灯塔。");
+    });
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "海风灯塔",
+    );
+
+    // 2. 手动删掉文本框里的「, 欢快」，再取消「欢快」标签并点击重新应用 -> 输出单一「中文 — 夏天的海风吹过灯塔。」且出处栏保留
+    fireEvent.change(textarea, {
+      target: { value: "中文 — 夏天的海风吹过灯塔。" },
+    });
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "海风灯塔",
+    );
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("中文 — 夏天的海风吹过灯塔。");
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "海风灯塔",
+    );
+
+    // 3. 在上述基础上切换互斥标签「纯音乐」-> 干净替换为「纯音乐 — 夏天的海风吹过灯塔。」，绝不残留旧「中文」
+    fireEvent.click(screen.getByTestId("creation-random-tag-纯音乐"));
+    expect(textarea.value).toBe("纯音乐 — 夏天的海风吹过灯塔。");
+
+    // 4. 手动移除全部标签前缀「纯音乐 — 」而保持原标签「纯音乐」激活 -> 重新应用按钮立即可见（取消再勾回依然可见），一键恢复原标签前缀与出处
+    fireEvent.change(textarea, { target: { value: "夏天的海风吹过灯塔。" } });
+    expect(
+      screen.getByTestId("creation-random-recompose-bar"),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("creation-random-tag-纯音乐"));
+    fireEvent.click(screen.getByTestId("creation-random-tag-纯音乐"));
+    expect(
+      screen.getByTestId("creation-random-recompose-bar"),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("纯音乐 — 夏天的海风吹过灯塔。");
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "海风灯塔",
+    );
+
+    // 5. 纯标签态下把「中文, 欢快」手改为「中文」后取消「欢快」重新应用 -> 输出单一「中文」不产生「中文 — 中文」
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    fireEvent.change(textarea, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("creation-random-tag-中文"));
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    expect(textarea.value).toBe("中文, 欢快");
+    fireEvent.change(textarea, { target: { value: "中文" } });
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("中文");
+  });
+
   it("竞态保护：抽卡途中切换标签、手动编辑、恢复历史、复制期间正文变更及组件卸载均严密隔离过期回调", async () => {
     const pendingRequests: Array<{
       url: string;
