@@ -1,0 +1,578 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+import { useToast } from "../components/ToastProvider";
+import { CreationStatusBanner } from "../components/creation/CreationAccessGate";
+import { CreationPageShell } from "../components/creation/CreationPageShell";
+import { isAbortLike } from "../data/comments";
+import {
+  PRESET_MOOD_TAGS,
+  PRESET_VOCAL_TAGS,
+  SUNO_SIMPLE_MAX_CHARS,
+  addCustomInspirationTag,
+  codePointLength,
+  composeSunoSimplePrompt,
+  createInspirationSessionState,
+  drawOpenWorldInspiration,
+  toggleInspirationTag,
+  type InspirationSourceMeta,
+} from "../data/randomInspiration";
+import { copyText } from "../utils/clipboard";
+import "./Creation.css";
+import "./CreationRandom.css";
+
+const MAX_HISTORY_ITEMS = 8;
+const PRESET_TAG_SET: ReadonlySet<string> = new Set([
+  ...PRESET_VOCAL_TAGS,
+  ...PRESET_MOOD_TAGS,
+]);
+
+interface InspirationHistoryItem {
+  readonly id: string;
+  readonly sparkText: string;
+  readonly sourceMeta: InspirationSourceMeta;
+  readonly tagsSnapshot: readonly string[];
+  readonly promptSnapshot: string;
+}
+
+export default function CreationRandom() {
+  const { showToast } = useToast();
+
+  const mountedRef = useRef(true);
+  const drawSeqRef = useRef(0);
+  const drawAbortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionRef = useRef(createInspirationSessionState());
+
+  const [activeTags, setActiveTags] = useState<string[]>([]);
+  const activeTagsRef = useRef<string[]>([]);
+  activeTagsRef.current = activeTags;
+
+  const [customTagInput, setCustomTagInput] = useState("");
+  const [currentSparkText, setCurrentSparkText] = useState("");
+  const [currentSourceMeta, setCurrentSourceMeta] =
+    useState<InspirationSourceMeta | null>(null);
+  const [promptText, setPromptText] = useState("");
+  const [isManuallyEdited, setIsManuallyEdited] = useState(false);
+  const [hasPendingTagSync, setHasPendingTagSync] = useState(false);
+
+  const [drawing, setDrawing] = useState(false);
+  const [hasDrawnOnce, setHasDrawnOnce] = useState(false);
+  const [drawError, setDrawError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [history, setHistory] = useState<InspirationHistoryItem[]>([]);
+
+  useEffect(() => {
+    document.title = "王景宏 · 随机灵感";
+  }, []);
+
+  const cancelInFlightDraw = useCallback(() => {
+    drawSeqRef.current += 1;
+    drawAbortRef.current?.abort();
+    drawAbortRef.current = null;
+    setDrawing(false);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      drawSeqRef.current += 1;
+      drawAbortRef.current?.abort();
+      drawAbortRef.current = null;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const resetCopiedState = useCallback(() => {
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopied(false);
+  }, []);
+
+  const applyNextTags = useCallback(
+    (nextTags: string[]) => {
+      activeTagsRef.current = nextTags;
+      setActiveTags(nextTags);
+      resetCopiedState();
+      if (!isManuallyEdited) {
+        setPromptText(composeSunoSimplePrompt(currentSparkText, nextTags));
+        setHasPendingTagSync(false);
+      } else {
+        setHasPendingTagSync(true);
+      }
+    },
+    [currentSparkText, isManuallyEdited, resetCopiedState],
+  );
+
+  const handleToggleTag = useCallback(
+    (tag: string) => {
+      applyNextTags(toggleInspirationTag(activeTagsRef.current, tag));
+    },
+    [applyNextTags],
+  );
+
+  const handleAddCustomTag = useCallback(
+    (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      const prev = activeTagsRef.current;
+      const next = addCustomInspirationTag(prev, customTagInput);
+      setCustomTagInput("");
+      if (next.length === prev.length && next.every((t, i) => t === prev[i])) {
+        return;
+      }
+      applyNextTags(next);
+    },
+    [applyNextTags, customTagInput],
+  );
+
+  const handleClearTags = useCallback(() => {
+    applyNextTags([]);
+  }, [applyNextTags]);
+
+  const handleRecomposeWithTags = useCallback(() => {
+    setIsManuallyEdited(false);
+    setHasPendingTagSync(false);
+    resetCopiedState();
+    setPromptText(
+      composeSunoSimplePrompt(currentSparkText, activeTagsRef.current),
+    );
+  }, [currentSparkText, resetCopiedState]);
+
+  const handleTextareaChange = useCallback(
+    (nextValue: string) => {
+      cancelInFlightDraw();
+      setDrawError(null);
+      resetCopiedState();
+      setPromptText(nextValue);
+
+      if (nextValue.trim() === "") {
+        setIsManuallyEdited(false);
+        setHasPendingTagSync(false);
+        setCurrentSparkText("");
+        setCurrentSourceMeta(null);
+      } else {
+        setIsManuallyEdited(true);
+        setHasPendingTagSync(false);
+      }
+    },
+    [cancelInFlightDraw, resetCopiedState],
+  );
+
+  const handleDraw = useCallback(async () => {
+    drawAbortRef.current?.abort();
+    const seq = ++drawSeqRef.current;
+    const controller = new AbortController();
+    drawAbortRef.current = controller;
+
+    setDrawing(true);
+    setDrawError(null);
+    resetCopiedState();
+
+    try {
+      const spark = await drawOpenWorldInspiration({
+        signal: controller.signal,
+        session: sessionRef.current,
+      });
+      if (
+        !mountedRef.current ||
+        seq !== drawSeqRef.current ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+
+      const latestTags = [...activeTagsRef.current];
+      const composed = composeSunoSimplePrompt(spark.text, latestTags);
+
+      setCurrentSparkText(spark.text);
+      setCurrentSourceMeta(spark.sourceMeta);
+      setPromptText(composed);
+      setIsManuallyEdited(false);
+      setHasPendingTagSync(false);
+      setHasDrawnOnce(true);
+      setDrawError(null);
+
+      setHistory((prev) => {
+        const entry: InspirationHistoryItem = {
+          id: spark.id,
+          sparkText: spark.text,
+          sourceMeta: spark.sourceMeta,
+          tagsSnapshot: latestTags,
+          promptSnapshot: composed,
+        };
+        return [entry, ...prev.filter((item) => item.id !== spark.id)].slice(
+          0,
+          MAX_HISTORY_ITEMS,
+        );
+      });
+    } catch (err) {
+      if (
+        isAbortLike(err) ||
+        !mountedRef.current ||
+        seq !== drawSeqRef.current ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      setDrawError(
+        err instanceof Error && err.message
+          ? err.message
+          : "当前无法连接开放世界随机源，请检查网络后重试。",
+      );
+    } finally {
+      if (drawAbortRef.current === controller) {
+        drawAbortRef.current = null;
+      }
+      if (mountedRef.current && seq === drawSeqRef.current) {
+        setDrawing(false);
+      }
+    }
+  }, [resetCopiedState]);
+
+  const handleRestoreHistory = useCallback(
+    (item: InspirationHistoryItem) => {
+      cancelInFlightDraw();
+      setDrawError(null);
+      resetCopiedState();
+      const restoredTags = [...item.tagsSnapshot];
+      activeTagsRef.current = restoredTags;
+      setActiveTags(restoredTags);
+      setCurrentSparkText(item.sparkText);
+      setCurrentSourceMeta(item.sourceMeta);
+      setPromptText(item.promptSnapshot);
+      setIsManuallyEdited(false);
+      setHasPendingTagSync(false);
+      setHasDrawnOnce(true);
+    },
+    [cancelInFlightDraw, resetCopiedState],
+  );
+
+  const handleCopyPrompt = useCallback(async () => {
+    const targetText = promptText.trim();
+    if (!targetText) return;
+    const ok = await copyText(targetText);
+    if (!mountedRef.current) return;
+
+    if (ok) {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      setCopied(true);
+      copyTimerRef.current = setTimeout(() => {
+        if (!mountedRef.current) return;
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 2000);
+      showToast({
+        tone: "ok",
+        text: "提示词已复制，可直接前往粘贴生成。",
+      });
+    } else {
+      showToast({
+        tone: "error",
+        text: "复制失败，请手动选中文本框内容复制。",
+      });
+    }
+  }, [promptText, showToast]);
+
+  const customTags = activeTags.filter((tag) => !PRESET_TAG_SET.has(tag));
+  const charCount = codePointLength(promptText);
+  const isOverLimit = charCount > SUNO_SIMPLE_MAX_CHARS;
+  const isCopyDisabled = promptText.trim().length === 0;
+
+  return (
+    <CreationPageShell
+      testId="page-creation-random"
+      backTo="/creation"
+      backLabel="← 返回研究创作"
+    >
+      <header className="creation-hero creation-random-hero">
+        <span className="creation-eyebrow">RANDOM · SPARK</span>
+        <h1 className="creation-headline">随机灵感</h1>
+      </header>
+
+      <section className="creation-random-card" aria-label="随机音乐灵感工作台">
+        <div className="creation-random-section">
+          <div className="creation-random-section-head">
+            <span className="creation-random-label">
+              可选偏好标签（不选即全随机，可多选或自由添加）
+            </span>
+            {activeTags.length > 0 && (
+              <button
+                type="button"
+                className="creation-random-clear-btn"
+                data-testid="creation-random-clear-tags"
+                onClick={handleClearTags}
+              >
+                清空标签
+              </button>
+            )}
+          </div>
+
+          <div className="creation-random-tag-groups">
+            <div
+              className="creation-random-tag-row"
+              role="group"
+              aria-label="语种与人声偏好"
+            >
+              {PRESET_VOCAL_TAGS.map((tag) => {
+                const active = activeTags.includes(tag);
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    aria-pressed={active}
+                    data-testid={`creation-random-tag-${tag}`}
+                    className={`creation-random-tag-btn${active ? " is-active" : ""}`}
+                    onClick={() => handleToggleTag(tag)}
+                  >
+                    {tag}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div
+              className="creation-random-tag-row"
+              role="group"
+              aria-label="情绪与气质偏好"
+            >
+              {PRESET_MOOD_TAGS.map((tag) => {
+                const active = activeTags.includes(tag);
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    aria-pressed={active}
+                    data-testid={`creation-random-tag-${tag}`}
+                    className={`creation-random-tag-btn${active ? " is-active" : ""}`}
+                    onClick={() => handleToggleTag(tag)}
+                  >
+                    {tag}
+                  </button>
+                );
+              })}
+
+              {customTags.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  aria-pressed={true}
+                  aria-label={`移除自定义标签 ${tag}`}
+                  data-testid={`creation-random-custom-tag-${tag}`}
+                  className="creation-random-tag-btn is-active"
+                  onClick={() => handleToggleTag(tag)}
+                >
+                  <span>{tag}</span>
+                  <span
+                    className="creation-random-tag-remove"
+                    aria-hidden="true"
+                  >
+                    ×
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <form
+            className="creation-random-custom-form"
+            onSubmit={handleAddCustomTag}
+          >
+            <input
+              type="text"
+              value={customTagInput}
+              onChange={(e) => setCustomTagInput(e.target.value)}
+              placeholder="输入任意自定义词回车添加（如：唢呐、赛博、3/4拍）"
+              aria-label="输入自定义标签"
+              data-testid="creation-random-custom-input"
+              className="creation-random-custom-input"
+            />
+            <button
+              type="submit"
+              disabled={customTagInput.trim().length === 0}
+              data-testid="creation-random-add-tag"
+              className="creation-random-add-btn"
+            >
+              + 添加
+            </button>
+          </form>
+
+          {isManuallyEdited && hasPendingTagSync && (
+            <div
+              className="creation-random-edited-notice"
+              data-testid="creation-random-recompose-bar"
+            >
+              <span>当前提示词已手动微调，标签变更未自动覆盖手改内容。</span>
+              <button
+                type="button"
+                className="creation-random-recompose-btn"
+                data-testid="creation-random-recompose-btn"
+                onClick={handleRecomposeWithTags}
+              >
+                重新应用当前标签
+              </button>
+            </div>
+          )}
+        </div>
+
+        {drawError && (
+          <CreationStatusBanner
+            tone="warn"
+            title="随机灵感源连接未就绪"
+            description={drawError}
+            actionLabel="立即重试抽取"
+            onAction={() => void handleDraw()}
+            testId="creation-random-error-banner"
+          />
+        )}
+
+        <div className="creation-random-section">
+          <div className="creation-random-section-head">
+            <label
+              htmlFor="creation-random-prompt-box"
+              className="creation-random-label"
+            >
+              Suno Simple 提示词（可直接微调后复制）
+            </label>
+            <span
+              className={`creation-random-counter${isOverLimit ? " is-over-limit" : ""}`}
+              data-testid="creation-random-char-count"
+            >
+              {charCount} / {SUNO_SIMPLE_MAX_CHARS} 字符
+            </span>
+          </div>
+
+          {currentSourceMeta && (
+            <div
+              className="creation-random-source-bar"
+              data-testid="creation-random-source-meta"
+            >
+              <div className="creation-random-source-info">
+                <span className="creation-random-source-badge">
+                  {currentSourceMeta.sourceLabel}
+                </span>
+                {currentSourceMeta.detail && (
+                  <span>{currentSourceMeta.detail}</span>
+                )}
+              </div>
+              {currentSourceMeta.url && (
+                <a
+                  href={currentSourceMeta.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="creation-random-source-btn"
+                  data-testid="creation-random-source-link"
+                >
+                  查看词条 ↗
+                </a>
+              )}
+            </div>
+          )}
+
+          <textarea
+            id="creation-random-prompt-box"
+            value={promptText}
+            onChange={(e) => handleTextareaChange(e.target.value)}
+            placeholder="点击下方「抽一次灵感」，从开放世界随机抽取一段原生态切片；也可随时叠加上方标签或直接在此自由编写…"
+            data-testid="creation-random-textarea"
+            className={`creation-random-textarea${isOverLimit ? " is-over-limit" : ""}`}
+          />
+
+          {isOverLimit && (
+            <p
+              className="creation-random-limit-warn"
+              role="status"
+              data-testid="creation-random-limit-warn"
+            >
+              当前提示词共 {charCount} 字符，已超出 Suno Simple 输入框常见的{" "}
+              {SUNO_SIMPLE_MAX_CHARS} 字符上限，建议精简部分标签或正文后再复制。
+            </p>
+          )}
+
+          <div className="creation-random-actions">
+            <div className="creation-random-actions-main">
+              <button
+                type="button"
+                disabled={drawing}
+                data-testid="creation-random-draw-btn"
+                className="creation-random-draw-btn"
+                onClick={() => void handleDraw()}
+              >
+                {drawing
+                  ? "正在抽取灵感…"
+                  : hasDrawnOnce
+                    ? "再抽一次"
+                    : "抽一次灵感"}
+              </button>
+
+              <button
+                type="button"
+                disabled={isCopyDisabled}
+                data-testid="creation-random-copy-btn"
+                className={`creation-random-copy-btn${copied ? " is-copied" : ""}`}
+                onClick={() => void handleCopyPrompt()}
+              >
+                {copied ? "✓ 已复制" : "复制提示词"}
+              </button>
+            </div>
+
+            <div className="creation-random-actions-sub">
+              <a
+                href="https://suno.com/create"
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="creation-random-suno-link"
+                className="creation-random-suno-btn"
+              >
+                打开 Suno 粘贴 ↗
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {history.length > 0 && (
+        <section
+          className="creation-random-card"
+          aria-label="本次最近抽卡记录"
+          data-testid="creation-random-history"
+        >
+          <div className="creation-random-section-head">
+            <span className="creation-random-label">
+              本次最近抽过（点击即可找回）
+            </span>
+            <span className="creation-random-hint">
+              仅保存在当前页面内存，刷新即清空
+            </span>
+          </div>
+          <div className="creation-random-history-list">
+            {history.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className="creation-random-history-btn"
+                data-testid={`creation-random-history-item-${item.id}`}
+                onClick={() => handleRestoreHistory(item)}
+              >
+                <span className="creation-random-history-preview">
+                  {item.promptSnapshot}
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+    </CreationPageShell>
+  );
+}

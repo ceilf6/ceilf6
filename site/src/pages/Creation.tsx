@@ -45,6 +45,17 @@ const CREATION_ENTRIES: readonly CreationEntry[] = [
     to: "/creation/harness-study",
     actionLabel: "查看实验看板",
   },
+  {
+    id: "random",
+    tag: "RANDOM · SPARK",
+    status: "灵感盲盒",
+    title: "随机灵感 · 音乐盲盒",
+    description:
+      "直连多路开放世界百科与文学诗句随机源的零预设灵感抽卡器，支持可选多维标签与自由词叠加，一键复制投入简单模式生成。",
+    highlights: ["零预设不设限", "开放世界随机源", "可选与自由标签", "一键复制直投"],
+    to: "/creation/random",
+    actionLabel: "抽取随机灵感",
+  },
 ];
 
 const AUDIO_LOAD_ERROR_TEXT = "音频加载失败，请稍后重试";

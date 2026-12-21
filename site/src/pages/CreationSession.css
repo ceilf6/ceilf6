@@ -1,75 +1,3 @@
-.creation-session-page {
-  flex: 1;
-  display: flex;
-  justify-content: center;
-  padding: calc(var(--site-header-h) + 32px) 20px 64px;
-}
-
-.creation-session-inner {
-  width: 100%;
-  max-width: 1120px;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-}
-
-.creation-session-navrow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.creation-session-back,
-.creation-session-action-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 34px;
-  padding: 5px 13px;
-  border-radius: 999px;
-  font-family: "Noto Sans SC", sans-serif;
-  font-size: 0.84rem;
-  font-weight: 600;
-  color: var(--action-btn-fg);
-  text-decoration: none;
-  background: var(--action-btn-bg);
-  border: 1px solid var(--action-btn-border);
-  cursor: pointer;
-  transition:
-    color 0.18s ease,
-    border-color 0.18s ease,
-    background-color 0.18s ease;
-}
-
-.creation-session-back:hover,
-.creation-session-back:focus-visible,
-.creation-session-action-btn:hover:not(:disabled),
-.creation-session-action-btn:focus-visible:not(:disabled) {
-  color: var(--action-btn-hover-fg);
-  background: var(--action-btn-hover-bg);
-  border-color: var(--action-btn-hover-border);
-}
-
-.creation-session-action-btn.is-active {
-  color: var(--accent-cyan);
-  border-color: rgba(var(--accent-cyan-rgb), 0.46);
-  background: rgba(var(--accent-cyan-rgb), 0.14);
-}
-
-.creation-session-action-btn:disabled {
-  opacity: 0.48;
-  cursor: not-allowed;
-}
-
-.creation-session-nav-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
 .creation-session-banner {
   display: flex;
   flex-direction: column;
@@ -641,10 +569,6 @@
     min-height: 34px;
     padding: 6px 13px;
     font-size: 0.8rem;
-  }
-
-  .creation-session-page {
-    padding: calc(var(--site-header-h) + 24px) 12px 48px;
   }
 
   .creation-terminal-head,

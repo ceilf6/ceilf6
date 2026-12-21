@@ -68,6 +68,8 @@ describe("creationWorks 研究创作作品真值源与静态目录防冲突守�
     expect(moonSummary).toBeDefined();
     expect(getCreationWorkBySlug("Up-To-The-Moon")?.slug).toBe("up-to-the-moon");
     expect(getCreationWorkBySlug("online")).toBeUndefined();
+    expect(getCreationWorkBySlug("harness-study")).toBeUndefined();
+    expect(getCreationWorkBySlug("random")).toBeUndefined();
     expect(getCreationWorkBySlug("non-existent")).toBeUndefined();
 
     const moon = getCreationWorkDetailBySlug("up-to-the-moon");
@@ -153,6 +155,16 @@ describe("creationWorks 研究创作作品真值源与静态目录防冲突守�
       ],
     };
     expect(parseCreationWorkRecord("demo-song", validBase)?.lyricLang).toBe("en");
+    // 其余字段全部合法但命中静态子路由保留字 random / harness-study 时必须拒绝返回 null
+    expect(
+      parseCreationWorkRecord("random", { ...validBase, slug: "random" }),
+    ).toBeNull();
+    expect(
+      parseCreationWorkRecord("harness-study", {
+        ...validBase,
+        slug: "harness-study",
+      }),
+    ).toBeNull();
     expect(
       parseCreationWorkRecord("demo-song", { ...validBase, lyricLang: "zh" })
         ?.lyricLang,

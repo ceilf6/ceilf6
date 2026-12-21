@@ -30,34 +30,10 @@ import {
 } from "../data/tokensig";
 import { isAbortLike, type SessionUser, type ViewerSession } from "../data/comments";
 import { useSession, type SessionStatus } from "../session/SessionProvider";
+import { copyText } from "../utils/clipboard";
 import "./TokenSig.css";
 
 type ActiveMutation = "init" | "save" | "rotate" | `delete:${string}` | null;
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // 降级到临时文本域复制
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "true");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(area);
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 interface TokenSigWorkspaceProps {
   sessionStatus: SessionStatus;

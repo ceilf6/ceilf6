@@ -50,6 +50,8 @@ describe("routePaths", () => {
       "/Creation/Online",
       "/creation/harness-study",
       "/Creation/Harness-Study/",
+      "/creation/random",
+      "/Creation/Random/",
       "/creation/online/harness-study",
       "/creation/online/harness-study/",
       "/creation/up-to-the-moon",
@@ -62,6 +64,7 @@ describe("routePaths", () => {
     expect(isCreationWorkPath("/Creation/Up-To-The-Moon/")).toBe(true);
     expect(isCreationWorkPath("/creation/online")).toBe(false);
     expect(isCreationWorkPath("/creation/harness-study")).toBe(false);
+    expect(isCreationWorkPath("/creation/random")).toBe(false);
     expect(isCreationWorkPath("/creation/other")).toBe(false);
 
     for (const p of ["/", "/creation/other", "/creation/online/a/b", "/blog"]) {
@@ -87,6 +90,7 @@ describe("装饰相关路由判断", () => {
       "/creation",
       "/creation/online",
       "/creation/harness-study",
+      "/creation/random",
       "/creation/online/harness-study",
       "/creation/up-to-the-moon",
       "/Creation/Up-To-The-Moon/",
@@ -125,6 +129,7 @@ describe("装饰相关路由判断", () => {
     for (const p of [
       "/creation",
       "/creation/online",
+      "/creation/random",
       "/creation/online/harness-study",
       "/blog",
       "/awards",

@@ -26,7 +26,7 @@
 1. **作品元数据单一真值源（`site/content/creations/<slug>.json`）**：
    - 每个研究创作静态作品对应 `site/content/creations/<slug>.json`；文件名主干 `<slug>` 严格限定小写 `kebab-case`（`^[a-z0-9]+(?:-[a-z0-9]+)*$`，长度 `1..111` 字符，确保加 `creation-` 前缀后不超过 `Comment.note_slug` 的 `120` 字符上限）；
    - JSON 内置 `"slug"` 必须与文件名主干严格相等（`json.slug === <slug>`），**禁止在 JSON 中冗余声明 `commentSlug`**；
-   - 保留静态子路由黑名单 `RESERVED_CREATION_SLUGS = {"online", "harness-study"}`（`harness-study` 由 [ADR-0011](0011-creation-protected-study-report-portal.md) 增补），防止作品动态路由 `/creation/:slug` 与既有 `/creation/online` 在线会话子系统及 `/creation/harness-study` 阶段研究看板产生歧义。
+   - 保留静态子路由黑名单 `RESERVED_CREATION_SLUGS = {"online", "harness-study", "random"}`（`harness-study` 由 [ADR-0011](0011-creation-protected-study-report-portal.md) 增补，`random` 由 [ADR-0012](0012-creation-random-music-spark-tool.md) 增补），防止作品动态路由 `/creation/:slug` 与既有 `/creation/online` 在线会话子系统、`/creation/harness-study` 阶段研究看板及 `/creation/random` 随机灵感工作台产生歧义。
 2. **双端评论白名单自动同步与碰撞拦截**：
    - `site/scripts/update-note-slugs.mjs` 与 `site/server/comments/slugs.py`（`discover_content_note_slugs`）以完全一致的规则扫描 `site/content/notes/*.md` 与兄弟目录 `site/content/creations/*.json`，自动派生 `creation-<slug>`，并在发现任何与既有札记 slug 重名的碰撞时直接报错阻断构建与 Django 单测；
    - `site/server/comments/note_slugs.json` 为提交入仓的统一运行时白名单真值（生产后端独立部署包不依赖 `site/content/` 目录存在）。

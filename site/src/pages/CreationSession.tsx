@@ -9,13 +9,13 @@ import {
 import { createPortal } from "react-dom";
 import { useIsPresent } from "framer-motion";
 import { Link, useParams, useSearchParams } from "react-router";
-import { PageTransition } from "../components/PageTransition";
 import { useToast } from "../components/ToastProvider";
 import {
   CreationNotFoundCard,
   CreationPasscodeGateCard,
   CreationStatusBanner,
 } from "../components/creation/CreationAccessGate";
+import { CreationPageShell } from "../components/creation/CreationPageShell";
 import { SessionMarkdown } from "../components/creation/SessionMarkdown";
 import { isAbortLike } from "../data/comments";
 import {
@@ -1246,53 +1246,81 @@ export default function CreationSession() {
     `/creation/online/${slug}`,
   )}`;
 
+  const navActions =
+    slug === "harness-study" || (unlockedSession && !serviceUnavailable) ? (
+      <>
+        {slug === "harness-study" && (
+          <Link
+            to="/creation/harness-study"
+            className="creation-session-action-btn"
+            data-testid="creation-to-harness-report-link"
+          >
+            实验数据看板 →
+          </Link>
+        )}
+        {unlockedSession && !serviceUnavailable && (
+          <>
+            <button
+              type="button"
+              className={`creation-session-action-btn${
+                viewMode === "full" ? " is-active" : ""
+              }`}
+              aria-pressed={viewMode === "full"}
+              data-testid="creation-view-mode-toggle"
+              onClick={handleToggleViewMode}
+            >
+              {viewMode === "full"
+                ? "● 完整轨迹（切回纯对话）"
+                : "查看完整轨迹"}
+            </button>
+            <button
+              type="button"
+              className="creation-session-action-btn"
+              onClick={() => void runIncrementalPoll()}
+            >
+              ↻ 立即拉取更新
+            </button>
+          </>
+        )}
+      </>
+    ) : undefined;
+
+  const floatingFollowDock =
+    isPresent &&
+    unlockedSession &&
+    !serviceUnavailable &&
+    typeof document !== "undefined"
+      ? createPortal(
+          <aside
+            className="creation-side-dock"
+            aria-label="实时会话跟随控制"
+            data-testid="creation-side-dock"
+          >
+            <button
+              type="button"
+              className={`creation-side-follow-btn${autoFollow ? " is-active" : ""}`}
+              aria-pressed={autoFollow}
+              data-testid="creation-auto-follow-toggle"
+              onClick={handleToggleAutoFollow}
+            >
+              <span className="creation-side-follow-dot" aria-hidden="true">
+                {autoFollow ? "●" : "↓"}
+              </span>
+              <span>{autoFollow ? "自动跟随最新输出" : "自动跟随最新输出"}</span>
+            </button>
+          </aside>,
+          document.body,
+        )
+      : null;
+
   return (
-    <PageTransition testId="page-creation-session">
-      <main className="creation-session-page">
-        <div className="creation-session-inner">
-          <div className="creation-session-navrow">
-            <Link to="/creation/online" className="creation-session-back">
-              ← 返回会话列表
-            </Link>
-            {(slug === "harness-study" ||
-              (unlockedSession && !serviceUnavailable)) && (
-              <div className="creation-session-nav-actions">
-                {slug === "harness-study" && (
-                  <Link
-                    to="/creation/harness-study"
-                    className="creation-session-action-btn"
-                    data-testid="creation-to-harness-report-link"
-                  >
-                    实验数据看板 →
-                  </Link>
-                )}
-                {unlockedSession && !serviceUnavailable && (
-                  <>
-                    <button
-                      type="button"
-                      className={`creation-session-action-btn${
-                        viewMode === "full" ? " is-active" : ""
-                      }`}
-                      aria-pressed={viewMode === "full"}
-                      data-testid="creation-view-mode-toggle"
-                      onClick={handleToggleViewMode}
-                    >
-                      {viewMode === "full"
-                        ? "● 完整轨迹（切回纯对话）"
-                        : "查看完整轨迹"}
-                    </button>
-                    <button
-                      type="button"
-                      className="creation-session-action-btn"
-                      onClick={() => void runIncrementalPoll()}
-                    >
-                      ↻ 立即拉取更新
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
-          </div>
+    <CreationPageShell
+      testId="page-creation-session"
+      backTo="/creation/online"
+      backLabel="← 返回会话列表"
+      navActions={navActions}
+      afterMain={floatingFollowDock}
+    >
 
           {serviceUnavailable && (
             <CreationStatusBanner
@@ -1517,33 +1545,6 @@ export default function CreationSession() {
               </div>
             </section>
           )}
-        </div>
-      </main>
-      {isPresent &&
-        unlockedSession &&
-        !serviceUnavailable &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <aside
-            className="creation-side-dock"
-            aria-label="实时会话跟随控制"
-            data-testid="creation-side-dock"
-          >
-            <button
-              type="button"
-              className={`creation-side-follow-btn${autoFollow ? " is-active" : ""}`}
-              aria-pressed={autoFollow}
-              data-testid="creation-auto-follow-toggle"
-              onClick={handleToggleAutoFollow}
-            >
-              <span className="creation-side-follow-dot" aria-hidden="true">
-                {autoFollow ? "●" : "↓"}
-              </span>
-              <span>{autoFollow ? "自动跟随最新输出" : "自动跟随最新输出"}</span>
-            </button>
-          </aside>,
-          document.body,
-        )}
-    </PageTransition>
+    </CreationPageShell>
   );
 }

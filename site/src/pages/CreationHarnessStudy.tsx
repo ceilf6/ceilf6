@@ -7,13 +7,13 @@ import {
   type FormEvent,
 } from "react";
 import { Link } from "react-router";
-import { PageTransition } from "../components/PageTransition";
 import { useToast } from "../components/ToastProvider";
 import {
   CreationNotFoundCard,
   CreationPasscodeGateCard,
   CreationStatusBanner,
 } from "../components/creation/CreationAccessGate";
+import { CreationPageShell } from "../components/creation/CreationPageShell";
 import {
   ComputeFrontierChart,
   QualityAuditBars,
@@ -492,42 +492,41 @@ export default function CreationHarnessStudy() {
   )}`;
 
   return (
-    <PageTransition testId="page-creation-harness-study">
-      <main className="creation-session-page">
-        <div className="creation-session-inner">
-          <div className="creation-session-navrow">
-            <Link to="/creation" className="creation-session-back">
-              ← 返回研究创作
-            </Link>
-            <div className="creation-session-nav-actions">
-              {unlockedSession && (
-                <span
-                  className="creation-access-chip"
-                  data-testid="harness-unlock-badge"
-                >
-                  {formatUnlockMethodLabel(unlockedSession.unlockMethod)}
-                </span>
-              )}
-              {unlockedSession && !serviceUnavailable && (
-                <button
-                  type="button"
-                  className="creation-session-action-btn"
-                  disabled={refreshing}
-                  data-testid="harness-refresh-btn"
-                  onClick={() => void loadReport(true)}
-                >
-                  {refreshing ? "拉取中…" : "↻ 刷新看板"}
-                </button>
-              )}
-              <Link
-                to="/creation/online/harness-study"
-                className="creation-session-action-btn"
-                data-testid="harness-to-online-link"
-              >
-                前往实时对话流 →
-              </Link>
-            </div>
-          </div>
+    <CreationPageShell
+      testId="page-creation-harness-study"
+      backTo="/creation"
+      backLabel="← 返回研究创作"
+      navActions={
+        <>
+          {unlockedSession && (
+            <span
+              className="creation-access-chip"
+              data-testid="harness-unlock-badge"
+            >
+              {formatUnlockMethodLabel(unlockedSession.unlockMethod)}
+            </span>
+          )}
+          {unlockedSession && !serviceUnavailable && (
+            <button
+              type="button"
+              className="creation-session-action-btn"
+              disabled={refreshing}
+              data-testid="harness-refresh-btn"
+              onClick={() => void loadReport(true)}
+            >
+              {refreshing ? "拉取中…" : "↻ 刷新看板"}
+            </button>
+          )}
+          <Link
+            to="/creation/online/harness-study"
+            className="creation-session-action-btn"
+            data-testid="harness-to-online-link"
+          >
+            前往实时对话流 →
+          </Link>
+        </>
+      }
+    >
 
           {serviceUnavailable && (
             <CreationStatusBanner
@@ -1157,8 +1156,6 @@ export default function CreationHarnessStudy() {
               </section>
             </>
           )}
-        </div>
-      </main>
-    </PageTransition>
+    </CreationPageShell>
   );
 }
