@@ -290,6 +290,44 @@ export function assertAudioLazyLoadProbe(report) {
     `Golden Miles 点击第 1 版试听后未捕获合法 stage-01-motown-brass.v1.m4a 响应: ${JSON.stringify(gm.m4aRequestsAfterClick)}`,
   );
   assert.equal(gm.errorToastCount, 0, "Golden Miles 点击试听后不应触发错误 Toast");
+
+  const yt = report.yutieWork;
+  assert.ok(yt, "缺少 /creation/yutie 探测结果");
+  assert.equal(
+    yt.pathname,
+    "/creation/yutie",
+    `/creation/yutie 路径异常: ${yt.pathname}`,
+  );
+  assert.equal(yt.heroPlayerMounted, true, "驭铁 主播放器未挂载");
+  assert.equal(yt.stageCount, 2, `驭铁 演进阶段数量异常: ${yt.stageCount}`);
+  assert.equal(yt.lyricsCount, 35, `驭铁 双语歌词行数异常: ${yt.lyricsCount}`);
+  assert.equal(yt.commentsReady, true, "驭铁 评论区未就绪");
+  assert.ok(
+    Array.isArray(yt.commentApiPaths),
+    "驭铁 缺少评论接口请求路径采集数组",
+  );
+  assert.deepEqual(
+    [...new Set(yt.commentApiPaths)],
+    ["/api/notes/creation-yutie/comments/"],
+    `驭铁 评论接口请求路径异常或存在串页: ${JSON.stringify(yt.commentApiPaths)}`,
+  );
+  assert.deepEqual(yt.consoleErrors, [], `驭铁 控制台报错: ${JSON.stringify(yt.consoleErrors)}`);
+  assert.deepEqual(yt.pageErrors, [], `驭铁 未捕获异常: ${JSON.stringify(yt.pageErrors)}`);
+  assert.equal(
+    yt.m4aRequestsBeforeClick.length,
+    0,
+    `驭铁 首屏点击前出现意外音频请求: ${JSON.stringify(yt.m4aRequestsBeforeClick)}`,
+  );
+  assert.ok(
+    yt.m4aRequestsAfterClick.some(
+      (r) =>
+        r.url.includes("/creation-media/yutie/stage-01-whammy-sample.v1.m4a") &&
+        (r.status === 200 || r.status === 206) &&
+        r.mimeType === "audio/mp4",
+    ),
+    `驭铁 点击第 1 版试听后未捕获合法 stage-01-whammy-sample.v1.m4a 响应: ${JSON.stringify(yt.m4aRequestsAfterClick)}`,
+  );
+  assert.equal(yt.errorToastCount, 0, "驭铁 点击试听后不应触发错误 Toast");
 }
 
 function launchAudioProbeChrome({ headless = true } = {}) {
@@ -610,6 +648,29 @@ export async function runCreationAudioVerification({
         expectedAudioSubstr:
           "/creation-media/golden-miles/stage-01-motown-brass.v1.m4a",
       }),
+      yutieWork: await probeSingleRoute({
+        ws,
+        rpc,
+        url: `${srv.origin}/creation/yutie`,
+        waitReadyExpr: `(() => {
+          const page = document.querySelector('[data-testid="page-creation-work"]');
+          const hero = document.querySelector('[data-testid="creation-hero-play-btn"]');
+          const stages = document.querySelectorAll('[data-testid^="creation-stage-stage-"]');
+          const lyrics = document.querySelectorAll('[data-testid^="creation-lyric-"]');
+          const emptyComments = document.querySelector(".note-comments-empty");
+          if (!page || !hero || stages.length < 2 || !emptyComments) return null;
+          return {
+            pathname: location.pathname,
+            heroPlayerMounted: true,
+            stageCount: stages.length,
+            lyricsCount: lyrics.length,
+            commentsReady: true,
+          };
+        })()`,
+        clickButtonSelector: '[data-testid="creation-stage-play-stage-01"]',
+        expectedAudioSubstr:
+          "/creation-media/yutie/stage-01-whammy-sample.v1.m4a",
+      }),
     };
     assertAudioLazyLoadProbe(report);
     return report;
@@ -631,6 +692,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
             creationIndexAfterClick: report.creationIndex.m4aRequestsAfterClick,
             creationWorkAfterClick: report.creationWork.m4aRequestsAfterClick,
             goldenMilesWorkAfterClick: report.goldenMilesWork.m4aRequestsAfterClick,
+            yutieWorkAfterClick: report.yutieWork.m4aRequestsAfterClick,
           },
           null,
           2,

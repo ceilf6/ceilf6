@@ -16,9 +16,12 @@ export interface CreationStage {
   readonly isFinal: boolean;
 }
 
+export type CreationLyricLang = "en" | "zh";
+
 export interface CreationWork {
   readonly slug: string;
   readonly commentSlug: string;
+  readonly lyricLang: CreationLyricLang;
   readonly tag: string;
   readonly createdAt: string;
   readonly title: string;
@@ -81,6 +84,13 @@ export function parseCreationWorkRecord(
   const rec = raw as Record<string, unknown>;
   if (rec.slug !== stem || "commentSlug" in rec) {
     return null;
+  }
+  let lyricLang: CreationLyricLang = "en";
+  if ("lyricLang" in rec && rec.lyricLang !== undefined) {
+    if (rec.lyricLang !== "en" && rec.lyricLang !== "zh") {
+      return null;
+    }
+    lyricLang = rec.lyricLang;
   }
   if (
     !isNonEmptyString(rec.tag) ||
@@ -169,6 +179,7 @@ export function parseCreationWorkRecord(
   return {
     slug: stem,
     commentSlug: deriveCreationCommentSlug(stem),
+    lyricLang,
     tag: rec.tag,
     createdAt: rec.createdAt,
     title: rec.title,

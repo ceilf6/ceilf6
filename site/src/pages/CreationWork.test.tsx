@@ -36,7 +36,8 @@ describe("CreationWork 音乐创作历程详情页", () => {
       }
       if (
         url === "/api/notes/creation-up-to-the-moon/comments/" ||
-        url === "/api/notes/creation-golden-miles/comments/"
+        url === "/api/notes/creation-golden-miles/comments/" ||
+        url === "/api/notes/creation-yutie/comments/"
       ) {
         return Promise.resolve(
           new Response(
@@ -134,6 +135,41 @@ describe("CreationWork 音乐创作历程详情页", () => {
     expect(screen.getByRole("link", { name: "登录" })).toHaveAttribute(
       "href",
       "/accounts/login/?next=%2Fcreation%2Fgolden-miles",
+    );
+  });
+
+  it("华语作品 /creation/yutie 将中文原词渲染为主行高亮、英文译词作为副行，并绑定独立评论回跳路径", async () => {
+    const { container } = renderCreationWork("/creation/yutie");
+
+    expect(document.title).toBe("王景宏 · 研究创作 · 驭铁");
+    expect(
+      screen.getByRole("heading", { level: 1, name: "驭铁" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "两轮听感演进与创作历程" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /网易云音乐/ })).toHaveAttribute(
+      "href",
+      "https://music.163.com/song?id=3676199896",
+    );
+
+    const firstLyricBtn = screen.getByTestId("creation-lyric-0");
+    expect(
+      firstLyricBtn.querySelector(".creation-lyric-en")?.textContent,
+    ).toBe("木门反锁，熬了十个冬天");
+    expect(
+      firstLyricBtn.querySelector(".creation-lyric-zh")?.textContent,
+    ).toBe("Ten cold winters behind a bolted door");
+
+    expect(container.querySelectorAll('[data-testid^="creation-stage-stage-"]')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-testid^="creation-lyric-"]')).toHaveLength(35);
+
+    expect(
+      await screen.findByText("还没有评论，欢迎留下第一条讨论。"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "登录" })).toHaveAttribute(
+      "href",
+      "/accounts/login/?next=%2Fcreation%2Fyutie",
     );
   });
 

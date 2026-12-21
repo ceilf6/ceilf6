@@ -78,6 +78,11 @@ test("startCreationDistServer 对 .m4a 返回 audio/mp4 与 HTTP 206 Range 切�
       );
       assert.equal(gmCommentsRes.status, 200);
 
+      const ytCommentsRes = await fetch(
+        `${srv.origin}/api/notes/creation-yutie/comments/`,
+      );
+      assert.equal(ytCommentsRes.status, 200);
+
       const rangeRes = await fetch(`${srv.origin}/sample.v1.m4a`, {
         headers: { Range: "bytes=4-11" },
       });
@@ -149,11 +154,38 @@ test("assertAudioLazyLoadProbe 放行合法冷启动零预取+点击触发报告
       ],
       errorToastCount: 0,
     },
+    yutieWork: {
+      pathname: "/creation/yutie",
+      heroPlayerMounted: true,
+      stageCount: 2,
+      lyricsCount: 35,
+      commentsReady: true,
+      commentApiPaths: ["/api/notes/creation-yutie/comments/"],
+      consoleErrors: [],
+      pageErrors: [],
+      m4aRequestsBeforeClick: [],
+      m4aRequestsAfterClick: [
+        {
+          url: "http://127.0.0.1:9999/creation-media/yutie/stage-01-whammy-sample.v1.m4a",
+          status: 206,
+          mimeType: "audio/mp4",
+        },
+      ],
+      errorToastCount: 0,
+    },
   };
 
   assert.doesNotThrow(() => assertAudioLazyLoadProbe(validReport));
 
-  // 反例 0：缺少 goldenMilesWork 或评论 slug 串页必须失败
+  // 反例 0：缺少 goldenMilesWork / yutieWork 或评论 slug 串页必须失败
+  assert.throws(
+    () =>
+      assertAudioLazyLoadProbe({
+        ...validReport,
+        yutieWork: undefined,
+      }),
+    /yutie/,
+  );
   assert.throws(
     () =>
       assertAudioLazyLoadProbe({
