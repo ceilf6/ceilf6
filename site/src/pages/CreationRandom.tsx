@@ -58,7 +58,12 @@ export default function CreationRandom() {
   const [lastAppliedTags, setLastAppliedTags] = useState<string[]>([]);
   const lastAppliedTagsRef = useRef<string[]>([]);
   lastAppliedTagsRef.current = lastAppliedTags;
+  const [lastAppliedHadSeparator, setLastAppliedHadSeparator] = useState(false);
   const lastAppliedHadSeparatorRef = useRef(false);
+  lastAppliedHadSeparatorRef.current = lastAppliedHadSeparator;
+  const [lastDisplayedBody, setLastDisplayedBody] = useState("");
+  const lastDisplayedBodyRef = useRef("");
+  lastDisplayedBodyRef.current = lastDisplayedBody;
 
   const [customTagInput, setCustomTagInput] = useState("");
   const [currentSparkText, setCurrentSparkText] = useState("");
@@ -116,15 +121,21 @@ export default function CreationRandom() {
       resetCopiedState();
       if (!isManuallyEdited) {
         const applied = [...nextTags];
-        lastAppliedTagsRef.current = applied;
-        lastAppliedHadSeparatorRef.current =
+        const nextComposed = sparkIsVerbatim
+          ? composeVerbatimPrompt(currentSparkText, applied)
+          : composeSunoSimplePrompt(currentSparkText, applied);
+        const hadSep =
           applied.length > 0 && currentSparkText.trim().length > 0;
+        const nextDisplayedBody = extractPromptBody(nextComposed, applied, {
+          hadSeparator: hadSep,
+        });
+        lastAppliedTagsRef.current = applied;
+        lastAppliedHadSeparatorRef.current = hadSep;
+        lastDisplayedBodyRef.current = nextDisplayedBody;
         setLastAppliedTags(applied);
-        setPromptText(
-          sparkIsVerbatim
-            ? composeVerbatimPrompt(currentSparkText, nextTags)
-            : composeSunoSimplePrompt(currentSparkText, nextTags),
-        );
+        setLastAppliedHadSeparator(hadSep);
+        setLastDisplayedBody(nextDisplayedBody);
+        setPromptText(nextComposed);
       }
     },
     [currentSparkText, isManuallyEdited, resetCopiedState, sparkIsVerbatim],
@@ -158,28 +169,46 @@ export default function CreationRandom() {
   const handleRecomposeWithTags = useCallback(() => {
     cancelInFlightDraw();
     setDrawError(null);
+    const prevDisplayed = lastDisplayedBodyRef.current;
     const preservedBody = extractPromptBody(
       promptText,
       lastAppliedTagsRef.current,
       {
         hadSeparator: lastAppliedHadSeparatorRef.current,
-        previousBody: currentSparkText,
+        previousBody: prevDisplayed,
       },
     );
     const latestTags = [...activeTagsRef.current];
+    const hadSep = latestTags.length > 0 && preservedBody.trim().length > 0;
+    const bodyUnchangedFromDisplayed =
+      Boolean(preservedBody) && preservedBody === prevDisplayed;
+
     lastAppliedTagsRef.current = latestTags;
-    lastAppliedHadSeparatorRef.current =
-      latestTags.length > 0 && preservedBody.trim().length > 0;
+    lastAppliedHadSeparatorRef.current = hadSep;
+    lastDisplayedBodyRef.current = preservedBody;
     setLastAppliedTags(latestTags);
-    if (!preservedBody || preservedBody !== currentSparkText.trim()) {
+    setLastAppliedHadSeparator(hadSep);
+    setLastDisplayedBody(preservedBody);
+
+    if (!bodyUnchangedFromDisplayed) {
       setCurrentSourceMeta(null);
+      setCurrentSparkText(preservedBody);
+      setSparkIsVerbatim(Boolean(preservedBody));
     }
-    setCurrentSparkText(preservedBody);
-    setSparkIsVerbatim(Boolean(preservedBody));
     setIsManuallyEdited(false);
     resetCopiedState();
-    setPromptText(composeVerbatimPrompt(preservedBody, latestTags));
-  }, [cancelInFlightDraw, currentSparkText, promptText, resetCopiedState]);
+    setPromptText(
+      bodyUnchangedFromDisplayed && !sparkIsVerbatim
+        ? composeSunoSimplePrompt(currentSparkText, latestTags)
+        : composeVerbatimPrompt(preservedBody, latestTags),
+    );
+  }, [
+    cancelInFlightDraw,
+    currentSparkText,
+    promptText,
+    resetCopiedState,
+    sparkIsVerbatim,
+  ]);
 
   const handleTextareaChange = useCallback(
     (nextValue: string) => {
@@ -191,7 +220,10 @@ export default function CreationRandom() {
       if (nextValue.trim() === "") {
         lastAppliedTagsRef.current = [];
         lastAppliedHadSeparatorRef.current = false;
+        lastDisplayedBodyRef.current = "";
         setLastAppliedTags([]);
+        setLastAppliedHadSeparator(false);
+        setLastDisplayedBody("");
         setIsManuallyEdited(false);
         setSparkIsVerbatim(false);
         setCurrentSparkText("");
@@ -228,12 +260,18 @@ export default function CreationRandom() {
 
       const latestTags = [...activeTagsRef.current];
       const composed = composeSunoSimplePrompt(spark.text, latestTags);
+      const hadSep = latestTags.length > 0 && spark.text.trim().length > 0;
+      const displayedBody = extractPromptBody(composed, latestTags, {
+        hadSeparator: hadSep,
+      });
 
       resetCopiedState();
       lastAppliedTagsRef.current = latestTags;
-      lastAppliedHadSeparatorRef.current =
-        latestTags.length > 0 && spark.text.trim().length > 0;
+      lastAppliedHadSeparatorRef.current = hadSep;
+      lastDisplayedBodyRef.current = displayedBody;
       setLastAppliedTags(latestTags);
+      setLastAppliedHadSeparator(hadSep);
+      setLastDisplayedBody(displayedBody);
       setCurrentSparkText(spark.text);
       setSparkIsVerbatim(false);
       setCurrentSourceMeta(spark.sourceMeta);
@@ -288,12 +326,21 @@ export default function CreationRandom() {
       setDrawError(null);
       resetCopiedState();
       const restoredTags = [...item.tagsSnapshot];
+      const hadSep =
+        restoredTags.length > 0 && item.sparkText.trim().length > 0;
+      const displayedBody = extractPromptBody(
+        item.promptSnapshot,
+        restoredTags,
+        { hadSeparator: hadSep },
+      );
       activeTagsRef.current = restoredTags;
       lastAppliedTagsRef.current = restoredTags;
-      lastAppliedHadSeparatorRef.current =
-        restoredTags.length > 0 && item.sparkText.trim().length > 0;
+      lastAppliedHadSeparatorRef.current = hadSep;
+      lastDisplayedBodyRef.current = displayedBody;
       setActiveTags(restoredTags);
       setLastAppliedTags(restoredTags);
+      setLastAppliedHadSeparator(hadSep);
+      setLastDisplayedBody(displayedBody);
       setCurrentSparkText(item.sparkText);
       setSparkIsVerbatim(false);
       setCurrentSourceMeta(item.sourceMeta);
@@ -348,6 +395,17 @@ export default function CreationRandom() {
     isManuallyEdited &&
     (activeTags.length !== lastAppliedTags.length ||
       activeTags.some((tag, idx) => tag !== lastAppliedTags[idx]));
+  const visibleSourceMeta =
+    currentSourceMeta !== null &&
+    (!isManuallyEdited
+      ? lastDisplayedBody.length > 0
+      : lastDisplayedBody.length > 0 &&
+        extractPromptBody(promptText, lastAppliedTags, {
+          hadSeparator: lastAppliedHadSeparator,
+          previousBody: lastDisplayedBody,
+        }) === lastDisplayedBody)
+      ? currentSourceMeta
+      : null;
   const charCount = codePointLength(promptText);
   const isOverLimit = charCount > SUNO_SIMPLE_MAX_CHARS;
   const isCopyDisabled = promptText.trim().length === 0;
@@ -515,22 +573,22 @@ export default function CreationRandom() {
             </span>
           </div>
 
-          {currentSourceMeta && (
+          {visibleSourceMeta && (
             <div
               className="creation-random-source-bar"
               data-testid="creation-random-source-meta"
             >
               <div className="creation-random-source-info">
                 <span className="creation-random-source-badge">
-                  {currentSourceMeta.sourceLabel}
+                  {visibleSourceMeta.sourceLabel}
                 </span>
-                {currentSourceMeta.detail && (
-                  <span>{currentSourceMeta.detail}</span>
+                {visibleSourceMeta.detail && (
+                  <span>{visibleSourceMeta.detail}</span>
                 )}
               </div>
-              {currentSourceMeta.url && (
+              {visibleSourceMeta.url && (
                 <a
-                  href={currentSourceMeta.url}
+                  href={visibleSourceMeta.url}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="creation-random-source-btn"

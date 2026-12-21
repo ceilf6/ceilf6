@@ -127,6 +127,33 @@ describe("CreationRandom 随机灵感工作台", () => {
     );
     const toast = await screen.findByTestId("site-toast");
     expect(toast).toHaveAttribute("data-toast-tone", "ok");
+
+    // 直接全选替换为全新手写内容（未点重新应用前）-> 出处栏即刻隐藏，不误导归属
+    fireEvent.change(textarea, { target: { value: "遥远的星球有一班夜车" } });
+    expect(
+      screen.queryByTestId("creation-random-source-meta"),
+    ).not.toBeInTheDocument();
+
+    // 抽到超过 460 码点被自动收束的 520 字维基长摘要后，仅手动删除标签前缀并重新应用 -> 展示正文未变，维基出处与署名链接完整保留
+    fetchSpy.mockImplementationOnce(async (input) =>
+      buildSourceResponse(String(input), `${"星".repeat(200)}。${"海".repeat(320)}`, "星海长卷"),
+    );
+    fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+        "星海长卷",
+      );
+    });
+    const strippedPrefixOnly = textarea.value.replace(/^中文, 欢快 — /, "");
+    fireEvent.change(textarea, { target: { value: strippedPrefixOnly } });
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "星海长卷",
+    );
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(screen.getByTestId("creation-random-source-meta")).toHaveTextContent(
+      "星海长卷",
+    );
   });
 
   it("PoetryDB 作为唯一可达源返回数组格式时页面正常解析展示，其余源 503 自动故障切换", async () => {
@@ -336,30 +363,30 @@ describe("CreationRandom 随机灵感工作台", () => {
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
     expect(textarea.value).toBe("中文 — 夏天的海");
 
-    // 正文首词或全文与旧标签同名时（如 Love — Love is in the air 或 回声 — 回声），手动删去前缀后清空标签并重新应用 -> 绝不误删同名正文！
+    // 正文首词（含连字符词 Love-struck）、自身带破折号（回声 — 山谷）或全文与旧标签同名时，手动删去前缀后清空标签并重新应用 -> 绝不误删同名正文！
     fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
-    fireEvent.change(textarea, { target: { value: "Love is in the air" } });
+    fireEvent.change(textarea, { target: { value: "Love-struck in spring" } });
     const customInput = screen.getByTestId("creation-random-custom-input");
     fireEvent.change(customInput, { target: { value: "Love" } });
     fireEvent.submit(customInput.closest("form")!);
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
-    expect(textarea.value).toBe("Love — Love is in the air");
+    expect(textarea.value).toBe("Love — Love-struck in spring");
 
-    fireEvent.change(textarea, { target: { value: "Love is in the air" } });
+    fireEvent.change(textarea, { target: { value: "Love-struck in spring" } });
     fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
-    expect(textarea.value).toBe("Love is in the air");
+    expect(textarea.value).toBe("Love-struck in spring");
 
-    fireEvent.change(textarea, { target: { value: "回声" } });
+    fireEvent.change(textarea, { target: { value: "回声 — 山谷" } });
     fireEvent.change(customInput, { target: { value: "回声" } });
     fireEvent.submit(customInput.closest("form")!);
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
-    expect(textarea.value).toBe("回声 — 回声");
+    expect(textarea.value).toBe("回声 — 回声 — 山谷");
 
-    fireEvent.change(textarea, { target: { value: "回声" } });
+    fireEvent.change(textarea, { target: { value: "回声 — 山谷" } });
     fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
-    expect(textarea.value).toBe("回声");
+    expect(textarea.value).toBe("回声 — 山谷");
   });
 
   it("竞态保护：抽卡途中切换标签、手动编辑、恢复历史、复制期间正文变更及组件卸载均严密隔离过期回调", async () => {

@@ -352,6 +352,15 @@ export function extractPromptBody(
   if (!trimmed) {
     return "";
   }
+  const prevBodyTrimmed = options.previousBody?.trim() ?? "";
+  if (
+    options.hadSeparator &&
+    prevBodyTrimmed &&
+    trimmed === prevBodyTrimmed
+  ) {
+    return prevBodyTrimmed;
+  }
+
   const cleanPrevTags = previousAppliedTags
     .map((t) => t.trim())
     .filter(Boolean);
@@ -360,17 +369,11 @@ export function extractPromptBody(
     if (trimmed.startsWith(tagListOnly)) {
       const rest = trimmed.slice(tagListOnly.length);
       if (!rest) {
-        if (
-          options.hadSeparator &&
-          options.previousBody &&
-          options.previousBody.trim() === tagListOnly
-        ) {
-          return tagListOnly;
-        }
         return "";
       }
+      // hadSeparator 为真时上次合成使用的是长破折号 ` — `，排除英文连字符词（如 Love-struck）误命中
       const sepRe = options.hadSeparator
-        ? /^\s*[—–-]+\s*/
+        ? /^\s*[—–]+\s*/
         : /^(?:\s*[—–-]+\s*|\s*[,，;；:：]\s*|\s+)/;
       const sepMatch = sepRe.exec(rest);
       if (sepMatch) {
