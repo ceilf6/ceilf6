@@ -61,4 +61,20 @@ describe("copyText shared clipboard helper", () => {
     expect(document.querySelectorAll("textarea")).toHaveLength(0);
     expect(document.body.textContent ?? "").not.toContain("sensitive-token-456");
   });
+
+  it("skips execCommand fallback when shouldFallback returns false after late async rejection", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn().mockRejectedValue(new Error("late rejection")),
+      },
+    });
+    const execSpy = vi.fn(() => true);
+    document.execCommand = execSpy;
+
+    await expect(
+      copyText("stale-prompt-A", { shouldFallback: () => false }),
+    ).resolves.toBe(false);
+    expect(execSpy).not.toHaveBeenCalled();
+  });
 });

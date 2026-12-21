@@ -210,6 +210,58 @@ describe("CreationRandom 随机灵感工作台", () => {
     expect(toast).toHaveTextContent("复制失败");
   });
 
+  it("连续复制先成功后失败会立即清除 .is-copied，且旧复制迟到拒绝时不会触发 execCommand 回退覆盖新剪贴板", async () => {
+    let rejectStaleCopyA: ((err: Error) => void) | null = null;
+    const writeTextMock = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_res, rej) => {
+            rejectStaleCopyA = rej;
+          }),
+      )
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("second copy denied"));
+
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+    const execSpy = vi.fn(() => false);
+    document.execCommand = execSpy;
+
+    renderRandomPage();
+    const textarea = screen.getByTestId(
+      "creation-random-textarea",
+    ) as HTMLTextAreaElement;
+    const copyBtn = screen.getByTestId("creation-random-copy-btn");
+
+    // 1. 复制 A 挂起，随后修改为 B 并成功复制 B
+    fireEvent.change(textarea, { target: { value: "提示词A" } });
+    fireEvent.click(copyBtn);
+
+    fireEvent.change(textarea, { target: { value: "提示词B" } });
+    fireEvent.click(copyBtn);
+    await waitFor(() => {
+      expect(copyBtn).toHaveClass("is-copied");
+    });
+
+    // 此时旧复制 A 迟到拒绝（即使 execCommand 可返回 true，也绝不得执行回退覆盖已复制成功的 B！）
+    execSpy.mockReturnValueOnce(true);
+    await act(async () => {
+      rejectStaleCopyA?.(new Error("stale A rejected"));
+    });
+    expect(execSpy).not.toHaveBeenCalled();
+    expect(copyBtn).toHaveClass("is-copied");
+
+    // 2. 在 2 秒内再次点击复制且本次失败 -> 立即清除 .is-copied，绝不永久残留「✓ 已复制」
+    execSpy.mockReturnValueOnce(false);
+    fireEvent.click(copyBtn);
+    await waitFor(() => {
+      expect(copyBtn).not.toHaveClass("is-copied");
+    });
+  });
+
   it("首次抽卡五路全败时展示内联重试横幅，文本框保持可编辑可复制且无悬空破折号，失败不破坏已有手改状态", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(
       async () => new Response("upstream down", { status: 503 }),

@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AUTO_COMPOSE_TARGET_CHARS,
   AllInspirationSourcesFailedError,
+  DEGRADED_SOURCE_COOLDOWN_MS,
   MIN_SPARK_KEEP_CHARS,
   OPEN_WORLD_SOURCES,
+  SEEN_RING_CAPACITY,
   addCustomInspirationTag,
   cleanOpenWorldText,
   codePointLength,
@@ -231,6 +233,29 @@ describe("randomInspiration 开放世界随机灵感清洗、码点预算与竞�
     expect(secondDraw.text).toBe("明月松间照，清泉石上流。");
     expect(calledIds).toEqual(["jinrishici"]);
 
+    // 冷却期到期后（>= 60s），曾降权的 zhwiki 自动恢复回健康池参与首选
+    calledIds.length = 0;
+    const recoveredDraw = await drawOpenWorldInspiration({
+      sources: orderedTwo,
+      session,
+      now: () => Date.now() + DEGRADED_SOURCE_COOLDOWN_MS + 100,
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const isWiki = String(input).includes("zh.wikipedia.org");
+        calledIds.push(isWiki ? "zhwiki" : "jinrishici");
+        return jsonResp({
+          type: "standard",
+          title: "北极星",
+          extract: "恢复后的维基词条摘要。",
+          content: "备选诗词。",
+        });
+      }) as unknown as typeof fetch,
+      rng: () => 0.999,
+      timeoutOverrideMs: 25,
+    });
+    expect(recoveredDraw.text).toBe("恢复后的维基词条摘要。");
+    expect(calledIds).toEqual(["zhwiki"]);
+    expect(session.degradedSourceIds.has("zhwiki")).toBe(false);
+
     // 外部 drawSignal.abort() 触发时：立即抛出 AbortError 终止整个队列，绝不继续请求后续源，也不把取消源误记为降权
     const cancelSession = createInspirationSessionState();
     const cancelController = new AbortController();
@@ -291,6 +316,49 @@ describe("randomInspiration 开放世界随机灵感清洗、码点预算与竞�
       }) as unknown as typeof fetch,
     });
     expect(onlyDuplicateSpark.text).toBe("已抽过的句子");
+
+    // 满环 (32 条) 时重复兜底返回 item0 会刷新其 LRU 位置至环尾，插入 item32 时逐出的是 item1 而非刚展示过的 item0
+    const lruSession = createInspirationSessionState();
+    for (let i = 0; i < SEEN_RING_CAPACITY; i += 1) {
+      lruSession.seenKeys.push(`item-${i}`);
+    }
+    const fallbackItem0 = await drawOpenWorldInspiration({
+      sources: twoSources,
+      session: lruSession,
+      rng: () => 0.999,
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        if (String(input).includes("jinrishici")) {
+          return jsonResp({ content: "item-0" });
+        }
+        return new Response("err", { status: 502 });
+      }) as unknown as typeof fetch,
+    });
+    expect(fallbackItem0.text).toBe("item-0");
+
+    // 随后抽入全新 item-32（挤出最旧的 item-1，保留刚兜底展示过的 item-0）
+    await drawOpenWorldInspiration({
+      sources: [twoSources[0]],
+      session: lruSession,
+      rng: () => 0.999,
+      fetchImpl: (async () =>
+        jsonResp({ content: "item-32" })) as unknown as typeof fetch,
+    });
+    expect(lruSession.seenKeys.includes("item-0")).toBe(true);
+    expect(lruSession.seenKeys.includes("item-1")).toBe(false);
+
+    // 下一次源 1 返回刚展示过的 item-0、源 2 返回未见过的 item-33 -> 必须跳过 item-0 命中 item-33！
+    const nextFresh = await drawOpenWorldInspiration({
+      sources: twoSources,
+      session: lruSession,
+      rng: () => 0.999,
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        if (String(input).includes("jinrishici")) {
+          return jsonResp({ content: "item-0" });
+        }
+        return jsonResp({ hitokoto: "item-33" });
+      }) as unknown as typeof fetch,
+    });
+    expect(nextFresh.text).toBe("item-33");
 
     await expect(
       drawOpenWorldInspiration({

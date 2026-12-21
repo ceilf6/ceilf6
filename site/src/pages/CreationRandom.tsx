@@ -264,14 +264,16 @@ export default function CreationRandom() {
   const handleCopyPrompt = useCallback(async () => {
     const targetText = promptText.trim();
     if (!targetText) return;
+    resetCopiedState();
     const copySeq = ++copySeqRef.current;
-    const ok = await copyText(targetText);
-    if (!mountedRef.current || copySeq !== copySeqRef.current) return;
+    const isStillCurrent = () =>
+      mountedRef.current && copySeq === copySeqRef.current;
+    const ok = await copyText(targetText, {
+      shouldFallback: isStillCurrent,
+    });
+    if (!isStillCurrent()) return;
 
     if (ok) {
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-      }
       setCopied(true);
       copyTimerRef.current = setTimeout(() => {
         if (!mountedRef.current || copySeq !== copySeqRef.current) return;
@@ -283,12 +285,13 @@ export default function CreationRandom() {
         text: "提示词已复制，可直接前往粘贴生成。",
       });
     } else {
+      setCopied(false);
       showToast({
         tone: "error",
         text: "复制失败，请手动选中文本框内容复制。",
       });
     }
-  }, [promptText, showToast]);
+  }, [promptText, resetCopiedState, showToast]);
 
   const customTags = activeTags.filter((tag) => !PRESET_TAG_SET.has(tag));
   const charCount = codePointLength(promptText);

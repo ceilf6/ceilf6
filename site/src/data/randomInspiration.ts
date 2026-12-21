@@ -8,6 +8,7 @@ export const AUTO_COMPOSE_TARGET_CHARS = 460;
 export const MIN_SPARK_KEEP_CHARS = 120;
 export const MAX_CUSTOM_TAG_CHARS = 32;
 export const SEEN_RING_CAPACITY = 32;
+export const DEGRADED_SOURCE_COOLDOWN_MS = 60_000;
 
 export const PRESET_VOCAL_TAGS = ["中文", "英文", "纯音乐"] as const;
 export const PRESET_MOOD_TAGS = [
@@ -43,12 +44,14 @@ export interface OpenWorldSpark {
 export interface InspirationSessionState {
   readonly seenKeys: string[];
   readonly degradedSourceIds: Set<InspirationSourceId>;
+  readonly degradedAtMs: Map<InspirationSourceId, number>;
 }
 
 export function createInspirationSessionState(): InspirationSessionState {
   return {
     seenKeys: [],
     degradedSourceIds: new Set<InspirationSourceId>(),
+    degradedAtMs: new Map<InspirationSourceId, number>(),
   };
 }
 
@@ -458,14 +461,14 @@ export const OPEN_WORLD_SOURCES: readonly OpenWorldSourceSpec[] = [
     id: "zhwiki",
     label: "中文维基百科",
     url: "https://zh.wikipedia.org/api/rest_v1/page/random/summary",
-    timeoutMs: 1400,
+    timeoutMs: 1800,
     parse: (payload) => parseWikipediaSummaryPayload(payload),
   },
   {
     id: "enwiki",
     label: "Wikipedia",
     url: "https://en.wikipedia.org/api/rest_v1/page/random/summary",
-    timeoutMs: 1400,
+    timeoutMs: 1800,
     parse: (payload) => parseWikipediaSummaryPayload(payload),
   },
 ];
@@ -553,13 +556,25 @@ export interface DrawOpenWorldOptions {
   readonly session?: InspirationSessionState;
   readonly fetchImpl?: typeof fetch;
   readonly rng?: () => number;
+  readonly now?: () => number;
   readonly timeoutOverrideMs?: number;
   readonly sources?: readonly OpenWorldSourceSpec[];
 }
 
+function recordSeenKeyLru(seenKeys: string[], dedupeKey: string): void {
+  const existingIdx = seenKeys.indexOf(dedupeKey);
+  if (existingIdx >= 0) {
+    seenKeys.splice(existingIdx, 1);
+  }
+  seenKeys.push(dedupeKey);
+  while (seenKeys.length > SEEN_RING_CAPACITY) {
+    seenKeys.shift();
+  }
+}
+
 /**
  * 洗牌尝试开放世界随机源：
- * - 未超时降权的源优先随机洗牌尝试，已超时源排至队尾兜底（恢复成功自动移出降权集）；
+ * - 未超时降权的源优先随机洗牌尝试，已超时源排至队尾兜底（冷却到期或恢复成功自动移出降权集）；
  * - 外部 `signal.aborted` 立即抛出 `AbortError` 终止整个队列，绝不继续请求下一域名；
  * - 单源超时（含底层 Promise 忽略 AbortSignal 挂起场景）、网络/HTTP 失败或命中最近 32 条去重环时自动顺延下一源。
  */
@@ -571,6 +586,7 @@ export async function drawOpenWorldInspiration(
     session = createInspirationSessionState(),
     fetchImpl = globalThis.fetch,
     rng,
+    now = Date.now,
     timeoutOverrideMs,
     sources = OPEN_WORLD_SOURCES,
   } = options;
@@ -580,6 +596,18 @@ export async function drawOpenWorldInspiration(
   }
   if (typeof fetchImpl !== "function") {
     throw new AllInspirationSourcesFailedError();
+  }
+
+  const nowMs = now();
+  for (const degradedId of Array.from(session.degradedSourceIds)) {
+    const markedAt = session.degradedAtMs.get(degradedId);
+    if (
+      markedAt !== undefined &&
+      nowMs - markedAt >= DEGRADED_SOURCE_COOLDOWN_MS
+    ) {
+      session.degradedSourceIds.delete(degradedId);
+      session.degradedAtMs.delete(degradedId);
+    }
   }
 
   const healthy = sources.filter((s) => !session.degradedSourceIds.has(s.id));
@@ -609,6 +637,7 @@ export async function drawOpenWorldInspiration(
         throw createAbortError();
       }
       session.degradedSourceIds.add(source.id);
+      session.degradedAtMs.set(source.id, now());
       void err;
       continue;
     }
@@ -619,6 +648,7 @@ export async function drawOpenWorldInspiration(
 
     // HTTP 请求已正常响应，移出网络降权集
     session.degradedSourceIds.delete(source.id);
+    session.degradedAtMs.delete(source.id);
 
     if (!parsed || !parsed.text) {
       continue;
@@ -643,11 +673,7 @@ export async function drawOpenWorldInspiration(
       continue;
     }
 
-    session.seenKeys.push(dedupeKey);
-    while (session.seenKeys.length > SEEN_RING_CAPACITY) {
-      session.seenKeys.shift();
-    }
-
+    recordSeenKeyLru(session.seenKeys, dedupeKey);
     return candidateSpark;
   }
 
@@ -655,6 +681,7 @@ export async function drawOpenWorldInspiration(
     throw createAbortError();
   }
   if (duplicateFallback !== null) {
+    recordSeenKeyLru(session.seenKeys, duplicateFallback.text.toLowerCase());
     return duplicateFallback;
   }
   throw new AllInspirationSourcesFailedError();
