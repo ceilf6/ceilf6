@@ -306,13 +306,22 @@ describe("CreationRandom 随机灵感工作台", () => {
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
     expect(textarea.value).toBe("中文, 松弛 — 我自己手写的午夜火车灵感续写");
 
-    // 480 字含第 120 字早期句号的手写长正文（总长 485 <= 500）重新应用标签时 100% 完整保留，绝不被静默截断为 120 字
+    // 480 字含第 120 字早期句号的手写长正文（总长 485 <= 500）重新应用标签时 100% 完整保留，且紧接着继续切换或清空标签也保持 100% 完整不截断
     const handwritten480 = `${"风".repeat(119)}。${"海".repeat(359)}夜`;
     fireEvent.change(textarea, {
       target: { value: `中文, 松弛 — ${handwritten480}` },
     });
     fireEvent.click(screen.getByTestId("creation-random-tag-松弛"));
     fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe(`中文 — ${handwritten480}`);
+
+    fireEvent.click(screen.getByTestId("creation-random-tag-欢快"));
+    expect(textarea.value).toBe(`中文, 欢快 — ${handwritten480}`);
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    expect(textarea.value).toBe(handwritten480);
+
+    // 重新勾上「中文」以便继续测试删除正文场景
+    fireEvent.click(screen.getByTestId("creation-random-tag-中文"));
     expect(textarea.value).toBe(`中文 — ${handwritten480}`);
 
     // 手动删去抽卡/手写正文仅剩标签或「标签 — 」后重新应用新标签 -> 尊重删除意图输出纯新标签列表，绝不复活旧正文或重复旧标签
@@ -451,6 +460,20 @@ describe("CreationRandom 随机灵感工作台", () => {
       screen.queryByTestId("creation-random-error-banner"),
     ).not.toBeInTheDocument();
     expect(textarea.value).toBe("纯音乐 — 大漠孤烟直，长河落日圆。");
+
+    // 4b. 手写稿下发起第 5 次抽卡，在途期间切换标签并点击「重新应用当前标签」-> 立即作废在途抽卡，迟到响应不得覆盖刚确认的手稿
+    fireEvent.change(textarea, { target: { value: "纯音乐 — 我手写的歌词" } });
+    fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
+    expect(pendingRequests).toHaveLength(5);
+    fireEvent.click(screen.getByTestId("creation-random-tag-中文"));
+    fireEvent.click(screen.getByTestId("creation-random-recompose-btn"));
+    expect(textarea.value).toBe("中文 — 我手写的歌词");
+    await act(async () => {
+      pendingRequests[4].resolve(
+        buildSourceResponse(pendingRequests[4].url, "不应覆盖手稿的迟到抽卡"),
+      );
+    });
+    expect(textarea.value).toBe("中文 — 我手写的歌词");
 
     // 5. 复制 Promise 挂起期间卸载组件，迟到失败不向全局 Toast 弹过期错误
     let rejectCopy: ((e: Error) => void) | null = null;

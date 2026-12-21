@@ -65,6 +65,7 @@ export default function CreationRandom() {
     useState<InspirationSourceMeta | null>(null);
   const [promptText, setPromptText] = useState("");
   const [isManuallyEdited, setIsManuallyEdited] = useState(false);
+  const [sparkIsVerbatim, setSparkIsVerbatim] = useState(false);
 
   const [drawing, setDrawing] = useState(false);
   const [hasDrawnOnce, setHasDrawnOnce] = useState(false);
@@ -116,10 +117,14 @@ export default function CreationRandom() {
         const applied = [...nextTags];
         lastAppliedTagsRef.current = applied;
         setLastAppliedTags(applied);
-        setPromptText(composeSunoSimplePrompt(currentSparkText, nextTags));
+        setPromptText(
+          sparkIsVerbatim
+            ? composeVerbatimPrompt(currentSparkText, nextTags)
+            : composeSunoSimplePrompt(currentSparkText, nextTags),
+        );
       }
     },
-    [currentSparkText, isManuallyEdited, resetCopiedState],
+    [currentSparkText, isManuallyEdited, resetCopiedState, sparkIsVerbatim],
   );
 
   const handleToggleTag = useCallback(
@@ -148,6 +153,8 @@ export default function CreationRandom() {
   }, [applyNextTags]);
 
   const handleRecomposeWithTags = useCallback(() => {
+    cancelInFlightDraw();
+    setDrawError(null);
     const preservedBody = extractPromptBody(
       promptText,
       lastAppliedTagsRef.current,
@@ -156,13 +163,14 @@ export default function CreationRandom() {
     lastAppliedTagsRef.current = latestTags;
     setLastAppliedTags(latestTags);
     setCurrentSparkText(preservedBody);
+    setSparkIsVerbatim(Boolean(preservedBody));
     if (!preservedBody) {
       setCurrentSourceMeta(null);
     }
     setIsManuallyEdited(false);
     resetCopiedState();
     setPromptText(composeVerbatimPrompt(preservedBody, latestTags));
-  }, [promptText, resetCopiedState]);
+  }, [cancelInFlightDraw, promptText, resetCopiedState]);
 
   const handleTextareaChange = useCallback(
     (nextValue: string) => {
@@ -175,6 +183,7 @@ export default function CreationRandom() {
         lastAppliedTagsRef.current = [];
         setLastAppliedTags([]);
         setIsManuallyEdited(false);
+        setSparkIsVerbatim(false);
         setCurrentSparkText("");
         setCurrentSourceMeta(null);
       } else {
@@ -214,6 +223,7 @@ export default function CreationRandom() {
       lastAppliedTagsRef.current = latestTags;
       setLastAppliedTags(latestTags);
       setCurrentSparkText(spark.text);
+      setSparkIsVerbatim(false);
       setCurrentSourceMeta(spark.sourceMeta);
       setPromptText(composed);
       setIsManuallyEdited(false);
@@ -271,6 +281,7 @@ export default function CreationRandom() {
       setActiveTags(restoredTags);
       setLastAppliedTags(restoredTags);
       setCurrentSparkText(item.sparkText);
+      setSparkIsVerbatim(false);
       setCurrentSourceMeta(item.sourceMeta);
       setPromptText(item.promptSnapshot);
       setIsManuallyEdited(false);
