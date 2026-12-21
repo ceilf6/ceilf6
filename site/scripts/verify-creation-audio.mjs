@@ -112,7 +112,7 @@ export function startCreationDistServer(distDir = DEFAULT_DIST_DIR) {
       );
       return;
     }
-    if (urlObj.pathname === "/api/notes/creation-up-to-the-moon/comments/") {
+    if (/^\/api\/notes\/creation-[a-z0-9-]+\/comments\/$/.test(urlObj.pathname)) {
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       res.end(
         JSON.stringify({
@@ -243,6 +243,36 @@ export function assertAudioLazyLoadProbe(report) {
     `详情页点击第 1 版试听后未捕获合法 stage-01-tipsy-v1.v1.m4a (audio/mp4) 响应: ${JSON.stringify(work.m4aRequestsAfterClick)}`,
   );
   assert.equal(work.errorToastCount, 0, "详情页点击试听后不应触发错误 Toast");
+
+  if (report.goldenMilesWork) {
+    const gm = report.goldenMilesWork;
+    assert.equal(
+      gm.pathname,
+      "/creation/golden-miles",
+      `/creation/golden-miles 路径异常: ${gm.pathname}`,
+    );
+    assert.equal(gm.heroPlayerMounted, true, "Golden Miles 主播放器未挂载");
+    assert.equal(gm.stageCount, 2, `Golden Miles 演进阶段数量异常: ${gm.stageCount}`);
+    assert.equal(gm.lyricsCount, 43, `Golden Miles 双语歌词行数异常: ${gm.lyricsCount}`);
+    assert.equal(gm.commentsReady, true, "Golden Miles 评论区未就绪");
+    assert.deepEqual(gm.consoleErrors, [], `Golden Miles 控制台报错: ${JSON.stringify(gm.consoleErrors)}`);
+    assert.deepEqual(gm.pageErrors, [], `Golden Miles 未捕获异常: ${JSON.stringify(gm.pageErrors)}`);
+    assert.equal(
+      gm.m4aRequestsBeforeClick.length,
+      0,
+      `Golden Miles 首屏点击前出现意外音频请求: ${JSON.stringify(gm.m4aRequestsBeforeClick)}`,
+    );
+    assert.ok(
+      gm.m4aRequestsAfterClick.some(
+        (r) =>
+          r.url.includes("/creation-media/golden-miles/stage-01-flowmusic.v1.m4a") &&
+          (r.status === 200 || r.status === 206) &&
+          r.mimeType === "audio/mp4",
+      ),
+      `Golden Miles 点击第 1 版试听后未捕获合法 stage-01-flowmusic.v1.m4a 响应: ${JSON.stringify(gm.m4aRequestsAfterClick)}`,
+    );
+    assert.equal(gm.errorToastCount, 0, "Golden Miles 点击试听后不应触发错误 Toast");
+  }
 }
 
 function launchAudioProbeChrome({ headless = true } = {}) {
@@ -527,7 +557,33 @@ export async function runCreationAudioVerification({
         "/creation-media/up-to-the-moon/stage-01-tipsy-v1.v1.m4a",
     });
 
-    const report = { creationIndex, creationWork };
+    const report = {
+      creationIndex,
+      creationWork,
+      goldenMilesWork: await probeSingleRoute({
+        ws,
+        rpc,
+        url: `${srv.origin}/creation/golden-miles`,
+        waitReadyExpr: `(() => {
+          const page = document.querySelector('[data-testid="page-creation-work"]');
+          const hero = document.querySelector('[data-testid="creation-hero-play-btn"]');
+          const stages = document.querySelectorAll('[data-testid^="creation-stage-stage-"]');
+          const lyrics = document.querySelectorAll('[data-testid^="creation-lyric-"]');
+          const emptyComments = document.querySelector(".note-comments-empty");
+          if (!page || !hero || stages.length < 2 || !emptyComments) return null;
+          return {
+            pathname: location.pathname,
+            heroPlayerMounted: true,
+            stageCount: stages.length,
+            lyricsCount: lyrics.length,
+            commentsReady: true,
+          };
+        })()`,
+        clickButtonSelector: '[data-testid="creation-stage-play-stage-01"]',
+        expectedAudioSubstr:
+          "/creation-media/golden-miles/stage-01-flowmusic.v1.m4a",
+      }),
+    };
     assertAudioLazyLoadProbe(report);
     return report;
   } finally {
