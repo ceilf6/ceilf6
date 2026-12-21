@@ -22,7 +22,7 @@
       "meta": "104 BPM · 英语 · 规整两小节摩城灵魂乐",
       "verdict": "骨架立住 · 律动偏工整",
       "story": "写于 2026 年 12 月 20 日冬夜散场时刻。最初曾试水 126 BPM 唢呐锣鼓直球贺喜风，却掉入商场促销 DJ 神曲与母语拜年口号尴尬，且一句“没进考场的同路人也挺起胸膛”在潜意识里写歪了两条道路的平等姿态。随即转向 104 BPM 复古灵魂乐与福音庆功律动：通过街角小店五点放下考场笔与夜色前收好代码、茶杯旁未干墨迹与熬夜小样、起雾窗面指尖并排划出路线等平视白描，配合两轮多模型异构词作会审将副歌精简为偶数 6 行（每行 8–9 音节）留出 Swing 呼吸口袋。初版以丝滑 Rhodes 电钢琴、弹性摩城贝斯与 70 年代柔和铜管稳稳立住了微醺庆功感（-13.9 LUFS），只是每两小节严格卡拍的编排仍略显工整。",
-      "audioSrc": "/creation-media/golden-miles/stage-01-flowmusic.v1.m4a",
+      "audioSrc": "/creation-media/golden-miles/stage-01-motown-brass.v1.m4a",
       "durationSec": 208,
       "isFinal": false
     },
@@ -33,7 +33,7 @@
       "meta": "104 BPM · 英语 · 三次抽鼓留白与自由尾奏",
       "verdict": "抽鼓留白 · 一锤定音",
       "story": "将同一套定稿词曲投入新一代灵魂乐旗舰编曲模型做同台盲听后，真人唱片级的松弛呼吸感瞬间涌现：前奏以丝滑电钢琴配爵士清音吉他舔句与弱音复古铜管铺底，人声真假音在句尾丝滑游走；最惊艳的是三遍副歌收束句“Golden miles ahead, right on time”（1 分 21 秒、2 分 30 秒、3 分 16 秒）处，所有鼓点与贝斯突然全部抽空，只留暖融融的电钢琴与贴耳轻唱，下一拍再将律动接回。3 分 33 秒后乐队退场，歌手顺着电钢琴和弦自由放慢做灵魂乐转音收束，尾音自然衰减至数字静音（-15.6 LUFS，真峰值 -3.9 dBTP），最终选为无损母带上架网易云音乐。",
-      "audioSrc": "/creation-media/golden-miles/stage-02-suno-v6.v1.m4a",
+      "audioSrc": "/creation-media/golden-miles/stage-02-drum-drop.v1.m4a",
       "durationSec": 234,
       "isFinal": true
     }

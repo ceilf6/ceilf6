@@ -11,16 +11,16 @@ import {
 } from "../components/creation/exclusiveAudio";
 import {
   findActiveLyricIndex,
-  getCreationWorkBySlug,
   type CreationStage,
 } from "../data/creationWorks";
+import { getCreationWorkDetailBySlug } from "../data/creationWorksDetail";
 import "./CreationWork.css";
 
 const AUDIO_LOAD_ERROR_TEXT = "音频加载失败，请稍后重试";
 
 export default function CreationWork() {
   const { slug } = useParams();
-  const work = getCreationWorkBySlug(slug);
+  const work = getCreationWorkDetailBySlug(slug);
   const { showToast } = useToast();
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
