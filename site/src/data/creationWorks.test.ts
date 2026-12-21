@@ -78,9 +78,17 @@ describe("creationWorks 研究创作作品真值源与静态目录防冲突守�
 
     const golden = getCreationWorkDetailBySlug("golden-miles");
     expect(golden?.createdAt).toBe("2026-12-20");
+    expect(golden?.lyricLang).toBe("en");
     expect(golden?.stages).toHaveLength(2);
     expect(golden?.finalStage.id).toBe("stage-02");
     expect(golden?.lyrics).toHaveLength(43);
+
+    const yutie = getCreationWorkDetailBySlug("yutie");
+    expect(yutie?.createdAt).toBe("2026-12-21");
+    expect(yutie?.lyricLang).toBe("zh");
+    expect(yutie?.stages).toHaveLength(2);
+    expect(yutie?.finalStage.id).toBe("stage-02");
+    expect(yutie?.lyrics).toHaveLength(35);
   });
 
   it("site/public 下严禁建立与 SPA 路由同名的目录（防 Nginx try_files $uri/ 301/403），且全部作品媒体文件真实存在非空", () => {
@@ -105,7 +113,7 @@ describe("creationWorks 研究创作作品真值源与静态目录防冲突守�
       // 隐私与去品牌化守卫（ADR-0002）
       const serialized = JSON.stringify(work);
       expect(serialized).not.toMatch(/\/Users\/|\/home\/|@[a-z0-9.-]+\.[a-z]{2,}/i);
-      expect(serialized).not.toMatch(/\b(?:claude\s*code|codex|antigravity|mcode)\b/i);
+      expect(serialized).not.toMatch(/\b(?:claude\s*code|codex|antigravity|mcode|flowmusic|suno)\b/i);
     }
   });
 
@@ -144,7 +152,14 @@ describe("creationWorks 研究创作作品真值源与静态目录防冲突守�
         { timeSec: 20, en: "b", zh: "乙" },
       ],
     };
-    expect(parseCreationWorkRecord("demo-song", validBase)).not.toBeNull();
+    expect(parseCreationWorkRecord("demo-song", validBase)?.lyricLang).toBe("en");
+    expect(
+      parseCreationWorkRecord("demo-song", { ...validBase, lyricLang: "zh" })
+        ?.lyricLang,
+    ).toBe("zh");
+    expect(
+      parseCreationWorkRecord("demo-song", { ...validBase, lyricLang: "jp" }),
+    ).toBeNull();
     expect(
       parseCreationWorkRecord("demo-song", {
         ...validBase,

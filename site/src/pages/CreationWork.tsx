@@ -350,6 +350,8 @@ export default function CreationWork() {
               >
                 {work.lyrics.map((line, idx) => {
                   const isLineActive = idx === activeLyricIdx;
+                  const primaryText = work.lyricLang === "zh" ? line.zh : line.en;
+                  const secondaryText = work.lyricLang === "zh" ? line.en : line.zh;
                   return (
                     <li key={`${line.timeSec}-${idx}`} className="creation-lyric-item">
                       <button
@@ -370,8 +372,8 @@ export default function CreationWork() {
                           {formatAudioTime(line.timeSec)}
                         </span>
                         <span className="creation-lyric-lines">
-                          <span className="creation-lyric-en">{line.en}</span>
-                          <span className="creation-lyric-zh">{line.zh}</span>
+                          <span className="creation-lyric-en">{primaryText}</span>
+                          <span className="creation-lyric-zh">{secondaryText}</span>
                         </span>
                       </button>
                     </li>
