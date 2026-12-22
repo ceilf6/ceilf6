@@ -317,7 +317,12 @@ class RandomSparkAccountApiTests(TestCase):
         self.assertEqual(res_c["item"]["promptText"], "夜上海 — 设备一二稿")
         self.assertEqual(res_c["item"]["recordRev"], 2)
 
-    @override_settings(CREATION_RANDOM_WRITE_RATE_LIMITS=((10_000, 60),))
+    @override_settings(
+        CREATION_RANDOM_WRITE_RATE_LIMITS={
+            "user": ((10_000, 60),),
+            "ip": ((10_000, 60),),
+        }
+    )
     def test_tombstone_no_eviction_over_505_deletes_and_clear_epoch_protection(self) -> None:
         # Pre-delete spark_deleted_first (even before save arrives), then delete 505 more records
         first_del = self._post_json(
@@ -620,3 +625,77 @@ class RandomSparkAccountApiTests(TestCase):
         b_state = self.client_b.get("/api/creation/random/state/").json()
         self.assertEqual(b_state["items"], [])
         self.assertEqual(b_state["totalCount"], 0)
+
+    def test_staff_with_view_syncedsession_cannot_access_private_random_spark_admin_views(
+        self,
+    ) -> None:
+        from django.contrib.auth.models import Permission
+        from django.urls import reverse
+
+        state_row = RandomSparkSyncState.objects.create(
+            user_id=self.user_a.pk,
+            last_sort_ts_us=100,
+            list_revision=1,
+            clear_epoch=0,
+        )
+        rec_row = RandomSparkRecord.objects.create(
+            user_id=self.user_a.pk,
+            entry_key="spark_private_admin_01",
+            prompt_text="私人机密灵感内容",
+            sort_ts_us=100,
+        )
+        tag_row = RandomSparkCustomTag.objects.create(
+            user_id=self.user_a.pk,
+            tag="私密标签",
+        )
+
+        auditor = User.objects.create_user(
+            username="u_session_auditor",
+            email="auditor@example.com",
+            password="StrongPassword!123",
+            is_staff=True,
+        )
+        view_sess_perm = Permission.objects.get(
+            content_type__app_label="creation",
+            codename="view_syncedsession",
+        )
+        auditor.user_permissions.add(view_sess_perm)
+
+        superuser = User.objects.create_superuser(
+            username="u_random_super",
+            email="super@example.com",
+            password="StrongPassword!123",
+        )
+
+        admin_urls = [
+            reverse("admin:creation_randomsparksyncstate_changelist"),
+            reverse("admin:creation_randomsparksyncstate_change", args=[state_row.pk]),
+            reverse("admin:creation_randomsparkrecord_changelist"),
+            reverse("admin:creation_randomsparkrecord_change", args=[rec_row.pk]),
+            reverse("admin:creation_randomsparkcustomtag_changelist"),
+            reverse("admin:creation_randomsparkcustomtag_change", args=[tag_row.pk]),
+        ]
+
+        auditor_client = Client()
+        auditor_client.force_login(auditor)
+        for url in admin_urls:
+            resp = auditor_client.get(url)
+            self.assertEqual(resp.status_code, 403, f"Expected 403 for auditor on {url}")
+
+        super_client = Client()
+        super_client.force_login(superuser)
+        for url in admin_urls:
+            resp = super_client.get(url)
+            self.assertEqual(resp.status_code, 200, f"Expected 200 for superuser on {url}")
+
+    def test_logout_confirmation_template_includes_random_spark_session_storage_cleanup(
+        self,
+    ) -> None:
+        authed = Client()
+        authed.force_login(self.user_a)
+        logout_page = authed.get("/accounts/logout/")
+        self.assertEqual(logout_page.status_code, 200)
+        html = logout_page.content.decode("utf-8")
+        self.assertIn("wangjinghong:creation-random-claimed-batches:v1:", html)
+        self.assertIn("wangjinghong:creation-random-user-unsynced:v1:", html)
+        self.assertIn(f'"{self.user_a.pk}"', html)

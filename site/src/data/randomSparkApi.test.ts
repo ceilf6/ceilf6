@@ -281,7 +281,7 @@ describe("randomSparkApi 增量分页、双槽访客合并、跨清空代次防�
     });
 
     expect(SINGLE_REQUEST_HARD_MAX_BYTES).toBe(48_000);
-    expect(planned.oversizedItems.map((i) => i.entryKey)).toEqual([
+    expect(planned.invalidPromptItems.map((i) => i.entryKey)).toEqual([
       "spark_huge_51kb",
     ]);
     // spark_normal_1 与 spark_big_30kb 因超 24 KB 软目标自动拆成 2 片，均成功发往后端
@@ -342,5 +342,224 @@ describe("randomSparkApi 增量分页、双槽访客合并、跨清空代次防�
     purgeUserRandomSparkSessionStorage(5);
     expect(readUserUnsyncedDrafts(5)).toEqual([]);
     expect(window.sessionStorage.getItem(GUEST_UNCLAIMED_STORAGE_KEY)).toBeNull();
+  });
+
+  it("连续认领 3 个以上批次（含中途断网续传）零漏批，4001 字符超长提示词与 400 拒绝分片自动隔离不阻塞后续批次", async () => {
+    // 连续 3 次产生访客记录并认领进同一账号 33
+    for (const key of ["spark_batch_1", "spark_batch_2", "spark_batch_3"]) {
+      upsertGuestUnclaimedItem({
+        entryKey: key,
+        promptText: `提示词_${key}`,
+        sparkText: `切片_${key}`,
+        isVerbatim: false,
+        tags: [],
+        sourceMeta: null,
+        updatedAt: "2026-12-22T11:00:00Z",
+      });
+      claimGuestUnclaimedForUser(33);
+    }
+    // 第 4 批混入 4001 字符超长提示词 + 正常条目
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_batch_4_over_4000",
+      promptText: "超".repeat(4_001),
+      sparkText: "短切片",
+      isVerbatim: true,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T11:04:00Z",
+    });
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_batch_4_valid",
+      promptText: "第4批正常提示词",
+      sparkText: "第4批正常提示词",
+      isVerbatim: false,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T11:05:00Z",
+    });
+    claimGuestUnclaimedForUser(33);
+
+    expect(readClaimedBatchesForUser(33)).toHaveLength(4);
+
+    const sentEntryKeys: string[] = [];
+    let callCount = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      callCount += 1;
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        items: Array<{ entryKey: string; promptText: string }>;
+      };
+      // 第 2 批首次尝试模拟瞬态网络中断，验证续传不丢第 2、3、4 批
+      if (callCount === 2) {
+        throw new Error("transient network drop on batch 2");
+      }
+      for (const it of body.items) {
+        sentEntryKeys.push(it.entryKey);
+      }
+      return jsonResp({
+        results: body.items.map((it) => ({
+          entryKey: it.entryKey,
+          outcome: "applied",
+          item: {
+            entryKey: it.entryKey,
+            recordRev: 1,
+            promptText: it.promptText,
+            sparkText: it.promptText,
+            isVerbatim: false,
+            tags: [],
+            sourceMeta: null,
+            updatedAt: "2026-12-22T12:00:00Z",
+          },
+        })),
+        customTags: [],
+        acceptedCustomTags: [],
+        overflowCustomTags: [],
+        totalCount: sentEntryKeys.length,
+        prevHeadSortTs: String(callCount - 1),
+        headSortTs: String(callCount),
+        listRevision: callCount,
+        clearEpoch: 0,
+      });
+    });
+
+    await expect(
+      drainClaimedGuestBatchesForUser({
+        userId: 33,
+        currentClearEpoch: 0,
+        initialHeadSortTs: "0",
+        csrfOptions: { csrfToken: "csrf-33" },
+      }),
+    ).rejects.toThrow("transient network drop on batch 2");
+
+    // 剩余第 2、3、4 批均完好保存在存储中
+    expect(readClaimedBatchesForUser(33)).toHaveLength(3);
+
+    const resumed = await drainClaimedGuestBatchesForUser({
+      userId: 33,
+      currentClearEpoch: 0,
+      initialHeadSortTs: "1",
+      csrfOptions: { csrfToken: "csrf-33" },
+    });
+
+    expect(sentEntryKeys).toEqual([
+      "spark_batch_1",
+      "spark_batch_2",
+      "spark_batch_3",
+      "spark_batch_4_valid",
+    ]);
+    expect(resumed.invalidPromptItems.map((i) => i.entryKey)).toEqual([
+      "spark_batch_4_over_4000",
+    ]);
+    expect(readClaimedBatchesForUser(33)).toEqual([]);
+  });
+
+  it("fetchAllRandomSparkDeltas 支持超过 100 页（>20200 条）无截断拉取、拦截停滞游标，且跨页遇到 clearEpoch 跳变时强制保留 reset: true", async () => {
+    let pageIdx = 0;
+    const totalPages = 105;
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => {
+        pageIdx += 1;
+        const hasMore = pageIdx < totalPages;
+        return jsonResp({
+          items: [],
+          deltaItems: [
+            {
+              entryKey: `spark_deep_delta_${pageIdx}`,
+              recordRev: 1,
+              promptText: `增量第${pageIdx}页`,
+              sparkText: `增量第${pageIdx}页`,
+              isVerbatim: false,
+              tags: [],
+              sourceMeta: null,
+              updatedAt: "2026-12-22T12:00:00Z",
+              isDeleted: false,
+            },
+          ],
+          deltaNextCursor: hasMore ? `${200000 - pageIdx}:1` : null,
+          nextCursor: null,
+          totalCount: totalPages,
+          headSortTs: "999999",
+          listRevision: totalPages,
+          clearEpoch: 0,
+          reset: false,
+        });
+      });
+
+    const deepRes = await fetchAllRandomSparkDeltas({
+      expectedUserId: 1,
+      limit: 0,
+      knownClearEpoch: 0,
+      knownHeadTs: "100",
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(105);
+    expect(deepRes.deltaItems).toHaveLength(105);
+    expect(deepRes.deltaNextCursor).toBeNull();
+
+    // 跨增量页遇到另一设备 clearEpoch 0 -> 1 跳变：回退重拉首屏必须携带 reset: true！
+    fetchSpy.mockReset();
+    fetchSpy
+      .mockResolvedValueOnce(
+        jsonResp({
+          items: [],
+          deltaItems: [{ entryKey: "spark_old_d1", isDeleted: true }],
+          deltaNextCursor: "500:2",
+          nextCursor: null,
+          totalCount: 1,
+          headSortTs: "600",
+          listRevision: 2,
+          clearEpoch: 0,
+          reset: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResp({
+          items: [],
+          deltaItems: [],
+          deltaNextCursor: null,
+          nextCursor: null,
+          totalCount: 1,
+          headSortTs: "700",
+          listRevision: 3,
+          clearEpoch: 1,
+          reset: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResp({
+          items: [
+            {
+              entryKey: "spark_post_clear_fresh",
+              recordRev: 1,
+              promptText: "清空后的全新记录",
+              sparkText: "清空后的全新记录",
+              isVerbatim: false,
+              tags: [],
+              sourceMeta: null,
+              updatedAt: "2026-12-22T12:30:00Z",
+            },
+          ],
+          deltaItems: [],
+          deltaNextCursor: null,
+          nextCursor: null,
+          totalCount: 1,
+          headSortTs: "700",
+          listRevision: 3,
+          clearEpoch: 1,
+          reset: false,
+        }),
+      );
+
+    const epochJumpRes = await fetchAllRandomSparkDeltas({
+      expectedUserId: 1,
+      limit: 12,
+      knownClearEpoch: 0,
+      knownHeadTs: "100",
+    });
+    expect(epochJumpRes.reset).toBe(true);
+    expect(epochJumpRes.clearEpoch).toBe(1);
+    expect(epochJumpRes.items.map((i) => i.entryKey)).toEqual([
+      "spark_post_clear_fresh",
+    ]);
   });
 });

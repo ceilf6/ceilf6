@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Navigate, Route, Routes } from "react-router";
+import { AccountPanel } from "../components/AccountPanel";
 import { ToastProvider } from "../components/ToastProvider";
+import {
+  readUserUnsyncedDrafts,
+  upsertGuestUnclaimedItem,
+} from "../data/randomSparkApi";
 import { SessionProvider } from "../session/SessionProvider";
 import CreationRandom from "./CreationRandom";
 
@@ -1231,7 +1236,7 @@ describe("CreationRandom 随机灵感工作台", () => {
       screen.queryByTestId("creation-random-custom-tag-夜上海"),
     ).not.toBeInTheDocument();
 
-    // 显式登出 (user = null) -> 清理 B 的 sessionStorage 并展示访客登录引导入口
+    // 被动检测到会话过期 (visibilitychange user = null)：清空内存与编辑器文稿，但保留 B 的未同步草稿待重新登录恢复
     currentMeUser = null;
     await act(async () => {
       vi.spyOn(Date, "now").mockReturnValue(Date.now() + 50_000);
@@ -1242,5 +1247,362 @@ describe("CreationRandom 随机灵感工作台", () => {
         screen.queryByTestId("creation-random-custom-tag-赛博B"),
       ).not.toBeInTheDocument();
     });
+  });
+
+  it("Round 1 回归集：原生 <a href> 登录入口不被 SPA 兜底路由拦截、/api/me/ 加载期抽卡不卡死按钮、4001 字符访客草稿不阻塞同步、跨端清空后完整重置首屏不漏拉、区分被动会话过期与 AccountPanel 显式登出清理", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    // 1. 预先存入一条 4001 字符超长访客草稿 + 一条正常访客草稿
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_guest_over_4000",
+      promptText: "长".repeat(4_001),
+      sparkText: "短切片",
+      isVerbatim: true,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T11:00:00Z",
+    });
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_guest_valid_ok",
+      promptText: "正常访客提示词",
+      sparkText: "正常访客提示词",
+      isVerbatim: false,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T11:01:00Z",
+    });
+
+    let resolveInitialMe: ((resp: Response) => void) | null = null;
+    let resolveInitialDraw: ((resp: Response) => void) | null = null;
+    let initialDrawUrl = "";
+    let currentMeUser: {
+      id: number;
+      displayName: string;
+      isCommentAdmin: boolean;
+    } | null = null;
+    let serverEpoch = 0;
+    let failNextSaveForExpiryTest = false;
+    const tagRequests: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        if (!resolveInitialMe) {
+          return new Promise<Response>((resolve) => {
+            resolveInitialMe = resolve;
+          });
+        }
+        return Promise.resolve(
+          jsonResp({
+            user: currentMeUser,
+            csrfToken: currentMeUser ? `csrf-${currentMeUser.id}` : "csrf-guest",
+            guestCommentsAllowed: true,
+          }),
+        );
+      }
+
+      if (url.startsWith("/api/creation/random/state/")) {
+        if (serverEpoch === 1) {
+          return Promise.resolve(
+            jsonResp({
+              items: [
+                {
+                  entryKey: "spark_other_device_post_clear",
+                  recordRev: 1,
+                  promptText: "另一设备清空后新建的记录",
+                  sparkText: "另一设备清空后新建的记录",
+                  isVerbatim: false,
+                  tags: [],
+                  sourceMeta: null,
+                  updatedAt: "2026-12-22T12:40:00Z",
+                },
+              ],
+              deltaItems: [],
+              deltaNextCursor: null,
+              nextCursor: null,
+              totalCount: 1,
+              headSortTs: "950",
+              listRevision: 10,
+              clearEpoch: 1,
+              reset: false,
+              customTags: [],
+            }),
+          );
+        }
+        return Promise.resolve(
+          jsonResp({
+            items: [
+              {
+                entryKey: "spark_pre_clear_old_1",
+                recordRev: 1,
+                promptText: "清空前旧记录1",
+                sparkText: "清空前旧记录1",
+                isVerbatim: false,
+                tags: [],
+                sourceMeta: null,
+                updatedAt: "2026-12-22T11:30:00Z",
+              },
+              {
+                entryKey: "spark_pre_clear_old_2",
+                recordRev: 1,
+                promptText: "清空前旧记录2",
+                sparkText: "清空前旧记录2",
+                isVerbatim: false,
+                tags: [],
+                sourceMeta: null,
+                updatedAt: "2026-12-22T11:20:00Z",
+              },
+            ],
+            deltaItems: [],
+            deltaNextCursor: null,
+            nextCursor: null,
+            totalCount: 2,
+            headSortTs: "300",
+            listRevision: 2,
+            clearEpoch: 0,
+            reset: false,
+            customTags: [],
+          }),
+        );
+      }
+
+      if (url === "/api/creation/random/tags/") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+          string,
+          unknown
+        >;
+        tagRequests.push(body);
+        return Promise.resolve(
+          jsonResp({
+            tag: body.tag,
+            customTags: [String(body.tag)],
+          }),
+        );
+      }
+
+      if (url === "/api/creation/random/records/delete/") {
+        // 模拟本端单删时另一设备已经执行过 clearAll (clearEpoch=1) 且新建了记录
+        return Promise.resolve(
+          jsonResp({
+            deletedCount: 0,
+            totalCount: 1,
+            prevHeadSortTs: "950",
+            headSortTs: "951",
+            listRevision: 11,
+            clearEpoch: serverEpoch,
+          }),
+        );
+      }
+
+      if (url === "/api/creation/random/records/save/") {
+        if (failNextSaveForExpiryTest) {
+          return Promise.resolve(
+            jsonResp(
+              { error: "authentication_required", message: "请先登录。" },
+              401,
+            ),
+          );
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          clearEpoch: number;
+          items: Array<{ entryKey: string; promptText: string }>;
+        };
+        if (body.clearEpoch !== serverEpoch) {
+          return Promise.resolve(
+            jsonResp(
+              {
+                error: "stale_clear_epoch",
+                message: "历史记录已在其他窗口清空。",
+                clearEpoch: serverEpoch,
+                listRevision: 10,
+                headSortTs: "950",
+                totalCount: 1,
+              },
+              409,
+            ),
+          );
+        }
+        return Promise.resolve(
+          jsonResp({
+            results: body.items.map((it) => ({
+              entryKey: it.entryKey,
+              outcome: "applied",
+              item: {
+                entryKey: it.entryKey,
+                recordRev: 1,
+                promptText: it.promptText,
+                sparkText: it.promptText,
+                isVerbatim: false,
+                tags: [],
+                sourceMeta: null,
+                updatedAt: "2026-12-22T12:00:00Z",
+              },
+            })),
+            customTags: [],
+            acceptedCustomTags: [],
+            overflowCustomTags: [],
+            totalCount: 3,
+            prevHeadSortTs: "300",
+            headSortTs: "301",
+            listRevision: 3,
+            clearEpoch: serverEpoch,
+          }),
+        );
+      }
+
+      // 首次开放随机源挂起，测试 /api/me/ loading -> guest 交错完成时不卡死抽卡按钮
+      if (!resolveInitialDraw) {
+        initialDrawUrl = url;
+        return new Promise<Response>((resolve) => {
+          resolveInitialDraw = resolve;
+        });
+      }
+      return Promise.resolve(
+        buildSourceResponse(url, "山高月小，水落石出。", "后赤壁赋"),
+      );
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/creation/random"]}>
+        <ToastProvider>
+          <SessionProvider>
+            {currentMeUser === null ? null : null}
+            <Routes>
+              <Route
+                path="/creation/random"
+                element={
+                  <>
+                    <AccountPanel
+                      user={{
+                        id: 303,
+                        displayName: "测试者303",
+                        isCommentAdmin: false,
+                      }}
+                      csrfToken="csrf-303"
+                    />
+                    <CreationRandom />
+                  </>
+                }
+              />
+              <Route
+                path="*"
+                element={<Navigate to="/" replace />}
+              />
+              <Route
+                path="/"
+                element={<div data-testid="spa-home-fallback">HOME</div>}
+              />
+            </Routes>
+          </SessionProvider>
+        </ToastProvider>
+      </MemoryRouter>,
+    );
+
+    // A. /api/me/ 仍在 loading 时点击抽卡 -> /api/me/ 返回访客 null -> 随机源返回 -> 抽卡按钮绝不卡死在 disabled！
+    const drawBtn = screen.getByTestId("creation-random-draw-btn");
+    fireEvent.click(drawBtn);
+    expect(drawBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveInitialMe?.(
+        jsonResp({
+          user: null,
+          csrfToken: "csrf-guest",
+          guestCommentsAllowed: true,
+        }),
+      );
+    });
+    await act(async () => {
+      resolveInitialDraw?.(
+        buildSourceResponse(initialDrawUrl, "星河欲转千帆舞。", "渔家傲"),
+      );
+    });
+
+    const textarea = screen.getByTestId(
+      "creation-random-textarea",
+    ) as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(textarea.value).toBe("星河欲转千帆舞。");
+      expect(drawBtn).not.toBeDisabled();
+    });
+
+    // B. 访客「登录账号跨设备永久保存 →」必须是原生 <a href>，点击后绝不触发 SPA <Route path="*"> 跳回首页！
+    const loginLink = screen.getByTestId("creation-random-login-link");
+    expect(loginLink.tagName).toBe("A");
+    expect(loginLink).toHaveAttribute(
+      "href",
+      "/accounts/login/?next=%2Fcreation%2Frandom",
+    );
+    fireEvent.click(loginLink);
+    expect(
+      screen.queryByTestId("spa-home-fallback"),
+    ).not.toBeInTheDocument();
+
+    // C. 登录账号 303：4001 字符超长访客草稿被隔离为「待重试」，正常访客草稿与后续标签新增照常同步不阻塞！
+    currentMeUser = { id: 303, displayName: "测试者303", isCommentAdmin: false };
+    await act(async () => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 25_000);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("creation-random-history-row-spark_guest_over_4000"),
+      ).toHaveTextContent("待重试");
+      expect(
+        screen.getByTestId("creation-random-history-item-spark_guest_valid_ok"),
+      ).toBeInTheDocument();
+    });
+
+    const customInput = screen.getByTestId("creation-random-custom-input");
+    fireEvent.change(customInput, { target: { value: "木吉他" } });
+    fireEvent.submit(customInput.closest("form")!);
+    await waitFor(() => {
+      expect(tagRequests).toHaveLength(1);
+      expect(tagRequests[0]).toMatchObject({
+        expectedUserId: 303,
+        action: "add",
+        tag: "木吉他",
+      });
+    });
+
+    // D. 另一设备执行了 clearAll (serverEpoch = 1) 并新建了 spark_other_device_post_clear；
+    //    本端执行单删 spark_pre_clear_old_1 时检测到 clearEpoch 跳变 -> 立即清除本地所有清空前旧记录（含 spark_pre_clear_old_2）并完整拉回清空后新记录！
+    serverEpoch = 1;
+    fireEvent.click(
+      screen.getByTestId("creation-random-history-delete-spark_pre_clear_old_1"),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("creation-random-history-item-spark_pre_clear_old_2"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByTestId(
+          "creation-random-history-item-spark_other_device_post_clear",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    // E. 模拟会话过期（保存返回 401 -> SessionProvider 刷新为 user: null）：保留 user-unsynced:v1:303 草稿不误删；
+    //    随后点击 AccountPanel 真实「退出登录」表单提交 -> 同步彻底清理 user-unsynced:v1:303！
+    failNextSaveForExpiryTest = true;
+    currentMeUser = null;
+    fireEvent.change(textarea, { target: { value: "会话过期前未同步的重要草稿" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+
+    await waitFor(() => {
+      expect(textarea.value).toBe("");
+    });
+    expect(readUserUnsyncedDrafts(303).length).toBeGreaterThan(0);
+
+    // 提交 AccountPanel 退出表单 -> 同步清空账号 303 的 sessionStorage
+    const logoutForm = document.querySelector("form.account-logout-form")!;
+    logoutForm.addEventListener("submit", (ev) => ev.preventDefault());
+    fireEvent.submit(logoutForm);
+    expect(readUserUnsyncedDrafts(303)).toEqual([]);
   });
 });

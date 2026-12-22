@@ -13,3 +13,27 @@
     <a class="btn-secondary" href="/">取消并返回首页</a>
   </form>
 {% endblock %}
+
+{% block extra_body %}
+  {% if request.user.is_authenticated %}
+    <script>
+      (function () {
+        var form = document.querySelector("form.auth-form");
+        if (!form) return;
+        form.addEventListener("submit", function () {
+          try {
+            var uid = "{{ request.user.pk }}";
+            if (window.sessionStorage && uid) {
+              window.sessionStorage.removeItem(
+                "wangjinghong:creation-random-claimed-batches:v1:" + uid
+              );
+              window.sessionStorage.removeItem(
+                "wangjinghong:creation-random-user-unsynced:v1:" + uid
+              );
+            }
+          } catch (_err) {}
+        });
+      })();
+    </script>
+  {% endif %}
+{% endblock %}

@@ -6,6 +6,8 @@ import {
 } from "./creation";
 import {
   MAX_CUSTOM_TAGS_POOL,
+  MAX_PROMPT_SAVE_CHARS,
+  codePointLength,
   isPresetInspirationTag,
   isValidInspirationSourceId,
   normalizeSourceMetaForSave,
@@ -14,6 +16,8 @@ import {
   type InspirationSourceMeta,
   type NormalizedSparkSourceMeta,
 } from "./randomInspiration";
+
+export const EXPLICIT_LOGOUT_EVENT = "wangjinghong:explicit-logout";
 
 export const SINGLE_REQUEST_HARD_MAX_BYTES = 48_000;
 export const BATCH_TARGET_UTF8_BYTES = 24_000;
@@ -355,11 +359,19 @@ export async function fetchAllRandomSparkDeltas(
 
   const allDeltas: SparkDeltaItem[] = [...first.deltaItems];
   const seenDeltaKeys = new Set<string>(allDeltas.map((d) => d.entryKey));
+  const visitedDeltaCursors = new Set<string>();
   let deltaCursor: string | null = first.deltaNextCursor;
-  let guard = 0;
 
-  while (deltaCursor && guard < 100) {
-    guard += 1;
+  while (deltaCursor) {
+    if (visitedDeltaCursors.has(deltaCursor)) {
+      throw new CreationApiError(
+        "增量同步游标异常未推进。",
+        500,
+        "stalled_delta_cursor",
+      );
+    }
+    visitedDeltaCursors.add(deltaCursor);
+
     const nextDeltaPage = await fetchRandomSparkState(
       {
         expectedUserId: params.expectedUserId,
@@ -371,13 +383,17 @@ export async function fetchAllRandomSparkDeltas(
       signal,
     );
     if (nextDeltaPage.reset || nextDeltaPage.clearEpoch !== first.clearEpoch) {
-      return fetchRandomSparkState(
+      const fallback = await fetchRandomSparkState(
         {
           expectedUserId: params.expectedUserId,
           limit: Math.max(params.limit ?? 12, 12),
         },
         signal,
       );
+      return {
+        ...fallback,
+        reset: true,
+      };
     }
     for (const d of nextDeltaPage.deltaItems) {
       if (!seenDeltaKeys.has(d.entryKey)) {
@@ -833,19 +849,29 @@ export function planGuestBatchChunks(params: {
 }): {
   readonly chunks: PackedGuestSaveChunk[];
   readonly oversizedItems: GuestSparkItem[];
+  readonly invalidPromptItems: GuestSparkItem[];
 } {
   const oversizedItems: GuestSparkItem[] = [];
+  const invalidPromptItems: GuestSparkItem[] = [];
   const validInputs: SaveSparkRecordInput[] = [];
 
   for (const it of params.items) {
+    const norm = normalizeSparkRecordFields(it);
+    if (
+      !norm.promptText ||
+      codePointLength(norm.promptText) > MAX_PROMPT_SAVE_CHARS
+    ) {
+      invalidPromptItems.push(it);
+      continue;
+    }
     const candidate: SaveSparkRecordInput = {
       entryKey: it.entryKey,
       baseRev: 0,
-      promptText: it.promptText,
-      sparkText: it.sparkText,
-      isVerbatim: it.isVerbatim,
-      tags: it.tags,
-      sourceMeta: it.sourceMeta,
+      promptText: norm.promptText,
+      sparkText: norm.sparkText,
+      isVerbatim: norm.isVerbatim,
+      tags: norm.tags,
+      sourceMeta: norm.sourceMeta,
     };
     const soloBytes = measureSavePayloadBytes({
       expectedUserId: params.userId,
@@ -922,7 +948,12 @@ export function planGuestBatchChunks(params: {
     }
   }
 
-  return { chunks, oversizedItems };
+  return { chunks, oversizedItems, invalidPromptItems };
+}
+
+export interface RejectedGuestChunkItem {
+  readonly item: GuestSparkItem;
+  readonly message: string;
 }
 
 export interface DrainClaimedBatchesResult {
@@ -931,6 +962,8 @@ export interface DrainClaimedBatchesResult {
   readonly overflowCustomTags: string[];
   readonly staleEpochItems: GuestSparkItem[];
   readonly oversizedItems: GuestSparkItem[];
+  readonly invalidPromptItems: GuestSparkItem[];
+  readonly rejectedChunkItems: RejectedGuestChunkItem[];
   readonly latestHeadSortTs: string | null;
   readonly latestPrevHeadSortTs: string | null;
   readonly allStepsContiguousFromHead: (initialHeadTs: string) => boolean;
@@ -945,12 +978,16 @@ export async function drainClaimedGuestBatchesForUser(params: {
   readonly initialHeadSortTs: string;
   readonly csrfOptions: PostCreationJsonOptions;
 }): Promise<DrainClaimedBatchesResult> {
-  let batches = readClaimedBatchesForUser(params.userId);
+  const pendingQueue: ClaimedGuestBatch[] = [
+    ...readClaimedBatchesForUser(params.userId),
+  ];
   const appliedItems: SparkRecordDto[] = [];
   let latestCustomTags: string[] | null = null;
   const overflowSet = new Set<string>();
   const staleEpochItems: GuestSparkItem[] = [];
   const oversizedItems: GuestSparkItem[] = [];
+  const invalidPromptItems: GuestSparkItem[] = [];
+  const rejectedChunkItems: RejectedGuestChunkItem[] = [];
   let latestHeadSortTs: string | null = null;
   let latestPrevHeadSortTs: string | null = null;
   let latestListRevision: number | null = null;
@@ -959,10 +996,12 @@ export async function drainClaimedGuestBatchesForUser(params: {
   let runningHead = params.initialHeadSortTs;
   let contiguous = true;
 
-  const remainingBatches: ClaimedGuestBatch[] = [];
+  const persistQueueSnapshot = () => {
+    writeClaimedBatchesForUser(params.userId, pendingQueue);
+  };
 
-  for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
-    let batch = batches[bIdx];
+  while (pendingQueue.length > 0) {
+    let batch = pendingQueue[0];
 
     if (
       batch.boundClearEpoch !== null &&
@@ -970,6 +1009,8 @@ export async function drainClaimedGuestBatchesForUser(params: {
     ) {
       // 合并中断期间发生过跨端「清空全部」：绝不静默重放复活旧记录，转出交由 unsyncedByKey 待用户显式确认
       staleEpochItems.push(...batch.items);
+      pendingQueue.shift();
+      persistQueueSnapshot();
       continue;
     }
 
@@ -978,12 +1019,8 @@ export async function drainClaimedGuestBatchesForUser(params: {
         ...batch,
         boundClearEpoch: activeClearEpoch,
       };
-      batches = [
-        ...remainingBatches,
-        batch,
-        ...batches.slice(bIdx + 1),
-      ];
-      writeClaimedBatchesForUser(params.userId, batches);
+      pendingQueue[0] = batch;
+      persistQueueSnapshot();
     }
 
     const planned = planGuestBatchChunks({
@@ -992,18 +1029,25 @@ export async function drainClaimedGuestBatchesForUser(params: {
       items: batch.items,
       customTags: batch.customTags,
     });
-    if (planned.oversizedItems.length > 0) {
+    if (
+      planned.oversizedItems.length > 0 ||
+      planned.invalidPromptItems.length > 0
+    ) {
       oversizedItems.push(...planned.oversizedItems);
-      const overKeys = new Set(planned.oversizedItems.map((i) => i.entryKey));
+      invalidPromptItems.push(...planned.invalidPromptItems);
+      const isolateKeys = new Set([
+        ...planned.oversizedItems.map((i) => i.entryKey),
+        ...planned.invalidPromptItems.map((i) => i.entryKey),
+      ]);
       batch = {
         ...batch,
-        items: batch.items.filter((i) => !overKeys.has(i.entryKey)),
+        items: batch.items.filter((i) => !isolateKeys.has(i.entryKey)),
+        dispatchedEntryKeys: batch.dispatchedEntryKeys.filter(
+          (k) => !isolateKeys.has(k),
+        ),
       };
-      writeClaimedBatchesForUser(params.userId, [
-        ...remainingBatches,
-        batch,
-        ...batches.slice(bIdx + 1),
-      ]);
+      pendingQueue[0] = batch;
+      persistQueueSnapshot();
     }
 
     let abortedToStaleEpoch = false;
@@ -1014,11 +1058,8 @@ export async function drainClaimedGuestBatchesForUser(params: {
           new Set([...batch.dispatchedEntryKeys, ...chunkKeys]),
         );
         batch = { ...batch, dispatchedEntryKeys: nextDispatched };
-        writeClaimedBatchesForUser(params.userId, [
-          ...remainingBatches,
-          batch,
-          ...batches.slice(bIdx + 1),
-        ]);
+        pendingQueue[0] = batch;
+        persistQueueSnapshot();
       }
 
       try {
@@ -1073,11 +1114,8 @@ export async function drainClaimedGuestBatchesForUser(params: {
             (t) => !handledTags.has(t) && !isPresetInspirationTag(t),
           ),
         };
-        writeClaimedBatchesForUser(params.userId, [
-          ...remainingBatches,
-          batch,
-          ...batches.slice(bIdx + 1),
-        ]);
+        pendingQueue[0] = batch;
+        persistQueueSnapshot();
       } catch (err) {
         if (
           err instanceof CreationApiError &&
@@ -1098,28 +1136,55 @@ export async function drainClaimedGuestBatchesForUser(params: {
             latestTotalCount = err.details.totalCount;
           }
           staleEpochItems.push(...batch.items);
-          batch = {
-            ...batch,
-            items: [],
-            dispatchedEntryKeys: [],
-            customTags: [],
-          };
+          pendingQueue.shift();
+          persistQueueSnapshot();
           abortedToStaleEpoch = true;
           break;
         }
-        // 其他网络/鉴权异常：保留当前剩余 batch 落盘以便下次重试，向上抛出
-        remainingBatches.push(batch, ...batches.slice(bIdx + 1));
-        writeClaimedBatchesForUser(params.userId, remainingBatches);
+
+        if (
+          err instanceof CreationApiError &&
+          (err.status === 400 || err.status === 413 || err.status === 422)
+        ) {
+          // 确定性参数校验拒绝（如格式/长度不合规）：将该分片条目隔离转入本地 failed 草稿并继续后续分片，绝不阻塞整个队列
+          const badKeySet = new Set(chunkKeys);
+          const badTagSet = new Set(chunk.customTags);
+          for (const item of batch.items) {
+            if (badKeySet.has(item.entryKey)) {
+              rejectedChunkItems.push({ item, message: err.message });
+            }
+          }
+          batch = {
+            ...batch,
+            items: batch.items.filter((i) => !badKeySet.has(i.entryKey)),
+            dispatchedEntryKeys: batch.dispatchedEntryKeys.filter(
+              (k) => !badKeySet.has(k),
+            ),
+            customTags: batch.customTags.filter((t) => !badTagSet.has(t)),
+          };
+          pendingQueue[0] = batch;
+          persistQueueSnapshot();
+          continue;
+        }
+
+        // 瞬态网络或鉴权异常：原位保留队首剩余 batch 与全部后续批次落盘，供下次重试
+        pendingQueue[0] = batch;
+        persistQueueSnapshot();
         throw err;
       }
     }
 
-    if (!abortedToStaleEpoch && (batch.items.length > 0 || batch.customTags.length > 0)) {
-      remainingBatches.push(batch);
+    if (!abortedToStaleEpoch) {
+      if (batch.items.length === 0 && batch.customTags.length === 0) {
+        pendingQueue.shift();
+      } else {
+        pendingQueue[0] = batch;
+      }
+      persistQueueSnapshot();
     }
   }
 
-  writeClaimedBatchesForUser(params.userId, remainingBatches);
+  persistQueueSnapshot();
 
   return {
     appliedItems,
@@ -1127,6 +1192,8 @@ export async function drainClaimedGuestBatchesForUser(params: {
     overflowCustomTags: Array.from(overflowSet),
     staleEpochItems,
     oversizedItems,
+    invalidPromptItems,
+    rejectedChunkItems,
     latestHeadSortTs,
     latestPrevHeadSortTs,
     allStepsContiguousFromHead: (initHead: string) =>
@@ -1238,4 +1305,20 @@ export function writeUserUnsyncedDrafts(
 export function purgeUserRandomSparkSessionStorage(userId: number): void {
   removeStorageKey(claimedBatchesStorageKey(userId));
   removeStorageKey(userUnsyncedStorageKey(userId));
+}
+
+export function notifyExplicitLogoutAndPurgeStorage(userId: number): void {
+  try {
+    if (
+      typeof window !== "undefined" &&
+      typeof window.dispatchEvent === "function"
+    ) {
+      window.dispatchEvent(
+        new CustomEvent(EXPLICIT_LOGOUT_EVENT, { detail: { userId } }),
+      );
+    }
+  } catch {
+    // ignore event dispatch errors in restricted environments
+  }
+  purgeUserRandomSparkSessionStorage(userId);
 }
