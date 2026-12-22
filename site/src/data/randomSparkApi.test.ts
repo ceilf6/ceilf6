@@ -12,6 +12,7 @@ import {
   readUserUnsyncedDrafts,
   setGuestUnclaimedCustomTags,
   upsertGuestUnclaimedItem,
+  userUnsyncedStorageKey,
   writeUserUnsyncedDrafts,
 } from "./randomSparkApi";
 
@@ -223,20 +224,40 @@ describe("randomSparkApi 增量分页、双槽访客合并、跨清空代次防�
     expect(readClaimedBatchesForUser(10)).toHaveLength(1);
 
     // 4. 期间账号 A 在另一台设备上执行了「清空全部」(clearEpoch 升为 1)：
-    //    切回 A 时，检测到 boundClearEpoch(0) !== currentClearEpoch(1)，绝不自动发 POST 复活旧记录，全部转入 staleEpochItems！
-    const postSpyAfterClear = vi.spyOn(globalThis, "fetch");
-    postSpyAfterClear.mockClear();
+    //    切回 A 时，检测到 boundClearEpoch(0) !== currentClearEpoch(1)，绝不自动发 POST 复活旧历史记录，
+    //    全部历史转入 staleEpochItems；而未同步的自定义标签「夜上海」保留并按新代次独立提交同步！
+    const postBodiesAfterClear: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (_url, init) => {
+      postBodiesAfterClear.push(JSON.parse(String(init?.body)));
+      return jsonResp({
+        results: [],
+        customTags: ["夜上海"],
+        acceptedCustomTags: ["夜上海"],
+        overflowCustomTags: [],
+        totalCount: 0,
+        prevHeadSortTs: "500",
+        headSortTs: "500",
+        listRevision: 2,
+        clearEpoch: 1,
+      });
+    });
     const resAAfterClear = await drainClaimedGuestBatchesForUser({
       userId: 10,
       currentClearEpoch: 1,
       initialHeadSortTs: "500",
       csrfOptions: { csrfToken: "csrf-a" },
     });
-    expect(postSpyAfterClear).not.toHaveBeenCalled();
+    expect(postBodiesAfterClear).toHaveLength(1);
+    expect(postBodiesAfterClear[0]).toMatchObject({
+      clearEpoch: 1,
+      items: [],
+      customTags: ["夜上海"],
+    });
     expect(resAAfterClear.staleEpochItems.map((i) => i.entryKey)).toEqual([
       "spark_guest_a1",
       "spark_guest_a2",
     ]);
+    expect(resAAfterClear.latestCustomTags).toEqual(["夜上海"]);
     expect(readClaimedBatchesForUser(10)).toEqual([]);
   });
 
@@ -657,5 +678,226 @@ describe("randomSparkApi 增量分页、双槽访客合并、跨清空代次防�
     await expect(drainPromise).rejects.toMatchObject({ name: "AbortError" });
     expect(readClaimedBatchesForUser(77)).toEqual([]);
     expect(readUserUnsyncedDrafts(77)).toEqual([]);
+  });
+
+  it("Round 3 回归：超长草稿隔离落盘失败抛错防死循环、同键保留较新本地稿、跨代次与 400 分片保留自定义标签", async () => {
+    // 1. 仅含一条 4001 字符超长草稿且隔离落盘持续失败（onIsolateItems 返回 false / QuotaExceededError）：
+    //    必须立即抛出 storage_quota_exceeded 并原样保留源批次，绝不进入无 await 的同步死循环！
+    window.sessionStorage.clear();
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_only_invalid_4001",
+      promptText: "超".repeat(4_001),
+      sparkText: "短句",
+      isVerbatim: true,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T14:00:00Z",
+    });
+    claimGuestUnclaimedForUser(88);
+
+    let isolateAttempts = 0;
+    await expect(
+      drainClaimedGuestBatchesForUser({
+        userId: 88,
+        currentClearEpoch: 0,
+        initialHeadSortTs: "0",
+        csrfOptions: { csrfToken: "csrf-88" },
+        onIsolateItems: () => {
+          isolateAttempts += 1;
+          if (isolateAttempts > 3) {
+            throw new Error("infinite_loop_detected");
+          }
+          return false;
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "storage_quota_exceeded",
+    });
+    expect(isolateAttempts).toBe(1);
+    expect(readClaimedBatchesForUser(88)[0].items.map((i) => i.entryKey)).toEqual([
+      "spark_only_invalid_4001",
+    ]);
+
+    // 2. defaultPersistIsolatedToUserUnsynced 同键合并在途已有登录后新编辑 v2 时：
+    //    遇到 409 stale_clear_epoch 或 400 拒绝，必须保留 v2 最新文本而非回退成旧首稿 v1！
+    window.sessionStorage.clear();
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_inplace_edit_key",
+      promptText: "guest v1",
+      sparkText: "guest v1",
+      isVerbatim: false,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T14:01:00Z",
+    });
+    claimGuestUnclaimedForUser(88);
+    // 模拟合并 POST 在途期间用户在已登录态继续微调并写入了 v2
+    window.sessionStorage.setItem(
+      userUnsyncedStorageKey(88),
+      JSON.stringify([
+        {
+          entryKey: "spark_inplace_edit_key",
+          baseRev: 0,
+          editChainId: "chain_v2",
+          localEditSeq: 5,
+          promptText: "signed in v2",
+          sparkText: "signed in v2",
+          isVerbatim: false,
+          tags: ["复古"],
+          sourceMeta: null,
+          updatedAt: "2026-12-22T14:02:00Z",
+          syncState: "pending",
+          staleClearEpoch: false,
+          enqueuedClearEpoch: 0,
+        },
+      ]),
+    );
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: "stale_clear_epoch",
+          message: "历史已被清空",
+          clearEpoch: 1,
+          listRevision: 2,
+          headSortTs: "100",
+          totalCount: 0,
+        }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const r2Res = await drainClaimedGuestBatchesForUser({
+      userId: 88,
+      currentClearEpoch: 0,
+      initialHeadSortTs: "0",
+      csrfOptions: { csrfToken: "csrf-88" },
+    });
+    expect(r2Res.latestClearEpoch).toBe(1);
+    const preservedV2 = readUserUnsyncedDrafts(88);
+    expect(preservedV2).toHaveLength(1);
+    expect(preservedV2[0].promptText).toBe("signed in v2");
+    expect(preservedV2[0].tags).toEqual(["复古"]);
+    expect(preservedV2[0].staleClearEpoch).toBe(true);
+    expect(preservedV2[0].syncState).toBe("failed");
+
+    // 3. 纯标签认领批次与混合批次遇到 409 stale_clear_epoch 或 400 分片拒绝时：
+    //    访客自定义标签绝不静默丢弃，自动按新代次/独立标签分片完成同步！
+    window.sessionStorage.clear();
+    setGuestUnclaimedCustomTags(["夜上海", "港风"]);
+    claimGuestUnclaimedForUser(88);
+
+    const tagPayloads: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async (_input, init) => {
+        tagPayloads.push(JSON.parse(String(init?.body)));
+        return new Response(
+          JSON.stringify({
+            error: "stale_clear_epoch",
+            message: "历史已清空",
+            clearEpoch: 2,
+            listRevision: 3,
+            headSortTs: "200",
+            totalCount: 0,
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      })
+      .mockImplementationOnce(async (_input, init) => {
+        tagPayloads.push(JSON.parse(String(init?.body)));
+        return new Response(
+          JSON.stringify({
+            results: [],
+            acceptedCustomTags: ["夜上海", "港风"],
+            overflowCustomTags: [],
+            customTags: ["夜上海", "港风"],
+            prevHeadSortTs: "200",
+            headSortTs: "200",
+            listRevision: 3,
+            clearEpoch: 2,
+            totalCount: 0,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      });
+
+    const tagDrainRes = await drainClaimedGuestBatchesForUser({
+      userId: 88,
+      currentClearEpoch: 0,
+      initialHeadSortTs: "0",
+      csrfOptions: { csrfToken: "csrf-88" },
+    });
+    expect(tagPayloads).toHaveLength(2);
+    expect(tagPayloads[0]).toMatchObject({
+      clearEpoch: 0,
+      customTags: ["夜上海", "港风"],
+    });
+    expect(tagPayloads[1]).toMatchObject({
+      clearEpoch: 2,
+      items: [],
+      customTags: ["夜上海", "港风"],
+    });
+    expect(tagDrainRes.latestCustomTags).toEqual(["夜上海", "港风"]);
+    expect(readClaimedBatchesForUser(88)).toEqual([]);
+
+    // 4. 混合条目 + 自定义标签分片因条目触发 400 被拒时：仅隔离坏条目，重规划后独立提交自定义标签落库！
+    window.sessionStorage.clear();
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_bad_400_item",
+      promptText: "触发服务端400的条目",
+      sparkText: "触发服务端400的条目",
+      isVerbatim: false,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T14:05:00Z",
+    });
+    setGuestUnclaimedCustomTags(["赛博唢呐"]);
+    claimGuestUnclaimedForUser(88);
+
+    const mix400Payloads: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async (_input, init) => {
+        mix400Payloads.push(JSON.parse(String(init?.body)));
+        return new Response(
+          JSON.stringify({
+            error: "invalid_payload",
+            message: "条目校验未通过",
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      })
+      .mockImplementationOnce(async (_input, init) => {
+        mix400Payloads.push(JSON.parse(String(init?.body)));
+        return new Response(
+          JSON.stringify({
+            results: [],
+            acceptedCustomTags: ["赛博唢呐"],
+            overflowCustomTags: [],
+            customTags: ["赛博唢呐"],
+            prevHeadSortTs: "200",
+            headSortTs: "200",
+            listRevision: 3,
+            clearEpoch: 2,
+            totalCount: 0,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      });
+
+    const mix400Res = await drainClaimedGuestBatchesForUser({
+      userId: 88,
+      currentClearEpoch: 2,
+      initialHeadSortTs: "200",
+      csrfOptions: { csrfToken: "csrf-88" },
+    });
+    expect(mix400Payloads).toHaveLength(2);
+    expect(mix400Payloads[1]).toMatchObject({
+      items: [],
+      customTags: ["赛博唢呐"],
+    });
+    expect(mix400Res.latestCustomTags).toEqual(["赛博唢呐"]);
+    expect(readUserUnsyncedDrafts(88).map((d) => d.entryKey)).toEqual([
+      "spark_bad_400_item",
+    ]);
   });
 });

@@ -42,6 +42,7 @@ import {
 import {
   EXPLICIT_LOGOUT_EVENT,
   SINGLE_REQUEST_HARD_MAX_BYTES,
+  applyIsolatedGuestDraftEntries,
   claimGuestUnclaimedForUser,
   clearAllRandomSparkRecords,
   clearGuestUnclaimedItemsOnly,
@@ -180,9 +181,41 @@ export default function CreationRandom() {
   const clearEpochRef = useRef<number | null>(null);
   const consumedHeadSortTsRef = useRef<string>("0");
   const listRevisionRef = useRef<number>(0);
+  const localClearSeqRef = useRef<number>(0);
+  const clearedUpToEditSeqRef = useRef<number>(-1);
   const locallyDeletedKeysRef = useRef<Set<string>>(new Set());
+  const deletedAtEditSeqRef = useRef<Map<string, number>>(new Map());
   const pendingDeleteKeysRef = useRef<Set<string>>(new Set());
+  const pendingDeleteSnapshotsRef = useRef<
+    Map<
+      string,
+      {
+        readonly serverItem: SparkRecordDto | null;
+        readonly serverIndex: number;
+        readonly unsyncedDraft: PersistedUnsyncedDraft | null;
+      }
+    >
+  >(new Map());
   const pendingClearAllRef = useRef(false);
+  const clearAllSnapshotRef = useRef<{
+    readonly serverHistory: SparkRecordDto[];
+    readonly nextCursor: string | null;
+    readonly totalCount: number;
+    readonly unsyncedDrafts: Map<string, PersistedUnsyncedDraft>;
+    readonly pendingDeleteKeys: Set<string>;
+    readonly locallyDeletedKeys: Set<string>;
+    readonly deletedAtEditSeq: Map<string, number>;
+    readonly pendingDeleteSnapshots: Map<
+      string,
+      {
+        readonly serverItem: SparkRecordDto | null;
+        readonly serverIndex: number;
+        readonly unsyncedDraft: PersistedUnsyncedDraft | null;
+      }
+    >;
+  } | null>(null);
+  const activeReadAbortsRef = useRef<Set<AbortController>>(new Set());
+  const listReadChainRef = useRef<Promise<void>>(Promise.resolve());
   const pendingTagOpsRef = useRef<
     Array<{ readonly action: "add" | "remove"; readonly tag: string }>
   >([]);
@@ -243,6 +276,8 @@ export default function CreationRandom() {
   nextCursorRef.current = nextCursor;
 
   const [totalCount, setTotalCount] = useState(0);
+  const totalCountRef = useRef(0);
+  totalCountRef.current = totalCount;
   const [historyLoading, setHistoryLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshingDelta, setRefreshingDelta] = useState(false);
@@ -303,8 +338,25 @@ export default function CreationRandom() {
     listReadGenRef.current += 1;
     readAbortRef.current?.abort();
     readAbortRef.current = null;
+    for (const ctrl of activeReadAbortsRef.current) {
+      ctrl.abort();
+    }
+    activeReadAbortsRef.current.clear();
+    listReadChainRef.current = Promise.resolve();
     setLoadingMore(false);
   }, []);
+
+  const enqueueSerializedListRead = useCallback(
+    <T,>(task: () => Promise<T>): Promise<T> => {
+      const run = listReadChainRef.current.then(task, task);
+      listReadChainRef.current = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+    [],
+  );
 
   const cancelInFlightDraw = useCallback(() => {
     drawSeqRef.current += 1;
@@ -370,6 +422,11 @@ export default function CreationRandom() {
       syncAbortRef.current = null;
       readAbortRef.current?.abort();
       readAbortRef.current = null;
+      for (const ctrl of activeReadAbortsRef.current) {
+        ctrl.abort();
+      }
+      activeReadAbortsRef.current.clear();
+      listReadChainRef.current = Promise.resolve();
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -425,20 +482,38 @@ export default function CreationRandom() {
     (
       resp: Awaited<ReturnType<typeof fetchRandomSparkState>>,
       options: { readonly isDeltaOnlyLimitZero: boolean },
-    ) => {
+    ): "applied" | "ignored" | "stale_head" => {
       if (pendingClearAllRef.current) {
-        return;
+        return "ignored";
       }
       const prevEpoch = clearEpochRef.current;
       if (prevEpoch !== null && resp.clearEpoch < prevEpoch) {
         // 拒绝早于当前已确认清空代次的迟到翻页/刷新响应，防止旧记录复活与水位回退
-        return;
+        return "ignored";
       }
+
+      const sameEpoch = prevEpoch === resp.clearEpoch && !resp.reset;
+      if (sameEpoch) {
+        // 同代次严格单调水位屏障：拒绝晚到的旧快照响应覆盖已消费的删除墓碑或较新版本
+        let isOlderSnapshot = false;
+        try {
+          if (
+            BigInt(resp.headSortTs) < BigInt(consumedHeadSortTsRef.current)
+          ) {
+            isOlderSnapshot = true;
+          }
+        } catch {
+          isOlderSnapshot = resp.listRevision < listRevisionRef.current;
+        }
+        if (isOlderSnapshot) {
+          return "stale_head";
+        }
+      }
+
       if (prevEpoch !== null && resp.clearEpoch > prevEpoch) {
         freezePreClearDraftsOnly(activeUserIdRef.current, resp.clearEpoch);
       }
 
-      const sameEpoch = prevEpoch === resp.clearEpoch && !resp.reset;
       clearEpochRef.current = resp.clearEpoch;
       listRevisionRef.current = sameEpoch
         ? Math.max(listRevisionRef.current, resp.listRevision)
@@ -479,7 +554,7 @@ export default function CreationRandom() {
             computeSparkRecordFingerprint(normalizeSparkRecordFields(it)),
           );
         }
-        return;
+        return "applied";
       }
 
       const deletedDeltaKeys = new Set<string>();
@@ -527,8 +602,9 @@ export default function CreationRandom() {
         nextCursorRef.current = null;
         setNextCursor(null);
       }
+      return "applied";
     },
-    [],
+    [freezePreClearDraftsOnly, reconcileTagPoolWithPendingOps],
   );
 
   const pullTopDeltas = useCallback(
@@ -537,95 +613,125 @@ export default function CreationRandom() {
         return;
       }
       const readGen = listReadGenRef.current;
-      const readCtrl = new AbortController();
-      readAbortRef.current = readCtrl;
-      try {
-        const resp = await fetchAllRandomSparkDeltas(
-          {
-            expectedUserId: uid,
-            limit: 0,
-            knownClearEpoch: clearEpochRef.current,
-            knownHeadTs: consumedHeadSortTsRef.current,
-          },
-          readCtrl.signal,
-        );
+      await enqueueSerializedListRead(async () => {
         if (
+          clearEpochRef.current === null ||
           !isCurrentAccount(gen, uid) ||
-          readGen !== listReadGenRef.current ||
-          readCtrl.signal.aborted
+          readGen !== listReadGenRef.current
         ) {
           return;
         }
-        applyIncrementalStateResponse(resp, { isDeltaOnlyLimitZero: !resp.reset });
-      } catch (err) {
-        if (
-          isAbortLike(err, readCtrl.signal) ||
-          !isCurrentAccount(gen, uid)
-        ) {
-          return;
+        const readCtrl = new AbortController();
+        readAbortRef.current = readCtrl;
+        activeReadAbortsRef.current.add(readCtrl);
+        try {
+          const resp = await fetchAllRandomSparkDeltas(
+            {
+              expectedUserId: uid,
+              limit: 0,
+              knownClearEpoch: clearEpochRef.current,
+              knownHeadTs: consumedHeadSortTsRef.current,
+            },
+            readCtrl.signal,
+          );
+          if (
+            !isCurrentAccount(gen, uid) ||
+            readGen !== listReadGenRef.current ||
+            readCtrl.signal.aborted
+          ) {
+            return;
+          }
+          applyIncrementalStateResponse(resp, {
+            isDeltaOnlyLimitZero: !resp.reset,
+          });
+        } catch (err) {
+          if (
+            isAbortLike(err, readCtrl.signal) ||
+            !isCurrentAccount(gen, uid)
+          ) {
+            return;
+          }
+          if (
+            err instanceof CreationApiError &&
+            (err.status === 401 ||
+              (err.status === 409 && err.code === "account_mismatch"))
+          ) {
+            void refreshViewerSession();
+          }
+        } finally {
+          activeReadAbortsRef.current.delete(readCtrl);
+          if (readAbortRef.current === readCtrl) {
+            readAbortRef.current = null;
+          }
         }
-        if (
-          err instanceof CreationApiError &&
-          (err.status === 401 ||
-            (err.status === 409 && err.code === "account_mismatch"))
-        ) {
-          void refreshViewerSession();
-        }
-      } finally {
-        if (readAbortRef.current === readCtrl) {
-          readAbortRef.current = null;
-        }
-      }
+      });
     },
-    [applyIncrementalStateResponse, isCurrentAccount, refreshViewerSession],
+    [
+      applyIncrementalStateResponse,
+      enqueueSerializedListRead,
+      isCurrentAccount,
+      refreshViewerSession,
+    ],
   );
 
   const resyncFullFirstPage = useCallback(
     async (uid: number, gen: number) => {
       if (!isCurrentAccount(gen, uid)) return;
       const readGen = listReadGenRef.current;
-      const readCtrl = new AbortController();
-      readAbortRef.current = readCtrl;
-      try {
-        const resp = await fetchRandomSparkState(
-          {
-            expectedUserId: uid,
-            limit: PAGE_SIZE,
-          },
-          readCtrl.signal,
-        );
-        if (
-          !isCurrentAccount(gen, uid) ||
-          readGen !== listReadGenRef.current ||
-          readCtrl.signal.aborted
-        ) {
+      await enqueueSerializedListRead(async () => {
+        if (!isCurrentAccount(gen, uid) || readGen !== listReadGenRef.current) {
           return;
         }
-        applyIncrementalStateResponse(
-          { ...resp, reset: true },
-          { isDeltaOnlyLimitZero: false },
-        );
-      } catch (err) {
-        if (
-          isAbortLike(err, readCtrl.signal) ||
-          !isCurrentAccount(gen, uid)
-        ) {
-          return;
+        const readCtrl = new AbortController();
+        readAbortRef.current = readCtrl;
+        activeReadAbortsRef.current.add(readCtrl);
+        try {
+          const resp = await fetchRandomSparkState(
+            {
+              expectedUserId: uid,
+              limit: PAGE_SIZE,
+            },
+            readCtrl.signal,
+          );
+          if (
+            !isCurrentAccount(gen, uid) ||
+            readGen !== listReadGenRef.current ||
+            readCtrl.signal.aborted
+          ) {
+            return;
+          }
+          applyIncrementalStateResponse(
+            { ...resp, reset: true },
+            { isDeltaOnlyLimitZero: false },
+          );
+        } catch (err) {
+          if (
+            isAbortLike(err, readCtrl.signal) ||
+            !isCurrentAccount(gen, uid)
+          ) {
+            return;
+          }
+          if (
+            err instanceof CreationApiError &&
+            (err.status === 401 ||
+              (err.status === 409 && err.code === "account_mismatch"))
+          ) {
+            void refreshViewerSession();
+          }
+        } finally {
+          activeReadAbortsRef.current.delete(readCtrl);
+          if (readAbortRef.current === readCtrl) {
+            readAbortRef.current = null;
+          }
         }
-        if (
-          err instanceof CreationApiError &&
-          (err.status === 401 ||
-            (err.status === 409 && err.code === "account_mismatch"))
-        ) {
-          void refreshViewerSession();
-        }
-      } finally {
-        if (readAbortRef.current === readCtrl) {
-          readAbortRef.current = null;
-        }
-      }
+      });
     },
-    [applyIncrementalStateResponse, isCurrentAccount, refreshViewerSession],
+    [
+      applyIncrementalStateResponse,
+      enqueueSerializedListRead,
+      isCurrentAccount,
+      refreshViewerSession,
+    ],
   );
 
   const freezePreClearDraftsAndResetState = useCallback(
@@ -666,9 +772,8 @@ export default function CreationRandom() {
           while (isCurrentAccount(gen, uid) && clearEpochRef.current !== null) {
             const signal = syncAbortRef.current?.signal;
             const csrfOpts = buildCsrfOptions(uid, signal);
-            const knownEpochBeforeStep: number = clearEpochRef.current;
 
-            // 1. 全量清空优先
+            // 1. 全量清空优先（仅在服务端确认成功后才清理持久化未同步草稿，失败完整回滚快照）
             if (pendingClearAllRef.current) {
               invalidateInFlightListReads();
               try {
@@ -678,9 +783,13 @@ export default function CreationRandom() {
                 );
                 if (!isCurrentAccount(gen, uid)) return;
                 invalidateInFlightListReads();
+                const cutoffSeq = clearedUpToEditSeqRef.current;
+                clearAllSnapshotRef.current = null;
                 pendingClearAllRef.current = false;
                 pendingDeleteKeysRef.current.clear();
                 locallyDeletedKeysRef.current.clear();
+                deletedAtEditSeqRef.current.clear();
+                pendingDeleteSnapshotsRef.current.clear();
                 clearEpochRef.current = resp.clearEpoch;
                 listRevisionRef.current = resp.listRevision;
                 consumedHeadSortTsRef.current = resp.headSortTs;
@@ -689,9 +798,77 @@ export default function CreationRandom() {
                 nextCursorRef.current = null;
                 setNextCursor(null);
                 setTotalCount(0);
+
+                // 仅保留确认清空之后用户新抽取/新微调的草稿，并绑定至新清空代次避免误冻结
+                const postClearMap = new Map<string, PersistedUnsyncedDraft>();
+                for (const [k, d] of unsyncedMapRef.current.entries()) {
+                  if (d.localEditSeq > cutoffSeq) {
+                    postClearMap.set(k, {
+                      ...d,
+                      enqueuedClearEpoch:
+                        d.enqueuedClearEpoch ?? resp.clearEpoch,
+                    });
+                  }
+                }
+                commitUnsyncedMap(uid, postClearMap);
               } catch (err) {
-                if (isAbortLike(err) || !isCurrentAccount(gen, uid)) return;
+                if (isAbortLike(err, signal) || !isCurrentAccount(gen, uid)) {
+                  return;
+                }
+                const snap = clearAllSnapshotRef.current;
+                const cutoffSeq = clearedUpToEditSeqRef.current;
+                clearAllSnapshotRef.current = null;
                 pendingClearAllRef.current = false;
+                clearedUpToEditSeqRef.current = -1;
+
+                if (snap) {
+                  pendingDeleteKeysRef.current = new Set(
+                    snap.pendingDeleteKeys,
+                  );
+                  locallyDeletedKeysRef.current = new Set(
+                    snap.locallyDeletedKeys,
+                  );
+                  deletedAtEditSeqRef.current = new Map(snap.deletedAtEditSeq);
+                  pendingDeleteSnapshotsRef.current = new Map(
+                    snap.pendingDeleteSnapshots,
+                  );
+                  serverHistoryRef.current = snap.serverHistory;
+                  setServerHistory(snap.serverHistory);
+                  nextCursorRef.current = snap.nextCursor;
+                  setNextCursor(snap.nextCursor);
+                  setTotalCount(snap.totalCount);
+
+                  const restoredDrafts = new Map<
+                    string,
+                    PersistedUnsyncedDraft
+                  >();
+                  for (const [k, d] of snap.unsyncedDrafts.entries()) {
+                    restoredDrafts.set(
+                      k,
+                      d.syncState === "saving"
+                        ? {
+                            ...d,
+                            syncState: "failed",
+                            errorMessage:
+                              d.errorMessage || "同步未完成，可点击重试同步。",
+                          }
+                        : d,
+                    );
+                  }
+                  for (const [k, d] of unsyncedMapRef.current.entries()) {
+                    if (d.localEditSeq > cutoffSeq) {
+                      restoredDrafts.set(k, {
+                        ...d,
+                        enqueuedClearEpoch:
+                          d.enqueuedClearEpoch ?? clearEpochRef.current,
+                      });
+                    }
+                  }
+                  commitUnsyncedMap(uid, restoredDrafts);
+                } else {
+                  needsFullResetFetch = true;
+                }
+
                 if (
                   err instanceof CreationApiError &&
                   (err.status === 401 ||
@@ -712,10 +889,10 @@ export default function CreationRandom() {
               continue;
             }
 
-            // 2. 单条删除
-            const firstDelKey = pendingDeleteKeysRef.current.values().next().value as
-              | string
-              | undefined;
+            // 2. 单条删除（失败时精确回滚乐观移除的记录、计数与草稿）
+            const firstDelKey = pendingDeleteKeysRef.current
+              .values()
+              .next().value as string | undefined;
             if (firstDelKey) {
               try {
                 const resp = await deleteRandomSparkRecord(
@@ -724,11 +901,23 @@ export default function CreationRandom() {
                 );
                 if (!isCurrentAccount(gen, uid)) return;
                 pendingDeleteKeysRef.current.delete(firstDelKey);
-                listRevisionRef.current = resp.listRevision;
-                if (resp.clearEpoch !== knownEpochBeforeStep) {
+                pendingDeleteSnapshotsRef.current.delete(firstDelKey);
+                if (pendingClearAllRef.current || clearEpochRef.current === null) {
+                  continue;
+                }
+                const curEpoch = clearEpochRef.current;
+                if (resp.clearEpoch < curEpoch) {
+                  continue;
+                }
+                if (resp.clearEpoch > curEpoch) {
+                  listRevisionRef.current = resp.listRevision;
                   freezePreClearDraftsAndResetState(uid, resp.clearEpoch);
                   needsFullResetFetch = true;
                 } else {
+                  listRevisionRef.current = Math.max(
+                    listRevisionRef.current,
+                    resp.listRevision,
+                  );
                   if (resp.prevHeadSortTs === consumedHeadSortTsRef.current) {
                     consumedHeadSortTsRef.current = resp.headSortTs;
                   } else {
@@ -739,7 +928,12 @@ export default function CreationRandom() {
                   );
                   serverHistoryRef.current = nextSrv;
                   setServerHistory(nextSrv);
-                  setTotalCount(resp.totalCount);
+                  setTotalCount(
+                    Math.max(
+                      0,
+                      resp.totalCount - pendingDeleteKeysRef.current.size,
+                    ),
+                  );
                   if (
                     nextSrv.length === 0 &&
                     resp.totalCount > 0 &&
@@ -749,9 +943,55 @@ export default function CreationRandom() {
                   }
                 }
               } catch (err) {
-                if (isAbortLike(err) || !isCurrentAccount(gen, uid)) return;
+                if (isAbortLike(err, signal) || !isCurrentAccount(gen, uid)) {
+                  return;
+                }
                 pendingDeleteKeysRef.current.delete(firstDelKey);
                 locallyDeletedKeysRef.current.delete(firstDelKey);
+                deletedAtEditSeqRef.current.delete(firstDelKey);
+                const snap = pendingDeleteSnapshotsRef.current.get(firstDelKey);
+                pendingDeleteSnapshotsRef.current.delete(firstDelKey);
+
+                if (!pendingClearAllRef.current && snap) {
+                  if (
+                    snap.serverItem &&
+                    !serverHistoryRef.current.some(
+                      (it) => it.entryKey === firstDelKey,
+                    )
+                  ) {
+                    const insertAt = Math.min(
+                      Math.max(0, snap.serverIndex),
+                      serverHistoryRef.current.length,
+                    );
+                    const restoredSrv = [...serverHistoryRef.current];
+                    restoredSrv.splice(insertAt, 0, snap.serverItem);
+                    serverHistoryRef.current = restoredSrv;
+                    setServerHistory(restoredSrv);
+                    setTotalCount((prev) =>
+                      Math.max(prev + 1, restoredSrv.length),
+                    );
+                  }
+                  if (
+                    snap.unsyncedDraft &&
+                    !unsyncedMapRef.current.has(firstDelKey)
+                  ) {
+                    const restoredMap = new Map(unsyncedMapRef.current);
+                    restoredMap.set(
+                      firstDelKey,
+                      snap.unsyncedDraft.syncState === "saving"
+                        ? {
+                            ...snap.unsyncedDraft,
+                            syncState: "failed",
+                            errorMessage:
+                              snap.unsyncedDraft.errorMessage ||
+                              "删除未完成，草稿已保留在本地。",
+                          }
+                        : snap.unsyncedDraft,
+                    );
+                    commitUnsyncedMap(uid, restoredMap);
+                  }
+                }
+
                 if (
                   err instanceof CreationApiError &&
                   (err.status === 401 ||
@@ -764,9 +1004,8 @@ export default function CreationRandom() {
                     text:
                       err instanceof Error && err.message
                         ? err.message
-                        : "删除记录失败，请刷新后重试。",
+                        : "删除记录失败，已恢复原记录。",
                   });
-                  needsTopDeltaPull = true;
                 }
                 break;
               }
@@ -789,58 +1028,121 @@ export default function CreationRandom() {
                     !signal?.aborted && isCurrentAccount(gen, uid),
                   onIsolateItems: (
                     entries: readonly IsolatedGuestDraftEntry[],
+                    isolateClearEpoch: number,
                   ) => {
                     if (signal?.aborted || !isCurrentAccount(gen, uid)) {
                       return false;
                     }
-                    const nextMap = new Map(unsyncedMapRef.current);
-                    for (const entry of entries) {
-                      localEditSeqRef.current += 1;
-                      nextMap.set(entry.item.entryKey, {
-                        entryKey: entry.item.entryKey,
-                        baseRev: 0,
-                        editChainId: `chain_${entry.item.entryKey}`,
-                        localEditSeq: localEditSeqRef.current,
-                        promptText: entry.item.promptText,
-                        sparkText: entry.item.sparkText,
-                        isVerbatim: entry.item.isVerbatim,
-                        tags: entry.item.tags,
-                        sourceMeta: entry.item.sourceMeta,
-                        updatedAt: entry.item.updatedAt,
-                        syncState: "failed",
-                        staleClearEpoch: entry.staleClearEpoch,
-                        enqueuedClearEpoch: clearEpochRef.current,
-                        errorMessage: entry.errorMessage,
-                      });
-                    }
+                    const nextMap = applyIsolatedGuestDraftEntries({
+                      currentMap: unsyncedMapRef.current,
+                      entries,
+                      nextLocalEditSeq: () => {
+                        localEditSeqRef.current += 1;
+                        return localEditSeqRef.current;
+                      },
+                      activeClearEpoch: isolateClearEpoch,
+                      skipEntryKey: (k) =>
+                        locallyDeletedKeysRef.current.has(k),
+                    });
                     return commitUnsyncedMap(uid, nextMap);
                   },
                 });
                 if (!isCurrentAccount(gen, uid)) return;
 
-                if (drainRes.latestClearEpoch !== knownEpochBeforeStep) {
+                if (drainRes.latestCustomTags !== null) {
+                  confirmedServerTagsRef.current = drainRes.latestCustomTags;
+                  const overlaid = reconcileTagPoolWithPendingOps(
+                    drainRes.latestCustomTags,
+                  );
+                  customTagPoolRef.current = overlaid;
+                  setCustomTagPool(overlaid);
+                }
+                if (drainRes.overflowCustomTags.length > 0) {
+                  showToast({
+                    tone: "info",
+                    text: `常用自定义标签已达 200 个上限，${drainRes.overflowCustomTags.length} 个溢出标签未并入云端。`,
+                  });
+                }
+
+                if (
+                  pendingClearAllRef.current ||
+                  clearEpochRef.current === null
+                ) {
+                  continue;
+                }
+
+                const curEpochAfterDrain = clearEpochRef.current;
+                if (drainRes.latestClearEpoch < curEpochAfterDrain) {
+                  // 并发读路径已推进到更新的 clearEpoch：绝不回退代次或水位，将迟到旧代次条目转入冻结草稿待用户确认
+                  if (drainRes.appliedItems.length > 0) {
+                    const lateEntries: IsolatedGuestDraftEntry[] =
+                      drainRes.appliedItems.map((it) => ({
+                        item: {
+                          entryKey: it.entryKey,
+                          promptText: it.promptText,
+                          sparkText: it.sparkText,
+                          isVerbatim: it.isVerbatim,
+                          tags: it.tags,
+                          sourceMeta: it.sourceMeta,
+                          updatedAt: it.updatedAt,
+                        },
+                        staleClearEpoch: true,
+                        errorMessage:
+                          "合并期间历史曾被清空，如需保留请点击重试同步。",
+                      }));
+                    const frozenMap = applyIsolatedGuestDraftEntries({
+                      currentMap: unsyncedMapRef.current,
+                      entries: lateEntries,
+                      nextLocalEditSeq: () => {
+                        localEditSeqRef.current += 1;
+                        return localEditSeqRef.current;
+                      },
+                      activeClearEpoch: curEpochAfterDrain,
+                      skipEntryKey: (k) =>
+                        locallyDeletedKeysRef.current.has(k),
+                    });
+                    commitUnsyncedMap(uid, frozenMap);
+                  }
+                } else if (drainRes.latestClearEpoch > curEpochAfterDrain) {
                   freezePreClearDraftsAndResetState(
                     uid,
                     drainRes.latestClearEpoch,
                   );
                   needsFullResetFetch = true;
                 } else {
-                  clearEpochRef.current = drainRes.latestClearEpoch;
                   if (drainRes.latestListRevision !== null) {
-                    listRevisionRef.current = drainRes.latestListRevision;
+                    listRevisionRef.current = Math.max(
+                      listRevisionRef.current,
+                      drainRes.latestListRevision,
+                    );
                   }
                   if (drainRes.latestTotalCount !== null) {
                     setTotalCount(drainRes.latestTotalCount);
                   }
                   if (drainRes.latestHeadSortTs !== null) {
                     if (drainRes.allStepsContiguousFromHead(initHead)) {
-                      consumedHeadSortTsRef.current = drainRes.latestHeadSortTs;
+                      try {
+                        if (
+                          BigInt(drainRes.latestHeadSortTs) >=
+                          BigInt(consumedHeadSortTsRef.current)
+                        ) {
+                          consumedHeadSortTsRef.current =
+                            drainRes.latestHeadSortTs;
+                        }
+                      } catch {
+                        consumedHeadSortTsRef.current =
+                          drainRes.latestHeadSortTs;
+                      }
                     } else {
                       needsTopDeltaPull = true;
                     }
                   }
                   if (drainRes.appliedItems.length > 0) {
-                    const newestFirst = [...drainRes.appliedItems].reverse();
+                    const newestFirst = [...drainRes.appliedItems]
+                      .reverse()
+                      .filter(
+                        (it) => !locallyDeletedKeysRef.current.has(it.entryKey),
+                      );
                     const appliedKeys = new Set(
                       newestFirst.map((i) => i.entryKey),
                     );
@@ -884,20 +1186,6 @@ export default function CreationRandom() {
                       }
                     }
                   }
-                }
-                if (drainRes.latestCustomTags !== null) {
-                  confirmedServerTagsRef.current = drainRes.latestCustomTags;
-                  const overlaid = reconcileTagPoolWithPendingOps(
-                    drainRes.latestCustomTags,
-                  );
-                  customTagPoolRef.current = overlaid;
-                  setCustomTagPool(overlaid);
-                }
-                if (drainRes.overflowCustomTags.length > 0) {
-                  showToast({
-                    tone: "info",
-                    text: `常用自定义标签已达 200 个上限，${drainRes.overflowCustomTags.length} 个溢出标签未并入云端。`,
-                  });
                 }
               } catch (err) {
                 if (isAbortLike(err, signal) || !isCurrentAccount(gen, uid)) {
@@ -1070,6 +1358,7 @@ export default function CreationRandom() {
               new Set([...(draft.sentFingerprints ?? []), sentFp]),
             ).slice(-8);
 
+            const clearSeqAtSend = localClearSeqRef.current;
             const savingDraft: PersistedUnsyncedDraft = {
               ...draft,
               baseRev: effectiveBaseRev,
@@ -1098,14 +1387,103 @@ export default function CreationRandom() {
               );
               if (!isCurrentAccount(gen, uid)) return;
 
-              listRevisionRef.current = resp.listRevision;
-              if (resp.clearEpoch !== knownEpochBeforeStep) {
+              const wasLocallyCleared =
+                pendingClearAllRef.current ||
+                localClearSeqRef.current !== clearSeqAtSend ||
+                draft.localEditSeq <= clearedUpToEditSeqRef.current;
+              const deletedSeq = deletedAtEditSeqRef.current.get(
+                draft.entryKey,
+              );
+              const wasLocallyDeleted =
+                locallyDeletedKeysRef.current.has(draft.entryKey) ||
+                (deletedSeq !== undefined && deletedSeq >= draft.localEditSeq);
+
+              if (wasLocallyCleared) {
+                const resItemCleared = resp.results[0];
+                if (
+                  clearAllSnapshotRef.current &&
+                  resItemCleared?.item &&
+                  (resItemCleared.outcome === "applied" ||
+                    resItemCleared.outcome === "unchanged")
+                ) {
+                  const snap = clearAllSnapshotRef.current;
+                  const nextSnapDrafts = new Map(snap.unsyncedDrafts);
+                  nextSnapDrafts.delete(draft.entryKey);
+                  const savedItem = resItemCleared.item;
+                  const nextSnapSrv = [
+                    savedItem,
+                    ...snap.serverHistory.filter(
+                      (it) => it.entryKey !== savedItem.entryKey,
+                    ),
+                  ];
+                  clearAllSnapshotRef.current = {
+                    ...snap,
+                    unsyncedDrafts: nextSnapDrafts,
+                    serverHistory: nextSnapSrv,
+                    totalCount: Math.max(snap.totalCount, nextSnapSrv.length),
+                  };
+                }
+                const cleanMap = new Map(unsyncedMapRef.current);
+                const latestInMem = cleanMap.get(draft.entryKey);
+                if (
+                  latestInMem &&
+                  latestInMem.localEditSeq <= clearedUpToEditSeqRef.current
+                ) {
+                  cleanMap.delete(draft.entryKey);
+                  if (!pendingClearAllRef.current) {
+                    commitUnsyncedMap(uid, cleanMap);
+                  } else {
+                    unsyncedMapRef.current = cleanMap;
+                    setUnsyncedList(
+                      Array.from(cleanMap.values()).sort(
+                        (a, b) => b.localEditSeq - a.localEditSeq,
+                      ),
+                    );
+                  }
+                }
+                break;
+              }
+
+              const curEpochAfterSave = clearEpochRef.current;
+              if (
+                curEpochAfterSave === null ||
+                resp.clearEpoch < curEpochAfterSave
+              ) {
+                // 并发读路径已推进到更新的 clearEpoch：严格丢弃旧代次写响应，绝不回退代次或删除已冻结草稿
+                if (!wasLocallyDeleted && curEpochAfterSave !== null) {
+                  const staleKeepMap = new Map(unsyncedMapRef.current);
+                  const latest = staleKeepMap.get(draft.entryKey);
+                  if (
+                    latest &&
+                    (latest.enqueuedClearEpoch !== curEpochAfterSave ||
+                      latest.localEditSeq === draft.localEditSeq)
+                  ) {
+                    staleKeepMap.set(draft.entryKey, {
+                      ...latest,
+                      baseRev: 0,
+                      syncState: "failed",
+                      staleClearEpoch: true,
+                      errorMessage:
+                        latest.errorMessage ||
+                        "历史记录已在其他窗口清空，如需保留此草稿请点击重试同步。",
+                    });
+                    commitUnsyncedMap(uid, staleKeepMap);
+                  }
+                }
+                continue;
+              }
+
+              if (resp.clearEpoch > curEpochAfterSave) {
+                listRevisionRef.current = resp.listRevision;
                 freezePreClearDraftsAndResetState(uid, resp.clearEpoch);
                 needsFullResetFetch = true;
                 break;
               }
-              clearEpochRef.current = resp.clearEpoch;
-              setTotalCount(resp.totalCount);
+
+              listRevisionRef.current = Math.max(
+                listRevisionRef.current,
+                resp.listRevision,
+              );
               if (resp.prevHeadSortTs === consumedHeadSortTsRef.current) {
                 consumedHeadSortTsRef.current = resp.headSortTs;
               } else {
@@ -1116,11 +1494,39 @@ export default function CreationRandom() {
               const afterMap = new Map(unsyncedMapRef.current);
               const latestLocal = afterMap.get(draft.entryKey);
 
-              if (locallyDeletedKeysRef.current.has(draft.entryKey)) {
-                afterMap.delete(draft.entryKey);
-                commitUnsyncedMap(uid, afterMap);
+              if (wasLocallyDeleted) {
+                if (
+                  resItem?.item &&
+                  pendingDeleteSnapshotsRef.current.has(draft.entryKey)
+                ) {
+                  const prevSnap = pendingDeleteSnapshotsRef.current.get(
+                    draft.entryKey,
+                  )!;
+                  if (prevSnap.serverItem === null) {
+                    pendingDeleteSnapshotsRef.current.set(draft.entryKey, {
+                      serverItem: resItem.item,
+                      serverIndex: 0,
+                      unsyncedDraft: null,
+                    });
+                  }
+                }
+                if (
+                  !latestLocal ||
+                  latestLocal.localEditSeq <=
+                    (deletedSeq ?? draft.localEditSeq)
+                ) {
+                  afterMap.delete(draft.entryKey);
+                  commitUnsyncedMap(uid, afterMap);
+                }
                 continue;
               }
+
+              setTotalCount(
+                Math.max(
+                  0,
+                  resp.totalCount - pendingDeleteKeysRef.current.size,
+                ),
+              );
 
               if (
                 resItem &&
@@ -1259,18 +1665,121 @@ export default function CreationRandom() {
               afterMap.delete(draft.entryKey);
               commitUnsyncedMap(uid, afterMap);
             } catch (err) {
-              if (isAbortLike(err) || !isCurrentAccount(gen, uid)) return;
+              if (isAbortLike(err, signal) || !isCurrentAccount(gen, uid)) {
+                return;
+              }
+
+              const wasLocallyCleared =
+                pendingClearAllRef.current ||
+                localClearSeqRef.current !== clearSeqAtSend ||
+                draft.localEditSeq <= clearedUpToEditSeqRef.current;
+              const deletedSeq = deletedAtEditSeqRef.current.get(
+                draft.entryKey,
+              );
+              const wasLocallyDeleted =
+                locallyDeletedKeysRef.current.has(draft.entryKey) ||
+                (deletedSeq !== undefined && deletedSeq >= draft.localEditSeq);
+
+              const errMsg =
+                err instanceof Error && err.message
+                  ? err.message
+                  : "同步失败，请点击重试同步。";
+
+              if (wasLocallyCleared) {
+                // 清空期间失败的在途保存：绝不重新写回已被用户清空的草稿（仅同步更新快照供清空本身失败时回滚）
+                if (clearAllSnapshotRef.current?.unsyncedDrafts.has(draft.entryKey)) {
+                  const snap = clearAllSnapshotRef.current;
+                  const nextSnapDrafts = new Map(snap.unsyncedDrafts);
+                  nextSnapDrafts.set(draft.entryKey, {
+                    ...savingDraft,
+                    syncState: "failed",
+                    errorMessage: errMsg,
+                  });
+                  clearAllSnapshotRef.current = {
+                    ...snap,
+                    unsyncedDrafts: nextSnapDrafts,
+                  };
+                }
+                const cleanMap = new Map(unsyncedMapRef.current);
+                const latestInMem = cleanMap.get(draft.entryKey);
+                if (
+                  latestInMem &&
+                  latestInMem.localEditSeq <= clearedUpToEditSeqRef.current
+                ) {
+                  cleanMap.delete(draft.entryKey);
+                  if (!pendingClearAllRef.current) {
+                    commitUnsyncedMap(uid, cleanMap);
+                  } else {
+                    unsyncedMapRef.current = cleanMap;
+                    setUnsyncedList(
+                      Array.from(cleanMap.values()).sort(
+                        (a, b) => b.localEditSeq - a.localEditSeq,
+                      ),
+                    );
+                  }
+                }
+                if (
+                  err instanceof CreationApiError &&
+                  (err.status === 401 ||
+                    (err.status === 409 && err.code === "account_mismatch"))
+                ) {
+                  void refreshViewerSession();
+                }
+                break;
+              }
+
+              if (wasLocallyDeleted) {
+                // 单删期间失败的在途保存：绝不将用户已删草稿重新写回 user-unsynced
+                if (pendingDeleteSnapshotsRef.current.has(draft.entryKey)) {
+                  const prevSnap = pendingDeleteSnapshotsRef.current.get(
+                    draft.entryKey,
+                  )!;
+                  if (prevSnap.unsyncedDraft !== null) {
+                    pendingDeleteSnapshotsRef.current.set(draft.entryKey, {
+                      ...prevSnap,
+                      unsyncedDraft: {
+                        ...savingDraft,
+                        syncState: "failed",
+                        errorMessage: errMsg,
+                      },
+                    });
+                  }
+                }
+                const cleanMap = new Map(unsyncedMapRef.current);
+                const latestInMem = cleanMap.get(draft.entryKey);
+                if (
+                  latestInMem &&
+                  latestInMem.localEditSeq <= (deletedSeq ?? draft.localEditSeq)
+                ) {
+                  cleanMap.delete(draft.entryKey);
+                  commitUnsyncedMap(uid, cleanMap);
+                }
+                if (
+                  err instanceof CreationApiError &&
+                  (err.status === 401 ||
+                    (err.status === 409 && err.code === "account_mismatch"))
+                ) {
+                  void refreshViewerSession();
+                  break;
+                }
+                continue;
+              }
 
               if (
                 err instanceof CreationApiError &&
                 err.status === 409 &&
                 err.code === "stale_clear_epoch"
               ) {
-                const fallbackEpoch: number = (clearEpochRef.current ?? 0) + 1;
-                const nextEpoch: number =
-                  err.details?.clearEpoch ?? fallbackEpoch;
+                const curKnown = clearEpochRef.current ?? 0;
+                const nextEpoch = Math.max(
+                  curKnown,
+                  err.details?.clearEpoch ?? curKnown + 1,
+                );
                 if (err.details?.listRevision !== undefined) {
-                  listRevisionRef.current = err.details.listRevision;
+                  listRevisionRef.current = Math.max(
+                    listRevisionRef.current,
+                    err.details.listRevision,
+                  );
                 }
                 freezePreClearDraftsAndResetState(uid, nextEpoch);
                 needsFullResetFetch = true;
@@ -1286,10 +1795,7 @@ export default function CreationRandom() {
               failMap.set(draft.entryKey, {
                 ...curDraft,
                 syncState: "failed",
-                errorMessage:
-                  err instanceof Error && err.message
-                    ? err.message
-                    : "同步失败，请点击重试同步。",
+                errorMessage: errMsg,
               });
               commitUnsyncedMap(uid, failMap);
 
@@ -1356,6 +1862,7 @@ export default function CreationRandom() {
           maxSeq = d.localEditSeq;
         }
       }
+      const maxRestoredSeqBeforeFetch = maxSeq;
       localEditSeqRef.current = maxSeq;
       unsyncedMapRef.current = restoredMap;
       setUnsyncedList(
@@ -1376,11 +1883,18 @@ export default function CreationRandom() {
         clearEpochRef.current = resp.clearEpoch;
         listRevisionRef.current = resp.listRevision;
         consumedHeadSortTsRef.current = resp.headSortTs;
-        serverHistoryRef.current = resp.items;
-        setServerHistory(resp.items);
-        nextCursorRef.current = resp.nextCursor;
-        setNextCursor(resp.nextCursor);
-        setTotalCount(resp.totalCount);
+        if (!pendingClearAllRef.current) {
+          const filteredInitial = resp.items.filter(
+            (it) => !locallyDeletedKeysRef.current.has(it.entryKey),
+          );
+          serverHistoryRef.current = filteredInitial;
+          setServerHistory(filteredInitial);
+          nextCursorRef.current = resp.nextCursor;
+          setNextCursor(resp.nextCursor);
+          setTotalCount(
+            Math.max(0, resp.totalCount - pendingDeleteKeysRef.current.size),
+          );
+        }
         const tags = resp.customTags ?? [];
         confirmedServerTagsRef.current = tags;
         const overlaid = reconcileTagPoolWithPendingOps(tags);
@@ -1399,13 +1913,54 @@ export default function CreationRandom() {
           resp.items.map((i) => i.sparkText),
         );
 
-        // 校验刷新前在途草稿是否跨越了其他窗口的 clearEpoch
+        // 合并持久化草稿与首屏请求期间仅保留在内存的新草稿（应对 Storage.setItem 配额异常场景）
         const epochChecked = readUserUnsyncedDrafts(uid, resp.clearEpoch);
         const checkedMap = new Map<string, PersistedUnsyncedDraft>();
         for (const d of epochChecked) {
-          checkedMap.set(d.entryKey, d);
+          if (!locallyDeletedKeysRef.current.has(d.entryKey)) {
+            checkedMap.set(d.entryKey, d);
+          }
         }
-        commitUnsyncedMap(uid, checkedMap);
+        for (const memDraft of unsyncedMapRef.current.values()) {
+          if (locallyDeletedKeysRef.current.has(memDraft.entryKey)) {
+            continue;
+          }
+          const diskDraft = checkedMap.get(memDraft.entryKey);
+          if (!diskDraft || memDraft.localEditSeq >= diskDraft.localEditSeq) {
+            const createdDuringFetch =
+              memDraft.localEditSeq > maxRestoredSeqBeforeFetch;
+            if (createdDuringFetch) {
+              checkedMap.set(memDraft.entryKey, {
+                ...memDraft,
+                enqueuedClearEpoch: pendingClearAllRef.current
+                  ? null
+                  : (memDraft.enqueuedClearEpoch ?? resp.clearEpoch),
+              });
+            } else if (
+              memDraft.syncState === "pending" &&
+              ((memDraft.dispatchedClearEpoch !== null &&
+                memDraft.dispatchedClearEpoch !== undefined &&
+                memDraft.dispatchedClearEpoch !== resp.clearEpoch) ||
+                (memDraft.enqueuedClearEpoch !== null &&
+                  memDraft.enqueuedClearEpoch !== undefined &&
+                  memDraft.enqueuedClearEpoch !== resp.clearEpoch))
+            ) {
+              checkedMap.set(memDraft.entryKey, {
+                ...memDraft,
+                syncState: "failed",
+                staleClearEpoch: true,
+                errorMessage:
+                  memDraft.errorMessage ||
+                  "同步期间历史曾被清空，如需保留请点击重试同步。",
+              });
+            } else {
+              checkedMap.set(memDraft.entryKey, memDraft);
+            }
+          }
+        }
+        if (!pendingClearAllRef.current) {
+          commitUnsyncedMap(uid, checkedMap);
+        }
 
         void runSerialSyncQueue(uid, gen);
       } catch (err) {
@@ -1467,10 +2022,14 @@ export default function CreationRandom() {
       syncLoopRunningRef.current = false;
       syncLoopNeedsRerunRef.current = false;
       pendingClearAllRef.current = false;
+      clearAllSnapshotRef.current = null;
+      clearedUpToEditSeqRef.current = -1;
       pendingDeleteKeysRef.current.clear();
+      pendingDeleteSnapshotsRef.current.clear();
       pendingTagOpsRef.current = [];
       confirmedServerTagsRef.current = [];
       locallyDeletedKeysRef.current.clear();
+      deletedAtEditSeqRef.current.clear();
       confirmedRevByChainRef.current.clear();
       lastSavedFingerprintByKeyRef.current.clear();
       clearEpochRef.current = null;
@@ -1545,10 +2104,14 @@ export default function CreationRandom() {
     syncLoopRunningRef.current = false;
     syncLoopNeedsRerunRef.current = false;
     pendingClearAllRef.current = false;
+    clearAllSnapshotRef.current = null;
+    clearedUpToEditSeqRef.current = -1;
     pendingDeleteKeysRef.current.clear();
+    pendingDeleteSnapshotsRef.current.clear();
     pendingTagOpsRef.current = [];
     confirmedServerTagsRef.current = [];
     locallyDeletedKeysRef.current.clear();
+    deletedAtEditSeqRef.current.clear();
     confirmedRevByChainRef.current.clear();
     lastSavedFingerprintByKeyRef.current.clear();
     clearEpochRef.current = null;
@@ -1656,6 +2219,9 @@ export default function CreationRandom() {
       }
 
       locallyDeletedKeysRef.current.delete(params.entryKey);
+      deletedAtEditSeqRef.current.delete(params.entryKey);
+      pendingDeleteKeysRef.current.delete(params.entryKey);
+      pendingDeleteSnapshotsRef.current.delete(params.entryKey);
       localEditSeqRef.current += 1;
       const nextDraft: PersistedUnsyncedDraft = {
         entryKey: params.entryKey,
@@ -1670,7 +2236,9 @@ export default function CreationRandom() {
         updatedAt: new Date().toISOString(),
         syncState: "pending",
         staleClearEpoch: false,
-        enqueuedClearEpoch: clearEpochRef.current,
+        enqueuedClearEpoch: pendingClearAllRef.current
+          ? null
+          : clearEpochRef.current,
         dispatchedClearEpoch: existingDraft?.dispatchedClearEpoch ?? null,
         sentFingerprints:
           existingDraft && existingDraft.editChainId === params.editChainId
@@ -2199,18 +2767,48 @@ export default function CreationRandom() {
         return;
       }
 
-      locallyDeletedKeysRef.current.add(entryKey);
-      pendingDeleteKeysRef.current.add(entryKey);
+      const prevServerIndex = serverHistoryRef.current.findIndex(
+        (it) => it.entryKey === entryKey,
+      );
+      const prevServerItem =
+        prevServerIndex >= 0 ? serverHistoryRef.current[prevServerIndex] : null;
+      const prevUnsyncedDraft = unsyncedMapRef.current.get(entryKey) ?? null;
+
+      const isPurelyLocalNeverSent =
+        prevServerItem === null &&
+        prevUnsyncedDraft !== null &&
+        prevUnsyncedDraft.baseRev === 0 &&
+        prevUnsyncedDraft.syncState !== "saving" &&
+        (prevUnsyncedDraft.sentFingerprints?.length ?? 0) === 0 &&
+        !confirmedRevByChainRef.current.has(prevUnsyncedDraft.editChainId);
 
       const nextMap = new Map(unsyncedMapRef.current);
       nextMap.delete(entryKey);
       commitUnsyncedMap(uid, nextMap);
 
-      const nextSrv = serverHistoryRef.current.filter(
-        (it) => it.entryKey !== entryKey,
-      );
-      serverHistoryRef.current = nextSrv;
-      setServerHistory(nextSrv);
+      if (isPurelyLocalNeverSent) {
+        return;
+      }
+
+      if (!pendingDeleteSnapshotsRef.current.has(entryKey)) {
+        pendingDeleteSnapshotsRef.current.set(entryKey, {
+          serverItem: prevServerItem,
+          serverIndex: prevServerIndex,
+          unsyncedDraft: prevUnsyncedDraft,
+        });
+      }
+      locallyDeletedKeysRef.current.add(entryKey);
+      deletedAtEditSeqRef.current.set(entryKey, localEditSeqRef.current);
+      pendingDeleteKeysRef.current.add(entryKey);
+
+      if (prevServerItem !== null) {
+        const nextSrv = serverHistoryRef.current.filter(
+          (it) => it.entryKey !== entryKey,
+        );
+        serverHistoryRef.current = nextSrv;
+        setServerHistory(nextSrv);
+        setTotalCount((prev) => Math.max(0, prev - 1));
+      }
 
       if (clearEpochRef.current !== null) {
         void runSerialSyncQueue(uid, accountGenRef.current);
@@ -2233,10 +2831,31 @@ export default function CreationRandom() {
     }
 
     invalidateInFlightListReads();
+    localClearSeqRef.current += 1;
+    clearedUpToEditSeqRef.current = localEditSeqRef.current;
+
+    if (clearAllSnapshotRef.current === null) {
+      clearAllSnapshotRef.current = {
+        serverHistory: [...serverHistoryRef.current],
+        nextCursor: nextCursorRef.current,
+        totalCount: totalCountRef.current,
+        unsyncedDrafts: new Map(unsyncedMapRef.current),
+        pendingDeleteKeys: new Set(pendingDeleteKeysRef.current),
+        locallyDeletedKeys: new Set(locallyDeletedKeysRef.current),
+        deletedAtEditSeq: new Map(deletedAtEditSeqRef.current),
+        pendingDeleteSnapshots: new Map(pendingDeleteSnapshotsRef.current),
+      };
+    }
+
     pendingDeleteKeysRef.current.clear();
     locallyDeletedKeysRef.current.clear();
+    deletedAtEditSeqRef.current.clear();
+    pendingDeleteSnapshotsRef.current.clear();
     pendingClearAllRef.current = true;
-    commitUnsyncedMap(uid, new Map());
+
+    // 仅清空内存视图，保留 sessionStorage 中的未同步草稿直至服务端 clearAll 200 确认成功后再物理移除
+    unsyncedMapRef.current = new Map();
+    setUnsyncedList([]);
     serverHistoryRef.current = [];
     setServerHistory([]);
     nextCursorRef.current = null;
@@ -2246,7 +2865,7 @@ export default function CreationRandom() {
     if (clearEpochRef.current !== null) {
       void runSerialSyncQueue(uid, accountGenRef.current);
     }
-  }, [commitUnsyncedMap, invalidateInFlightListReads, runSerialSyncQueue]);
+  }, [invalidateInFlightListReads, runSerialSyncQueue]);
 
   const handleRetryDraft = useCallback(
     (entryKey: string) => {
@@ -2369,10 +2988,10 @@ export default function CreationRandom() {
   const handleLoadMoreHistory = useCallback(async () => {
     const uid = activeUserIdRef.current;
     const gen = accountGenRef.current;
-    const cursor = nextCursorRef.current;
+    const initialCursor = nextCursorRef.current;
     if (
       uid === null ||
-      !cursor ||
+      !initialCursor ||
       loadingMore ||
       clearEpochRef.current === null
     ) {
@@ -2380,60 +2999,109 @@ export default function CreationRandom() {
     }
 
     const readGen = listReadGenRef.current;
-    const readCtrl = new AbortController();
-    readAbortRef.current = readCtrl;
     setLoadingMore(true);
-    try {
-      const resp = await fetchAllRandomSparkDeltas(
-        {
-          expectedUserId: uid,
-          limit: PAGE_SIZE,
-          cursor,
-          knownClearEpoch: clearEpochRef.current,
-          knownHeadTs: consumedHeadSortTsRef.current,
-        },
-        readCtrl.signal,
-      );
+    await enqueueSerializedListRead(async () => {
       if (
         !isCurrentAccount(gen, uid) ||
         readGen !== listReadGenRef.current ||
-        readCtrl.signal.aborted
+        clearEpochRef.current === null
       ) {
+        if (isCurrentAccount(gen, uid)) {
+          setLoadingMore(false);
+        }
         return;
       }
-      applyIncrementalStateResponse(resp, { isDeltaOnlyLimitZero: false });
-    } catch (err) {
-      if (
-        isAbortLike(err, readCtrl.signal) ||
-        !isCurrentAccount(gen, uid)
-      ) {
-        return;
-      }
-      if (
-        err instanceof CreationApiError &&
-        (err.status === 401 ||
-          (err.status === 409 && err.code === "account_mismatch"))
-      ) {
-        void refreshViewerSession();
-      } else {
-        showToast({
-          tone: "error",
-          text:
-            err instanceof Error && err.message
-              ? err.message
-              : "加载更多历史记录失败，请稍后重试。",
-        });
-      }
-    } finally {
-      if (readAbortRef.current === readCtrl) {
-        readAbortRef.current = null;
-      }
-      if (isCurrentAccount(gen, uid)) {
+      const activeCursor = nextCursorRef.current;
+      if (!activeCursor) {
         setLoadingMore(false);
+        return;
       }
-    }
+      const readCtrl = new AbortController();
+      readAbortRef.current = readCtrl;
+      activeReadAbortsRef.current.add(readCtrl);
+      try {
+        let resp = await fetchAllRandomSparkDeltas(
+          {
+            expectedUserId: uid,
+            limit: PAGE_SIZE,
+            cursor: activeCursor,
+            knownClearEpoch: clearEpochRef.current,
+            knownHeadTs: consumedHeadSortTsRef.current,
+          },
+          readCtrl.signal,
+        );
+        if (
+          !isCurrentAccount(gen, uid) ||
+          readGen !== listReadGenRef.current ||
+          readCtrl.signal.aborted
+        ) {
+          return;
+        }
+        const outcome = applyIncrementalStateResponse(resp, {
+          isDeltaOnlyLimitZero: false,
+        });
+        if (
+          outcome === "stale_head" &&
+          clearEpochRef.current !== null &&
+          nextCursorRef.current !== null
+        ) {
+          // 翻页请求期间并发写推进了水位：按最新水位重新拉取向下分页，杜绝过时增量复活已删除记录
+          resp = await fetchAllRandomSparkDeltas(
+            {
+              expectedUserId: uid,
+              limit: PAGE_SIZE,
+              cursor: nextCursorRef.current,
+              knownClearEpoch: clearEpochRef.current,
+              knownHeadTs: consumedHeadSortTsRef.current,
+            },
+            readCtrl.signal,
+          );
+          if (
+            !isCurrentAccount(gen, uid) ||
+            readGen !== listReadGenRef.current ||
+            readCtrl.signal.aborted
+          ) {
+            return;
+          }
+          applyIncrementalStateResponse(resp, {
+            isDeltaOnlyLimitZero: false,
+          });
+        }
+      } catch (err) {
+        if (
+          isAbortLike(err, readCtrl.signal) ||
+          !isCurrentAccount(gen, uid)
+        ) {
+          return;
+        }
+        if (
+          err instanceof CreationApiError &&
+          (err.status === 401 ||
+            (err.status === 409 && err.code === "account_mismatch"))
+        ) {
+          void refreshViewerSession();
+        } else {
+          showToast({
+            tone: "error",
+            text:
+              err instanceof Error && err.message
+                ? err.message
+                : "加载更多历史记录失败，请稍后重试。",
+          });
+        }
+      } finally {
+        activeReadAbortsRef.current.delete(readCtrl);
+        if (readAbortRef.current === readCtrl) {
+          readAbortRef.current = null;
+        }
+        if (isCurrentAccount(gen, uid)) {
+          setLoadingMore(false);
+        }
+      }
+    });
   }, [
     applyIncrementalStateResponse,
+    enqueueSerializedListRead,
     isCurrentAccount,
     loadingMore,
     refreshViewerSession,

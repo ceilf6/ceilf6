@@ -9,6 +9,7 @@ import {
   MAX_CUSTOM_TAGS_POOL,
   MAX_PROMPT_SAVE_CHARS,
   codePointLength,
+  computeSparkRecordFingerprint,
   isPresetInspirationTag,
   isValidInspirationSourceId,
   normalizeSourceMetaForSave,
@@ -985,9 +986,86 @@ export interface DrainClaimedBatchesResult {
   readonly latestTotalCount: number | null;
 }
 
+export function applyIsolatedGuestDraftEntries(params: {
+  readonly currentMap: ReadonlyMap<string, PersistedUnsyncedDraft>;
+  readonly entries: readonly IsolatedGuestDraftEntry[];
+  readonly nextLocalEditSeq: () => number;
+  readonly activeClearEpoch: number | null;
+  readonly skipEntryKey?: (entryKey: string) => boolean;
+}): Map<string, PersistedUnsyncedDraft> {
+  const nextMap = new Map<string, PersistedUnsyncedDraft>(params.currentMap);
+  for (const entry of params.entries) {
+    const key = entry.item.entryKey;
+    if (params.skipEntryKey?.(key)) {
+      continue;
+    }
+    const existing = nextMap.get(key);
+    if (!existing) {
+      nextMap.set(key, {
+        entryKey: key,
+        baseRev: 0,
+        editChainId: `chain_${key}`,
+        localEditSeq: params.nextLocalEditSeq(),
+        promptText: entry.item.promptText,
+        sparkText: entry.item.sparkText,
+        isVerbatim: entry.item.isVerbatim,
+        tags: entry.item.tags,
+        sourceMeta: entry.item.sourceMeta,
+        updatedAt: entry.item.updatedAt,
+        syncState: "failed",
+        staleClearEpoch: entry.staleClearEpoch,
+        enqueuedClearEpoch: params.activeClearEpoch,
+        errorMessage: entry.errorMessage,
+      });
+      continue;
+    }
+
+    const existingFp = computeSparkRecordFingerprint(
+      normalizeSparkRecordFields(existing),
+    );
+    const incomingFp = computeSparkRecordFingerprint(
+      normalizeSparkRecordFields(entry.item),
+    );
+    if (existingFp === incomingFp) {
+      nextMap.set(key, {
+        ...existing,
+        baseRev: entry.staleClearEpoch ? 0 : existing.baseRev,
+        syncState: "failed",
+        staleClearEpoch: entry.staleClearEpoch || existing.staleClearEpoch,
+        errorMessage: entry.errorMessage,
+      });
+      continue;
+    }
+
+    // 同键已存在更新的登录后本地草稿（如合并在途期间用户继续微调并复制）：
+    // 严格保留较新本地内容与 localEditSeq，仅在跨清空代次且草稿早于当前代次时冻结确认状态
+    if (entry.staleClearEpoch) {
+      const alreadyAtActiveEpoch =
+        params.activeClearEpoch !== null &&
+        existing.enqueuedClearEpoch === params.activeClearEpoch;
+      if (alreadyAtActiveEpoch) {
+        nextMap.set(key, {
+          ...existing,
+          baseRev: 0,
+        });
+      } else {
+        nextMap.set(key, {
+          ...existing,
+          baseRev: 0,
+          syncState: "failed",
+          staleClearEpoch: true,
+          errorMessage: entry.errorMessage,
+        });
+      }
+    }
+  }
+  return nextMap;
+}
+
 function defaultPersistIsolatedToUserUnsynced(
   userId: number,
   entries: readonly IsolatedGuestDraftEntry[],
+  activeClearEpoch: number | null,
 ): boolean {
   if (entries.length === 0) return true;
   const existing = readUserUnsyncedDrafts(userId);
@@ -999,25 +1077,16 @@ function defaultPersistIsolatedToUserUnsynced(
       maxSeq = d.localEditSeq;
     }
   }
-  for (const entry of entries) {
-    maxSeq += 1;
-    byKey.set(entry.item.entryKey, {
-      entryKey: entry.item.entryKey,
-      baseRev: 0,
-      editChainId: `chain_${entry.item.entryKey}`,
-      localEditSeq: maxSeq,
-      promptText: entry.item.promptText,
-      sparkText: entry.item.sparkText,
-      isVerbatim: entry.item.isVerbatim,
-      tags: entry.item.tags,
-      sourceMeta: entry.item.sourceMeta,
-      updatedAt: entry.item.updatedAt,
-      syncState: "failed",
-      staleClearEpoch: entry.staleClearEpoch,
-      errorMessage: entry.errorMessage,
-    });
-  }
-  return writeUserUnsyncedDrafts(userId, byKey.values());
+  const merged = applyIsolatedGuestDraftEntries({
+    currentMap: byKey,
+    entries,
+    nextLocalEditSeq: () => {
+      maxSeq += 1;
+      return maxSeq;
+    },
+    activeClearEpoch,
+  });
+  return writeUserUnsyncedDrafts(userId, merged.values());
 }
 
 export async function drainClaimedGuestBatchesForUser(params: {
@@ -1028,6 +1097,7 @@ export async function drainClaimedGuestBatchesForUser(params: {
   readonly shouldPersist?: () => boolean;
   readonly onIsolateItems?: (
     entries: readonly IsolatedGuestDraftEntry[],
+    activeClearEpoch: number,
   ) => boolean;
 }): Promise<DrainClaimedBatchesResult> {
   const pendingQueue: ClaimedGuestBatch[] = [
@@ -1071,9 +1141,13 @@ export async function drainClaimedGuestBatchesForUser(params: {
     if (entries.length === 0) return true;
     if (!canPersist()) return false;
     if (params.onIsolateItems) {
-      return params.onIsolateItems(entries);
+      return params.onIsolateItems(entries, activeClearEpoch);
     }
-    return defaultPersistIsolatedToUserUnsynced(params.userId, entries);
+    return defaultPersistIsolatedToUserUnsynced(
+      params.userId,
+      entries,
+      activeClearEpoch,
+    );
   };
 
   while (pendingQueue.length > 0) {
@@ -1086,13 +1160,15 @@ export async function drainClaimedGuestBatchesForUser(params: {
       batch.boundClearEpoch !== null &&
       batch.boundClearEpoch !== activeClearEpoch
     ) {
-      // 合并中断期间发生过跨端「清空全部」：先将条目落盘至目标未同步槽，确认成功后再从认领队列移除
+      // 合并中断期间发生过跨端「清空全部」：先将条目落盘至目标未同步槽；保留未同步的自定义标签按新代次继续合并
       const entries: IsolatedGuestDraftEntry[] = batch.items.map((item) => ({
         item,
         staleClearEpoch: true,
         errorMessage: "合并期间历史曾被清空，如需保留请点击重试同步。",
       }));
       if (!commitIsolatedTargetFirst(entries)) {
+        pendingQueue[0] = batch;
+        persistQueueSnapshot();
         throw new CreationApiError(
           "浏览器本地存储空间不足，暂无法转移待确认草稿。",
           0,
@@ -1100,9 +1176,20 @@ export async function drainClaimedGuestBatchesForUser(params: {
         );
       }
       staleEpochItems.push(...batch.items);
-      pendingQueue.shift();
-      persistQueueSnapshot();
-      continue;
+      if (batch.customTags.length > 0) {
+        batch = {
+          ...batch,
+          boundClearEpoch: activeClearEpoch,
+          items: [],
+          dispatchedEntryKeys: [],
+        };
+        pendingQueue[0] = batch;
+        persistQueueSnapshot();
+      } else {
+        pendingQueue.shift();
+        persistQueueSnapshot();
+        continue;
+      }
     }
 
     if (batch.boundClearEpoch === null) {
@@ -1136,27 +1223,35 @@ export async function drainClaimedGuestBatchesForUser(params: {
           errorMessage: `提示词超出 ${MAX_PROMPT_SAVE_CHARS} 字符同步上限，请精简后重试。`,
         })),
       ];
-      // 目标槽成功持久化后，才从源认领批次移除，防止后续分片断网或配额异常造成永久丢稿
-      if (commitIsolatedTargetFirst(preflightEntries)) {
-        oversizedItems.push(...planned.oversizedItems);
-        invalidPromptItems.push(...planned.invalidPromptItems);
-        const isolateKeys = new Set([
-          ...planned.oversizedItems.map((i) => i.entryKey),
-          ...planned.invalidPromptItems.map((i) => i.entryKey),
-        ]);
-        batch = {
-          ...batch,
-          items: batch.items.filter((i) => !isolateKeys.has(i.entryKey)),
-          dispatchedEntryKeys: batch.dispatchedEntryKeys.filter(
-            (k) => !isolateKeys.has(k),
-          ),
-        };
+      // 目标槽成功持久化后才从源认领批次移除；落盘失败立即抛错退出，严禁同步空转死循环
+      if (!commitIsolatedTargetFirst(preflightEntries)) {
         pendingQueue[0] = batch;
         persistQueueSnapshot();
+        throw new CreationApiError(
+          "浏览器本地存储空间不足，暂无法转移待确认草稿。",
+          0,
+          "storage_quota_exceeded",
+        );
       }
+      oversizedItems.push(...planned.oversizedItems);
+      invalidPromptItems.push(...planned.invalidPromptItems);
+      const isolateKeys = new Set([
+        ...planned.oversizedItems.map((i) => i.entryKey),
+        ...planned.invalidPromptItems.map((i) => i.entryKey),
+      ]);
+      batch = {
+        ...batch,
+        items: batch.items.filter((i) => !isolateKeys.has(i.entryKey)),
+        dispatchedEntryKeys: batch.dispatchedEntryKeys.filter(
+          (k) => !isolateKeys.has(k),
+        ),
+      };
+      pendingQueue[0] = batch;
+      persistQueueSnapshot();
     }
 
     let abortedToStaleEpoch = false;
+    let replanCurrentBatch = false;
     for (const chunk of planned.chunks) {
       if (!canPersist()) {
         break;
@@ -1243,9 +1338,13 @@ export async function drainClaimedGuestBatchesForUser(params: {
           err.status === 409 &&
           err.code === "stale_clear_epoch"
         ) {
+          const prevActiveEpoch = activeClearEpoch;
           if (err.details?.clearEpoch !== undefined) {
             activeClearEpoch = err.details.clearEpoch;
           }
+          const epochAdvanced =
+            err.details?.clearEpoch !== undefined &&
+            activeClearEpoch !== prevActiveEpoch;
           if (err.details?.headSortTs !== undefined) {
             latestHeadSortTs = err.details.headSortTs;
             contiguous = false;
@@ -1263,8 +1362,30 @@ export async function drainClaimedGuestBatchesForUser(params: {
               errorMessage: "合并期间历史曾被清空，如需保留请点击重试同步。",
             }),
           );
-          if (commitIsolatedTargetFirst(staleEntries)) {
-            staleEpochItems.push(...batch.items);
+          if (!commitIsolatedTargetFirst(staleEntries)) {
+            pendingQueue[0] = batch;
+            persistQueueSnapshot();
+            throw new CreationApiError(
+              "浏览器本地存储空间不足，暂无法转移待确认草稿。",
+              0,
+              "storage_quota_exceeded",
+            );
+          }
+          staleEpochItems.push(...batch.items);
+          if (batch.customTags.length > 0) {
+            // 清空历史不影响常用标签池：保留未合并的自定义标签为独立标签批次并按新代次继续提交
+            batch = {
+              ...batch,
+              boundClearEpoch: epochAdvanced ? activeClearEpoch : null,
+              items: [],
+              dispatchedEntryKeys: [],
+            };
+            pendingQueue[0] = batch;
+            persistQueueSnapshot();
+            if (!epochAdvanced) {
+              throw err;
+            }
+          } else {
             pendingQueue.shift();
             persistQueueSnapshot();
           }
@@ -1276,24 +1397,32 @@ export async function drainClaimedGuestBatchesForUser(params: {
           err instanceof CreationApiError &&
           (err.status === 400 || err.status === 413 || err.status === 422)
         ) {
-          // 确定性参数校验拒绝：先将分片条目持久化到目标未同步槽，成功后再从认领批次移除并继续后续分片
-          const badKeySet = new Set(chunkKeys);
-          const badTagSet = new Set(chunk.customTags);
-          const rejectedForChunk: RejectedGuestChunkItem[] = [];
-          for (const item of batch.items) {
-            if (badKeySet.has(item.entryKey)) {
-              rejectedForChunk.push({ item, message: err.message });
+          if (chunk.items.length > 0) {
+            // 确定性参数校验拒绝：仅隔离被拒分片的历史条目，保留尚未落库的自定义标签重规划继续提交
+            const badKeySet = new Set(chunkKeys);
+            const rejectedForChunk: RejectedGuestChunkItem[] = [];
+            for (const item of batch.items) {
+              if (badKeySet.has(item.entryKey)) {
+                rejectedForChunk.push({ item, message: err.message });
+              }
             }
-          }
-          const rejEntries: IsolatedGuestDraftEntry[] = rejectedForChunk.map(
-            (r) => ({
-              item: r.item,
-              staleClearEpoch: false,
-              errorMessage:
-                r.message || "记录格式不满足同步要求，请检查后重试。",
-            }),
-          );
-          if (commitIsolatedTargetFirst(rejEntries)) {
+            const rejEntries: IsolatedGuestDraftEntry[] = rejectedForChunk.map(
+              (r) => ({
+                item: r.item,
+                staleClearEpoch: false,
+                errorMessage:
+                  r.message || "记录格式不满足同步要求，请检查后重试。",
+              }),
+            );
+            if (!commitIsolatedTargetFirst(rejEntries)) {
+              pendingQueue[0] = batch;
+              persistQueueSnapshot();
+              throw new CreationApiError(
+                "浏览器本地存储空间不足，暂无法转移待确认草稿。",
+                0,
+                "storage_quota_exceeded",
+              );
+            }
             rejectedChunkItems.push(...rejectedForChunk);
             batch = {
               ...batch,
@@ -1301,12 +1430,25 @@ export async function drainClaimedGuestBatchesForUser(params: {
               dispatchedEntryKeys: batch.dispatchedEntryKeys.filter(
                 (k) => !badKeySet.has(k),
               ),
-              customTags: batch.customTags.filter((t) => !badTagSet.has(t)),
             };
             pendingQueue[0] = batch;
             persistQueueSnapshot();
+            if (chunk.customTags.length > 0) {
+              replanCurrentBatch = true;
+              break;
+            }
             continue;
           }
+
+          // 纯标签分片本身被 400 拒绝：移除无效标签避免队列死循环
+          const badTagSet = new Set(chunk.customTags);
+          batch = {
+            ...batch,
+            customTags: batch.customTags.filter((t) => !badTagSet.has(t)),
+          };
+          pendingQueue[0] = batch;
+          persistQueueSnapshot();
+          continue;
         }
 
         // 瞬态网络或鉴权异常：原位保留队首剩余 batch 与全部后续批次落盘，供下次重试
@@ -1314,6 +1456,10 @@ export async function drainClaimedGuestBatchesForUser(params: {
         persistQueueSnapshot();
         throw err;
       }
+    }
+
+    if (replanCurrentBatch) {
+      continue;
     }
 
     if (!abortedToStaleEpoch && canPersist()) {
