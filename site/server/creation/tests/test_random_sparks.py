@@ -652,7 +652,6 @@ class RandomSparkAccountApiTests(TestCase):
         auditor = User.objects.create_user(
             username="u_session_auditor",
             email="auditor@example.com",
-            password="StrongPassword!123",
             is_staff=True,
         )
         view_sess_perm = Permission.objects.get(
@@ -664,7 +663,6 @@ class RandomSparkAccountApiTests(TestCase):
         superuser = User.objects.create_superuser(
             username="u_random_super",
             email="super@example.com",
-            password="StrongPassword!123",
         )
 
         admin_urls = [
