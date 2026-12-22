@@ -1,0 +1,346 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  GUEST_UNCLAIMED_STORAGE_KEY,
+  SINGLE_REQUEST_HARD_MAX_BYTES,
+  claimGuestUnclaimedForUser,
+  drainClaimedGuestBatchesForUser,
+  fetchAllRandomSparkDeltas,
+  planGuestBatchChunks,
+  purgeUserRandomSparkSessionStorage,
+  readClaimedBatchesForUser,
+  readGuestUnclaimed,
+  readUserUnsyncedDrafts,
+  setGuestUnclaimedCustomTags,
+  upsertGuestUnclaimedItem,
+  writeUserUnsyncedDrafts,
+} from "./randomSparkApi";
+
+function jsonResp(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("randomSparkApi 增量分页、双槽访客合并、跨清空代次防复活与软顶溢出测试", () => {
+  beforeEach(() => {
+    window.sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    window.sessionStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it("fetchAllRandomSparkDeltas 自动循环拉完 >200 条 deltaNextCursor，且保留第 1 页快照水位防止跨页间隙漏拉新变更", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResp({
+          items: [
+            {
+              entryKey: "spark_page_1201",
+              recordRev: 1,
+              promptText: "深页第1201条",
+              sparkText: "深页第1201条",
+              isVerbatim: false,
+              tags: [],
+              sourceMeta: null,
+              updatedAt: "2026-12-22T10:00:00Z",
+            },
+          ],
+          deltaItems: [
+            {
+              entryKey: "spark_delta_top_1",
+              recordRev: 2,
+              promptText: "顶部编辑1",
+              sparkText: "顶部编辑1",
+              isVerbatim: false,
+              tags: ["电子"],
+              sourceMeta: null,
+              updatedAt: "2026-12-22T12:00:00Z",
+              isDeleted: false,
+            },
+          ],
+          deltaNextCursor: "1797938700500000:88",
+          nextCursor: "1797938600000000:12",
+          totalCount: 1250,
+          headSortTs: "1797938700900000",
+          listRevision: 205,
+          clearEpoch: 0,
+          reset: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResp({
+          items: [],
+          deltaItems: [
+            {
+              entryKey: "spark_delta_deleted_2",
+              isDeleted: true,
+            },
+          ],
+          deltaNextCursor: null,
+          nextCursor: null,
+          totalCount: 1251,
+          // 模拟第 1 页与第 2 页之间并发写入推进到了 999999：返回值仍须固定为第 1 页快照水位 900000
+          headSortTs: "1797938700999999",
+          listRevision: 206,
+          clearEpoch: 0,
+          reset: false,
+        }),
+      );
+
+    const combined = await fetchAllRandomSparkDeltas({
+      expectedUserId: 1,
+      limit: 12,
+      cursor: "1797938600100000:25",
+      knownClearEpoch: 0,
+      knownHeadTs: "1797938700000000",
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(combined.items.map((i) => i.entryKey)).toEqual(["spark_page_1201"]);
+    expect(combined.deltaItems).toHaveLength(2);
+    expect(combined.deltaItems[0]).toMatchObject({
+      entryKey: "spark_delta_top_1",
+      isDeleted: false,
+    });
+    expect(combined.deltaItems[1]).toEqual({
+      entryKey: "spark_delta_deleted_2",
+      isDeleted: true,
+    });
+    expect(combined.headSortTs).toBe("1797938700900000");
+    expect(combined.deltaNextCursor).toBeNull();
+  });
+
+  it("双槽位访客认领按 userId 物理隔离：A 中断登出后访客新抽进入 unclaimed -> B 登录仅合并 unclaimed 且冻结 A 批次 -> 切回 A 续传或遇跨代次清空不自动复活", async () => {
+    // 1. 访客抽了 A1、A2 并加标签「夜上海」
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_guest_a1",
+      promptText: "夜上海 — 第一条",
+      sparkText: "第一条",
+      isVerbatim: false,
+      tags: ["夜上海"],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T11:00:00Z",
+    });
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_guest_a2",
+      promptText: "夜上海 — 第二条",
+      sparkText: "第二条",
+      isVerbatim: false,
+      tags: ["夜上海"],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T11:01:00Z",
+    });
+    setGuestUnclaimedCustomTags(["夜上海"]);
+
+    // 账号 A (id=10) 认领 -> unclaimed 清空，转入 claimed:10
+    const claimedA = claimGuestUnclaimedForUser(10);
+    expect(claimedA).toHaveLength(1);
+    expect(readGuestUnclaimed().items).toEqual([]);
+
+    // 模拟 A 发送时首片发出后断网（记录 boundClearEpoch=0 与 dispatchedEntryKeys）
+    vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(
+      new Error("network lost after server received"),
+    );
+    await expect(
+      drainClaimedGuestBatchesForUser({
+        userId: 10,
+        currentClearEpoch: 0,
+        initialHeadSortTs: "100",
+        csrfOptions: { csrfToken: "csrf-a" },
+      }),
+    ).rejects.toThrow("network lost");
+
+    const frozenA = readClaimedBatchesForUser(10);
+    expect(frozenA[0].boundClearEpoch).toBe(0);
+    expect(frozenA[0].dispatchedEntryKeys).toEqual([
+      "spark_guest_a1",
+      "spark_guest_a2",
+    ]);
+
+    // 2. A 中断状态下在未登录窗口新抽访客条目 B1 -> 只写进 unclaimed，绝不污染 A 的 claimed:10
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_guest_b1",
+      promptText: "松弛 — 访客新抽给B",
+      sparkText: "访客新抽给B",
+      isVerbatim: false,
+      tags: ["松弛"],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T11:05:00Z",
+    });
+    expect(readGuestUnclaimed().items.map((i) => i.entryKey)).toEqual([
+      "spark_guest_b1",
+    ]);
+
+    // 3. 账号 B (id=20) 登录 -> 仅认领并合并 B1，账号 A 的 claimed:10 原封不动！
+    claimGuestUnclaimedForUser(20);
+    expect(readGuestUnclaimed().items).toEqual([]);
+    expect(readClaimedBatchesForUser(10)[0].items.map((i) => i.entryKey)).toEqual([
+      "spark_guest_a1",
+      "spark_guest_a2",
+    ]);
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResp({
+        results: [
+          {
+            entryKey: "spark_guest_b1",
+            outcome: "applied",
+            item: {
+              entryKey: "spark_guest_b1",
+              recordRev: 1,
+              promptText: "松弛 — 访客新抽给B",
+              sparkText: "访客新抽给B",
+              isVerbatim: false,
+              tags: ["松弛"],
+              sourceMeta: null,
+              updatedAt: "2026-12-22T11:05:00Z",
+            },
+          },
+        ],
+        customTags: [],
+        acceptedCustomTags: [],
+        overflowCustomTags: [],
+        totalCount: 1,
+        prevHeadSortTs: "0",
+        headSortTs: "200",
+        listRevision: 1,
+        clearEpoch: 0,
+      }),
+    );
+
+    const resB = await drainClaimedGuestBatchesForUser({
+      userId: 20,
+      currentClearEpoch: 0,
+      initialHeadSortTs: "0",
+      csrfOptions: { csrfToken: "csrf-b" },
+    });
+    expect(resB.appliedItems.map((i) => i.entryKey)).toEqual(["spark_guest_b1"]);
+    expect(readClaimedBatchesForUser(20)).toEqual([]);
+    expect(readClaimedBatchesForUser(10)).toHaveLength(1);
+
+    // 4. 期间账号 A 在另一台设备上执行了「清空全部」(clearEpoch 升为 1)：
+    //    切回 A 时，检测到 boundClearEpoch(0) !== currentClearEpoch(1)，绝不自动发 POST 复活旧记录，全部转入 staleEpochItems！
+    const postSpyAfterClear = vi.spyOn(globalThis, "fetch");
+    postSpyAfterClear.mockClear();
+    const resAAfterClear = await drainClaimedGuestBatchesForUser({
+      userId: 10,
+      currentClearEpoch: 1,
+      initialHeadSortTs: "500",
+      csrfOptions: { csrfToken: "csrf-a" },
+    });
+    expect(postSpyAfterClear).not.toHaveBeenCalled();
+    expect(resAAfterClear.staleEpochItems.map((i) => i.entryKey)).toEqual([
+      "spark_guest_a1",
+      "spark_guest_a2",
+    ]);
+    expect(readClaimedBatchesForUser(10)).toEqual([]);
+  });
+
+  it("planGuestBatchChunks 支持单大条（25~47 KB）独立成片、>48 KB 超限隔离，且 drain 精确识别 199+2 标签软顶溢出与显式登出清理", async () => {
+    const bigPrompt4k = "风".repeat(4_000); // ~12 KB UTF-8
+    const bigSpark4k = "海".repeat(4_000); // ~12 KB UTF-8 (prompt + spark + tags > 24 KB soft target, < 48 KB hard max)
+    const hugeSpark50KB = "星".repeat(17_000); // ~51 KB UTF-8 (> 48 KB hard max)
+
+    const planned = planGuestBatchChunks({
+      userId: 5,
+      clearEpoch: 0,
+      items: [
+        {
+          entryKey: "spark_normal_1",
+          promptText: "短句1",
+          sparkText: "短句1",
+          isVerbatim: false,
+          tags: [],
+          sourceMeta: null,
+          updatedAt: "2026-12-22T11:00:00Z",
+        },
+        {
+          entryKey: "spark_big_30kb",
+          promptText: bigPrompt4k,
+          sparkText: bigSpark4k,
+          isVerbatim: true,
+          tags: Array.from({ length: 40 }, (_, i) => `扩展自定义标签_${i}_电子回响`),
+          sourceMeta: null,
+          updatedAt: "2026-12-22T11:01:00Z",
+        },
+        {
+          entryKey: "spark_huge_51kb",
+          promptText: hugeSpark50KB,
+          sparkText: hugeSpark50KB,
+          isVerbatim: true,
+          tags: [],
+          sourceMeta: null,
+          updatedAt: "2026-12-22T11:02:00Z",
+        },
+      ],
+      customTags: ["标签A", "标签B"],
+    });
+
+    expect(SINGLE_REQUEST_HARD_MAX_BYTES).toBe(48_000);
+    expect(planned.oversizedItems.map((i) => i.entryKey)).toEqual([
+      "spark_huge_51kb",
+    ]);
+    // spark_normal_1 与 spark_big_30kb 因超 24 KB 软目标自动拆成 2 片，均成功发往后端
+    expect(planned.chunks).toHaveLength(2);
+    expect(planned.chunks[0].items.map((i) => i.entryKey)).toEqual([
+      "spark_normal_1",
+    ]);
+    expect(planned.chunks[1].items.map((i) => i.entryKey)).toEqual([
+      "spark_big_30kb",
+    ]);
+
+    // 测试 199 + 2 软顶溢出：accepted 1 个，overflow 1 个 -> 清空已完成批次且准确上报 overflowCustomTags
+    setGuestUnclaimedCustomTags(["第200个标签", "第201个溢出标签"]);
+    claimGuestUnclaimedForUser(5);
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResp({
+        results: [],
+        customTags: ["第200个标签"],
+        acceptedCustomTags: ["第200个标签"],
+        overflowCustomTags: ["第201个溢出标签"],
+        totalCount: 0,
+        prevHeadSortTs: "0",
+        headSortTs: "0",
+        listRevision: 0,
+        clearEpoch: 0,
+      }),
+    );
+    const drainRes = await drainClaimedGuestBatchesForUser({
+      userId: 5,
+      currentClearEpoch: 0,
+      initialHeadSortTs: "0",
+      csrfOptions: { csrfToken: "csrf-5" },
+    });
+    expect(drainRes.overflowCustomTags).toEqual(["第201个溢出标签"]);
+    expect(readClaimedBatchesForUser(5)).toEqual([]);
+
+    // 测试已登录未同步草稿跨代次重读保护与显式登出清理
+    writeUserUnsyncedDrafts(5, [
+      {
+        entryKey: "spark_inflight_before_clear",
+        baseRev: 0,
+        editChainId: "chain_1",
+        localEditSeq: 1,
+        promptText: "在途草稿",
+        sparkText: "在途草稿",
+        isVerbatim: false,
+        tags: [],
+        sourceMeta: null,
+        updatedAt: "2026-12-22T12:00:00Z",
+        syncState: "pending",
+        dispatchedClearEpoch: 0,
+      },
+    ]);
+    const reloadedAfterClear = readUserUnsyncedDrafts(5, 1);
+    expect(reloadedAfterClear[0].syncState).toBe("failed");
+    expect(reloadedAfterClear[0].staleClearEpoch).toBe(true);
+
+    purgeUserRandomSparkSessionStorage(5);
+    expect(readUserUnsyncedDrafts(5)).toEqual([]);
+    expect(window.sessionStorage.getItem(GUEST_UNCLAIMED_STORAGE_KEY)).toBeNull();
+  });
+});

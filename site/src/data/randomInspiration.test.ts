@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import normCases from "./__fixtures__/random_spark_norm_cases.json";
 import {
   AUTO_COMPOSE_TARGET_CHARS,
   AllInspirationSourcesFailedError,
@@ -15,7 +16,12 @@ import {
   drawOpenWorldInspiration,
   extractPromptBody,
   fitTextToCodePointBudget,
+  generateSparkEntryKey,
+  normalizeWikipediaUrl,
+  removeCustomTagFromPool,
+  sanitizeTagText,
   toggleInspirationTag,
+  upsertCustomTagPool,
 } from "./randomInspiration";
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -26,6 +32,43 @@ function jsonResp(body: unknown, status = 200): Response {
 }
 
 describe("randomInspiration 开放世界随机灵感清洗、码点预算与竞态隔离", () => {
+  it("前后端共享夹具 random_spark_norm_cases.json：sanitizeTagText 与 normalizeWikipediaUrl 100% 一致且二次执行数学幂等", () => {
+    for (const item of normCases.tagCases) {
+      const raw =
+        "rawCodeUnits" in item && Array.isArray(item.rawCodeUnits)
+          ? String.fromCharCode(...item.rawCodeUnits)
+          : (item as { raw: string }).raw;
+      const once = sanitizeTagText(raw);
+      expect(once, `raw=${JSON.stringify(raw)}`).toBe(item.expected);
+      expect(sanitizeTagText(once), `idempotence raw=${JSON.stringify(raw)}`).toBe(
+        once,
+      );
+    }
+    for (const ucase of normCases.wikiUrlCases) {
+      const actual = normalizeWikipediaUrl(ucase.sourceId, ucase.raw);
+      expect(actual, `url=${JSON.stringify(ucase)}`).toBe(ucase.expected);
+    }
+
+    const key1 = generateSparkEntryKey();
+    const key2 = generateSparkEntryKey();
+    expect(key1).toMatch(/^spark_[0-9a-f]{32}$/);
+    expect(key1).not.toBe(key2);
+
+    // 常用自定义标签池增删与预设排重、200 软顶检查
+    const rPreset = upsertCustomTagPool([], "中文");
+    expect(rPreset.added).toBe(false);
+    expect(rPreset.pool).toEqual([]);
+
+    const rAdd = upsertCustomTagPool([], "  夜上海  ");
+    expect(rAdd).toEqual({
+      pool: ["夜上海"],
+      tag: "夜上海",
+      added: true,
+      limitReached: false,
+    });
+    expect(removeCustomTagFromPool(rAdd.pool, "夜上海")).toEqual([]);
+  });
+
   it("cleanOpenWorldText 先将换行与制表符替换为空格再剥离其余控制字符，防止跨行英文单词粘连", () => {
     const raw =
       "Shall I compare thee to a summer&#39;s day?\nThou art\tmore lovely\r\nand<b>temperate</b>[12] https://example.com/ref \u0000\u0007end.";

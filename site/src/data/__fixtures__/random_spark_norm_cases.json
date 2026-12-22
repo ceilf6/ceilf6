@@ -1,0 +1,70 @@
+{
+  "tagCases": [
+    { "raw": "", "expected": "" },
+    { "raw": "   ", "expected": "" },
+    { "raw": "  唢呐独奏  ", "expected": "唢呐独奏" },
+    { "raw": "电子：", "expected": "电子" },
+    { "raw": "：、夜上海，, -- ", "expected": "夜上海" },
+    { "raw": "-Lo-fi-", "expected": "Lo-fi" },
+    { "raw": "3/4拍", "expected": "3/4拍" },
+    { "raw": "R&B", "expected": "R&B" },
+    { "raw": "&lt;x&gt;", "expected": "&lt;x&gt" },
+    { "raw": "a&lt;x&gt;b", "expected": "a&lt;x&gt;b" },
+    { "raw": "<b>回响</b>", "expected": "b 回响 /b" },
+    { "raw": "A\t\r\nB", "expected": "A B" },
+    { "raw": "A\ufeffB", "expected": "A B" },
+    { "raw": "A\u00a0\u3000B", "expected": "A B" },
+    { "raw": "\ufeff  电子 \u00a0", "expected": "电子" },
+    { "rawCodeUnits": [65, 55296, 66, 56320, 67], "expected": "ABC" },
+    { "raw": "🎸🌊复古", "expected": "🎸🌊复古" },
+    { "raw": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲-乙", "expected": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲" },
+    { "raw": "ambient, ,", "expected": "ambient" }
+  ],
+  "wikiUrlCases": [
+    {
+      "sourceId": "zhwiki",
+      "raw": "https://zh.wikipedia.org/wiki/%E6%BD%AE%E6%B1%90%E9%94%81%E5%AE%9A",
+      "expected": "https://zh.wikipedia.org/wiki/%E6%BD%AE%E6%B1%90%E9%94%81%E5%AE%9A"
+    },
+    {
+      "sourceId": "enwiki",
+      "raw": "https://en.wikipedia.org/wiki/Euler's_identity",
+      "expected": "https://en.wikipedia.org/wiki/Euler's_identity"
+    },
+    {
+      "sourceId": "zhwiki",
+      "raw": "https://zh.m.wikipedia.org/wiki/Test",
+      "expected": "https://zh.m.wikipedia.org/wiki/Test"
+    },
+    {
+      "sourceId": "poetrydb",
+      "raw": "https://en.wikipedia.org/wiki/Euler's_identity",
+      "expected": ""
+    },
+    {
+      "sourceId": "enwiki",
+      "raw": "javascript:alert(1)",
+      "expected": ""
+    },
+    {
+      "sourceId": "enwiki",
+      "raw": "https://evil.example.com/https://en.wikipedia.org/wiki/X",
+      "expected": ""
+    },
+    {
+      "sourceId": "enwiki",
+      "raw": "https://en.wikipedia.org/wiki/Bad\"Quote",
+      "expected": ""
+    },
+    {
+      "sourceId": "enwiki",
+      "raw": "https://en.wikipedia.org/wiki/Bad Space",
+      "expected": ""
+    },
+    {
+      "sourceId": "enwiki",
+      "raw": "https://en.wikipedia.org/wiki/Bad\ufeffBom",
+      "expected": ""
+    }
+  ]
+}

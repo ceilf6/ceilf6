@@ -39,6 +39,7 @@ describe("Creation 研究创作总览页", () => {
     const randomCard = screen.getByTestId("creation-card-random");
     expect(randomCard).toHaveAttribute("href", "/creation/random");
     expect(randomCard).toHaveTextContent("随机灵感");
+    expect(randomCard).not.toHaveTextContent("音乐盲盒");
 
     // 置顶顺序契约：实时同步 -> 阶段数据 -> 随机灵感 -> 音乐单曲列表
     const grid = screen.getByLabelText("研究创作入口列表");

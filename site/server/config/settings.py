@@ -53,6 +53,10 @@ CREATION_SYNC_RATE_LIMITS = {
     "ip": ((360, 60),),
     "token": ((300, 60),),
 }
+CREATION_RANDOM_WRITE_RATE_LIMITS = {
+    "user": ((120, 60),),
+    "ip": ((240, 60),),
+}
 COMMENT_RATE_LIMITS = {
     "guest_ip": (
         (5, 60),

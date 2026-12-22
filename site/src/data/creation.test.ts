@@ -7,6 +7,8 @@ import {
   fetchCreationStepsSince,
   isCreationServiceUnavailable,
   isDialogueStep,
+  parseJsonOrThrow,
+  postCreationJsonWithCsrf,
   unlockCreationSession,
 } from "./creation";
 
@@ -245,5 +247,103 @@ describe("creation API client", () => {
         updatedAt: null,
       }),
     ).toBe(false);
+  });
+
+  it("parseJsonOrThrow 解析 409 版本元数据 details，postCreationJsonWithCsrf 严守 expectedUserId 同账号自愈与切号/登出/断网分支", async () => {
+    await expect(
+      parseJsonOrThrow(
+        new Response(
+          JSON.stringify({
+            error: "stale_clear_epoch",
+            message: "历史记录已在其他窗口清空。",
+            clearEpoch: 3,
+            listRevision: 18,
+            totalCount: 0,
+            headSortTs: "1797938700999999",
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    ).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof CreationApiError &&
+        err.status === 409 &&
+        err.code === "stale_clear_epoch" &&
+        err.details?.clearEpoch === 3 &&
+        err.details?.listRevision === 18 &&
+        err.details?.totalCount === 0 &&
+        err.details?.headSortTs === "1797938700999999"
+      );
+    });
+
+    // 1. 403 csrf_failed + refreshSession 返回 null（断网）-> 抛 network_error (status 0)，不误报 401 登出
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "csrf_failed", message: "CSRF 失效" }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await expect(
+      postCreationJsonWithCsrf(
+        "/api/creation/random/tags/",
+        { expectedUserId: 7, action: "add", tag: "电子" },
+        {
+          csrfToken: "old-csrf",
+          expectedUserId: 7,
+          refreshSession: async () => null,
+        },
+      ),
+    ).rejects.toMatchObject({ status: 0, code: "network_error" });
+
+    // 2. 403 csrf_failed + refreshSession 发现已登出 (user === null) -> 401 authentication_required 且绝不重放 POST
+    fetchSpy.mockClear();
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "csrf_failed", message: "CSRF 失效" }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await expect(
+      postCreationJsonWithCsrf(
+        "/api/creation/random/tags/",
+        { expectedUserId: 7, action: "add", tag: "电子" },
+        {
+          csrfToken: "old-csrf",
+          expectedUserId: 7,
+          refreshSession: async () => ({
+            user: null,
+            csrfToken: "guest-csrf",
+            guestCommentsAllowed: true,
+          }),
+        },
+      ),
+    ).rejects.toMatchObject({ status: 401, code: "authentication_required" });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // 3. 403 csrf_failed + refreshSession 发现已切换为其他账号 (user.id === 8 !== 7) -> 409 account_mismatch 且绝不把 7 的请求发给 8
+    fetchSpy.mockClear();
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "csrf_failed", message: "CSRF 失效" }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await expect(
+      postCreationJsonWithCsrf(
+        "/api/creation/random/tags/",
+        { expectedUserId: 7, action: "add", tag: "电子" },
+        {
+          csrfToken: "old-csrf",
+          expectedUserId: 7,
+          refreshSession: async () => ({
+            user: { id: 8, displayName: "UserB", isCommentAdmin: false },
+            csrfToken: "user-b-csrf",
+            guestCommentsAllowed: true,
+          }),
+        },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "account_mismatch" });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

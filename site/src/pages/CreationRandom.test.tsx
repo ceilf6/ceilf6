@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { ToastProvider } from "../components/ToastProvider";
+import { SessionProvider } from "../session/SessionProvider";
 import CreationRandom from "./CreationRandom";
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -59,7 +60,12 @@ describe("CreationRandom 随机灵感工作台", () => {
   const originalClipboard = navigator.clipboard;
   const originalExecCommand = document.execCommand;
 
+  beforeEach(() => {
+    window.sessionStorage.clear();
+  });
+
   afterEach(() => {
+    window.sessionStorage.clear();
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: originalClipboard,
@@ -717,7 +723,7 @@ describe("CreationRandom 随机灵感工作台", () => {
     expect(pendingRequests).toHaveLength(4);
     const historyButtons = screen
       .getByTestId("creation-random-history")
-      .querySelectorAll("button");
+      .querySelectorAll(".creation-random-history-btn");
     expect(historyButtons.length).toBe(2);
     fireEvent.click(historyButtons[1]);
 
@@ -774,6 +780,467 @@ describe("CreationRandom 随机灵感工作台", () => {
     view.unmount();
     await act(async () => {
       rejectCopy?.(new Error("late copy failure"));
+    });
+  });
+
+  it("修复两处交互缺陷与领域去耦合：自定义标签点字切换选中不删除、仅点 × 永久移除、空框 0/500 点标签即时入框消横幅、回填已删标签作临时胶囊不污染常用池", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      buildSourceResponse(String(input), "夜港灯火摇曳。", "夜港"),
+    );
+
+    renderRandomPage();
+
+    // 工作区文案领域中立（不含「音乐盲盒」或强绑定标签标题）
+    expect(screen.getByLabelText("随机灵感工作台")).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("灵感提示词（可直接微调后复制）"),
+    ).toBeInTheDocument();
+
+    const textarea = screen.getByTestId(
+      "creation-random-textarea",
+    ) as HTMLTextAreaElement;
+    const customInput = screen.getByTestId("creation-random-custom-input");
+
+    // 1. 添加「电子」「回响」两个自定义标签 -> 均存在于常用池且处于激活态
+    fireEvent.change(customInput, { target: { value: "电子" } });
+    fireEvent.submit(customInput.closest("form")!);
+    fireEvent.change(customInput, { target: { value: "回响" } });
+    fireEvent.submit(customInput.closest("form")!);
+    expect(textarea.value).toBe("电子, 回响");
+
+    // 2. 点击「电子」文字按钮本身（不点 ×）-> 仅切换选中状态（aria-pressed: false），标签仍留在常用池！
+    const dianziBtn = screen.getByTestId("creation-random-custom-tag-电子");
+    fireEvent.click(dianziBtn);
+    expect(dianziBtn).toBeInTheDocument();
+    expect(dianziBtn).toHaveAttribute("aria-pressed", "false");
+    expect(textarea.value).toBe("回响");
+
+    // 再次点击「电子」文字按钮 -> 重新激活选中（aria-pressed: true）
+    fireEvent.click(dianziBtn);
+    expect(dianziBtn).toHaveAttribute("aria-pressed", "true");
+    expect(textarea.value).toBe("回响, 电子");
+
+    // 点击「清空标签」-> 仅取消全部选中，常用池中的「电子」「回响」依然长久保留！
+    fireEvent.click(screen.getByTestId("creation-random-clear-tags"));
+    expect(screen.getByTestId("creation-random-custom-tag-电子")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByTestId("creation-random-custom-tag-回响")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(textarea.value).toBe("");
+
+    // 3. 复现空文本框（0/500 字符）Bug：先抽一次卡（带「电子」），再手动把文本框清空为 ""，此时点选「回响」必须立即入框并消除手改横幅！
+    fireEvent.click(dianziBtn);
+    fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
+    await waitFor(() => {
+      expect(textarea.value).toBe("电子 — 夜港灯火摇曳。");
+    });
+
+    fireEvent.change(textarea, { target: { value: "" } });
+    expect(screen.getByTestId("creation-random-char-count")).toHaveTextContent(
+      "0 / 500 字符",
+    );
+    fireEvent.click(screen.getByTestId("creation-random-custom-tag-回响"));
+    expect(textarea.value).toBe("电子, 回响");
+    expect(
+      screen.queryByTestId("creation-random-recompose-bar"),
+    ).not.toBeInTheDocument();
+
+    // 4. 点击「电子」右侧独立的 × 删除按钮 -> 永久从常用标签池移除；随后回填刚才含「电子」的历史记录时，「电子」仅作临时激活胶囊展示，不写回常用池
+    fireEvent.click(screen.getByTestId("creation-random-custom-remove-电子"));
+    expect(
+      screen.queryByTestId("creation-random-custom-tag-电子"),
+    ).not.toBeInTheDocument();
+    expect(textarea.value).toBe("回响");
+
+    const historyRestoreBtns = screen
+      .getByTestId("creation-random-history")
+      .querySelectorAll(".creation-random-history-btn");
+    fireEvent.click(historyRestoreBtns[0]);
+    expect(textarea.value).toBe("电子 — 夜港灯火摇曳。");
+    expect(
+      screen.queryByTestId("creation-random-custom-tag-电子"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByTestId("creation-random-ephemeral-tag-电子"),
+    ).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("账号维度同步闭环：首屏 503 持久横幅恢复、抽卡在途 50ms 快速微调复制零假冲突、回填基准锁定防翻页绕过乐观锁、账号切换/登出彻底清理私有状态", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    let currentMeUser: {
+      id: number;
+      displayName: string;
+      isCommentAdmin: boolean;
+    } | null = {
+      id: 101,
+      displayName: "景宏",
+      isCommentAdmin: true,
+    };
+    let stateAttemptFor101 = 0;
+    let pendingFirstDrawSaveResolve: ((resp: Response) => void) | null = null;
+    const savedPayloads: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          jsonResp({
+            user: currentMeUser,
+            csrfToken: currentMeUser ? `csrf-${currentMeUser.id}` : "csrf-guest",
+            guestCommentsAllowed: true,
+          }),
+        );
+      }
+
+      if (url.startsWith("/api/creation/random/state/")) {
+        const parsedUrl = new URL(url, "https://www.wangjinghong.com");
+        const uid = Number(parsedUrl.searchParams.get("expectedUserId"));
+        if (uid === 101) {
+          stateAttemptFor101 += 1;
+          // 第 1 次首屏返回 503 服务维护，测试持久内联横幅与期间新抽草稿暂存
+          if (stateAttemptFor101 === 1) {
+            return Promise.resolve(
+              jsonResp(
+                {
+                  error: "service_unavailable",
+                  message: "研究创作实时同步服务维护中。",
+                },
+                503,
+              ),
+            );
+          }
+          // 若是点击「加载更多」或「同步刷新」，模拟服务端已有另一设备将 spark_old_5 升至 recordRev=6
+          if (parsedUrl.searchParams.get("knownHeadTs")) {
+            return Promise.resolve(
+              jsonResp({
+                items: [],
+                deltaItems: [
+                  {
+                    entryKey: "spark_old_5",
+                    recordRev: 6,
+                    promptText: "复古 — 他端设备更新的第6版",
+                    sparkText: "他端设备更新的第6版",
+                    isVerbatim: true,
+                    tags: ["复古"],
+                    sourceMeta: null,
+                    updatedAt: "2026-12-22T12:10:00Z",
+                    isDeleted: false,
+                  },
+                ],
+                deltaNextCursor: null,
+                nextCursor: null,
+                totalCount: 2,
+                headSortTs: "600",
+                listRevision: 6,
+                clearEpoch: 0,
+                reset: false,
+              }),
+            );
+          }
+          return Promise.resolve(
+            jsonResp({
+              items: [
+                {
+                  entryKey: "spark_old_5",
+                  recordRev: 5,
+                  promptText: "复古 — 历史第5版",
+                  sparkText: "历史第5版",
+                  isVerbatim: false,
+                  tags: ["复古"],
+                  sourceMeta: null,
+                  updatedAt: "2026-12-22T12:00:00Z",
+                },
+              ],
+              deltaItems: [],
+              deltaNextCursor: null,
+              nextCursor: null,
+              totalCount: 1,
+              headSortTs: "500",
+              listRevision: 5,
+              clearEpoch: 0,
+              reset: false,
+              customTags: ["夜上海"],
+            }),
+          );
+        }
+
+        // 账号 B (id=202)
+        return Promise.resolve(
+          jsonResp({
+            items: [],
+            deltaItems: [],
+            deltaNextCursor: null,
+            nextCursor: null,
+            totalCount: 0,
+            headSortTs: "0",
+            listRevision: 0,
+            clearEpoch: 0,
+            reset: false,
+            customTags: ["赛博B"],
+          }),
+        );
+      }
+
+      if (url === "/api/creation/random/records/save/") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          expectedUserId: number;
+          clearEpoch: number;
+          items: Array<{
+            entryKey: string;
+            baseRev: number;
+            promptText: string;
+            sparkText: string;
+            isVerbatim: boolean;
+            tags: string[];
+            sourceMeta: unknown;
+          }>;
+        };
+        savedPayloads.push(body);
+        const item = body.items[0];
+
+        // 第一次抽卡保存故意挂起，模拟在途期间用户 50ms 内微调并点击复制
+        if (savedPayloads.length === 1) {
+          return new Promise<Response>((resolve) => {
+            pendingFirstDrawSaveResolve = resolve;
+          });
+        }
+
+        // 针对 spark_old_5：服务端当前实为 rev=6，本端固定基准 baseRev=5 提交应收到 conflict
+        if (item.entryKey === "spark_old_5" && item.baseRev === 5) {
+          return Promise.resolve(
+            jsonResp({
+              results: [
+                {
+                  entryKey: "spark_old_5",
+                  outcome: "conflict",
+                  item: {
+                    entryKey: "spark_old_5",
+                    recordRev: 6,
+                    promptText: "复古 — 他端设备更新的第6版",
+                    sparkText: "他端设备更新的第6版",
+                    isVerbatim: true,
+                    tags: ["复古"],
+                    sourceMeta: null,
+                    updatedAt: "2026-12-22T12:10:00Z",
+                  },
+                },
+              ],
+              customTags: ["夜上海"],
+              acceptedCustomTags: [],
+              overflowCustomTags: [],
+              totalCount: 2,
+              prevHeadSortTs: "600",
+              headSortTs: "600",
+              listRevision: 6,
+              clearEpoch: 0,
+            }),
+          );
+        }
+
+        const nextRev = item.baseRev + 1;
+        return Promise.resolve(
+          jsonResp({
+            results: [
+              {
+                entryKey: item.entryKey,
+                outcome: "applied",
+                item: {
+                  ...item,
+                  recordRev: nextRev,
+                  updatedAt: "2026-12-22T12:05:00Z",
+                },
+              },
+            ],
+            customTags: ["夜上海"],
+            acceptedCustomTags: [],
+            overflowCustomTags: [],
+            totalCount: 2,
+            prevHeadSortTs: "501",
+            headSortTs: "502",
+            listRevision: 7,
+            clearEpoch: 0,
+          }),
+        );
+      }
+
+      // 开放世界随机源
+      return Promise.resolve(
+        buildSourceResponse(url, "潮汐锁定使月球永远以同一面朝向地球。", "潮汐锁定"),
+      );
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/creation/random"]}>
+        <ToastProvider>
+          <SessionProvider>
+            <CreationRandom />
+          </SessionProvider>
+        </ToastProvider>
+      </MemoryRouter>,
+    );
+
+    // 1. 首屏 503 时常驻渲染内联错误横幅（哪怕当前 0 条已加载历史）
+    const syncErrBanner = await screen.findByTestId(
+      "creation-random-sync-error-banner",
+    );
+    expect(syncErrBanner).toHaveTextContent("服务维护中");
+
+    // 2. 点击「重试加载记录」恢复正常 -> 加载常用标签「夜上海」（首屏不默认勾选）与历史 `spark_old_5`
+    fireEvent.click(screen.getByText("重试加载记录"));
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("creation-random-sync-error-banner"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByTestId("creation-random-custom-tag-夜上海"),
+      ).toHaveAttribute("aria-pressed", "false");
+    });
+
+    // 3. 抽卡产生新记录（第 1 笔 save baseRev=0 挂起在途），50ms 内微调正文并点击「复制提示词」入队第 2 笔保存：
+    const textarea = screen.getByTestId(
+      "creation-random-textarea",
+    ) as HTMLTextAreaElement;
+    fireEvent.click(screen.getByTestId("creation-random-draw-btn"));
+    await waitFor(() => {
+      expect(textarea.value).toContain("潮汐锁定");
+      expect(savedPayloads).toHaveLength(1);
+    });
+
+    const drawnKey = (
+      savedPayloads[0].items as Array<{ entryKey: string; baseRev: number }>
+    )[0].entryKey;
+    expect(
+      (savedPayloads[0].items as Array<{ baseRev: number }>)[0].baseRev,
+    ).toBe(0);
+
+    // 第 1 笔仍在途时立刻手改并点击复制！
+    fireEvent.change(textarea, {
+      target: { value: "潮汐锁定 — 我紧接着微调的第二稿" },
+    });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+
+    // 放行第 1 笔保存返回 recordRev=1 -> 串行队列不得丢弃第二稿，且出队发送第 2 笔时必须动态携带 baseRev=1！
+    await act(async () => {
+      pendingFirstDrawSaveResolve?.(
+        jsonResp({
+          results: [
+            {
+              entryKey: drawnKey,
+              outcome: "applied",
+              item: {
+                entryKey: drawnKey,
+                recordRev: 1,
+                promptText: "潮汐锁定使月球永远以同一面朝向地球。",
+                sparkText: "潮汐锁定使月球永远以同一面朝向地球。",
+                isVerbatim: false,
+                tags: [],
+                sourceMeta: null,
+                updatedAt: "2026-12-22T12:02:00Z",
+              },
+            },
+          ],
+          customTags: ["夜上海"],
+          acceptedCustomTags: [],
+          overflowCustomTags: [],
+          totalCount: 2,
+          prevHeadSortTs: "500",
+          headSortTs: "501",
+          listRevision: 6,
+          clearEpoch: 0,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(savedPayloads).toHaveLength(2);
+    });
+    const secondSentItem = (
+      savedPayloads[1].items as Array<{
+        entryKey: string;
+        baseRev: number;
+        promptText: string;
+      }>
+    )[0];
+    expect(secondSentItem.entryKey).toBe(drawnKey);
+    expect(secondSentItem.baseRev).toBe(1);
+    expect(secondSentItem.promptText).toBe("潮汐锁定 — 我紧接着微调的第二稿");
+
+    // 4. 点击历史回填 `spark_old_5` (此时本地已知 rev=5 -> 锁定 editorPinnedBaseRevRef=5)；
+    //    随后点击「同步刷新」拉到服务端 delta (rev=6)，本端继续编辑并点复制 -> 仍发 baseRev=5 准确命中版本冲突！
+    fireEvent.click(
+      screen.getByTestId("creation-random-history-item-spark_old_5"),
+    );
+    expect(textarea.value).toBe("复古 — 历史第5版");
+
+    fireEvent.click(screen.getByTestId("creation-random-history-refresh-btn"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("creation-random-history-item-spark_old_5"),
+      ).toHaveTextContent("他端设备更新的第6版");
+    });
+
+    fireEvent.change(textarea, {
+      target: { value: "复古 — 本端基于第5版改出的冲突稿" },
+    });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("creation-random-history-row-spark_old_5"),
+      ).toHaveTextContent("版本冲突");
+      expect(
+        screen.getByTestId("creation-random-history-fork-spark_old_5"),
+      ).toBeInTheDocument();
+    });
+
+    // 5. 模拟账号切换至账号 B (id=202) 再显式登出 (null)：彻底清空 A 的编辑器私有文稿与自定义输入框
+    const customInput = screen.getByTestId(
+      "creation-random-custom-input",
+    ) as HTMLInputElement;
+    fireEvent.change(customInput, { target: { value: "A未提交的私密标签" } });
+
+    currentMeUser = { id: 202, displayName: "测试号B", isCommentAdmin: false };
+    await act(async () => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "visible",
+      });
+      // 通过触发 SessionProvider 超过节流窗口后的 visibilitychange 刷新会话
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 20_000);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("creation-random-custom-tag-赛博B"),
+      ).toBeInTheDocument();
+    });
+    expect(textarea.value).toBe("");
+    expect(customInput.value).toBe("");
+    expect(
+      screen.queryByTestId("creation-random-custom-tag-夜上海"),
+    ).not.toBeInTheDocument();
+
+    // 显式登出 (user = null) -> 清理 B 的 sessionStorage 并展示访客登录引导入口
+    currentMeUser = null;
+    await act(async () => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 50_000);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("creation-random-custom-tag-赛博B"),
+      ).not.toBeInTheDocument();
     });
   });
 });

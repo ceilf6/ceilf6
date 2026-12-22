@@ -1,6 +1,6 @@
-# ADR-0012：研究创作「随机灵感」（`/creation/random`）零硬编码开放世界音乐盲盒架构与隐私边界
+# ADR-0012：研究创作「随机灵感」（`/creation/random`）零硬编码开放世界抽卡架构与隐私边界
 
-- **状态**：已采纳
+- **状态**：已采纳（持久化与领域去耦合扩展见 [ADR-0013](0013-creation-random-account-history-and-tag-pool.md)）
 - **日期**：2026-12-21
 
 ## 背景
@@ -54,5 +54,5 @@
 
 ## 后果与运维入口
 
-- `/creation/random` 作为纯前端按需分包随 `main` 自动构建发布，零数据库表迁移，不影响首屏主包体积预算；
+- `/creation/random` 首期作为纯前端按需分包随 `main` 自动构建发布（后续账号维度无上限历史存储、持久自定义标签池与去音乐耦合标题在 [ADR-0013](0013-creation-random-account-history-and-tag-pool.md) 中扩展）；
 - 静态路由白名单与保留字变更涉及 `site/server/`，合入后按标准流程执行 `DEPLOY_HOST=<ECS_HOST> bash site/deploy/publish-server.sh deploy` 同步动态后端。

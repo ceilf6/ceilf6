@@ -433,3 +433,179 @@ class SyncedSessionReport(models.Model):
             f"epoch={self.delete_epoch} ({state})"
         )
 
+
+class RandomSparkSyncState(models.Model):
+    """Per-user monotonic watermark, list revision, and clear-all epoch coordinator.
+
+    `user` uses `db_constraint=False` so `PRAGMA foreign_key_list` emits zero
+    inbound `NO ACTION` foreign keys against `accounts_user`, keeping code-only
+    rollbacks (`verify-schema --allow-newer-migrations`) 100% compatible.
+    """
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        db_constraint=False,
+        related_name="random_spark_sync_state",
+        verbose_name="所属账号",
+    )
+    last_sort_ts_us = models.PositiveBigIntegerField(
+        default=0,
+        verbose_name="单调排序微秒水位",
+    )
+    list_revision = models.PositiveBigIntegerField(
+        default=0,
+        verbose_name="历史列表变更修订号",
+    )
+    clear_epoch = models.PositiveBigIntegerField(
+        default=0,
+        verbose_name="全量清空代次",
+    )
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="更新时间")
+
+    class Meta:
+        ordering = ("-updated_at",)
+        verbose_name = "随机灵感同步状态"
+        verbose_name_plural = "随机灵感同步状态"
+
+    def __str__(self) -> str:
+        return (
+            f"user_id={self.user_id} rev={self.list_revision} "
+            f"epoch={self.clear_epoch} ts={self.last_sort_ts_us}"
+        )
+
+
+class RandomSparkRecord(models.Model):
+    """Account-scoped unlimited inspiration history item with optimistic rev & delete tombstone."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        db_constraint=False,
+        related_name="random_spark_records",
+        verbose_name="所属账号",
+    )
+    entry_key = models.CharField(
+        max_length=64,
+        verbose_name="记录幂等键",
+    )
+    record_rev = models.PositiveBigIntegerField(
+        default=1,
+        verbose_name="服务端权威记录修订号",
+    )
+    is_deleted = models.BooleanField(
+        default=False,
+        verbose_name="已删除轻量墓碑",
+    )
+    prompt_text = models.TextField(
+        blank=True,
+        default="",
+        verbose_name="最终提示词",
+    )
+    spark_text = models.TextField(
+        blank=True,
+        default="",
+        verbose_name="原始灵感切片",
+    )
+    is_verbatim = models.BooleanField(
+        default=False,
+        verbose_name="手改原样保留标记",
+    )
+    tags_json = models.TextField(
+        default="[]",
+        verbose_name="激活标签快照 JSON",
+    )
+    source_id = models.CharField(
+        max_length=24,
+        blank=True,
+        default="",
+        verbose_name="来源标识",
+    )
+    source_label = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        verbose_name="来源名称",
+    )
+    source_detail = models.CharField(
+        max_length=240,
+        blank=True,
+        default="",
+        verbose_name="出处详情",
+    )
+    source_url = models.URLField(
+        max_length=512,
+        blank=True,
+        default="",
+        verbose_name="词条署名链接",
+    )
+    sort_ts_us = models.PositiveBigIntegerField(
+        default=0,
+        verbose_name="单调排序微秒戳",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="创建时间")
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="更新时间")
+
+    class Meta:
+        ordering = ("-sort_ts_us", "-id")
+        verbose_name = "随机灵感历史记录"
+        verbose_name_plural = "随机灵感历史记录"
+        constraints = (
+            models.UniqueConstraint(
+                fields=("user", "entry_key"),
+                name="creation_unique_user_spark_entry",
+            ),
+        )
+        indexes = (
+            models.Index(
+                fields=("user", "is_deleted", "-sort_ts_us", "-id"),
+                name="creation_spark_active_sort_idx",
+            ),
+            models.Index(
+                fields=("user", "-sort_ts_us", "-id"),
+                name="creation_spark_all_sort_idx",
+            ),
+        )
+
+    def __str__(self) -> str:
+        state = "deleted" if self.is_deleted else "active"
+        return f"user_id={self.user_id} key={self.entry_key} rev={self.record_rev} ({state})"
+
+
+class RandomSparkCustomTag(models.Model):
+    """Account-scoped persistent custom tag pool (decoupled from history snapshots)."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        db_constraint=False,
+        related_name="random_spark_custom_tags",
+        verbose_name="所属账号",
+    )
+    tag = models.CharField(
+        max_length=64,
+        verbose_name="自定义标签",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="创建时间")
+
+    class Meta:
+        ordering = ("id",)
+        verbose_name = "随机灵感常用标签"
+        verbose_name_plural = "随机灵感常用标签"
+        constraints = (
+            models.UniqueConstraint(
+                fields=("user", "tag"),
+                name="creation_unique_user_spark_tag",
+            ),
+        )
+        indexes = (
+            models.Index(
+                fields=("user", "id"),
+                name="creation_spark_tag_user_idx",
+            ),
+        )
+
+    def __str__(self) -> str:
+        return f"user_id={self.user_id} tag={self.tag}"
+
+
