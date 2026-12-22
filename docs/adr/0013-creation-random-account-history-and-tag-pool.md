@@ -30,7 +30,7 @@
    - 前后端共用 `site/src/data/__fixtures__/random_spark_norm_cases.json`，剥离孤立 UTF-16 代理项并采用零 `\s` 显式空白/边界码点集实现数学幂等的 `sanitizeTagText` 与支持英文撇号词条的 `WIKIPEDIA_URL_RE`；
    - 兼容阿里云全站加速 DCDN 写方法约束，所有变更接口统一采用 `POST`（`/api/creation/random/records/save/`、`/records/delete/`、`/tags/`）+ `@csrf_protect` + `expectedUserId` 同账号强校验，并与 `creation` 子系统共享热熔断开关（`503`）。
 3. **双槽位访客暂存、编辑链基准锁定与跨清空代次零复活**：
-   - `sessionStorage` 拆分未登录 `guest-unclaimed` 与按 `userId` 物理隔离的 `claimed-batches:${uid}` 及 `user-unsynced:${uid}`：在真实退出登录入口（全站顶栏 `AccountPanel` 退出表单与服务端 `/accounts/logout/` 确认页）提交时同步中止在途请求并清理该账号 `sessionStorage` 键；而在 SPA 内被动检测到会话过期（`user -> null`）时仅清空内存列表与编辑器文稿，保留 `user-unsynced:${uid}` 以便同一账号重新登录后无缝恢复未同步草稿；
+   - `sessionStorage` 拆分未登录 `guest-unclaimed` 与按 `userId` 物理隔离的 `claimed-batches:${uid}` 及 `user-unsynced:${uid}`：在全站全部真实退出登录入口（顶栏 `AccountPanel` 退出表单、评论区 `NoteCommentComposer` 退出表单与服务端 `/accounts/logout/` 确认页）提交时同步中止在途请求并清理该账号 `sessionStorage` 键；而在 SPA 内被动检测到会话过期（`user -> null`）时仅清空内存列表与编辑器文稿，保留 `user-unsynced:${uid}` 以便同一账号重新登录后无缝恢复未同步草稿；
    - 后台管理权限与同步会话审计员严格隔离：`RandomSparkSyncState`、`RandomSparkRecord` 与 `RandomSparkCustomTag` 三张私人灵感表在 Django Admin 中仅限超级管理员（`is_superuser`）访问，仅持有 `creation.view_syncedsession` 的会话审计员不可读取任何用户的私人提示词与标签池；
    - 认领批次与在途草稿均记录派发时的 `clearEpoch`，一旦检测到跨端 `clearAll` 推进了 `clearEpoch`，一律停止自动重放落库并转入本地待用户显式确认状态，杜绝已清空旧记录静默复活；
    - 历史回填锁定编辑链初始 `baseRev`，同链连续快速保存按 `editChainId` 在出队时刻动态衔接新 `recordRev` 并通过已发指纹识别超时自冲突，兼顾跨端防覆盖与单端零假冲突。

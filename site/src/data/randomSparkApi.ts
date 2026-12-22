@@ -167,6 +167,8 @@ export interface PersistedUnsyncedDraft {
   readonly errorMessage?: string;
   readonly conflictServerItem?: SparkRecordDto | null;
   readonly staleClearEpoch?: boolean;
+  readonly remoteDeletedTombstone?: boolean;
+  readonly createdWhileEpochUnknown?: boolean;
   readonly enqueuedClearEpoch?: number | null;
   readonly dispatchedClearEpoch?: number | null;
   readonly sentFingerprints?: readonly string[];
@@ -794,6 +796,66 @@ export function writeClaimedBatchesForUser(
   return writeJsonStorage(key, nonEmpty);
 }
 
+export function removeEntryKeyFromClaimedBatches(
+  userId: number,
+  entryKey: string,
+): {
+  readonly removedUndispatched: boolean;
+  readonly wasDispatched: boolean;
+} {
+  const batches = readClaimedBatchesForUser(userId);
+  if (batches.length === 0) {
+    return { removedUndispatched: false, wasDispatched: false };
+  }
+  let removedUndispatched = false;
+  let wasDispatched = false;
+  let mutated = false;
+  const updated: ClaimedGuestBatch[] = [];
+
+  for (const b of batches) {
+    const hadDispatched = b.dispatchedEntryKeys.includes(entryKey);
+    const hadItem = b.items.some((it) => it.entryKey === entryKey);
+    if (hadDispatched) {
+      wasDispatched = true;
+    }
+    if (hadItem && !hadDispatched) {
+      removedUndispatched = true;
+    }
+    if (hadItem || hadDispatched) {
+      mutated = true;
+      updated.push({
+        ...b,
+        items: b.items.filter((it) => it.entryKey !== entryKey),
+        dispatchedEntryKeys: b.dispatchedEntryKeys.filter(
+          (k) => k !== entryKey,
+        ),
+      });
+    } else {
+      updated.push(b);
+    }
+  }
+
+  if (mutated) {
+    writeClaimedBatchesForUser(userId, updated);
+  }
+  return { removedUndispatched, wasDispatched };
+}
+
+export function clearItemsFromClaimedBatchesKeepingTags(
+  userId: number,
+): void {
+  const batches = readClaimedBatchesForUser(userId);
+  if (batches.length === 0) return;
+  const tagsOnly = batches
+    .filter((b) => b.customTags.length > 0)
+    .map((b) => ({
+      ...b,
+      items: [],
+      dispatchedEntryKeys: [],
+    }));
+  writeClaimedBatchesForUser(userId, tagsOnly);
+}
+
 /**
  * 将当前未认领的访客暂存原子转入指定登录账号 `userId` 的专属认领队列，并仅在目标槽成功持久化后才清空 `unclaimed`：
  * - 其他账号已认领但未传完的批次各自独立存储在 `claimed-batches:v1:${otherId}`，互不干扰、不串号；
@@ -1095,6 +1157,8 @@ export async function drainClaimedGuestBatchesForUser(params: {
   readonly initialHeadSortTs: string;
   readonly csrfOptions: PostCreationJsonOptions;
   readonly shouldPersist?: () => boolean;
+  readonly shouldStopItems?: () => boolean;
+  readonly isEntryDeleted?: (entryKey: string) => boolean;
   readonly onIsolateItems?: (
     entries: readonly IsolatedGuestDraftEntry[],
     activeClearEpoch: number,
@@ -1150,11 +1214,50 @@ export async function drainClaimedGuestBatchesForUser(params: {
     );
   };
 
+  // 开始消费前一次性将队列中全部含历史条目的未绑定批次锁定到初始 clearEpoch：
+  // 防止首批命中 409 stale_clear_epoch 推进 activeClearEpoch 后，后续未绑定批次被误绑到新代次自动复活！
+  let boundAnyUpfront = false;
+  for (let idx = 0; idx < pendingQueue.length; idx += 1) {
+    const b = pendingQueue[idx];
+    if (b.boundClearEpoch === null && b.items.length > 0) {
+      pendingQueue[idx] = {
+        ...b,
+        boundClearEpoch: params.currentClearEpoch,
+      };
+      boundAnyUpfront = true;
+    }
+  }
+  if (boundAnyUpfront) {
+    persistQueueSnapshot();
+  }
+
   while (pendingQueue.length > 0) {
-    if (!canPersist()) {
+    if (!canPersist() || params.shouldStopItems?.()) {
       break;
     }
     let batch = pendingQueue[0];
+
+    if (params.isEntryDeleted) {
+      const keptItems = batch.items.filter(
+        (it) => !params.isEntryDeleted!(it.entryKey),
+      );
+      if (keptItems.length !== batch.items.length) {
+        batch = {
+          ...batch,
+          items: keptItems,
+          dispatchedEntryKeys: batch.dispatchedEntryKeys.filter(
+            (k) => !params.isEntryDeleted!(k),
+          ),
+        };
+        if (batch.items.length === 0 && batch.customTags.length === 0) {
+          pendingQueue.shift();
+          persistQueueSnapshot();
+          continue;
+        }
+        pendingQueue[0] = batch;
+        persistQueueSnapshot();
+      }
+    }
 
     if (
       batch.boundClearEpoch !== null &&
@@ -1253,10 +1356,26 @@ export async function drainClaimedGuestBatchesForUser(params: {
     let abortedToStaleEpoch = false;
     let replanCurrentBatch = false;
     for (const chunk of planned.chunks) {
-      if (!canPersist()) {
+      if (!canPersist() || params.shouldStopItems?.()) {
         break;
       }
-      const chunkKeys = chunk.items.map((i) => i.entryKey);
+      const activeChunkItems = params.isEntryDeleted
+        ? chunk.items.filter((it) => !params.isEntryDeleted!(it.entryKey))
+        : chunk.items;
+      if (activeChunkItems.length === 0 && chunk.customTags.length === 0) {
+        const droppedKeys = new Set(chunk.items.map((i) => i.entryKey));
+        batch = {
+          ...batch,
+          items: batch.items.filter((i) => !droppedKeys.has(i.entryKey)),
+          dispatchedEntryKeys: batch.dispatchedEntryKeys.filter(
+            (k) => !droppedKeys.has(k),
+          ),
+        };
+        pendingQueue[0] = batch;
+        persistQueueSnapshot();
+        continue;
+      }
+      const chunkKeys = activeChunkItems.map((i) => i.entryKey);
       if (chunkKeys.length > 0) {
         const nextDispatched = Array.from(
           new Set([...batch.dispatchedEntryKeys, ...chunkKeys]),
@@ -1271,7 +1390,7 @@ export async function drainClaimedGuestBatchesForUser(params: {
           {
             expectedUserId: params.userId,
             clearEpoch: activeClearEpoch,
-            items: chunk.items,
+            items: activeChunkItems,
             ...(chunk.customTags.length > 0
               ? { customTags: chunk.customTags }
               : {}),
@@ -1300,7 +1419,8 @@ export async function drainClaimedGuestBatchesForUser(params: {
         for (const res of resp.results) {
           if (
             (res.outcome === "applied" || res.outcome === "unchanged") &&
-            res.item
+            res.item &&
+            !params.isEntryDeleted?.(res.entryKey)
           ) {
             appliedItems.push(res.item);
           }
@@ -1575,6 +1695,7 @@ export function readUserUnsyncedDrafts(
         ? parseSparkRecordDto(raw.conflictServerItem)
         : null,
       staleClearEpoch,
+      remoteDeletedTombstone: Boolean(raw.remoteDeletedTombstone),
       enqueuedClearEpoch,
       dispatchedClearEpoch,
       sentFingerprints: Array.isArray(raw.sentFingerprints)

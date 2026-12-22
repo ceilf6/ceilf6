@@ -167,9 +167,16 @@
 }
 
 .creation-random-history-clear-btn.is-confirm {
-  color: var(--status-warn);
-  background: var(--status-warn-bg);
-  border-color: var(--status-warn-border);
+  color: rgb(var(--danger-text-rgb));
+  background: rgba(var(--danger-bg-rgb), 0.16);
+  border-color: rgba(var(--danger-border-rgb), 0.45);
+}
+
+.creation-random-history-clear-btn.is-confirm:hover:not(:disabled),
+.creation-random-history-clear-btn.is-confirm:focus-visible:not(:disabled) {
+  color: rgb(var(--danger-text-rgb));
+  background: rgba(var(--danger-bg-rgb), 0.28);
+  border-color: rgba(var(--danger-border-rgb), 0.62);
 }
 
 .creation-random-tag-btn:disabled,

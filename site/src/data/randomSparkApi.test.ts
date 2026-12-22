@@ -900,4 +900,87 @@ describe("randomSparkApi 增量分页、双槽访客合并、跨清空代次防�
       "spark_bad_400_item",
     ]);
   });
+
+  it("Round 4 回归：连续认领多个批次在首批命中 409 stale_clear_epoch 时，后续批次全部隔离冻结绝不自动绑定新代次复活", async () => {
+    window.sessionStorage.clear();
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_multi_batch_1",
+      promptText: "第一批访客历史",
+      sparkText: "第一批访客历史",
+      isVerbatim: false,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T14:30:00Z",
+    });
+    claimGuestUnclaimedForUser(99);
+
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_multi_batch_2",
+      promptText: "第二批访客历史",
+      sparkText: "第二批访客历史",
+      isVerbatim: false,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T14:31:00Z",
+    });
+    setGuestUnclaimedCustomTags(["多批标签"]);
+    claimGuestUnclaimedForUser(99);
+    expect(readClaimedBatchesForUser(99)).toHaveLength(2);
+
+    const saveBodies99: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async (_url, init) => {
+        saveBodies99.push(JSON.parse(String(init?.body)));
+        return jsonResp(
+          {
+            error: "stale_clear_epoch",
+            message: "历史已被清空",
+            clearEpoch: 1,
+            listRevision: 2,
+            headSortTs: "300",
+            totalCount: 0,
+          },
+          409,
+        );
+      })
+      .mockImplementationOnce(async (_url, init) => {
+        saveBodies99.push(JSON.parse(String(init?.body)));
+        return jsonResp({
+          results: [],
+          acceptedCustomTags: ["多批标签"],
+          overflowCustomTags: [],
+          customTags: ["多批标签"],
+          prevHeadSortTs: "300",
+          headSortTs: "300",
+          listRevision: 2,
+          clearEpoch: 1,
+          totalCount: 0,
+        });
+      });
+
+    const multiRes = await drainClaimedGuestBatchesForUser({
+      userId: 99,
+      currentClearEpoch: 0,
+      initialHeadSortTs: "0",
+      csrfOptions: { csrfToken: "csrf-99" },
+    });
+
+    // 第 2 次 POST 只允许携带纯标签 items: []，绝不允许以 clearEpoch: 1 自动上传第二批的旧历史条目！
+    expect(saveBodies99).toHaveLength(2);
+    expect(saveBodies99[1]).toMatchObject({
+      clearEpoch: 1,
+      items: [],
+      customTags: ["多批标签"],
+    });
+    expect(multiRes.staleEpochItems.map((i) => i.entryKey)).toEqual([
+      "spark_multi_batch_1",
+      "spark_multi_batch_2",
+    ]);
+    expect(
+      readUserUnsyncedDrafts(99)
+        .map((d) => d.entryKey)
+        .sort(),
+    ).toEqual(["spark_multi_batch_1", "spark_multi_batch_2"]);
+    expect(readClaimedBatchesForUser(99)).toEqual([]);
+  });
 });

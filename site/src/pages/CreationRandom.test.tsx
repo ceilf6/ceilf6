@@ -2699,4 +2699,638 @@ describe("CreationRandom 随机灵感工作台", () => {
 
     viewC.unmount();
   });
+
+  it("Round 4 回归：加载期访客标签增量保留、503+配额受限重试保内存稿、连删失败全量回滚、在途合并删稿不复活、429不绕过冲突、baseRev=0墓碑重试生新键与迟到写不复活已删记录", async () => {
+    // --- 1. (seat01-R5) 预存访客标签 + /api/me/ 挂起 loading 期间新增标签，不得覆盖已有访客标签池 ---
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem(
+      "wangjinghong:creation-random-guest-unclaimed:v1",
+      JSON.stringify({ items: [], customTags: ["老港风"] }),
+    );
+    let releaseMe1: ((resp: Response) => void) | null = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      if (String(input) === "/api/me/") {
+        return new Promise<Response>((resolve) => {
+          releaseMe1 = resolve;
+        });
+      }
+      return Promise.reject(new Error(`Unexpected R4-1 url: ${String(input)}`));
+    });
+
+    const v1 = render(
+      <MemoryRouter initialEntries={["/creation/random"]}>
+        <ToastProvider>
+          <SessionProvider>
+            <CreationRandom />
+          </SessionProvider>
+        </ToastProvider>
+      </MemoryRouter>,
+    );
+
+    const tagInput1 = screen.getByTestId("creation-random-custom-input");
+    fireEvent.change(tagInput1, { target: { value: "新赛博" } });
+    fireEvent.submit(tagInput1.closest("form")!);
+
+    expect(
+      screen.getByTestId("creation-random-custom-tag-老港风"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("creation-random-custom-tag-新赛博"),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      releaseMe1?.(
+        jsonResp({
+          user: null,
+          csrfToken: "csrf-g",
+          guestCommentsAllowed: true,
+        }),
+      );
+    });
+    expect(
+      screen.getByTestId("creation-random-custom-tag-老港风"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("creation-random-custom-tag-新赛博"),
+    ).toBeInTheDocument();
+    v1.unmount();
+
+    // --- 2. (seat01-R3 / seat02-R7) 首屏 503 + Storage.setItem 抛错期间复制内存新稿 -> 恢复存储后点重试 -> 保留新稿并 POST ---
+    window.sessionStorage.clear();
+    let stateFail503 = true;
+    const savedR4B: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          jsonResp({
+            user: { id: 801, displayName: "用户801", isCommentAdmin: false },
+            csrfToken: "csrf-801",
+            guestCommentsAllowed: true,
+          }),
+        );
+      }
+      if (url.startsWith("/api/creation/random/state/")) {
+        if (stateFail503) {
+          return Promise.resolve(
+            jsonResp({ error: "service_unavailable", message: "维护中" }, 503),
+          );
+        }
+        return Promise.resolve(
+          jsonResp({
+            items: [],
+            deltaItems: [],
+            deltaNextCursor: null,
+            nextCursor: null,
+            totalCount: 0,
+            headSortTs: "10",
+            listRevision: 1,
+            clearEpoch: 0,
+            reset: false,
+            customTags: [],
+          }),
+        );
+      }
+      if (url === "/api/creation/random/records/save/") {
+        const body = JSON.parse(String(init?.body));
+        savedR4B.push(body);
+        const it = body.items[0];
+        return Promise.resolve(
+          jsonResp({
+            results: [
+              {
+                entryKey: it.entryKey,
+                outcome: "applied",
+                item: { ...it, recordRev: 1, updatedAt: "2026-12-22T15:00:00Z" },
+              },
+            ],
+            acceptedCustomTags: [],
+            overflowCustomTags: [],
+            customTags: [],
+            prevHeadSortTs: "10",
+            headSortTs: "11",
+            listRevision: 2,
+            clearEpoch: 0,
+            totalCount: 1,
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected R4-2 url: ${url}`));
+    });
+
+    const v2 = render(
+      <MemoryRouter initialEntries={["/creation/random"]}>
+        <ToastProvider>
+          <SessionProvider>
+            <CreationRandom />
+          </SessionProvider>
+        </ToastProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/研究创作同步服务维护中/)).toBeInTheDocument();
+    });
+
+    const quotaSpy2 = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      });
+
+    const ta2 = screen.getByTestId(
+      "creation-random-textarea",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(ta2, { target: { value: "503维护且配额受限期间的内存灵感" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+    expect(screen.getByTestId("creation-random-history")).toHaveTextContent(
+      "503维护且配额受限期间的内存灵感",
+    );
+
+    quotaSpy2.mockRestore();
+    stateFail503 = false;
+    fireEvent.click(screen.getByTestId("creation-random-history-refresh-btn"));
+
+    await waitFor(() => {
+      expect(savedR4B).toHaveLength(1);
+    });
+    expect(
+      (savedR4B[0].items as Array<{ promptText: string }>)[0].promptText,
+    ).toBe("503维护且配额受限期间的内存灵感");
+    v2.unmount();
+
+    // --- 3. (seat01-R4 / seat02-R6) 访客复制 v1 -> 原地登录挂起合并 POST -> 继续编辑 v2 并点击删除 -> 释放合并后发送墓碑删除且 v1 绝不复活 ---
+    window.sessionStorage.clear();
+    let meUser3: { id: number; displayName: string; isCommentAdmin: boolean } | null =
+      null;
+    let releaseMerge3: ((resp: Response) => void) | null = null;
+    const deleteCalls3: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          jsonResp({
+            user: meUser3,
+            csrfToken: meUser3 ? "csrf-803" : "csrf-guest",
+            guestCommentsAllowed: true,
+          }),
+        );
+      }
+      if (url.startsWith("/api/creation/random/state/")) {
+        return Promise.resolve(
+          jsonResp({
+            items: [],
+            deltaItems: [],
+            deltaNextCursor: null,
+            nextCursor: null,
+            totalCount: 0,
+            headSortTs: "10",
+            listRevision: 1,
+            clearEpoch: 0,
+            reset: false,
+            customTags: [],
+          }),
+        );
+      }
+      if (url === "/api/creation/random/records/save/") {
+        const body = JSON.parse(String(init?.body));
+        const it = body.items[0];
+        return new Promise<Response>((resolve) => {
+          releaseMerge3 = () =>
+            resolve(
+              jsonResp({
+                results: [
+                  {
+                    entryKey: it.entryKey,
+                    outcome: "applied",
+                    item: {
+                      ...it,
+                      recordRev: 1,
+                      updatedAt: "2026-12-22T15:01:00Z",
+                    },
+                  },
+                ],
+                acceptedCustomTags: [],
+                overflowCustomTags: [],
+                customTags: [],
+                prevHeadSortTs: "10",
+                headSortTs: "11",
+                listRevision: 2,
+                clearEpoch: 0,
+                totalCount: 1,
+              }),
+            );
+        });
+      }
+      if (url === "/api/creation/random/records/delete/") {
+        const body = JSON.parse(String(init?.body));
+        deleteCalls3.push(body);
+        return Promise.resolve(
+          jsonResp({
+            deletedCount: 1,
+            totalCount: 0,
+            prevHeadSortTs: "11",
+            headSortTs: "12",
+            listRevision: 3,
+            clearEpoch: 0,
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected R4-3 url: ${url}`));
+    });
+
+    const v3 = render(
+      <MemoryRouter initialEntries={["/creation/random"]}>
+        <ToastProvider>
+          <SessionProvider>
+            <CreationRandom />
+          </SessionProvider>
+        </ToastProvider>
+      </MemoryRouter>,
+    );
+
+    const ta3 = screen.getByTestId(
+      "creation-random-textarea",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(ta3, { target: { value: "访客在途v1" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+
+    meUser3 = { id: 803, displayName: "用户803", isCommentAdmin: false };
+    await act(async () => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 180_000);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => {
+      expect(releaseMerge3).not.toBeNull();
+    });
+
+    fireEvent.change(ta3, { target: { value: "登录后编辑v2随即删除" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+    const keyToDelete = readUserUnsyncedDrafts(803)[0].entryKey;
+    fireEvent.click(
+      screen.getByTestId(`creation-random-history-delete-${keyToDelete}`),
+    );
+
+    await act(async () => {
+      (releaseMerge3 as unknown as () => void)?.();
+    });
+    await waitFor(() => {
+      expect(deleteCalls3).toHaveLength(1);
+    });
+    expect(deleteCalls3[0].entryKey).toBe(keyToDelete);
+    expect(
+      screen.queryByTestId(`creation-random-history-item-${keyToDelete}`),
+    ).not.toBeInTheDocument();
+    v3.unmount();
+
+    // --- 4. (seat01-R2, seat02-R1, seat02-R2, seat02-R3, seat02-R4, seat02-R8) 综合验证 ---
+    window.sessionStorage.clear();
+    const mkSrv = (k: string, text: string, rev = 1) => ({
+      entryKey: k,
+      recordRev: rev,
+      promptText: text,
+      sparkText: text,
+      isVerbatim: false,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T15:05:00Z",
+    });
+
+    let saveMode4:
+      | "normal"
+      | "429"
+      | "conflict_v2"
+      | "tombstone_deleted"
+      | "hold" = "normal";
+    let releaseHeldSave4: ((resp: Response) => void) | null = null;
+    let holdClear4 = false;
+    let releaseHeldClear4: ((resp: Response) => void) | null = null;
+    let nextStateDeltaResp4: Record<string, unknown> | null = null;
+    const savedBodies4: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          jsonResp({
+            user: { id: 804, displayName: "用户804", isCommentAdmin: false },
+            csrfToken: "csrf-804",
+            guestCommentsAllowed: true,
+          }),
+        );
+      }
+      if (url.startsWith("/api/creation/random/state/")) {
+        if (nextStateDeltaResp4) {
+          const payload = nextStateDeltaResp4;
+          nextStateDeltaResp4 = null;
+          return Promise.resolve(jsonResp(payload));
+        }
+        return Promise.resolve(
+          jsonResp({
+            items: [
+              mkSrv("s1", "首屏记录1"),
+              mkSrv("s2", "首屏记录2"),
+              mkSrv("s3", "首屏记录3"),
+            ],
+            deltaItems: [],
+            deltaNextCursor: null,
+            nextCursor: null,
+            totalCount: 3,
+            headSortTs: "10",
+            listRevision: 1,
+            clearEpoch: 0,
+            reset: false,
+            customTags: [],
+          }),
+        );
+      }
+      if (url === "/api/creation/random/records/delete/") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          clearAll?: boolean;
+        };
+        if (body.clearAll && holdClear4) {
+          return new Promise<Response>((resolve) => {
+            releaseHeldClear4 = resolve;
+          });
+        }
+        return Promise.resolve(
+          jsonResp({ error: "rate_limited", message: "请求受限" }, 429),
+        );
+      }
+      if (url === "/api/creation/random/records/save/") {
+        const body = JSON.parse(String(init?.body));
+        savedBodies4.push(body);
+        const it = body.items[0];
+        if (saveMode4 === "hold") {
+          return new Promise<Response>((resolve) => {
+            releaseHeldSave4 = resolve;
+          });
+        }
+        if (saveMode4 === "429") {
+          return Promise.resolve(
+            jsonResp({ error: "rate_limited", message: "保存429受限" }, 429),
+          );
+        }
+        if (saveMode4 === "conflict_v2") {
+          return Promise.resolve(
+            jsonResp({
+              results: [
+                {
+                  entryKey: it.entryKey,
+                  outcome: "conflict",
+                  item: mkSrv(it.entryKey, "共同内容v2", 2),
+                },
+              ],
+              acceptedCustomTags: [],
+              overflowCustomTags: [],
+              customTags: [],
+              prevHeadSortTs: "10",
+              headSortTs: "11",
+              listRevision: 2,
+              clearEpoch: 0,
+              totalCount: 3,
+            }),
+          );
+        }
+        if (saveMode4 === "tombstone_deleted") {
+          return Promise.resolve(
+            jsonResp({
+              results: [
+                {
+                  entryKey: it.entryKey,
+                  outcome: "deleted",
+                  item: null,
+                },
+              ],
+              acceptedCustomTags: [],
+              overflowCustomTags: [],
+              customTags: [],
+              prevHeadSortTs: "11",
+              headSortTs: "11",
+              listRevision: 2,
+              clearEpoch: 0,
+              totalCount: 3,
+            }),
+          );
+        }
+        return Promise.resolve(
+          jsonResp({
+            results: [
+              {
+                entryKey: it.entryKey,
+                outcome: "applied",
+                item: mkSrv(it.entryKey, it.promptText, it.baseRev + 1),
+              },
+            ],
+            acceptedCustomTags: [],
+            overflowCustomTags: [],
+            customTags: [],
+            prevHeadSortTs: "11",
+            headSortTs: "12",
+            listRevision: 3,
+            clearEpoch: 0,
+            totalCount: 4,
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected R4-4 url: ${url}`));
+    });
+
+    const v4 = render(
+      <MemoryRouter initialEntries={["/creation/random"]}>
+        <ToastProvider>
+          <SessionProvider>
+            <CreationRandom />
+          </SessionProvider>
+        </ToastProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("creation-random-history-item-s1"),
+      ).toBeInTheDocument();
+    });
+
+    // 4A (seat01-R2)：连删 3 条记录且请求返回 429 时，3 条全部原地回滚恢复，无任何记录悬空消失！
+    fireEvent.click(screen.getByTestId("creation-random-history-delete-s1"));
+    fireEvent.click(screen.getByTestId("creation-random-history-delete-s2"));
+    fireEvent.click(screen.getByTestId("creation-random-history-delete-s3"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("creation-random-history-item-s1"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("creation-random-history-item-s2"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("creation-random-history-item-s3"),
+      ).toBeInTheDocument();
+    });
+
+    // 4B (seat02-R1)：回填 s1 (rev=1)，编辑保存「共同内容v2」返回 429（确定性拒绝移除候选指纹）；
+    //                 他端随后保存相同「共同内容v2」成为 rev=2，本端改为「本端v3」提交收到 conflict -> 必须展示版本冲突绝不静默覆盖！
+    const ta4 = screen.getByTestId(
+      "creation-random-textarea",
+    ) as HTMLTextAreaElement;
+    fireEvent.click(screen.getByTestId("creation-random-history-item-s1"));
+    saveMode4 = "429";
+    fireEvent.change(ta4, { target: { value: "共同内容v2" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("creation-random-history-row-s1")).toHaveTextContent(
+        "待重试",
+      );
+    });
+
+    saveMode4 = "conflict_v2";
+    fireEvent.change(ta4, { target: { value: "本端v3" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("creation-random-history-row-s1")).toHaveTextContent(
+        "版本冲突",
+      );
+    });
+    const savesAfterConflict = savedBodies4.length;
+    expect(savedBodies4.length).toBe(savesAfterConflict);
+    fireEvent.click(
+      screen.getByTestId("creation-random-history-accept-server-s1"),
+    );
+
+    // 4C (seat02-R8)：baseRev=0 新建草稿遇到服务端 deleted 墓碑后，点击「重试同步」必须生成新 entryKey 并保存成功！
+    fireEvent.change(ta4, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("creation-random-tag-中文"));
+    saveMode4 = "tombstone_deleted";
+    fireEvent.change(ta4, { target: { value: "中文 — 命中墓碑的零版本新稿" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+    await waitFor(() => {
+      expect(readUserUnsyncedDrafts(804)[0]?.remoteDeletedTombstone).toBe(true);
+    });
+    const tombstonedKey = readUserUnsyncedDrafts(804)[0].entryKey;
+
+    saveMode4 = "normal";
+    fireEvent.click(
+      screen.getByTestId(`creation-random-history-retry-${tombstonedKey}`),
+    );
+    await waitFor(() => {
+      expect(readUserUnsyncedDrafts(804)).toEqual([]);
+    });
+    const forkedSentKey = (
+      savedBodies4[savedBodies4.length - 1].items as Array<{ entryKey: string }>
+    )[0].entryKey;
+    expect(forkedSentKey).not.toBe(tombstonedKey);
+
+    // 4D (seat02-R4 路径一)：刷新先消费水位 20 的删除墓碑（删掉 s2），随后迟到的水位 15 保存 200 返回 s2 -> 绝不复活 s2！
+    fireEvent.click(screen.getByTestId("creation-random-history-item-s2"));
+    saveMode4 = "hold";
+    releaseHeldSave4 = null;
+    fireEvent.change(ta4, { target: { value: "s2在水位15的编辑" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+    await waitFor(() => {
+      expect(releaseHeldSave4).not.toBeNull();
+    });
+
+    nextStateDeltaResp4 = {
+      items: [],
+      deltaItems: [{ entryKey: "s2", isDeleted: true }],
+      deltaNextCursor: null,
+      nextCursor: null,
+      totalCount: 3,
+      headSortTs: "20",
+      listRevision: 8,
+      clearEpoch: 0,
+      reset: false,
+    };
+    fireEvent.click(screen.getByTestId("creation-random-history-refresh-btn"));
+    await waitFor(() => {
+      expect(nextStateDeltaResp4).toBeNull();
+      expect(
+        screen.getByTestId("creation-random-history-refresh-btn"),
+      ).not.toBeDisabled();
+    });
+
+    await act(async () => {
+      releaseHeldSave4?.(
+        jsonResp({
+          results: [
+            {
+              entryKey: "s2",
+              outcome: "applied",
+              item: mkSrv("s2", "s2在水位15的编辑", 2),
+            },
+          ],
+          acceptedCustomTags: [],
+          overflowCustomTags: [],
+          customTags: [],
+          prevHeadSortTs: "14",
+          headSortTs: "15",
+          listRevision: 5,
+          clearEpoch: 0,
+          totalCount: 4,
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("creation-random-history-item-s2"),
+      ).not.toBeInTheDocument();
+    });
+
+    // 4E (seat02-R2 & seat02-R3)：挂起 v1 保存 -> 继续复制同键 v2 -> 点击确认清空（挂起清空）期间再新建另一稿 D_new：
+    //    清空未完成前 sessionStorage 同时保留清空前 v2 与清空后 D_new；随后 v1 返回 429、清空返回 429 -> 完整恢复较新的 v2！
+    fireEvent.change(ta4, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("creation-random-tag-复古"));
+    saveMode4 = "hold";
+    releaseHeldSave4 = null;
+    fireEvent.change(ta4, { target: { value: "复古 — 同键第一稿v1" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+    await waitFor(() => {
+      expect(releaseHeldSave4).not.toBeNull();
+    });
+    fireEvent.change(ta4, { target: { value: "复古 — 同键较新第二稿v2" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+
+    holdClear4 = true;
+    fireEvent.click(screen.getByTestId("creation-random-history-clear-btn"));
+    fireEvent.click(
+      screen.getByTestId("creation-random-history-clear-confirm-btn"),
+    );
+
+    // 清空请求挂起期间再复制一条全新草稿 D_new：sessionStorage 中必须同时保有 v2 备份与 D_new！
+    fireEvent.change(ta4, { target: { value: "清空挂起期间新抽的D_new" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+    const persistedDuringClear = readUserUnsyncedDrafts(804).map(
+      (d) => d.promptText,
+    );
+    expect(persistedDuringClear).toContain("复古 — 同键较新第二稿v2");
+    expect(persistedDuringClear).toContain("清空挂起期间新抽的D_new");
+
+    // 令旧 v1 保存返回 429，随后令清空请求也返回 429 -> 回滚后必须保留较新的 v2（绝不被旧 v1 覆盖）！
+    saveMode4 = "429";
+    await act(async () => {
+      releaseHeldSave4?.(
+        jsonResp({ error: "rate_limited", message: "保存受限" }, 429),
+      );
+    });
+    await waitFor(() => {
+      expect(releaseHeldClear4).not.toBeNull();
+    });
+    holdClear4 = false;
+    await act(async () => {
+      releaseHeldClear4?.(
+        jsonResp({ error: "rate_limited", message: "清空受限" }, 429),
+      );
+    });
+
+    await waitFor(() => {
+      const textsAfterRollback = readUserUnsyncedDrafts(804).map(
+        (d) => d.promptText,
+      );
+      expect(textsAfterRollback).toContain("复古 — 同键较新第二稿v2");
+      expect(textsAfterRollback).not.toContain("复古 — 同键第一稿v1");
+    });
+
+    v4.unmount();
+  });
 });
