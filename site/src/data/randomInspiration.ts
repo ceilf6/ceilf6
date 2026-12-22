@@ -1,5 +1,5 @@
 /**
- * 零硬编码曲风/模板、零题材审查设限的开放世界随机音乐灵感拉取与纯技术拼装模块。
+ * 零硬编码曲风/模板、零题材审查设限的开放世界随机灵感拉取与纯技术拼装模块。
  * 首屏零外部请求；仅在用户主动触发抽卡时，以密码学随机洗牌直连五路公开 CORS 随机源。
  */
 
@@ -7,6 +7,13 @@ export const SUNO_SIMPLE_MAX_CHARS = 500;
 export const AUTO_COMPOSE_TARGET_CHARS = 460;
 export const MIN_SPARK_KEEP_CHARS = 120;
 export const MAX_CUSTOM_TAG_CHARS = 32;
+export const MAX_CUSTOM_TAGS_POOL = 200;
+export const MAX_RECORD_TAGS = 64;
+export const MAX_PROMPT_SAVE_CHARS = 4_000;
+export const MAX_SPARK_SAVE_CHARS = 4_000;
+export const MAX_SOURCE_LABEL_CHARS = 64;
+export const MAX_SOURCE_DETAIL_CHARS = 240;
+export const MAX_SOURCE_URL_CHARS = 512;
 export const SEEN_RING_CAPACITY = 32;
 export const DEGRADED_SOURCE_COOLDOWN_MS = 60_000;
 
@@ -33,6 +40,13 @@ export interface InspirationSourceMeta {
   readonly sourceLabel: string;
   readonly detail?: string;
   readonly url?: string;
+}
+
+export interface NormalizedSparkSourceMeta {
+  readonly sourceId: InspirationSourceId;
+  readonly sourceLabel: string;
+  readonly detail: string;
+  readonly url: string;
 }
 
 export interface OpenWorldSpark {
@@ -172,20 +186,268 @@ export function cleanOpenWorldText(raw: string): string {
     .trim();
 }
 
-export function sanitizeTagText(raw: string): string {
-  const stripEdgeDelimiters = (val: string) =>
-    val.replace(/^[,，;；—–-\s]+|[,，;；—–-\s]+$/g, "").trim();
+const PRESET_TAG_SET: ReadonlySet<string> = new Set([
+  ...PRESET_VOCAL_TAGS,
+  ...PRESET_MOOD_TAGS,
+]);
 
-  const cleaned = stripEdgeDelimiters(cleanOpenWorldText(raw));
-  if (!cleaned) {
+export function isPresetInspirationTag(tag: string): boolean {
+  return PRESET_TAG_SET.has(tag);
+}
+
+const DEFAULT_SOURCE_LABELS_BY_ID: Readonly<
+  Record<InspirationSourceId, string>
+> = {
+  jinrishici: "今日诗词",
+  hitokoto: "一言",
+  poetrydb: "PoetryDB",
+  zhwiki: "中文维基百科",
+  enwiki: "英文维基百科",
+};
+
+export function isValidInspirationSourceId(
+  value: unknown,
+): value is InspirationSourceId {
+  return (
+    value === "jinrishici" ||
+    value === "hitokoto" ||
+    value === "poetrydb" ||
+    value === "zhwiki" ||
+    value === "enwiki"
+  );
+}
+
+export function stripLoneSurrogates(value: string): string {
+  if (typeof value !== "string" || !value) {
     return "";
   }
-  const cps = Array.from(cleaned);
-  const sliced =
-    cps.length <= MAX_CUSTOM_TAG_CHARS
-      ? cleaned
-      : cps.slice(0, MAX_CUSTOM_TAG_CHARS).join("");
-  return stripEdgeDelimiters(sliced);
+  let out = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const cu = value.charCodeAt(i);
+    if (cu >= 0xd800 && cu <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += value[i] + value[i + 1];
+        i += 1;
+      }
+    } else if (cu < 0xdc00 || cu > 0xdfff) {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+const TAG_WS_PATTERN =
+  "\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff";
+const TAG_WS_OR_ANGLE_RE = new RegExp(`[<>${TAG_WS_PATTERN}]+`, "g");
+const C0_C1_CONTROL_RE = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f]+/g;
+const MULTI_ASCII_SPACE_RE = / +/g;
+const TAG_EDGE_PATTERN = `,\\uff0c\\u3001;\\uff1b:\\uff1a\\u2014\\u2013${TAG_WS_PATTERN}\\-`;
+const TAG_EDGE_STRIP_RE = new RegExp(
+  `^[${TAG_EDGE_PATTERN}]+|[${TAG_EDGE_PATTERN}]+$`,
+  "g",
+);
+
+export const WIKIPEDIA_URL_RE =
+  /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*wikipedia\.org\/[A-Za-z0-9%._~:/?#[\]@!$&'()*+,;=\-]*$/i;
+
+export function normalizeWikipediaUrl(
+  sourceId: string,
+  rawUrl: unknown,
+): string {
+  if (
+    (sourceId !== "zhwiki" && sourceId !== "enwiki") ||
+    typeof rawUrl !== "string"
+  ) {
+    return "";
+  }
+  const cleaned = stripLoneSurrogates(rawUrl).trim();
+  if (!cleaned || Array.from(cleaned).length > MAX_SOURCE_URL_CHARS) {
+    return "";
+  }
+  return WIKIPEDIA_URL_RE.test(cleaned) ? cleaned : "";
+}
+
+/**
+ * 与后端 `creation.random_sparks.sanitize_tag_text` 100% 同构且数学幂等的 6 步显式码点标签清洗（零 `\s` 分歧）。
+ */
+export function sanitizeTagText(raw: string): string {
+  if (typeof raw !== "string" || !raw) {
+    return "";
+  }
+  let s = stripLoneSurrogates(raw);
+  s = s.replace(TAG_WS_OR_ANGLE_RE, " ");
+  s = s.replace(C0_C1_CONTROL_RE, "");
+  s = s.replace(MULTI_ASCII_SPACE_RE, " ");
+  s = s.replace(TAG_EDGE_STRIP_RE, "");
+  if (!s) {
+    return "";
+  }
+  const cps = Array.from(s);
+  if (cps.length > MAX_CUSTOM_TAG_CHARS) {
+    s = cps.slice(0, MAX_CUSTOM_TAG_CHARS).join("");
+  }
+  return s.replace(TAG_EDGE_STRIP_RE, "");
+}
+
+export function normalizeMultilineSparkText(raw: string): string {
+  const clean = stripLoneSurrogates(raw)
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/[\u2028\u2029]/g, "\n");
+  let out = "";
+  for (const ch of clean) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (
+      ch === "\n" ||
+      ch === "\t" ||
+      (cp >= 0x20 && !(cp >= 0x7f && cp <= 0x9f))
+    ) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+export function normalizeSourceMetaForSave(
+  raw: InspirationSourceMeta | NormalizedSparkSourceMeta | null | undefined,
+): NormalizedSparkSourceMeta | null {
+  if (!raw || !isValidInspirationSourceId(raw.sourceId)) {
+    return null;
+  }
+  const sourceId = raw.sourceId;
+  const rawLbl =
+    typeof raw.sourceLabel === "string"
+      ? normalizeMultilineSparkText(raw.sourceLabel).replace(/\n/g, " ").trim()
+      : "";
+  const sourceLabel =
+    Array.from(rawLbl).slice(0, MAX_SOURCE_LABEL_CHARS).join("").trim() ||
+    DEFAULT_SOURCE_LABELS_BY_ID[sourceId];
+  const rawDet =
+    typeof raw.detail === "string"
+      ? normalizeMultilineSparkText(raw.detail).replace(/\n/g, " ").trim()
+      : "";
+  const detail = Array.from(rawDet)
+    .slice(0, MAX_SOURCE_DETAIL_CHARS)
+    .join("")
+    .trim();
+  const url = normalizeWikipediaUrl(sourceId, raw.url ?? "");
+  return {
+    sourceId,
+    sourceLabel,
+    detail,
+    url,
+  };
+}
+
+export interface NormalizedSparkRecordFields {
+  readonly promptText: string;
+  readonly sparkText: string;
+  readonly isVerbatim: boolean;
+  readonly tags: string[];
+  readonly sourceMeta: NormalizedSparkSourceMeta | null;
+}
+
+export function normalizeSparkRecordFields(input: {
+  readonly promptText: string;
+  readonly sparkText: string;
+  readonly isVerbatim: boolean;
+  readonly tags: readonly string[];
+  readonly sourceMeta:
+    | InspirationSourceMeta
+    | NormalizedSparkSourceMeta
+    | null
+    | undefined;
+}): NormalizedSparkRecordFields {
+  const promptText = normalizeMultilineSparkText(input.promptText).trim();
+  const rawSpark = normalizeMultilineSparkText(input.sparkText).trim();
+  const sparkCps = Array.from(rawSpark);
+  const sparkText =
+    sparkCps.length > MAX_SPARK_SAVE_CHARS
+      ? sparkCps.slice(0, MAX_SPARK_SAVE_CHARS).join("").trimEnd()
+      : rawSpark;
+
+  const tags: string[] = [];
+  const seen = new Set<string>();
+  for (const rawTag of input.tags) {
+    if (tags.length >= MAX_RECORD_TAGS) break;
+    const ct = sanitizeTagText(rawTag);
+    if (ct && !seen.has(ct)) {
+      seen.add(ct);
+      tags.push(ct);
+    }
+  }
+
+  return {
+    promptText,
+    sparkText,
+    isVerbatim: Boolean(input.isVerbatim),
+    tags,
+    sourceMeta: normalizeSourceMetaForSave(input.sourceMeta),
+  };
+}
+
+export function computeSparkRecordFingerprint(
+  fields: NormalizedSparkRecordFields,
+): string {
+  return JSON.stringify({
+    promptText: fields.promptText,
+    sparkText: fields.sparkText,
+    isVerbatim: fields.isVerbatim,
+    tags: fields.tags,
+    sourceMeta: fields.sourceMeta,
+  });
+}
+
+let fallbackEntrySeq = 0;
+
+export function generateSparkEntryKey(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.getRandomValues === "function"
+  ) {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    let hex = "";
+    for (const b of bytes) {
+      hex += b.toString(16).padStart(2, "0");
+    }
+    return `spark_${hex}`;
+  }
+  fallbackEntrySeq += 1;
+  return `spark_${Date.now().toString(16)}_${fallbackEntrySeq.toString(16)}_${Math.random().toString(16).slice(2, 12)}`;
+}
+
+export function upsertCustomTagPool(
+  pool: readonly string[],
+  rawInput: string,
+): {
+  readonly pool: string[];
+  readonly tag: string;
+  readonly added: boolean;
+  readonly limitReached: boolean;
+} {
+  const tag = sanitizeTagText(rawInput);
+  if (!tag) {
+    return { pool: [...pool], tag: "", added: false, limitReached: false };
+  }
+  if (isPresetInspirationTag(tag) || pool.includes(tag)) {
+    return { pool: [...pool], tag, added: false, limitReached: false };
+  }
+  if (pool.length >= MAX_CUSTOM_TAGS_POOL) {
+    return { pool: [...pool], tag, added: false, limitReached: true };
+  }
+  return { pool: [...pool, tag], tag, added: true, limitReached: false };
+}
+
+export function removeCustomTagFromPool(
+  pool: readonly string[],
+  targetTag: string,
+): string[] {
+  const cleaned = sanitizeTagText(targetTag);
+  return pool.filter(
+    (item) => item !== targetTag && (cleaned === "" || item !== cleaned),
+  );
 }
 
 function applyVocalMutualExclusion(
@@ -562,9 +824,12 @@ function parseWikipediaSummaryPayload(payload: unknown) {
     isRecord(payload.content_urls.desktop) &&
     typeof payload.content_urls.desktop.page === "string"
   ) {
-    const rawPage = payload.content_urls.desktop.page.trim();
-    if (/^https:\/\/(?:[a-z0-9-]+\.)?wikipedia\.org\//i.test(rawPage)) {
-      pageUrl = rawPage;
+    const validUrl = normalizeWikipediaUrl(
+      "enwiki",
+      payload.content_urls.desktop.page,
+    );
+    if (validUrl) {
+      pageUrl = validUrl;
     }
   }
 
@@ -709,6 +974,18 @@ function recordSeenKeyLru(seenKeys: string[], dedupeKey: string): void {
   seenKeys.push(dedupeKey);
   while (seenKeys.length > SEEN_RING_CAPACITY) {
     seenKeys.shift();
+  }
+}
+
+export function primeInspirationSeenKeys(
+  session: InspirationSessionState,
+  sparkTexts: readonly string[],
+): void {
+  for (let i = sparkTexts.length - 1; i >= 0; i -= 1) {
+    const key = sparkTexts[i].trim().toLowerCase();
+    if (key) {
+      recordSeenKeyLru(session.seenKeys, key);
+    }
   }
 }
 

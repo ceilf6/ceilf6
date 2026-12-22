@@ -16,6 +16,7 @@ from config.ratelimit import (
 
 _UNLOCK_PROCESS_LOCK = threading.Lock()
 _SYNC_PROCESS_LOCK = threading.Lock()
+_RANDOM_SPARK_PROCESS_LOCK = threading.Lock()
 
 
 def consume_unlock_rate_limit(request: HttpRequest, *, slug: str) -> tuple[bool, int]:
@@ -73,5 +74,29 @@ def consume_sync_token_rate_limit(token_hash: str) -> tuple[bool, int]:
         key_prefix="creation_sync_rl",
         lock_filename=".creation_sync_ratelimit.lock",
         process_lock=_SYNC_PROCESS_LOCK,
+        now_fn=time.time,
+    )
+
+
+def consume_random_spark_write_rate_limit(
+    request: HttpRequest, *, user_id: int
+) -> tuple[bool, int]:
+    """Atomically check and consume per-user and per-IP random spark write buckets."""
+    limits_cfg = getattr(settings, "CREATION_RANDOM_WRITE_RATE_LIMITS", None) or {}
+    if not isinstance(limits_cfg, dict) or not limits_cfg:
+        return True, 0
+    client_ip = get_client_ip(request)
+    buckets: list[tuple[str, str, int, int]] = []
+    for limit, window in sorted_rate_limit_rules(limits_cfg.get("user", ())):
+        buckets.append(("user", str(user_id), limit, window))
+    for limit, window in sorted_rate_limit_rules(limits_cfg.get("ip", ())):
+        buckets.append(("ip", client_ip, limit, window))
+    if not buckets:
+        return True, 0
+    return consume_rate_limit_buckets(
+        buckets,
+        key_prefix="creation_random_rl",
+        lock_filename=".creation_random_ratelimit.lock",
+        process_lock=_RANDOM_SPARK_PROCESS_LOCK,
         now_fn=time.time,
     )

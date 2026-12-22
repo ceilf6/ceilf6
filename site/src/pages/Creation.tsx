@@ -48,11 +48,11 @@ const CREATION_ENTRIES: readonly CreationEntry[] = [
   {
     id: "random",
     tag: "RANDOM · SPARK",
-    status: "灵感盲盒",
-    title: "随机灵感 · 音乐盲盒",
+    status: "灵感抽卡",
+    title: "随机灵感",
     description:
-      "直连多路开放世界百科与文学诗句随机源的零预设灵感抽卡器，支持可选多维标签与自由词叠加，一键复制投入简单模式生成。",
-    highlights: ["零预设不设限", "开放世界随机源", "可选与自由标签", "一键复制直投"],
+      "直连多路开放世界百科与文学诗句随机源的零预设灵感抽卡器，支持可选多维标签、常用自定义标签池与账号级历史同步。",
+    highlights: ["零预设不设限", "开放世界随机源", "常用标签持久", "账号历史同步"],
     to: "/creation/random",
     actionLabel: "抽取随机灵感",
   },

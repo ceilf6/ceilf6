@@ -315,3 +315,74 @@ class SyncedSessionStepAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdm
     def has_add_permission(self, request: HttpRequest) -> bool:
         del request
         return False
+
+
+from creation.models import (  # noqa: E402
+    RandomSparkCustomTag,
+    RandomSparkRecord,
+    RandomSparkSyncState,
+)
+
+
+class _RandomSparkSuperuserOnlyAdminMixin:
+    """Restrict private per-user random inspiration tables strictly to superusers.
+
+    Staff auditors holding `creation.view_syncedsession` MUST NOT gain visibility
+    into other users' private inspiration prompts, history, or custom tag pools.
+    """
+
+    @staticmethod
+    def _is_active_superuser(request: HttpRequest) -> bool:
+        user = getattr(request, "user", None)
+        return bool(
+            user is not None
+            and user.is_authenticated
+            and user.is_active
+            and user.is_superuser
+        )
+
+    def has_module_permission(self, request: HttpRequest) -> bool:
+        return self._is_active_superuser(request)
+
+    def has_view_permission(
+        self, request: HttpRequest, obj: object | None = None
+    ) -> bool:
+        del obj
+        return self._is_active_superuser(request)
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        del request
+        return False
+
+    def has_change_permission(
+        self, request: HttpRequest, obj: object | None = None
+    ) -> bool:
+        del obj
+        return self._is_active_superuser(request)
+
+    def has_delete_permission(
+        self, request: HttpRequest, obj: object | None = None
+    ) -> bool:
+        del obj
+        return self._is_active_superuser(request)
+
+
+@admin.register(RandomSparkSyncState)
+class RandomSparkSyncStateAdmin(_RandomSparkSuperuserOnlyAdminMixin, admin.ModelAdmin):
+    list_display = ("user", "list_revision", "clear_epoch", "last_sort_ts_us", "updated_at")
+    readonly_fields = ("user", "list_revision", "clear_epoch", "last_sort_ts_us", "updated_at")
+
+
+@admin.register(RandomSparkRecord)
+class RandomSparkRecordAdmin(_RandomSparkSuperuserOnlyAdminMixin, admin.ModelAdmin):
+    list_display = ("user", "entry_key", "record_rev", "is_deleted", "source_id", "updated_at")
+    list_filter = ("is_deleted", "source_id", "is_verbatim")
+    search_fields = ("entry_key", "prompt_text")
+    readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(RandomSparkCustomTag)
+class RandomSparkCustomTagAdmin(_RandomSparkSuperuserOnlyAdminMixin, admin.ModelAdmin):
+    list_display = ("user", "tag", "created_at")
+    search_fields = ("tag",)
+    readonly_fields = ("created_at",)

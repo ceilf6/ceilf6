@@ -1,4 +1,4 @@
-import { fetchViewerSession } from "./comments";
+import { fetchViewerSession, type ViewerSession } from "./comments";
 
 export type EffectiveSessionStatus = "running" | "idle" | "archived" | "offline";
 export type ReportedSessionState = "running" | "idle" | "archived";
@@ -135,22 +135,32 @@ export type CreationStepsBeforeResult =
       };
     };
 
+export interface CreationApiErrorDetails {
+  readonly clearEpoch?: number;
+  readonly listRevision?: number;
+  readonly totalCount?: number;
+  readonly headSortTs?: string;
+}
+
 export class CreationApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly retryAfterSeconds?: number;
+  readonly details?: CreationApiErrorDetails;
 
   constructor(
     message: string,
     status: number,
     code = "unknown_error",
     retryAfterSeconds?: number,
+    details?: CreationApiErrorDetails,
   ) {
     super(message);
     this.name = "CreationApiError";
     this.status = status;
     this.code = code;
     this.retryAfterSeconds = retryAfterSeconds;
+    this.details = details;
   }
 }
 
@@ -172,7 +182,43 @@ function parseRetryAfter(header: string | null): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-async function parseJsonOrThrow(response: Response): Promise<Record<string, unknown>> {
+function parseNonNegSafeInt(value: unknown): number | undefined {
+  return typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 0
+    ? value
+    : undefined;
+}
+
+function parseErrorDetails(
+  rec: Record<string, unknown>,
+): CreationApiErrorDetails | undefined {
+  const clearEpoch = parseNonNegSafeInt(rec.clearEpoch);
+  const listRevision = parseNonNegSafeInt(rec.listRevision);
+  const totalCount = parseNonNegSafeInt(rec.totalCount);
+  const headSortTs =
+    typeof rec.headSortTs === "string" && /^\d+$/.test(rec.headSortTs)
+      ? rec.headSortTs
+      : undefined;
+  if (
+    clearEpoch === undefined &&
+    listRevision === undefined &&
+    totalCount === undefined &&
+    headSortTs === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(clearEpoch !== undefined ? { clearEpoch } : {}),
+    ...(listRevision !== undefined ? { listRevision } : {}),
+    ...(totalCount !== undefined ? { totalCount } : {}),
+    ...(headSortTs !== undefined ? { headSortTs } : {}),
+  };
+}
+
+export async function parseJsonOrThrow(
+  response: Response,
+): Promise<Record<string, unknown>> {
   let body: unknown = null;
   try {
     body = await response.json();
@@ -206,7 +252,13 @@ async function parseJsonOrThrow(response: Response): Promise<Record<string, unkn
     ) {
       message = `${message}（请 ${retryAfter} 秒后重试）`;
     }
-    throw new CreationApiError(message, response.status, code, retryAfter);
+    throw new CreationApiError(
+      message,
+      response.status,
+      code,
+      retryAfter,
+      parseErrorDetails(rec),
+    );
   }
   if (!isRecord(body)) {
     throw new CreationApiError("服务端返回格式异常。", response.status, "invalid_response");
@@ -574,6 +626,128 @@ export async function fetchCreationStepsBefore(
   };
 }
 
+export interface PostCreationJsonOptions {
+  csrfToken?: string;
+  expectedUserId?: number;
+  signal?: AbortSignal;
+  refreshSession?: (signal?: AbortSignal) => Promise<ViewerSession | null>;
+  refreshCsrfToken?: (signal?: AbortSignal) => Promise<string>;
+  onSessionRefreshed?: (session: ViewerSession) => void;
+}
+
+function makeAbortError(): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+async function resolveValidatedCsrfToken(
+  options: PostCreationJsonOptions,
+  fallbackError?: CreationApiError,
+): Promise<string> {
+  if (options.signal?.aborted) {
+    throw makeAbortError();
+  }
+  if (options.refreshSession || options.expectedUserId !== undefined) {
+    const loader =
+      options.refreshSession ??
+      (async (sig?: AbortSignal) => fetchViewerSession(sig));
+    const nextSession = await loader(options.signal);
+    if (options.signal?.aborted) {
+      throw makeAbortError();
+    }
+    if (nextSession === null) {
+      throw new CreationApiError(
+        "无法刷新会话状态，请检查网络后重试。",
+        0,
+        "network_error",
+      );
+    }
+    options.onSessionRefreshed?.(nextSession);
+    if (options.expectedUserId !== undefined) {
+      if (nextSession.user === null) {
+        throw new CreationApiError(
+          "登录状态已过期，请重新登录。",
+          401,
+          "authentication_required",
+        );
+      }
+      if (nextSession.user.id !== options.expectedUserId) {
+        throw new CreationApiError(
+          "当前登录账号已切换，请刷新页面后重试。",
+          409,
+          "account_mismatch",
+        );
+      }
+    }
+    const freshToken = (nextSession.csrfToken ?? "").trim();
+    if (!freshToken) {
+      throw (
+        fallbackError ??
+        new CreationApiError("缺少 CSRF 令牌。", 403, "csrf_failed")
+      );
+    }
+    return freshToken;
+  }
+
+  const refreshFn = options.refreshCsrfToken ?? defaultRefreshCsrfToken;
+  const refreshedToken = (await refreshFn(options.signal)).trim();
+  if (options.signal?.aborted) {
+    throw makeAbortError();
+  }
+  if (!refreshedToken) {
+    throw (
+      fallbackError ??
+      new CreationApiError("缺少 CSRF 令牌。", 403, "csrf_failed")
+    );
+  }
+  return refreshedToken;
+}
+
+export async function postCreationJsonWithCsrf(
+  url: string,
+  body: Record<string, unknown> | string,
+  options: PostCreationJsonOptions = {},
+): Promise<Record<string, unknown>> {
+  let token = (options.csrfToken ?? "").trim();
+  if (!token) {
+    token = await resolveValidatedCsrfToken(options);
+  }
+
+  const serializedBody = typeof body === "string" ? body : JSON.stringify(body);
+  const sendPost = async (csrf: string) =>
+    fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-CSRFToken": csrf,
+      },
+      body: serializedBody,
+      signal: options.signal,
+    });
+
+  let response = await sendPost(token);
+  try {
+    return await parseJsonOrThrow(response);
+  } catch (err) {
+    if (
+      err instanceof CreationApiError &&
+      err.status === 403 &&
+      err.code === "csrf_failed"
+    ) {
+      const refreshedToken = await resolveValidatedCsrfToken(options, err);
+      response = await sendPost(refreshedToken);
+      return await parseJsonOrThrow(response);
+    }
+    throw err;
+  }
+}
+
 export interface UnlockSessionOptions {
   csrfToken?: string;
   refreshCsrfToken?: (signal?: AbortSignal) => Promise<string>;
@@ -591,47 +765,17 @@ export async function unlockCreationSession(
   passcode: string,
   options: UnlockSessionOptions = {},
 ): Promise<UnlockedSessionPayload> {
-  const refreshFn = options.refreshCsrfToken ?? defaultRefreshCsrfToken;
-  let token = (options.csrfToken ?? "").trim();
-  if (!token) {
-    token = (await refreshFn(options.signal)).trim();
-  }
-
   const modeQs = options.mode ? `?mode=${encodeURIComponent(options.mode)}` : "";
   const unlockBody = options.mode ? { passcode, mode: options.mode } : { passcode };
-  const sendUnlock = async (csrf: string) =>
-    fetch(`/api/creation/sessions/${encodeURIComponent(slug)}/unlock/${modeQs}`, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-        "X-CSRFToken": csrf,
-      },
-      body: JSON.stringify(unlockBody),
+  const data = await postCreationJsonWithCsrf(
+    `/api/creation/sessions/${encodeURIComponent(slug)}/unlock/${modeQs}`,
+    unlockBody,
+    {
+      csrfToken: options.csrfToken,
+      refreshCsrfToken: options.refreshCsrfToken,
       signal: options.signal,
-    });
-
-  let response = await sendUnlock(token);
-  let data: Record<string, unknown>;
-  try {
-    data = await parseJsonOrThrow(response);
-  } catch (err) {
-    if (
-      err instanceof CreationApiError &&
-      err.status === 403 &&
-      err.code === "csrf_failed"
-    ) {
-      const refreshedToken = (await refreshFn(options.signal)).trim();
-      if (!refreshedToken) {
-        throw err;
-      }
-      response = await sendUnlock(refreshedToken);
-      data = await parseJsonOrThrow(response);
-    } else {
-      throw err;
-    }
-  }
+    },
+  );
 
   const session = parseUnlockedSession(data.session);
   const steps = parseStepsList(data.steps);

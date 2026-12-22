@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from django.urls import path
 
+from creation.random_sparks import (
+    random_records_delete_view,
+    random_records_save_view,
+    random_state_view,
+    random_tags_view,
+)
 from creation.views import (
     session_detail_view,
     session_report_meta_view,
@@ -40,4 +46,16 @@ urlpatterns = [
     ),
     path("sync/cursor/", sync_cursor_view, name="creation-sync-cursor"),
     path("sync/", sync_ingest_view, name="creation-sync"),
+    path("random/state/", random_state_view, name="creation-random-state"),
+    path(
+        "random/records/save/",
+        random_records_save_view,
+        name="creation-random-records-save",
+    ),
+    path(
+        "random/records/delete/",
+        random_records_delete_view,
+        name="creation-random-records-delete",
+    ),
+    path("random/tags/", random_tags_view, name="creation-random-tags"),
 ]

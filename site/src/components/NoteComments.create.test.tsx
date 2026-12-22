@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
+import {
+  claimedBatchesStorageKey,
+  userUnsyncedStorageKey,
+} from "../data/randomSparkStorageKeys";
 import { NoteComments } from "./NoteComments";
 
 function jsonResponse(
@@ -165,6 +169,24 @@ describe("NoteComments 发表交互、回跳链接与草稿保护", () => {
     expect(container.querySelector('input[name="next"]')).toHaveValue(
       "/blog/v8-gc-source",
     );
+
+    // 提交评论区退出登录表单时同步清理随机灵感当前账号 sessionStorage 暂存键
+    globalThis.sessionStorage.setItem(
+      claimedBatchesStorageKey(9),
+      '[{"batchId":"b9"}]',
+    );
+    globalThis.sessionStorage.setItem(
+      userUnsyncedStorageKey(9),
+      '[{"entryKey":"e9"}]',
+    );
+    logoutForm!.addEventListener("submit", (ev) => ev.preventDefault());
+    fireEvent.submit(logoutForm!);
+    expect(
+      globalThis.sessionStorage.getItem(claimedBatchesStorageKey(9)),
+    ).toBeNull();
+    expect(
+      globalThis.sessionStorage.getItem(userUnsyncedStorageKey(9)),
+    ).toBeNull();
 
     fireEvent.change(screen.getByLabelText("评论内容"), {
       target: { value: "登录成员发表的技术讨论" },

@@ -8,6 +8,7 @@ import {
 import { useLocation } from "react-router";
 import { extractAvatarInitial, isValidAvatarColor } from "../data/avatar";
 import { isValidAdminUrl, type SessionUser } from "../data/comments";
+import { notifyExplicitLogoutAndPurgeStorage } from "../data/randomSparkStorageKeys";
 
 const HOVER_CLOSE_DELAY_MS = 150;
 
@@ -248,6 +249,7 @@ export function AccountPanel({
           className="account-logout-form"
           method="post"
           action={logoutAction}
+          onSubmit={() => notifyExplicitLogoutAndPurgeStorage(user.id)}
         >
           <input type="hidden" name="csrfmiddlewaretoken" value={csrfToken} />
           <input type="hidden" name="next" value={effectiveNext} />

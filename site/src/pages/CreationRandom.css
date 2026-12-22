@@ -31,6 +31,13 @@
   flex-wrap: wrap;
 }
 
+.creation-random-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .creation-random-label {
   font-size: 0.85rem;
   font-weight: 600;
@@ -56,14 +63,26 @@
   gap: 8px;
 }
 
+.creation-random-custom-group {
+  display: inline-flex;
+  align-items: stretch;
+}
+
 .creation-random-tag-btn,
+.creation-random-custom-remove-btn,
 .creation-random-add-btn,
 .creation-random-clear-btn,
 .creation-random-recompose-btn,
 .creation-random-copy-btn,
 .creation-random-suno-btn,
 .creation-random-source-btn,
-.creation-random-history-btn {
+.creation-random-history-btn,
+.creation-random-history-del-btn,
+.creation-random-history-retry-btn,
+.creation-random-history-refresh-btn,
+.creation-random-history-clear-btn,
+.creation-random-history-more-btn,
+.creation-random-login-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -85,9 +104,29 @@
     background-color 0.18s ease;
 }
 
+.creation-random-tag-btn.creation-random-custom-select-btn {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  padding-right: 10px;
+}
+
+.creation-random-custom-remove-btn {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  margin-left: -1px;
+  padding: 5px 9px;
+  min-width: 30px;
+  font-family: "Azeret Mono", monospace;
+  font-size: 0.8rem;
+  line-height: 1;
+}
+
 .creation-random-tag-btn:hover:not(:disabled),
 .creation-random-tag-btn:focus-visible:not(:disabled),
 .creation-random-tag-btn.is-active,
+.creation-random-custom-remove-btn:hover:not(:disabled),
+.creation-random-custom-remove-btn:focus-visible:not(:disabled),
+.creation-random-custom-remove-btn.is-active,
 .creation-random-add-btn:hover:not(:disabled),
 .creation-random-add-btn:focus-visible:not(:disabled),
 .creation-random-clear-btn:hover:not(:disabled),
@@ -101,7 +140,19 @@
 .creation-random-source-btn:hover,
 .creation-random-source-btn:focus-visible,
 .creation-random-history-btn:hover:not(:disabled),
-.creation-random-history-btn:focus-visible:not(:disabled) {
+.creation-random-history-btn:focus-visible:not(:disabled),
+.creation-random-history-del-btn:hover:not(:disabled),
+.creation-random-history-del-btn:focus-visible:not(:disabled),
+.creation-random-history-retry-btn:hover:not(:disabled),
+.creation-random-history-retry-btn:focus-visible:not(:disabled),
+.creation-random-history-refresh-btn:hover:not(:disabled),
+.creation-random-history-refresh-btn:focus-visible:not(:disabled),
+.creation-random-history-clear-btn:hover:not(:disabled),
+.creation-random-history-clear-btn:focus-visible:not(:disabled),
+.creation-random-history-more-btn:hover:not(:disabled),
+.creation-random-history-more-btn:focus-visible:not(:disabled),
+.creation-random-login-btn:hover,
+.creation-random-login-btn:focus-visible {
   color: var(--action-btn-hover-fg);
   background: var(--action-btn-hover-bg);
   border-color: var(--action-btn-hover-border);
@@ -115,16 +166,37 @@
   border-color: var(--status-ok-border);
 }
 
+.creation-random-history-clear-btn.is-confirm {
+  color: rgb(var(--danger-text-rgb));
+  background: rgba(var(--danger-bg-rgb), 0.16);
+  border-color: rgba(var(--danger-border-rgb), 0.45);
+}
+
+.creation-random-history-clear-btn.is-confirm:hover:not(:disabled),
+.creation-random-history-clear-btn.is-confirm:focus-visible:not(:disabled) {
+  color: rgb(var(--danger-text-rgb));
+  background: rgba(var(--danger-bg-rgb), 0.28);
+  border-color: rgba(var(--danger-border-rgb), 0.62);
+}
+
 .creation-random-tag-btn:disabled,
+.creation-random-custom-remove-btn:disabled,
 .creation-random-add-btn:disabled,
 .creation-random-clear-btn:disabled,
 .creation-random-copy-btn:disabled,
+.creation-random-history-btn:disabled,
+.creation-random-history-del-btn:disabled,
+.creation-random-history-retry-btn:disabled,
+.creation-random-history-refresh-btn:disabled,
+.creation-random-history-clear-btn:disabled,
+.creation-random-history-more-btn:disabled,
 .creation-random-draw-btn:disabled {
   opacity: 0.48;
   cursor: not-allowed;
 }
 
 .creation-random-tag-btn:focus-visible,
+.creation-random-custom-remove-btn:focus-visible,
 .creation-random-add-btn:focus-visible,
 .creation-random-clear-btn:focus-visible,
 .creation-random-recompose-btn:focus-visible,
@@ -132,15 +204,17 @@
 .creation-random-suno-btn:focus-visible,
 .creation-random-source-btn:focus-visible,
 .creation-random-history-btn:focus-visible,
+.creation-random-history-del-btn:focus-visible,
+.creation-random-history-retry-btn:focus-visible,
+.creation-random-history-refresh-btn:focus-visible,
+.creation-random-history-clear-btn:focus-visible,
+.creation-random-history-more-btn:focus-visible,
+.creation-random-login-btn:focus-visible,
 .creation-random-draw-btn:focus-visible {
   outline: 2px solid var(--accent-gold);
   outline-offset: 2px;
-}
-
-.creation-random-tag-remove {
-  font-family: "Azeret Mono", monospace;
-  font-size: 0.78rem;
-  line-height: 1;
+  position: relative;
+  z-index: 1;
 }
 
 .creation-random-custom-form {
@@ -220,9 +294,13 @@
   border: 1px solid rgba(var(--accent-cyan-rgb), 0.28);
 }
 
-.creation-random-source-btn {
-  min-height: 28px;
-  padding: 3px 10px;
+.creation-random-source-btn,
+.creation-random-history-refresh-btn,
+.creation-random-history-clear-btn,
+.creation-random-history-retry-btn,
+.creation-random-login-btn {
+  min-height: 30px;
+  padding: 4px 11px;
   font-size: 0.78rem;
 }
 
@@ -318,13 +396,21 @@
 
 .creation-random-history-list {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
   gap: 8px;
 }
 
+.creation-random-history-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .creation-random-history-btn {
-  max-width: 100%;
-  justify-content: flex-start;
+  flex: 1 1 220px;
+  min-width: 0;
+  justify-content: space-between;
   text-align: left;
   font-weight: 500;
 }
@@ -333,7 +419,34 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 260px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.creation-random-history-badge {
+  flex: 0 0 auto;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--status-warn);
+  background: var(--status-warn-bg);
+  border: 1px solid var(--status-warn-border);
+}
+
+.creation-random-history-del-btn {
+  flex: 0 0 auto;
+  min-width: 34px;
+  padding: 5px 10px;
+  font-family: "Azeret Mono", monospace;
+  font-size: 0.82rem;
+  line-height: 1;
+}
+
+.creation-random-history-foot {
+  display: flex;
+  justify-content: center;
+  padding-top: 4px;
 }
 
 @media (max-width: 640px) {
@@ -344,14 +457,11 @@
   .creation-random-custom-input {
     max-width: none;
   }
-
-  .creation-random-history-preview {
-    max-width: 190px;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .creation-random-tag-btn,
+  .creation-random-custom-remove-btn,
   .creation-random-add-btn,
   .creation-random-clear-btn,
   .creation-random-recompose-btn,
@@ -359,6 +469,12 @@
   .creation-random-suno-btn,
   .creation-random-source-btn,
   .creation-random-history-btn,
+  .creation-random-history-del-btn,
+  .creation-random-history-retry-btn,
+  .creation-random-history-refresh-btn,
+  .creation-random-history-clear-btn,
+  .creation-random-history-more-btn,
+  .creation-random-login-btn,
   .creation-random-draw-btn {
     transition: none;
   }

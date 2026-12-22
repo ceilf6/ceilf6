@@ -47,8 +47,69 @@ def _strip_creation_from_server(staged_server) -> None:
         shutil.rmtree(creation_dir)
 
 
+def _strip_random_spark_0003_from_creation_server(staged_server) -> None:
+    """Turn a cloned server directory into a `creation 0002`-only release (without 0003)."""
+    for rel in (
+        "creation/migrations/0003_random_spark_account_sync.py",
+        "creation/random_sparks.py",
+        "creation/tests/test_random_sparks.py",
+    ):
+        target = staged_server / rel
+        if target.exists():
+            target.unlink()
+
+    models_py = staged_server / "creation" / "models.py"
+    models_txt = models_py.read_text(encoding="utf-8")
+    marker = "\n\nclass RandomSparkSyncState(models.Model):"
+    assert marker in models_txt, "RandomSparkSyncState marker missing in models.py"
+    models_py.write_text(models_txt.split(marker, 1)[0] + "\n", encoding="utf-8")
+
+    admin_py = staged_server / "creation" / "admin.py"
+    admin_txt = admin_py.read_text(encoding="utf-8")
+    admin_marker = "\n\nfrom creation.models import (  # noqa: E402\n    RandomSparkCustomTag,"
+    assert admin_marker in admin_txt, "RandomSpark admin block missing in admin.py"
+    admin_py.write_text(admin_txt.split(admin_marker, 1)[0] + "\n", encoding="utf-8")
+
+    ratelimit_py = staged_server / "creation" / "ratelimit.py"
+    rl_txt = ratelimit_py.read_text(encoding="utf-8")
+    assert "_RANDOM_SPARK_PROCESS_LOCK = threading.Lock()\n" in rl_txt
+    rl_marker = "\n\ndef consume_random_spark_write_rate_limit("
+    assert rl_marker in rl_txt, "consume_random_spark_write_rate_limit missing in ratelimit.py"
+    rl_txt = rl_txt.replace("_RANDOM_SPARK_PROCESS_LOCK = threading.Lock()\n", "")
+    ratelimit_py.write_text(rl_txt.split(rl_marker, 1)[0] + "\n", encoding="utf-8")
+
+    urls_py = staged_server / "creation" / "urls.py"
+    urls_txt = urls_py.read_text(encoding="utf-8")
+    for snippet in (
+        """from creation.random_sparks import (
+    random_records_delete_view,
+    random_records_save_view,
+    random_state_view,
+    random_tags_view,
+)
+""",
+        """    path("random/state/", random_state_view, name="creation-random-state"),
+    path(
+        "random/records/save/",
+        random_records_save_view,
+        name="creation-random-records-save",
+    ),
+    path(
+        "random/records/delete/",
+        random_records_delete_view,
+        name="creation-random-records-delete",
+    ),
+    path("random/tags/", random_tags_view, name="creation-random-tags"),
+""",
+    ):
+        assert snippet in urls_txt, f"Snippet missing in urls.py: {snippet!r}"
+        urls_txt = urls_txt.replace(snippet, "")
+    urls_py.write_text(urls_txt, encoding="utf-8")
+
+
 def _strip_report_0002_from_creation_server(staged_server) -> None:
-    """Turn a cloned server directory into a `creation 0001_initial`-only release (without 0002)."""
+    """Turn a cloned server directory into a `creation 0001_initial`-only release (without 0002 or 0003)."""
+    _strip_random_spark_0003_from_creation_server(staged_server)
     for rel in (
         "creation/migrations/0002_syncedsessionreport.py",
         "creation/reports.py",
@@ -398,4 +459,150 @@ class CreationRollbackTests(unittest.TestCase):
         self.assertEqual(
             (sbx_neg.app_root / "current").resolve(),
             (sbx_neg.app_root / "releases" / "neg-v2-bad-report-fk").resolve(),
+        )
+
+    def test_random_spark_0003_rolls_back_to_0002_preserving_account_records_while_fk_rejects(
+        self,
+    ) -> None:
+        import sqlite3
+
+        sbx = DeploySandbox()
+        self.addCleanup(sbx.close)
+        cfg = DeployConfig(
+            app_root=sbx.app_root,
+            etc_env=sbx.etc_env,
+            var_dir=sbx.var_dir,
+            lock_file=sbx.lock_file,
+            systemctl_bin=str(sbx.systemctl_bin),
+            health_url=sbx.health_url,
+            keep_releases=10,
+            health_retries=10,
+            health_interval=0.1,
+            health_timeout=2.0,
+        )
+
+        # 1. Deploy release with creation 0001 + 0002 (before 0003_random_spark_account_sync)
+        staged_0002 = sbx.clone_staged_server("v1-creation-0002")
+        _strip_random_spark_0003_from_creation_server(staged_0002)
+        remote_server.deploy_release(
+            cfg, staged_server=staged_0002, release_id="v1-creation-0002"
+        )
+
+        # 2. Deploy release adding 0003_random_spark_account_sync (`db_constraint=False`)
+        staged_0003 = sbx.clone_staged_server("v2-creation-0003")
+        remote_server.deploy_release(
+            cfg, staged_server=staged_0003, release_id="v2-creation-0003"
+        )
+
+        db_file = sbx.var_dir / "db.sqlite3"
+        with sqlite3.connect(str(db_file)) as conn:
+            conn.execute(
+                """
+                INSERT INTO creation_randomsparksyncstate (
+                    user_id, last_sort_ts_us, list_revision, clear_epoch, updated_at
+                ) VALUES (1, 1797938700999999, 5, 1, '2026-12-22T12:00:00Z')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO creation_randomsparkrecord (
+                    user_id, entry_key, record_rev, is_deleted, prompt_text,
+                    spark_text, is_verbatim, tags_json, source_id, source_label,
+                    source_detail, source_url, sort_ts_us, created_at, updated_at
+                ) VALUES (
+                    1, 'spark_rollback_test_01', 2, 0, '电子 — 潮汐锁定',
+                    '潮汐锁定', 0, '["电子"]', 'zhwiki', '中文维基百科',
+                    '潮汐锁定', 'https://zh.wikipedia.org/wiki/%E6%BD%AE%E6%B1%90%E9%94%81%E5%AE%9A',
+                    1797938700999999, '2026-12-22T12:00:00Z', '2026-12-22T12:00:00Z'
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO creation_randomsparkcustomtag (
+                    user_id, tag, created_at
+                ) VALUES (1, '电子', '2026-12-22T12:00:00Z')
+                """
+            )
+            conn.commit()
+
+        # 3. Code-only rollback to `v1-creation-0002` MUST succeed AND preserve all 3 tables' rows!
+        remote_server.rollback_release(cfg, to_release="v1-creation-0002")
+        self.assertEqual(
+            (sbx.app_root / "current").resolve(),
+            (sbx.app_root / "releases" / "v1-creation-0002").resolve(),
+        )
+        with sqlite3.connect(str(db_file)) as conn:
+            rec_row = conn.execute(
+                "SELECT entry_key, record_rev, prompt_text FROM creation_randomsparkrecord WHERE user_id = 1"
+            ).fetchone()
+            tag_row = conn.execute(
+                "SELECT tag FROM creation_randomsparkcustomtag WHERE user_id = 1"
+            ).fetchone()
+            state_row = conn.execute(
+                "SELECT list_revision, clear_epoch FROM creation_randomsparksyncstate WHERE user_id = 1"
+            ).fetchone()
+        self.assertEqual(rec_row, ("spark_rollback_test_01", 2, "电子 — 潮汐锁定"))
+        self.assertEqual(tag_row, ("电子",))
+        self.assertEqual(state_row, (5, 1))
+
+        # 4. Negative control: removing `db_constraint=False` on RandomSparkRecord.user (`0003`)
+        #    introduces an inbound NO ACTION FK on `accounts_user` -> rollback MUST be rejected!
+        sbx_neg = DeploySandbox()
+        self.addCleanup(sbx_neg.close)
+        cfg_neg = DeployConfig(
+            app_root=sbx_neg.app_root,
+            etc_env=sbx_neg.etc_env,
+            var_dir=sbx_neg.var_dir,
+            lock_file=sbx_neg.lock_file,
+            systemctl_bin=str(sbx_neg.systemctl_bin),
+            health_url=sbx_neg.health_url,
+            keep_releases=10,
+            health_retries=10,
+            health_interval=0.1,
+            health_timeout=2.0,
+        )
+        neg_0002 = sbx_neg.clone_staged_server("neg-v1-creation-0002")
+        _strip_random_spark_0003_from_creation_server(neg_0002)
+        remote_server.deploy_release(
+            cfg_neg, staged_server=neg_0002, release_id="neg-v1-creation-0002"
+        )
+
+        neg_0003_bad = sbx_neg.clone_staged_server("neg-v2-bad-random-fk")
+        models_p = neg_0003_bad / "creation" / "models.py"
+        models_before = models_p.read_text(encoding="utf-8")
+        head, tail = models_before.split("class RandomSparkRecord(models.Model):", 1)
+        tail_after = tail.replace("        db_constraint=False,\n", "", 1)
+        self.assertNotEqual(tail_after, tail)
+        models_p.write_text(
+            head + "class RandomSparkRecord(models.Model):" + tail_after,
+            encoding="utf-8",
+        )
+
+        mig3_p = (
+            neg_0003_bad
+            / "creation"
+            / "migrations"
+            / "0003_random_spark_account_sync.py"
+        )
+        mig3_before = mig3_p.read_text(encoding="utf-8")
+        mig3_head, mig3_tail = mig3_before.split("name='RandomSparkRecord',", 1)
+        mig3_tail_after = mig3_tail.replace("db_constraint=False, ", "", 1)
+        self.assertNotEqual(mig3_tail_after, mig3_tail)
+        mig3_p.write_text(
+            mig3_head + "name='RandomSparkRecord'," + mig3_tail_after,
+            encoding="utf-8",
+        )
+
+        remote_server.deploy_release(
+            cfg_neg, staged_server=neg_0003_bad, release_id="neg-v2-bad-random-fk"
+        )
+        with self.assertRaisesRegex(
+            DeployError,
+            r"Extra table creation_randomsparkrecord has NO ACTION FK referencing accounts_user",
+        ):
+            remote_server.rollback_release(cfg_neg, to_release="neg-v1-creation-0002")
+        self.assertEqual(
+            (sbx_neg.app_root / "current").resolve(),
+            (sbx_neg.app_root / "releases" / "neg-v2-bad-random-fk").resolve(),
         )

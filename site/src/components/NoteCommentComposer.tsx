@@ -24,6 +24,7 @@ import {
   type CommentItem,
   type ViewerSession,
 } from "../data/comments";
+import { notifyExplicitLogoutAndPurgeStorage } from "../data/randomSparkStorageKeys";
 import type { ImageLightboxTarget } from "./ImageLightbox";
 import {
   clearCommentAttachmentsIfUnchanged,
@@ -819,6 +820,11 @@ export function NoteCommentComposer({
               className="note-comment-logout-form"
               method="post"
               action={logoutAction}
+              onSubmit={() => {
+                if (viewer.user) {
+                  notifyExplicitLogoutAndPurgeStorage(viewer.user.id);
+                }
+              }}
             >
               <input
                 type="hidden"
