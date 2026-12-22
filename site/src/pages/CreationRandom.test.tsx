@@ -1,13 +1,15 @@
+import { StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Navigate, Route, Routes } from "react-router";
 import { AccountPanel } from "../components/AccountPanel";
 import { ToastProvider } from "../components/ToastProvider";
 import {
+  readClaimedBatchesForUser,
   readUserUnsyncedDrafts,
   upsertGuestUnclaimedItem,
 } from "../data/randomSparkApi";
-import { SessionProvider } from "../session/SessionProvider";
+import { SessionProvider, useSession } from "../session/SessionProvider";
 import CreationRandom from "./CreationRandom";
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -1604,5 +1606,468 @@ describe("CreationRandom 随机灵感工作台", () => {
     logoutForm.addEventListener("submit", (ev) => ev.preventDefault());
     fireEvent.submit(logoutForm);
     expect(readUserUnsyncedDrafts(303)).toEqual([]);
+  });
+
+  it("Round 2 回归集：StrictMode 预登录挂载、访客原地登录连续微调零假冲突、标签断网重试、刷新发现清空冻结排队草稿、清空屏蔽迟到旧翻页、13 条删空首屏自动补拉与在途合并登出防回写", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    // --- 场景 1：SessionProvider 已就绪后在 StrictMode 下挂载 CreationRandom + 13 条删空首屏 12 条自动补拉第 13 条 ---
+    let strictServerItems = Array.from({ length: 13 }, (_, idx) => ({
+      entryKey: `spark_strict_${idx + 1}`,
+      recordRev: 1,
+      promptText: `第${idx + 1}条灵感`,
+      sparkText: `第${idx + 1}条灵感`,
+      isVerbatim: false,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T12:00:00Z",
+    }));
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          jsonResp({
+            user: { id: 404, displayName: "严格模式用户", isCommentAdmin: false },
+            csrfToken: "csrf-404",
+            guestCommentsAllowed: true,
+          }),
+        );
+      }
+      if (url.startsWith("/api/creation/random/state/")) {
+        const page = strictServerItems.slice(0, 12);
+        const hasMore = strictServerItems.length > 12;
+        return Promise.resolve(
+          jsonResp({
+            items: page,
+            deltaItems: [],
+            deltaNextCursor: null,
+            nextCursor: hasMore ? "100:2" : null,
+            totalCount: strictServerItems.length,
+            headSortTs: "500",
+            listRevision: 20,
+            clearEpoch: 0,
+            reset: false,
+            customTags: ["严格标签"],
+          }),
+        );
+      }
+      if (url === "/api/creation/random/records/delete/") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          entryKey?: string;
+        };
+        strictServerItems = strictServerItems.filter(
+          (i) => i.entryKey !== body.entryKey,
+        );
+        return Promise.resolve(
+          jsonResp({
+            deletedCount: 1,
+            totalCount: strictServerItems.length,
+            prevHeadSortTs: "500",
+            headSortTs: "500",
+            listRevision: 21,
+            clearEpoch: 0,
+          }),
+        );
+      }
+      return Promise.resolve(jsonResp({}, 404));
+    });
+
+    function PreAuthedStrictHarness() {
+      const { status } = useSession();
+      const [showRandom, setShowRandom] = useState(false);
+      return (
+        <div>
+          <span data-testid="session-ready-flag">{status}</span>
+          <button
+            type="button"
+            data-testid="enter-random-btn"
+            onClick={() => setShowRandom(true)}
+          >
+            进入随机灵感
+          </button>
+          {showRandom && <CreationRandom />}
+        </div>
+      );
+    }
+
+    const strictView = render(
+      <StrictMode>
+        <MemoryRouter initialEntries={["/creation/random"]}>
+          <ToastProvider>
+            <SessionProvider>
+              <PreAuthedStrictHarness />
+            </SessionProvider>
+          </ToastProvider>
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("session-ready-flag")).toHaveTextContent("ready");
+    });
+    fireEvent.click(screen.getByTestId("enter-random-btn"));
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("creation-random-custom-tag-严格标签"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("creation-random-history-refresh-btn"),
+      ).not.toBeDisabled();
+      expect(
+        screen.getByTestId("creation-random-history-item-spark_strict_1"),
+      ).toBeInTheDocument();
+    });
+
+    // 逐条删除首屏全部 12 条 -> 历史卡片绝不消失，且自动补拉展示剩余的第 13 条！
+    for (let idx = 1; idx <= 12; idx += 1) {
+      fireEvent.click(
+        screen.getByTestId(`creation-random-history-delete-spark_strict_${idx}`),
+      );
+    }
+    await waitFor(() => {
+      expect(screen.getByTestId("creation-random-history")).toBeInTheDocument();
+      expect(
+        screen.getByTestId("creation-random-history-item-spark_strict_13"),
+      ).toBeInTheDocument();
+    });
+
+    strictView.unmount();
+    fetchMock.mockRestore();
+    window.sessionStorage.clear();
+
+    // --- 场景 2：访客复制第 1 稿 -> 原地登录合并成功 (rev=1) -> 继续微调复制发 baseRev=1 零假冲突；
+    //             标签断网重试、标签阻塞期间刷新发现清空冻结排队草稿、清空屏蔽迟到旧翻页、在途合并登出防回写 ---
+    let meUser2: { id: number; displayName: string; isCommentAdmin: boolean } | null =
+      null;
+    let currentEpoch2 = 0;
+    let tagFailOnce = true;
+    let holdNextTagPost = false;
+    let releaseHeldTagPost: ((resp: Response) => void) | null = null;
+    let holdLoadMoreGet = false;
+    let releaseHeldLoadMoreGet: ((resp: Response) => void) | null = null;
+    let holdInFlightMergeForLogout = false;
+    let rejectHeldMergeForLogout: ((err: Error) => void) | null = null;
+
+    const saveCalls2: Array<{
+      clearEpoch: number;
+      items: Array<{ entryKey: string; baseRev: number; promptText: string }>;
+    }> = [];
+    const tagCalls2: Array<{ action: string; tag: string }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          jsonResp({
+            user: meUser2,
+            csrfToken: meUser2 ? `csrf-${meUser2.id}` : "csrf-guest",
+            guestCommentsAllowed: true,
+          }),
+        );
+      }
+      if (url.startsWith("/api/creation/random/state/")) {
+        const parsed = new URL(url, "https://www.wangjinghong.com");
+        if (parsed.searchParams.get("cursor") && holdLoadMoreGet) {
+          holdLoadMoreGet = false;
+          return new Promise<Response>((resolve) => {
+            releaseHeldLoadMoreGet = resolve;
+          });
+        }
+        const isKnownEpochMismatch =
+          parsed.searchParams.get("knownClearEpoch") !== null &&
+          Number(parsed.searchParams.get("knownClearEpoch")) !== currentEpoch2;
+        return Promise.resolve(
+          jsonResp({
+            items:
+              currentEpoch2 === 0
+                ? [
+                    {
+                      entryKey: "spark_srv_page1",
+                      recordRev: 1,
+                      promptText: "服务端首屏记录",
+                      sparkText: "服务端首屏记录",
+                      isVerbatim: false,
+                      tags: [],
+                      sourceMeta: null,
+                      updatedAt: "2026-12-22T12:00:00Z",
+                    },
+                  ]
+                : [],
+            deltaItems: [],
+            deltaNextCursor: null,
+            nextCursor: currentEpoch2 === 0 ? "100:1" : null,
+            totalCount: currentEpoch2 === 0 ? 15 : 0,
+            headSortTs: currentEpoch2 === 0 ? "200" : "900",
+            listRevision: currentEpoch2 === 0 ? 2 : 10,
+            clearEpoch: currentEpoch2,
+            reset: isKnownEpochMismatch,
+            customTags: tagCalls2.length >= 2 ? ["合成器"] : [],
+          }),
+        );
+      }
+      if (url === "/api/creation/random/tags/") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          action: string;
+          tag: string;
+        };
+        tagCalls2.push(body);
+        if (tagFailOnce) {
+          tagFailOnce = false;
+          return Promise.reject(new Error("tag network glitch"));
+        }
+        if (holdNextTagPost) {
+          holdNextTagPost = false;
+          return new Promise<Response>((resolve) => {
+            releaseHeldTagPost = resolve;
+          });
+        }
+        return Promise.resolve(
+          jsonResp({ tag: body.tag, customTags: [body.tag] }),
+        );
+      }
+      if (url === "/api/creation/random/records/save/") {
+        if (holdInFlightMergeForLogout) {
+          return new Promise<Response>((_res, rej) => {
+            rejectHeldMergeForLogout = rej;
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          clearEpoch: number;
+          items: Array<{ entryKey: string; baseRev: number; promptText: string }>;
+        };
+        saveCalls2.push(body);
+        const it = body.items[0];
+        return Promise.resolve(
+          jsonResp({
+            results: [
+              {
+                entryKey: it.entryKey,
+                outcome: "applied",
+                item: {
+                  entryKey: it.entryKey,
+                  recordRev: it.baseRev + 1,
+                  promptText: it.promptText,
+                  sparkText: it.promptText,
+                  isVerbatim: true,
+                  tags: [],
+                  sourceMeta: null,
+                  updatedAt: "2026-12-22T12:05:00Z",
+                },
+              },
+            ],
+            customTags: [],
+            acceptedCustomTags: [],
+            overflowCustomTags: [],
+            totalCount: 2,
+            prevHeadSortTs: "200",
+            headSortTs: "201",
+            listRevision: 3,
+            clearEpoch: currentEpoch2,
+          }),
+        );
+      }
+      if (url === "/api/creation/random/records/delete/") {
+        currentEpoch2 += 1;
+        return Promise.resolve(
+          jsonResp({
+            deletedCount: 2,
+            totalCount: 0,
+            prevHeadSortTs: "201",
+            headSortTs: "800",
+            listRevision: 9,
+            clearEpoch: currentEpoch2,
+          }),
+        );
+      }
+      return Promise.resolve(jsonResp({}, 404));
+    });
+
+    const view2 = render(
+      <MemoryRouter initialEntries={["/creation/random"]}>
+        <ToastProvider>
+          <SessionProvider>
+            <AccountPanel
+              user={{ id: 505, displayName: "用户505", isCommentAdmin: false }}
+              csrfToken="csrf-505"
+            />
+            <CreationRandom />
+          </SessionProvider>
+        </ToastProvider>
+      </MemoryRouter>,
+    );
+
+    const textarea2 = screen.getByTestId(
+      "creation-random-textarea",
+    ) as HTMLTextAreaElement;
+
+    // 2A. 访客态输入第一稿并点复制 -> 原地登录 505 合并 (rev=1) -> 继续在框内微调并点复制 -> 必须发送 baseRev=1 零假冲突！
+    await waitFor(() => {
+      expect(screen.getByTestId("creation-random-textarea")).toBeInTheDocument();
+    });
+    fireEvent.change(textarea2, { target: { value: "访客第一稿灵感" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+
+    meUser2 = { id: 505, displayName: "用户505", isCommentAdmin: false };
+    await act(async () => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30_000);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => {
+      expect(saveCalls2).toHaveLength(1);
+    });
+    const mergedKey = saveCalls2[0].items[0].entryKey;
+    expect(saveCalls2[0].items[0].baseRev).toBe(0);
+
+    fireEvent.change(textarea2, { target: { value: "登录后原地微调第二稿" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+    await waitFor(() => {
+      expect(saveCalls2).toHaveLength(2);
+    });
+    expect(saveCalls2[1].items[0].entryKey).toBe(mergedKey);
+    expect(saveCalls2[1].items[0].baseRev).toBe(1);
+
+    // 2B. 自定义标签「合成器」首次断网失败 -> 点击「同步刷新」自动重试落库成功！
+    const customInput2 = screen.getByTestId("creation-random-custom-input");
+    fireEvent.change(customInput2, { target: { value: "合成器" } });
+    fireEvent.submit(customInput2.closest("form")!);
+    await waitFor(() => {
+      expect(tagCalls2).toHaveLength(1);
+    });
+    expect(
+      screen.getByTestId("creation-random-custom-tag-合成器"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("creation-random-history-refresh-btn"));
+    await waitFor(() => {
+      expect(tagCalls2).toHaveLength(2);
+    });
+    expect(
+      screen.getByTestId("creation-random-custom-tag-合成器"),
+    ).toBeInTheDocument();
+
+    // 2C. 挂起加载更多请求 (epoch=0)，接着点击「清空记录 -> 确认清空」(升至 epoch=1)，随后释放迟到的旧翻页响应 -> 必须彻底丢弃旧翻页响应！
+    holdLoadMoreGet = true;
+    fireEvent.click(screen.getByTestId("creation-random-history-more-btn"));
+    fireEvent.click(screen.getByTestId("creation-random-history-clear-btn"));
+    fireEvent.click(
+      screen.getByTestId("creation-random-history-clear-confirm-btn"),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("creation-random-history-item-spark_srv_page1"),
+      ).not.toBeInTheDocument();
+    });
+
+    await act(async () => {
+      releaseHeldLoadMoreGet?.(
+        jsonResp({
+          items: [
+            {
+              entryKey: "spark_stale_page2_before_clear",
+              recordRev: 1,
+              promptText: "清空前的迟到深页记录",
+              sparkText: "清空前的迟到深页记录",
+              isVerbatim: false,
+              tags: [],
+              sourceMeta: null,
+              updatedAt: "2026-12-22T11:00:00Z",
+            },
+          ],
+          deltaItems: [],
+          deltaNextCursor: null,
+          nextCursor: null,
+          totalCount: 2,
+          headSortTs: "150",
+          listRevision: 2,
+          clearEpoch: 0,
+          reset: false,
+        }),
+      );
+    });
+    expect(
+      screen.queryByTestId(
+        "creation-random-history-item-spark_stale_page2_before_clear",
+      ),
+    ).not.toBeInTheDocument();
+
+    // 2D. 标签请求在途阻塞写队列期间：在代次 1 创建新待保存草稿 -> 另一设备清空推进至代次 2 -> 点「同步刷新」发现 reset=true, clearEpoch=2 -> 释放标签请求后旧草稿必须冻结为「待重试」，绝不自动 POST 复活！
+    const saveCountBeforeFreezeTest = saveCalls2.length;
+    holdNextTagPost = true;
+    fireEvent.change(customInput2, { target: { value: "阻塞标签" } });
+    fireEvent.submit(customInput2.closest("form")!);
+
+    // 清空输入框绑定关系后新建一条待排队的代次 1 草稿
+    fireEvent.change(textarea2, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("creation-random-tag-中文"));
+    fireEvent.change(textarea2, { target: { value: "中文 — 清空前排队中的草稿" } });
+    fireEvent.click(screen.getByTestId("creation-random-copy-btn"));
+
+    // 另一设备清空使服务端升至 clearEpoch = 2，本端点「同步刷新」拉到 reset=true
+    currentEpoch2 = 2;
+    fireEvent.click(screen.getByTestId("creation-random-history-refresh-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("creation-random-history")).toHaveTextContent(
+        "待重试",
+      );
+    });
+
+    // 释放挂起的标签请求 -> 队列继续运行，但因排队草稿已被冻结，绝不发出新的 save POST！
+    await act(async () => {
+      releaseHeldTagPost?.(
+        jsonResp({ tag: "阻塞标签", customTags: ["合成器", "阻塞标签"] }),
+      );
+    });
+    expect(saveCalls2).toHaveLength(saveCountBeforeFreezeTest);
+
+    view2.unmount();
+
+    // 2E. 真实挂载下访客合并 POST 在途时点击 AccountPanel 退出表单 -> AbortError 回调后 claimed-batches 仍为 [] 绝不回写！
+    window.sessionStorage.clear();
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_inflight_logout_item",
+      promptText: "在途合并时登出的私人草稿",
+      sparkText: "在途合并时登出的私人草稿",
+      isVerbatim: false,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T12:50:00Z",
+    });
+    holdInFlightMergeForLogout = true;
+    meUser2 = { id: 606, displayName: "用户606", isCommentAdmin: false };
+
+    render(
+      <MemoryRouter initialEntries={["/creation/random"]}>
+        <ToastProvider>
+          <SessionProvider>
+            <AccountPanel
+              user={{ id: 606, displayName: "用户606", isCommentAdmin: false }}
+              csrfToken="csrf-606"
+            />
+            <CreationRandom />
+          </SessionProvider>
+        </ToastProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(rejectHeldMergeForLogout).not.toBeNull();
+    });
+
+    const logoutForm606 = document.querySelector("form.account-logout-form")!;
+    logoutForm606.addEventListener("submit", (ev) => ev.preventDefault());
+    fireEvent.submit(logoutForm606);
+    expect(readClaimedBatchesForUser(606)).toEqual([]);
+
+    await act(async () => {
+      rejectHeldMergeForLogout?.(new DOMException("Aborted", "AbortError"));
+    });
+    expect(readClaimedBatchesForUser(606)).toEqual([]);
+    expect(readUserUnsyncedDrafts(606)).toEqual([]);
   });
 });

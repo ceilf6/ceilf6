@@ -562,4 +562,100 @@ describe("randomSparkApi 增量分页、双槽访客合并、跨清空代次防�
       "spark_post_clear_fresh",
     ]);
   });
+
+  it("存储转移目标优先与中止防回写：混合批次断网不丢隔离草稿、QuotaExceededError 不删源槽、在途显式登出中止后绝不回写已清批次", async () => {
+    // 1. QuotaExceededError 时 claimGuestUnclaimedForUser 绝不误删源 unclaimed 槽
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_quota_safe",
+      promptText: "配额不足保护草稿",
+      sparkText: "配额不足保护草稿",
+      isVerbatim: false,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T12:00:00Z",
+    });
+
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementationOnce(() => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      });
+
+    claimGuestUnclaimedForUser(77);
+    expect(readGuestUnclaimed().items.map((i) => i.entryKey)).toEqual([
+      "spark_quota_safe",
+    ]);
+    setItemSpy.mockRestore();
+
+    // 2. 混合批次（4001 字符超长草稿 + 正常草稿）在正常草稿 POST 断网抛错时：
+    //    4001 字符草稿必须已在目标 user-unsynced:v1:77 落盘，正常草稿留在 claimed-batches:v1:77，零丢稿！
+    window.sessionStorage.clear();
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_mix_over_4000",
+      promptText: "字".repeat(4_001),
+      sparkText: "短句",
+      isVerbatim: true,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T12:01:00Z",
+    });
+    upsertGuestUnclaimedItem({
+      entryKey: "spark_mix_valid",
+      promptText: "混合批次正常句",
+      sparkText: "混合批次正常句",
+      isVerbatim: false,
+      tags: [],
+      sourceMeta: null,
+      updatedAt: "2026-12-22T12:02:00Z",
+    });
+    claimGuestUnclaimedForUser(77);
+
+    vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(
+      new Error("network offline on valid chunk"),
+    );
+    await expect(
+      drainClaimedGuestBatchesForUser({
+        userId: 77,
+        currentClearEpoch: 0,
+        initialHeadSortTs: "0",
+        csrfOptions: { csrfToken: "csrf-77" },
+      }),
+    ).rejects.toThrow("network offline on valid chunk");
+
+    expect(readClaimedBatchesForUser(77)[0].items.map((i) => i.entryKey)).toEqual([
+      "spark_mix_valid",
+    ]);
+    expect(readUserUnsyncedDrafts(77).map((d) => d.entryKey)).toEqual([
+      "spark_mix_over_4000",
+    ]);
+
+    // 3. 在途合并请求挂起期间触发显式登出（signal.abort + purgeStorage）：
+    //    即便 fetch 随后以 AbortError 拒绝，drain 严禁把内存队列重新写回 sessionStorage！
+    let rejectInFlightSave: ((err: Error) => void) | null = null;
+    const ctrl = new AbortController();
+    vi.spyOn(globalThis, "fetch").mockImplementationOnce(
+      () =>
+        new Promise<Response>((_resolve, reject) => {
+          rejectInFlightSave = reject;
+        }),
+    );
+
+    const drainPromise = drainClaimedGuestBatchesForUser({
+      userId: 77,
+      currentClearEpoch: 0,
+      initialHeadSortTs: "0",
+      csrfOptions: { csrfToken: "csrf-77", signal: ctrl.signal },
+    });
+
+    ctrl.abort();
+    purgeUserRandomSparkSessionStorage(77);
+    expect(readClaimedBatchesForUser(77)).toEqual([]);
+
+    (rejectInFlightSave as ((err: Error) => void) | null)?.(
+      new DOMException("Aborted", "AbortError"),
+    );
+    await expect(drainPromise).rejects.toMatchObject({ name: "AbortError" });
+    expect(readClaimedBatchesForUser(77)).toEqual([]);
+    expect(readUserUnsyncedDrafts(77)).toEqual([]);
+  });
 });

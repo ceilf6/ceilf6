@@ -8,7 +8,7 @@ import {
 import { useLocation } from "react-router";
 import { extractAvatarInitial, isValidAvatarColor } from "../data/avatar";
 import { isValidAdminUrl, type SessionUser } from "../data/comments";
-import { notifyExplicitLogoutAndPurgeStorage } from "../data/randomSparkApi";
+import { notifyExplicitLogoutAndPurgeStorage } from "../data/randomSparkStorageKeys";
 
 const HOVER_CLOSE_DELAY_MS = 150;
 

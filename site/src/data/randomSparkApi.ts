@@ -1,3 +1,4 @@
+import { isAbortLike } from "./comments";
 import {
   CreationApiError,
   parseJsonOrThrow,
@@ -16,21 +17,29 @@ import {
   type InspirationSourceMeta,
   type NormalizedSparkSourceMeta,
 } from "./randomInspiration";
+import {
+  EXPLICIT_LOGOUT_EVENT,
+  GUEST_UNCLAIMED_STORAGE_KEY,
+  claimedBatchesStorageKey,
+  notifyExplicitLogoutAndPurgeStorage,
+  purgeUserRandomSparkSessionStorage,
+  userUnsyncedStorageKey,
+} from "./randomSparkStorageKeys";
 
-export const EXPLICIT_LOGOUT_EVENT = "wangjinghong:explicit-logout";
+export {
+  EXPLICIT_LOGOUT_EVENT,
+  GUEST_UNCLAIMED_STORAGE_KEY,
+  claimedBatchesStorageKey,
+  notifyExplicitLogoutAndPurgeStorage,
+  purgeUserRandomSparkSessionStorage,
+  userUnsyncedStorageKey,
+};
 
 export const SINGLE_REQUEST_HARD_MAX_BYTES = 48_000;
 export const BATCH_TARGET_UTF8_BYTES = 24_000;
 export const MAX_ITEMS_PER_SAVE = 10;
 export const MAX_CUSTOM_TAGS_PER_SAVE = 50;
 export const MAX_GUEST_PENDING_ITEMS = 20;
-
-export const GUEST_UNCLAIMED_STORAGE_KEY =
-  "wangjinghong:creation-random-guest-unclaimed:v1";
-const CLAIMED_BATCHES_STORAGE_PREFIX =
-  "wangjinghong:creation-random-claimed-batches:v1:";
-const USER_UNSYNCED_STORAGE_PREFIX =
-  "wangjinghong:creation-random-user-unsynced:v1:";
 
 export interface SparkRecordDto {
   readonly entryKey: string;
@@ -157,6 +166,7 @@ export interface PersistedUnsyncedDraft {
   readonly errorMessage?: string;
   readonly conflictServerItem?: SparkRecordDto | null;
   readonly staleClearEpoch?: boolean;
+  readonly enqueuedClearEpoch?: number | null;
   readonly dispatchedClearEpoch?: number | null;
   readonly sentFingerprints?: readonly string[];
 }
@@ -602,23 +612,26 @@ function readJsonStorage(key: string): unknown {
   }
 }
 
-function writeJsonStorage(key: string, value: unknown): void {
+function writeJsonStorage(key: string, value: unknown): boolean {
   const storage = getSafeSessionStorage();
-  if (!storage) return;
+  if (!storage) return false;
   try {
     storage.setItem(key, JSON.stringify(value));
+    return true;
   } catch {
-    // 忽略隐私模式配额受限异常，保持内存态可用
+    // 隐私模式或配额受限时显式返回 false，禁止上游误删源槽数据
+    return false;
   }
 }
 
-function removeStorageKey(key: string): void {
+function removeStorageKey(key: string): boolean {
   const storage = getSafeSessionStorage();
-  if (!storage) return;
+  if (!storage) return false;
   try {
     storage.removeItem(key);
+    return true;
   } catch {
-    // ignore
+    return false;
   }
 }
 
@@ -725,14 +738,6 @@ export function setGuestUnclaimedCustomTags(
   return next;
 }
 
-export function claimedBatchesStorageKey(userId: number): string {
-  return `${CLAIMED_BATCHES_STORAGE_PREFIX}${userId}`;
-}
-
-export function userUnsyncedStorageKey(userId: number): string {
-  return `${USER_UNSYNCED_STORAGE_PREFIX}${userId}`;
-}
-
 export function readClaimedBatchesForUser(userId: number): ClaimedGuestBatch[] {
   const parsed = readJsonStorage(claimedBatchesStorageKey(userId));
   if (!Array.isArray(parsed)) return [];
@@ -777,22 +782,21 @@ export function readClaimedBatchesForUser(userId: number): ClaimedGuestBatch[] {
 export function writeClaimedBatchesForUser(
   userId: number,
   batches: readonly ClaimedGuestBatch[],
-): void {
+): boolean {
   const nonEmpty = batches.filter(
     (b) => b.items.length > 0 || b.customTags.length > 0,
   );
   const key = claimedBatchesStorageKey(userId);
   if (nonEmpty.length === 0) {
-    removeStorageKey(key);
-    return;
+    return removeStorageKey(key);
   }
-  writeJsonStorage(key, nonEmpty);
+  return writeJsonStorage(key, nonEmpty);
 }
 
 /**
- * 将当前未认领的访客暂存原子转入指定登录账号 `userId` 的专属认领队列，并清空 `unclaimed`：
+ * 将当前未认领的访客暂存原子转入指定登录账号 `userId` 的专属认领队列，并仅在目标槽成功持久化后才清空 `unclaimed`：
  * - 其他账号已认领但未传完的批次各自独立存储在 `claimed-batches:v1:${otherId}`，互不干扰、不串号；
- * - 若当前账号已有未绑代次或同代次的尾部批次，去重追加；否则追加新批次（`boundClearEpoch: null`）。
+ * - 若遇 `QuotaExceededError` 等写入失败，保留 `unclaimed` 原样绝不丢稿。
  */
 export function claimGuestUnclaimedForUser(
   userId: number,
@@ -814,8 +818,8 @@ export function claimGuestUnclaimedForUser(
   );
   const freshTags = unclaimed.customTags;
 
-  removeStorageKey(GUEST_UNCLAIMED_STORAGE_KEY);
   if (freshItems.length === 0 && freshTags.length === 0) {
+    removeStorageKey(GUEST_UNCLAIMED_STORAGE_KEY);
     return existing;
   }
 
@@ -828,8 +832,11 @@ export function claimGuestUnclaimedForUser(
     customTags: freshTags,
   };
   const updated = [...existing, nextBatch];
-  writeClaimedBatchesForUser(userId, updated);
-  return updated;
+  if (writeClaimedBatchesForUser(userId, updated)) {
+    removeStorageKey(GUEST_UNCLAIMED_STORAGE_KEY);
+    return updated;
+  }
+  return existing;
 }
 
 export interface PackedGuestSaveChunk {
@@ -956,6 +963,12 @@ export interface RejectedGuestChunkItem {
   readonly message: string;
 }
 
+export interface IsolatedGuestDraftEntry {
+  readonly item: GuestSparkItem;
+  readonly staleClearEpoch: boolean;
+  readonly errorMessage: string;
+}
+
 export interface DrainClaimedBatchesResult {
   readonly appliedItems: SparkRecordDto[];
   readonly latestCustomTags: string[] | null;
@@ -972,11 +985,50 @@ export interface DrainClaimedBatchesResult {
   readonly latestTotalCount: number | null;
 }
 
+function defaultPersistIsolatedToUserUnsynced(
+  userId: number,
+  entries: readonly IsolatedGuestDraftEntry[],
+): boolean {
+  if (entries.length === 0) return true;
+  const existing = readUserUnsyncedDrafts(userId);
+  const byKey = new Map<string, PersistedUnsyncedDraft>();
+  let maxSeq = 0;
+  for (const d of existing) {
+    byKey.set(d.entryKey, d);
+    if (d.localEditSeq > maxSeq) {
+      maxSeq = d.localEditSeq;
+    }
+  }
+  for (const entry of entries) {
+    maxSeq += 1;
+    byKey.set(entry.item.entryKey, {
+      entryKey: entry.item.entryKey,
+      baseRev: 0,
+      editChainId: `chain_${entry.item.entryKey}`,
+      localEditSeq: maxSeq,
+      promptText: entry.item.promptText,
+      sparkText: entry.item.sparkText,
+      isVerbatim: entry.item.isVerbatim,
+      tags: entry.item.tags,
+      sourceMeta: entry.item.sourceMeta,
+      updatedAt: entry.item.updatedAt,
+      syncState: "failed",
+      staleClearEpoch: entry.staleClearEpoch,
+      errorMessage: entry.errorMessage,
+    });
+  }
+  return writeUserUnsyncedDrafts(userId, byKey.values());
+}
+
 export async function drainClaimedGuestBatchesForUser(params: {
   readonly userId: number;
   readonly currentClearEpoch: number;
   readonly initialHeadSortTs: string;
   readonly csrfOptions: PostCreationJsonOptions;
+  readonly shouldPersist?: () => boolean;
+  readonly onIsolateItems?: (
+    entries: readonly IsolatedGuestDraftEntry[],
+  ) => boolean;
 }): Promise<DrainClaimedBatchesResult> {
   const pendingQueue: ClaimedGuestBatch[] = [
     ...readClaimedBatchesForUser(params.userId),
@@ -996,18 +1048,57 @@ export async function drainClaimedGuestBatchesForUser(params: {
   let runningHead = params.initialHeadSortTs;
   let contiguous = true;
 
-  const persistQueueSnapshot = () => {
-    writeClaimedBatchesForUser(params.userId, pendingQueue);
+  const canPersist = (): boolean => {
+    if (params.csrfOptions.signal?.aborted) {
+      return false;
+    }
+    if (params.shouldPersist && !params.shouldPersist()) {
+      return false;
+    }
+    return true;
+  };
+
+  const persistQueueSnapshot = (): boolean => {
+    if (!canPersist()) {
+      return false;
+    }
+    return writeClaimedBatchesForUser(params.userId, pendingQueue);
+  };
+
+  const commitIsolatedTargetFirst = (
+    entries: readonly IsolatedGuestDraftEntry[],
+  ): boolean => {
+    if (entries.length === 0) return true;
+    if (!canPersist()) return false;
+    if (params.onIsolateItems) {
+      return params.onIsolateItems(entries);
+    }
+    return defaultPersistIsolatedToUserUnsynced(params.userId, entries);
   };
 
   while (pendingQueue.length > 0) {
+    if (!canPersist()) {
+      break;
+    }
     let batch = pendingQueue[0];
 
     if (
       batch.boundClearEpoch !== null &&
       batch.boundClearEpoch !== activeClearEpoch
     ) {
-      // 合并中断期间发生过跨端「清空全部」：绝不静默重放复活旧记录，转出交由 unsyncedByKey 待用户显式确认
+      // 合并中断期间发生过跨端「清空全部」：先将条目落盘至目标未同步槽，确认成功后再从认领队列移除
+      const entries: IsolatedGuestDraftEntry[] = batch.items.map((item) => ({
+        item,
+        staleClearEpoch: true,
+        errorMessage: "合并期间历史曾被清空，如需保留请点击重试同步。",
+      }));
+      if (!commitIsolatedTargetFirst(entries)) {
+        throw new CreationApiError(
+          "浏览器本地存储空间不足，暂无法转移待确认草稿。",
+          0,
+          "storage_quota_exceeded",
+        );
+      }
       staleEpochItems.push(...batch.items);
       pendingQueue.shift();
       persistQueueSnapshot();
@@ -1033,25 +1124,43 @@ export async function drainClaimedGuestBatchesForUser(params: {
       planned.oversizedItems.length > 0 ||
       planned.invalidPromptItems.length > 0
     ) {
-      oversizedItems.push(...planned.oversizedItems);
-      invalidPromptItems.push(...planned.invalidPromptItems);
-      const isolateKeys = new Set([
-        ...planned.oversizedItems.map((i) => i.entryKey),
-        ...planned.invalidPromptItems.map((i) => i.entryKey),
-      ]);
-      batch = {
-        ...batch,
-        items: batch.items.filter((i) => !isolateKeys.has(i.entryKey)),
-        dispatchedEntryKeys: batch.dispatchedEntryKeys.filter(
-          (k) => !isolateKeys.has(k),
-        ),
-      };
-      pendingQueue[0] = batch;
-      persistQueueSnapshot();
+      const preflightEntries: IsolatedGuestDraftEntry[] = [
+        ...planned.oversizedItems.map((item) => ({
+          item,
+          staleClearEpoch: false,
+          errorMessage: "单条灵感超出 48 KB 同步上限，已保留在本地。",
+        })),
+        ...planned.invalidPromptItems.map((item) => ({
+          item,
+          staleClearEpoch: false,
+          errorMessage: `提示词超出 ${MAX_PROMPT_SAVE_CHARS} 字符同步上限，请精简后重试。`,
+        })),
+      ];
+      // 目标槽成功持久化后，才从源认领批次移除，防止后续分片断网或配额异常造成永久丢稿
+      if (commitIsolatedTargetFirst(preflightEntries)) {
+        oversizedItems.push(...planned.oversizedItems);
+        invalidPromptItems.push(...planned.invalidPromptItems);
+        const isolateKeys = new Set([
+          ...planned.oversizedItems.map((i) => i.entryKey),
+          ...planned.invalidPromptItems.map((i) => i.entryKey),
+        ]);
+        batch = {
+          ...batch,
+          items: batch.items.filter((i) => !isolateKeys.has(i.entryKey)),
+          dispatchedEntryKeys: batch.dispatchedEntryKeys.filter(
+            (k) => !isolateKeys.has(k),
+          ),
+        };
+        pendingQueue[0] = batch;
+        persistQueueSnapshot();
+      }
     }
 
     let abortedToStaleEpoch = false;
     for (const chunk of planned.chunks) {
+      if (!canPersist()) {
+        break;
+      }
       const chunkKeys = chunk.items.map((i) => i.entryKey);
       if (chunkKeys.length > 0) {
         const nextDispatched = Array.from(
@@ -1074,6 +1183,10 @@ export async function drainClaimedGuestBatchesForUser(params: {
           },
           params.csrfOptions,
         );
+
+        if (!canPersist()) {
+          break;
+        }
 
         if (resp.prevHeadSortTs !== runningHead) {
           contiguous = false;
@@ -1118,6 +1231,14 @@ export async function drainClaimedGuestBatchesForUser(params: {
         persistQueueSnapshot();
       } catch (err) {
         if (
+          !canPersist() ||
+          isAbortLike(err, params.csrfOptions.signal)
+        ) {
+          // 请求已被显式登出或账号切换中止：严禁将内存中的私人批次重新写回已清理的 sessionStorage！
+          throw err;
+        }
+
+        if (
           err instanceof CreationApiError &&
           err.status === 409 &&
           err.code === "stale_clear_epoch"
@@ -1135,9 +1256,18 @@ export async function drainClaimedGuestBatchesForUser(params: {
           if (err.details?.totalCount !== undefined) {
             latestTotalCount = err.details.totalCount;
           }
-          staleEpochItems.push(...batch.items);
-          pendingQueue.shift();
-          persistQueueSnapshot();
+          const staleEntries: IsolatedGuestDraftEntry[] = batch.items.map(
+            (item) => ({
+              item,
+              staleClearEpoch: true,
+              errorMessage: "合并期间历史曾被清空，如需保留请点击重试同步。",
+            }),
+          );
+          if (commitIsolatedTargetFirst(staleEntries)) {
+            staleEpochItems.push(...batch.items);
+            pendingQueue.shift();
+            persistQueueSnapshot();
+          }
           abortedToStaleEpoch = true;
           break;
         }
@@ -1146,25 +1276,37 @@ export async function drainClaimedGuestBatchesForUser(params: {
           err instanceof CreationApiError &&
           (err.status === 400 || err.status === 413 || err.status === 422)
         ) {
-          // 确定性参数校验拒绝（如格式/长度不合规）：将该分片条目隔离转入本地 failed 草稿并继续后续分片，绝不阻塞整个队列
+          // 确定性参数校验拒绝：先将分片条目持久化到目标未同步槽，成功后再从认领批次移除并继续后续分片
           const badKeySet = new Set(chunkKeys);
           const badTagSet = new Set(chunk.customTags);
+          const rejectedForChunk: RejectedGuestChunkItem[] = [];
           for (const item of batch.items) {
             if (badKeySet.has(item.entryKey)) {
-              rejectedChunkItems.push({ item, message: err.message });
+              rejectedForChunk.push({ item, message: err.message });
             }
           }
-          batch = {
-            ...batch,
-            items: batch.items.filter((i) => !badKeySet.has(i.entryKey)),
-            dispatchedEntryKeys: batch.dispatchedEntryKeys.filter(
-              (k) => !badKeySet.has(k),
-            ),
-            customTags: batch.customTags.filter((t) => !badTagSet.has(t)),
-          };
-          pendingQueue[0] = batch;
-          persistQueueSnapshot();
-          continue;
+          const rejEntries: IsolatedGuestDraftEntry[] = rejectedForChunk.map(
+            (r) => ({
+              item: r.item,
+              staleClearEpoch: false,
+              errorMessage:
+                r.message || "记录格式不满足同步要求，请检查后重试。",
+            }),
+          );
+          if (commitIsolatedTargetFirst(rejEntries)) {
+            rejectedChunkItems.push(...rejectedForChunk);
+            batch = {
+              ...batch,
+              items: batch.items.filter((i) => !badKeySet.has(i.entryKey)),
+              dispatchedEntryKeys: batch.dispatchedEntryKeys.filter(
+                (k) => !badKeySet.has(k),
+              ),
+              customTags: batch.customTags.filter((t) => !badTagSet.has(t)),
+            };
+            pendingQueue[0] = batch;
+            persistQueueSnapshot();
+            continue;
+          }
         }
 
         // 瞬态网络或鉴权异常：原位保留队首剩余 batch 与全部后续批次落盘，供下次重试
@@ -1174,7 +1316,7 @@ export async function drainClaimedGuestBatchesForUser(params: {
       }
     }
 
-    if (!abortedToStaleEpoch) {
+    if (!abortedToStaleEpoch && canPersist()) {
       if (batch.items.length === 0 && batch.customTags.length === 0) {
         pendingQueue.shift();
       } else {
@@ -1226,6 +1368,13 @@ export function readUserUnsyncedDrafts(
     });
     if (!norm.promptText) continue;
 
+    const enqueuedClearEpoch =
+      typeof raw.enqueuedClearEpoch === "number" &&
+      Number.isSafeInteger(raw.enqueuedClearEpoch) &&
+      raw.enqueuedClearEpoch >= 0
+        ? raw.enqueuedClearEpoch
+        : null;
+
     const dispatchedClearEpoch =
       typeof raw.dispatchedClearEpoch === "number" &&
       Number.isSafeInteger(raw.dispatchedClearEpoch) &&
@@ -1245,9 +1394,11 @@ export function readUserUnsyncedDrafts(
 
     if (
       currentClearEpoch !== undefined &&
-      dispatchedClearEpoch !== null &&
-      dispatchedClearEpoch !== currentClearEpoch &&
-      syncState === "pending"
+      syncState === "pending" &&
+      ((dispatchedClearEpoch !== null &&
+        dispatchedClearEpoch !== currentClearEpoch) ||
+        (enqueuedClearEpoch !== null &&
+          enqueuedClearEpoch !== currentClearEpoch))
     ) {
       syncState = "failed";
       staleClearEpoch = true;
@@ -1278,6 +1429,7 @@ export function readUserUnsyncedDrafts(
         ? parseSparkRecordDto(raw.conflictServerItem)
         : null,
       staleClearEpoch,
+      enqueuedClearEpoch,
       dispatchedClearEpoch,
       sentFingerprints: Array.isArray(raw.sentFingerprints)
         ? raw.sentFingerprints
@@ -1292,33 +1444,11 @@ export function readUserUnsyncedDrafts(
 export function writeUserUnsyncedDrafts(
   userId: number,
   drafts: Iterable<PersistedUnsyncedDraft>,
-): void {
+): boolean {
   const list = Array.from(drafts);
   const key = userUnsyncedStorageKey(userId);
   if (list.length === 0) {
-    removeStorageKey(key);
-    return;
+    return removeStorageKey(key);
   }
-  writeJsonStorage(key, list);
-}
-
-export function purgeUserRandomSparkSessionStorage(userId: number): void {
-  removeStorageKey(claimedBatchesStorageKey(userId));
-  removeStorageKey(userUnsyncedStorageKey(userId));
-}
-
-export function notifyExplicitLogoutAndPurgeStorage(userId: number): void {
-  try {
-    if (
-      typeof window !== "undefined" &&
-      typeof window.dispatchEvent === "function"
-    ) {
-      window.dispatchEvent(
-        new CustomEvent(EXPLICIT_LOGOUT_EVENT, { detail: { userId } }),
-      );
-    }
-  } catch {
-    // ignore event dispatch errors in restricted environments
-  }
-  purgeUserRandomSparkSessionStorage(userId);
+  return writeJsonStorage(key, list);
 }
