@@ -312,7 +312,7 @@
 
 ### 5.1 本机守护进程布局（macOS LaunchAgent）
 
-- **运行副本路径**：`~/.local/share/agy-session-sync/agy_session_sync.py`（故意部署在 `~/Desktop` 之外以规避 macOS TCC 权限拦截；仓内源码位于 `site/scripts/agy_session_sync.py`，更新脚本后执行 `/opt/homebrew/bin/python3 site/scripts/agy_session_sync.py install-launchd --python /opt/homebrew/bin/python3` 同步副本并重载）。
+- **运行副本路径**：`~/.local/share/agy-session-sync/agy_session_sync.py`（故意部署在 `~/Desktop` 之外以规避 macOS TCC 权限拦截；仓内源码位于 `site/scripts/agy_session_sync.py`，更新脚本后执行 `/opt/homebrew/bin/python3 site/scripts/agy_session_sync.py install-launchd --python /opt/homebrew/bin/python3` 同步副本并重载；同目录的 `multi_source.py` 负责合并多个会话，会一并安装）。
 - **LaunchAgent 标识**：`com.wangjinghong.agy-session-sync`（`~/Library/LaunchAgents/com.wangjinghong.agy-session-sync.plist`）。
 - **配置文件（权限 `0600`）**：`~/.config/agy-session-sync/config.json`（保存 `server_origin`、`sync_token` 及 `sessions` 列表；守护进程按文件 `mtime` 自动热加载新增或修改的会话条目，严禁在日志或回答中打印 `csync_` 写入令牌）。
 - **游标状态与日志目录**：`~/.cache/agy-session-sync/sessions/`（每会话独立 `fcntl.flock` 状态文件）与 `~/.cache/agy-session-sync/logs/daemon.{out,err}.log`。
@@ -350,6 +350,15 @@
    # 公网核验列表与会话页（本机代理可能抖动时加 --noproxy '*'）
    curl -sS --noproxy '*' "https://www.wangjinghong.com/api/creation/sessions/<slug>/?mode=dialogue"
    ```
+
+4. **向已有页面追加会话**（可选，来源种类和数量不限，见 [ADR-0014](../../docs/adr/0014-creation-multi-source-session-page.md)）：
+   ```bash
+   /opt/homebrew/bin/python3 ~/.local/share/agy-session-sync/agy_session_sync.py attach --slug <slug> --source-tool <agy|codex|claude> --source-id <session-id>
+   ```
+   - 当前会话 ID：Codex 取 `CODEX_THREAD_ID`，Claude Code 取 `CLAUDE_CODE_SESSION_ID`。
+   - 该会话已有的可见文字会全部回填到页面末尾，追加前先核对页面受众。
+   - `~/.config/agy-session-sync/paired/<slug>/slots.json` 记录每条合并消息的固定位置，**不能清空、回退或手工重建**，请与 `config.json` 一同备份。丢失后该页面会停止同步并报错。
+   - 已合并的页面不能再用 `add` 或 `reset --full`。
 
 ### 5.3 会话无损改名、归档与异常恢复
 

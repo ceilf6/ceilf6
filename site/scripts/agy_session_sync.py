@@ -2985,7 +2985,12 @@ class MultiSessionSyncDaemon:
     ) -> None:
         self.config_path = config_path
         self.state_dir = state_dir
-        self.adapter_factory = adapter_factory or (lambda _cfg: AgyTranscriptAdapter())
+        def make_adapter(item):
+            if item.get("sources"):
+                from multi_source import MultiSourceAdapter
+                return MultiSourceAdapter(item, state_dir)
+            return AgyTranscriptAdapter()
+        self.adapter_factory = adapter_factory or make_adapter
         self.transport_factory = transport_factory or (
             lambda origin, token: UrllibSyncTransport(origin, token)
         )
@@ -3148,6 +3153,9 @@ def cmd_add(args: argparse.Namespace) -> int:
             raise SystemExit(f"Environment variable {args.sync_token_env!r} is empty.")
         cfg["sync_token"] = tok
 
+    if any(isinstance(s, dict) and s.get("slug") == slug and s.get("sources")
+           for s in cfg.get("sessions", [])):
+        raise SystemExit(f"Page {slug!r} already merges several sessions. Use `attach` to add another one.")
     sessions: list[dict[str, Any]] = [
         s for s in (cfg.get("sessions") or []) if isinstance(s, dict) and s.get("slug") != slug
     ]
@@ -3165,9 +3173,33 @@ def cmd_add(args: argparse.Namespace) -> int:
         entry["title"] = args.title.strip()
     if args.subtitle is not None:
         entry["subtitle"] = args.subtitle.strip()
+    if args.source_tool != "agy":
+        from multi_source import attach
+        attach(entry, args.source_tool, entry["source_session_id"], cfg_path)
     sessions.append(entry)
     cfg["sessions"] = sessions
+    write_config(cfg_path, cfg)
+    print(f"Configured session {slug!r} -> {entry['source_tool']}:{entry['source_session_id']} in {cfg_path}")
+    return 0
 
+
+def cmd_attach(args: argparse.Namespace) -> int:
+    """Merge one more agy, Codex or Claude Code session into an existing page."""
+    from multi_source import attach
+
+    slug = validate_session_slug(args.slug)
+    cfg_path = Path(args.config).expanduser()
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    item = next((s for s in cfg.get("sessions") or [] if s.get("slug") == slug), None)
+    if item is None:
+        raise SystemExit(f"Page {slug!r} is not configured. Use `add` first.")
+    attach(item, args.source_tool, args.source_id.strip(), cfg_path)
+    write_config(cfg_path, cfg)
+    print(f"Attached {args.source_tool}:{args.source_id.strip()} to {slug!r}")
+    return 0
+
+
+def write_config(cfg_path: Path, cfg: dict[str, Any]) -> None:
     tmp = cfg_path.with_name(f".{cfg_path.name}.tmp.{os.getpid()}")
     fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     try:
@@ -3177,8 +3209,6 @@ def cmd_add(args: argparse.Namespace) -> int:
         os.close(fd)
     os.chmod(tmp, 0o600)
     os.replace(tmp, cfg_path)
-    print(f"Configured session {slug!r} -> {entry['source_tool']}:{entry['source_session_id']} in {cfg_path}")
-    return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -3201,6 +3231,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             {
                 "slug": slug,
                 "source": f"{st_tool}:{st_id}",
+                "attached": [f"{s['tool']}:{s['id']}" for s in item.get("sources") or []],
                 "enabled": item.get("enabled", True) is not False,
                 "ackStepIndex": st.get("ack_step_index", -1),
                 "openCount": len(st.get("open_step_indices") or []),
@@ -3277,6 +3308,7 @@ def cmd_install_launchd(args: argparse.Namespace) -> int:
     src_script = Path(__file__).resolve()
     if src_script != installed_script:
         shutil.copy2(src_script, installed_script)
+        shutil.copy2(src_script.with_name("multi_source.py"), install_dir / "multi_source.py")
     os.chmod(installed_script, 0o755)
 
     cfg_path = Path(args.config).expanduser().resolve()
@@ -3370,6 +3402,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--server-origin", default="")
     p_add.add_argument("--sync-token-env", default="")
     p_add.set_defaults(func=cmd_add)
+
+    p_att = sub.add_parser("attach", help="Merge another agy, Codex or Claude Code session into an existing page")
+    p_att.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    p_att.add_argument("--slug", required=True)
+    p_att.add_argument("--source-tool", required=True)
+    p_att.add_argument("--source-id", required=True)
+    p_att.set_defaults(func=cmd_attach)
 
     p_st = sub.add_parser("status", help="Inspect per-session sync cursor & pending gaps")
     p_st.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))

@@ -42,3 +42,4 @@
 | [0011](0011-creation-protected-study-report-portal.md) | 受保护阶段研究可视化看板（`/creation/harness-study`）、同码会话鉴权共享与无损回滚边界 | 已采纳 | 2026-12-19 |
 | [0012](0012-creation-random-music-spark-tool.md) | 研究创作「随机灵感」（`/creation/random`）零硬编码开放世界抽卡架构与隐私边界 | 已采纳 | 2026-12-21 |
 | [0013](0013-creation-random-account-history-and-tag-pool.md) | 研究创作「随机灵感」（`/creation/random`）账号维度无上限存储、常用自定义标签池解耦与领域去耦合文案 | 已采纳 | 2026-12-22 |
+| [0014](0014-creation-multi-source-session-page.md) | 同一在线会话页面合并任意数量的 agy / Codex / Claude Code 会话 | 已采纳 | 2026-12-23 |

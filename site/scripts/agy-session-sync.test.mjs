@@ -1091,6 +1091,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ])
     assert rc_ld == 0
     assert (install_dir / "agy_session_sync.py").is_file()
+    assert (install_dir / "multi_source.py").is_file()
     assert (agents_dir / "com.wangjinghong.agy-session-sync.plist").is_file()
 `,
   );
@@ -1461,4 +1462,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert task_ids == ["pid-201"], f"Cross-session PID bleed detected: {iso_res.raw_runtime['runningTasks']}"
 `,
   );
+});
+
+test("同页合并任意数量的 agy / Codex / Claude Code 会话：固定位置、重试重启、编号表保护与采集范围", () => {
+  const res = spawnSync(findStdlibPython(), ["-B", "-m", "unittest", "test_multi_source"], {
+    cwd: SCRIPTS_DIR,
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, res.stderr);
 });

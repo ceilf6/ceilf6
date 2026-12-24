@@ -72,3 +72,9 @@
    /opt/homebrew/bin/python3 ~/.local/share/agy-session-sync/agy_session_sync.py status
    ```
 
+向已有页面追加会话时跳过上述步骤，执行一条命令即可，来源种类（`agy` / `codex` / `claude`）和数量不限（见 [ADR-0014](docs/adr/0014-creation-multi-source-session-page.md)）：
+
+```bash
+/opt/homebrew/bin/python3 ~/.local/share/agy-session-sync/agy_session_sync.py attach --slug <slug> --source-tool <agy|codex|claude> --source-id <session-id>
+```
+
