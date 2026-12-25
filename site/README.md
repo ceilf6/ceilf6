@@ -1,6 +1,6 @@
-# wangjinghong.com 站点工程、全站导航与动态全栈系统
+# wangjinghong.com 站点工程、全站导航与动态全栈系统（课程作业 1）
 
-本目录（`site/`）是个人网站 [`https://www.wangjinghong.com`](https://www.wangjinghong.com) 的工程根目录，后端生产部署与运维细则见 [`deploy/README.md`](./deploy/README.md)。
+本目录（`site/`）是个人网站 [`https://www.wangjinghong.com`](https://www.wangjinghong.com) 的工程根目录，同时作为《Internet应用开发》（课程号 `23306046`）**作业 1：现代全栈动态网站**的交付目录（为保持个人主页主分支 `main` 纯粹性，课程专属说明与 [`AI_USAGE.md`](./AI_USAGE.md) 统一维护于独立课程提交分支 `docs/internet-assignment-1`）。后端生产部署与运维细则见 [`deploy/README.md`](./deploy/README.md)。
 
 ---
 
@@ -137,7 +137,8 @@ site/
 │   └── requirements.txt                  # Python 依赖锁（Django 5.2、django-allauth、gunicorn）
 ├── deploy/                               # 后端独立发布/回退脚本、SQLite 热备与纯代码回退 schema 校验、Nginx/systemd 模板及沙箱测试
 ├── scripts/                              # 构建脚本、本机纯只读多会话增量同步与合并守护脚本（agy_session_sync.py / multi_source.py）、note_slugs 同步脚本、Vite 同源代理模块及 node:test 用例
-└── README.md                             # 本说明文档
+├── README.md                             # 本说明文档
+└── AI_USAGE.md                           # 课程作业 AI 使用声明（按教师模板填写）
 ```
 
 ---
