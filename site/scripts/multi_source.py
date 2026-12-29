@@ -1,15 +1,16 @@
-"""Merge any number of agy, Codex and Claude Code sessions into one page.
+"""Merge any number of agy, Codex, Claude Code and MiniMax Code sessions into one page.
 
 The page keeps the identity it was registered with (`source_tool` +
 `source_session_id`). Every other session is listed in the config item's
 `sources`. A ledger gives each merged message a permanent position, so rows that
 are already online never move.
 """
+import base64
 import hashlib
 import json
 import re
 from bisect import bisect_left
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import agy_session_sync as sync
@@ -168,6 +169,48 @@ class ClaudeSource(LogSource):
         self.emit(key and 'claude:' + key, kind, scrub(text), event['timestamp'], model)
 
 
+class McodeSource(LogSource):
+    label = 'mcode'
+
+    @classmethod
+    def locate(cls, session_id):
+        token = base64.urlsafe_b64encode(session_id.encode()).decode().rstrip('=')
+        for path in Path.home().glob(f'.minimax/v2/sessions/*/*/*/*-session_{token}/messages.jsonl'):
+            return path
+        return None
+
+    def consume(self, event):
+        msg = event.get('message') or {}
+        role = msg.get('role')
+        key = event.get('message_id')
+        if role not in ('user', 'assistant') or not key:
+            return
+        ts = msg.get('timestamp')
+        if isinstance(ts, (int, float)):
+            when = datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat().replace('+00:00', 'Z')
+        else:
+            when = str(ts or '')
+        content = msg.get('content')
+        if isinstance(content, str):
+            content = [dict(type='text', text=content)]
+        text = '\n'.join(p['text'] for p in content or [] if isinstance(p, dict)
+                         and p.get('type') == 'text' and isinstance(p.get('text'), str))
+        if role == 'assistant':
+            if msg.get('stopReason') != 'stop':
+                return
+            model = str(msg.get('model') or '')
+            if model == '<synthetic>':
+                return
+            self.emit('mcode:' + key, 'assistant', scrub(text), when, model)
+            return
+        text = re.sub(r'^PTC is enabled for this turn\.[^\n]*\n*', '', text)
+        text = re.sub(r'<system-reminder>.*?</system-reminder>', '', text, flags=re.S)
+        text = re.sub(r'</?pasted_content[^>]*>', '', text).strip()
+        if text.startswith(SKIP_USER_PREFIXES):
+            return
+        self.emit('mcode:' + key, 'user', scrub(text), when, '')
+
+
 def label_agy(row):
     if row['kind'] != 'assistant':
         return row
@@ -200,7 +243,7 @@ class AgySource:
         return rows, result.discovered_env_vars
 
 
-SOURCES = dict(agy=AgySource, codex=CodexSource, claude=ClaudeSource)
+SOURCES = dict(agy=AgySource, codex=CodexSource, claude=ClaudeSource, mcode=McodeSource)
 
 
 def merge(book, native, attached):

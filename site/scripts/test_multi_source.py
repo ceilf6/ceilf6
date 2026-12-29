@@ -1,3 +1,4 @@
+import base64
 import json
 import tempfile
 import unittest
@@ -94,6 +95,15 @@ class Home(unittest.TestCase):
     def say(self, sid, sec, body):
         self.claude(sid, sec, message=dict(model='m', content=[text(body)]))
 
+    def mcode(self, sid, sec, body, role='assistant', stop='stop', model='MiniMax-M4'):
+        self.n += 1
+        tok = base64.urlsafe_b64encode(sid.encode()).decode().rstrip('=')
+        msg = dict(role=role, content=[text(body)], timestamp=int(ms.timestamp(at(sec)) * 1000))
+        if role == 'assistant':
+            msg.update(stopReason=stop, model=model)
+        self.write(f'.minimax/v2/sessions/2026/12/24/06-07-00-000-session_{tok}/messages.jsonl',
+                   dict(message_id=f'msg-{self.n}', turn_id='t1', message=msg))
+
     def cli(self, cmd, tool, sid, slug='page'):
         with mock.patch('builtins.print'):
             return sync.main([cmd, '--config', str(self.config), '--slug', slug,
@@ -138,6 +148,11 @@ class TestPage(Home):
         self.assertEqual(self.net.texts(), ['agy0', 'c1', 'k1', 'agy1', 'c2', 'k2', 'b0', 'agy2', 'b1', 'k1 again'])
         self.assertEqual([self.net.rows[i]['modelName'] for i in (0, 1, 2, 3, 6)],
                          ['g', 'Codex · m', 'Claude · m', 'agy · g', 'agy · g'])
+        self.mcode('mvs_1', 11, 'mcode1')
+        self.cli('attach', 'mcode', 'mvs_1')
+        self.tick()
+        self.assertEqual(self.net.texts()[-1], 'mcode1')
+        self.assertEqual(self.net.rows[10]['modelName'], 'mcode · MiniMax-M4')
 
     def test_page_without_agy(self):
         self.say('k', 1, 'one')
@@ -224,6 +239,14 @@ class TestVisibility(Home):
         rows = list(ms.ClaudeSource('k').read().values())
         self.assertEqual([(r['kind'], r['contentMd'], r['modelName']) for r in rows],
                          [('user', 'ask [本地路径]', ''), ('assistant', 'reply', 'Claude · m'), ('user', 'interject', '')])
+
+    def test_mcode(self):
+        self.mcode('mvs_t', 1, 'PTC is enabled for this turn. Use run_code.\n\n<system-reminder>sys</system-reminder>\nhi /Users/me/p', role='user')
+        self.mcode('mvs_t', 2, 'tool step', role='assistant', stop='toolUse')
+        self.mcode('mvs_t', 3, 'final answer', role='assistant', stop='stop', model='MiniMax-M4')
+        rows = list(ms.McodeSource('mvs_t').read().values())
+        self.assertEqual([(r['kind'], r['contentMd'], r['modelName']) for r in rows],
+                         [('user', 'hi [本地路径]', ''), ('assistant', 'final answer', 'mcode · MiniMax-M4')])
 
 
 class TestMerge(unittest.TestCase):

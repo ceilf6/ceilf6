@@ -1,4 +1,4 @@
-# ADR-0014：同一在线会话页面合并任意数量的 agy / Codex / Claude Code 会话
+# ADR-0014：同一在线会话页面合并任意数量的 agy / Codex / Claude Code / mcode 会话
 
 - **状态**：已采纳
 - **日期**：2026-12-23
@@ -15,10 +15,10 @@
 
 ## 决策
 
-1. 配置项用 `sources` 列出附加会话，种类可为 `agy`、`codex`、`claude`，数量不限。用 `attach` 命令追加，守护进程热加载生效。
+1. 配置项用 `sources` 列出附加会话，种类可为 `agy`、`codex`、`claude`、`mcode`（MiniMax Code），数量不限。用 `attach` 命令追加，守护进程热加载生效。
 2. 编号表 `~/.config/agy-session-sync/paired/<slug>/slots.json` 在上传前落盘，已分配的位置永不移动。后追加的旧会话整体排在页面末尾，不插入历史。
 3. 编号表丢失时停止该页面并报错，不自动重建，避免重复上传或覆盖历史。
-4. Codex 与 Claude Code 只采集用户输入和可见回复，排除工具调用与结果、内部推理、系统提醒和子任务，沿用原有脱敏与截断。
+4. Codex、Claude Code 与 mcode 只采集用户输入和可见回复，排除工具调用与结果、内部推理、系统提醒和子任务，沿用原有脱敏与截断。
 5. 已合并页面的 `transcript_path` 指向目录，不含合并模块的旧版脚本会跳过该页，不会写坏序号。
 
 ## 站主判断
