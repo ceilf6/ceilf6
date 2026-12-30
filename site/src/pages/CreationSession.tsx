@@ -15,20 +15,32 @@ import {
   CreationPasscodeGateCard,
   CreationStatusBanner,
 } from "../components/creation/CreationAccessGate";
+import {
+  CreationInputComposer,
+  CreationInputUpgradeBar,
+  selectVisibleQueueInputs,
+} from "../components/creation/CreationInputComposer";
 import { CreationPageShell } from "../components/creation/CreationPageShell";
 import { SessionMarkdown } from "../components/creation/SessionMarkdown";
 import { isAbortLike } from "../data/comments";
 import {
   CreationApiError,
+  cancelCreationSessionInput,
   fetchCreationSessionDetail,
+  fetchCreationSessionInputs,
   fetchCreationStepsBefore,
   fetchCreationStepsSince,
   formatUnlockMethodLabel,
+  generateInputClientRequestId,
+  isCreationInputDisabledError,
   isCreationServiceUnavailable,
   isDialogueStep,
+  submitCreationSessionInput,
   unlockCreationSession,
   type CreationViewMode,
   type PublicSessionCard,
+  type SessionInputStatus,
+  type SessionInputsPayload,
   type SyncedStep,
   type UnlockedSessionDetail,
   type UnlockedSessionPayload,
@@ -42,6 +54,8 @@ import "./CreationOnline.css";
 import "./CreationSession.css";
 
 const POLL_INTERVAL_MS = 15_000;
+const ACTIVE_POLL_INTERVAL_MS = 3_000;
+const ACTIVE_POLL_TAIL_MS = 60_000;
 const MAINT_BACKOFF_STEPS_MS = [15_000, 30_000, 60_000] as const;
 const MAX_REVISION_PAGES_PER_POLL = 5;
 const RESEARCHER_MODEL_PREFIX = "研究员";
@@ -568,6 +582,14 @@ export default function CreationSession() {
   const [passcodeInput, setPasscodeInput] = useState("");
   const [passcodeFieldError, setPasscodeFieldError] = useState<string | null>(null);
   const [unlocking, setUnlocking] = useState(false);
+  const [inputsPayload, setInputsPayload] = useState<SessionInputsPayload | null>(null);
+  const [inputsQueueError, setInputsQueueError] = useState<string | null>(null);
+  const [inputSubmitError, setInputSubmitError] = useState<string | null>(null);
+  const [submittingInput, setSubmittingInput] = useState(false);
+  const [cancellingInputId, setCancellingInputId] = useState<string | null>(null);
+  const [inputRuntimeDisabledOverride, setInputRuntimeDisabledOverride] = useState(false);
+  const [upgradingWriteScope, setUpgradingWriteScope] = useState(false);
+  const [upgradeFieldError, setUpgradeFieldError] = useState<string | null>(null);
   const [tasksOpen, setTasksOpen] = useState(true);
   const [autoFollow, setAutoFollow] = useState(true);
   const [researchersDefaultOpen, setResearchersDefaultOpen] = useState(false);
@@ -589,10 +611,22 @@ export default function CreationSession() {
   const pollCtrlRef = useRef<AbortController | null>(null);
   const unlockCtrlRef = useRef<AbortController | null>(null);
   const probeCtrlRef = useRef<AbortController | null>(null);
+  const inputsPollCtrlRef = useRef<AbortController | null>(null);
+  const inputSubmitCtrlRef = useRef<AbortController | null>(null);
+  const inputCancelCtrlRef = useRef<AbortController | null>(null);
+  const writeUpgradeCtrlRef = useRef<AbortController | null>(null);
   const pendingUnlockSyncRef = useRef(false);
+  const pendingDeferredPollRef = useRef(false);
   const runLockedUnlockProbeRef = useRef<(() => void) | null>(null);
   const pollInFlightRef = useRef(false);
   const pollTimerRef = useRef<number | null>(null);
+  const pollTimerDelayRef = useRef<number>(POLL_INTERVAL_MS);
+  const inputsPollInFlightRef = useRef(false);
+  const inputsPollTimerRef = useRef<number | null>(null);
+  const activePollUntilRef = useRef<number>(0);
+  const hasActiveRemoteInputsRef = useRef<boolean>(false);
+  const prevInputStatusByIdRef = useRef<Map<string, SessionInputStatus>>(new Map());
+  const pendingClientRequestRef = useRef<{ content: string; id: string } | null>(null);
   const maintTimerRef = useRef<number | null>(null);
   const maintAttemptRef = useRef(0);
   const serviceUnavailableRef = useRef(false);
@@ -619,6 +653,13 @@ export default function CreationSession() {
     }
   }, []);
 
+  const clearInputsPollTimer = useCallback(() => {
+    if (inputsPollTimerRef.current !== null) {
+      window.clearTimeout(inputsPollTimerRef.current);
+      inputsPollTimerRef.current = null;
+    }
+  }, []);
+
   const clearMaintTimer = useCallback(() => {
     if (maintTimerRef.current !== null) {
       window.clearTimeout(maintTimerRef.current);
@@ -628,8 +669,19 @@ export default function CreationSession() {
 
   const clearTimers = useCallback(() => {
     clearPollTimer();
+    clearInputsPollTimer();
     clearMaintTimer();
-  }, [clearPollTimer, clearMaintTimer]);
+  }, [clearPollTimer, clearInputsPollTimer, clearMaintTimer]);
+
+  const getPollIntervalMs = useCallback(() => {
+    if (
+      hasActiveRemoteInputsRef.current ||
+      Date.now() < activePollUntilRef.current
+    ) {
+      return ACTIVE_POLL_INTERVAL_MS;
+    }
+    return POLL_INTERVAL_MS;
+  }, []);
 
   /**
    * 统一彻底清场：在 403 / 404 / 503 / resyncRequired (generation 变更) /
@@ -645,8 +697,22 @@ export default function CreationSession() {
     unlockCtrlRef.current = null;
     probeCtrlRef.current?.abort();
     probeCtrlRef.current = null;
+    inputsPollCtrlRef.current?.abort();
+    inputsPollCtrlRef.current = null;
+    inputSubmitCtrlRef.current?.abort();
+    inputSubmitCtrlRef.current = null;
+    inputCancelCtrlRef.current?.abort();
+    inputCancelCtrlRef.current = null;
+    writeUpgradeCtrlRef.current?.abort();
+    writeUpgradeCtrlRef.current = null;
     pendingUnlockSyncRef.current = false;
+    pendingDeferredPollRef.current = false;
     pollInFlightRef.current = false;
+    inputsPollInFlightRef.current = false;
+    activePollUntilRef.current = 0;
+    hasActiveRemoteInputsRef.current = false;
+    prevInputStatusByIdRef.current.clear();
+    pendingClientRequestRef.current = null;
     clearTimers();
 
     preWindowRevisionsRef.current.clear();
@@ -658,6 +724,14 @@ export default function CreationSession() {
     nextBeforeRef.current = null;
 
     setUnlockedSession(null);
+    setInputsPayload(null);
+    setInputsQueueError(null);
+    setInputSubmitError(null);
+    setSubmittingInput(false);
+    setCancellingInputId(null);
+    setInputRuntimeDisabledOverride(false);
+    setUpgradingWriteScope(false);
+    setUpgradeFieldError(null);
     setStepsByIndex(new Map());
     setWindowStartStepIndex(null);
     setHasMoreHistory(false);
@@ -677,6 +751,10 @@ export default function CreationSession() {
       pollCtrlRef.current?.abort();
       unlockCtrlRef.current?.abort();
       probeCtrlRef.current?.abort();
+      inputsPollCtrlRef.current?.abort();
+      inputSubmitCtrlRef.current?.abort();
+      inputCancelCtrlRef.current?.abort();
+      writeUpgradeCtrlRef.current?.abort();
       clearTimers();
     };
   }, [clearTimers]);
@@ -727,6 +805,8 @@ export default function CreationSession() {
       setLockedCard(null);
       setPasscodeInput("");
       setPasscodeFieldError(null);
+      setInputRuntimeDisabledOverride(!payload.session.inputRuntimeEnabled);
+      setUpgradeFieldError(null);
       setUnlockedSession(payload.session);
       setStepsByIndex(nextMap);
       manualOffAtBottomRef.current = false;
@@ -973,36 +1053,63 @@ export default function CreationSession() {
     !serviceUnavailable &&
     !notFound;
 
+  const canMountComposer = Boolean(
+    unlockedSession &&
+      !serviceUnavailable &&
+      unlockedSession.inputEnabled &&
+      unlockedSession.requiresPasscode &&
+      unlockedSession.accessScope === "write",
+  );
+
+  const canShowWriteUpgrade = Boolean(
+    unlockedSession &&
+      !serviceUnavailable &&
+      unlockedSession.inputEnabled &&
+      unlockedSession.requiresPasscode &&
+      unlockedSession.accessScope !== "write",
+  );
+
+  const shouldSubscribeUnlockSync = isLockedSessionView || canShowWriteUpgrade;
+
   useEffect(() => {
-    if (!isLockedSessionView || !slug) return;
+    if (!shouldSubscribeUnlockSync || !slug) return;
     return subscribeCreationSessionUnlock(
       slug,
       (reason) => {
         if (!mountedRef.current) return;
-        if (reason === "unlock_broadcast") {
-          if (
-            activeCtrlRef.current !== null ||
-            unlockCtrlRef.current !== null
-          ) {
-            pendingUnlockSyncRef.current = true;
+        if (loadedGenerationRef.current === null) {
+          if (reason === "unlock_broadcast") {
+            if (
+              activeCtrlRef.current !== null ||
+              unlockCtrlRef.current !== null
+            ) {
+              pendingUnlockSyncRef.current = true;
+              return;
+            }
+            pendingUnlockSyncRef.current = false;
+            runLockedUnlockProbe();
             return;
           }
-          pendingUnlockSyncRef.current = false;
+          if (
+            activeCtrlRef.current !== null ||
+            unlockCtrlRef.current !== null ||
+            probeCtrlRef.current !== null
+          ) {
+            return;
+          }
           runLockedUnlockProbe();
           return;
         }
-        if (
-          activeCtrlRef.current !== null ||
-          unlockCtrlRef.current !== null ||
-          probeCtrlRef.current !== null
-        ) {
+        // 已解锁只读态收到同源跨标签升级广播或焦点返回：原地增量拉取刷新权限，绝不清场
+        if (pollInFlightRef.current) {
+          pendingDeferredPollRef.current = true;
           return;
         }
-        runLockedUnlockProbe();
+        void runIncrementalPollRef.current?.();
       },
       { ignoreSenderId: syncSenderIdRef.current },
     );
-  }, [isLockedSessionView, slug, runLockedUnlockProbe]);
+  }, [shouldSubscribeUnlockSync, slug, runLockedUnlockProbe]);
 
   const handleToggleViewMode = useCallback(() => {
     const nextMode: CreationViewMode =
@@ -1029,8 +1136,17 @@ export default function CreationSession() {
       : "王景宏 · 研究创作 · 实时同步";
   }, [activeTitle]);
 
-  // 单飞 15s 串行增量轮询（?since_revision=&generation=）：绝不产生孤儿并行定时器链
+  // 单飞自适应串行增量轮询（空闲 15s / 远程输入活跃与 60s 尾流 3s）：绝不产生孤儿并行定时器链
   const runIncrementalPollRef = useRef<(() => Promise<void>) | null>(null);
+  const runInputsPollRef = useRef<(() => Promise<void>) | null>(null);
+
+  const requestImmediateIncrementalPoll = useCallback(() => {
+    if (pollInFlightRef.current) {
+      pendingDeferredPollRef.current = true;
+      return;
+    }
+    void runIncrementalPollRef.current?.();
+  }, []);
 
   const scheduleNextPoll = useCallback(
     (expectedEpoch: number, expectedGen: string) => {
@@ -1042,6 +1158,8 @@ export default function CreationSession() {
       ) {
         return;
       }
+      const delay = getPollIntervalMs();
+      pollTimerDelayRef.current = delay;
       pollTimerRef.current = window.setTimeout(() => {
         pollTimerRef.current = null;
         if (
@@ -1056,9 +1174,9 @@ export default function CreationSession() {
           return;
         }
         void runIncrementalPollRef.current?.();
-      }, POLL_INTERVAL_MS);
+      }, delay);
     },
-    [clearPollTimer],
+    [clearPollTimer, getPollIntervalMs],
   );
 
   const runIncrementalPoll = useCallback(async () => {
@@ -1071,6 +1189,7 @@ export default function CreationSession() {
     const ctrl = new AbortController();
     pollCtrlRef.current = ctrl;
     pollInFlightRef.current = true;
+    let shouldRerunForUpgrade = false;
 
     try {
       let pagesFetched = 0;
@@ -1106,6 +1225,7 @@ export default function CreationSession() {
         }
 
         setUnlockedSession(res.session);
+        setInputRuntimeDisabledOverride(!res.session.inputRuntimeEnabled);
 
         const modeFilteredSteps =
           activeMode === "dialogue"
@@ -1184,7 +1304,21 @@ export default function CreationSession() {
       if (pollCtrlRef.current === ctrl) {
         pollCtrlRef.current = null;
       }
+      shouldRerunForUpgrade =
+        pendingDeferredPollRef.current &&
+        mountedRef.current &&
+        epoch === requestEpochRef.current &&
+        loadedGenerationRef.current === gen &&
+        !ctrl.signal.aborted;
+      if (shouldRerunForUpgrade) {
+        pendingDeferredPollRef.current = false;
+      }
       pollInFlightRef.current = false;
+    }
+
+    if (shouldRerunForUpgrade) {
+      void runIncrementalPollRef.current?.();
+      return;
     }
 
     scheduleNextPoll(epoch, gen);
@@ -1198,6 +1332,198 @@ export default function CreationSession() {
   ]);
 
   runIncrementalPollRef.current = runIncrementalPoll;
+
+  const scheduleNextInputsPoll = useCallback(
+    (expectedEpoch: number, expectedGen: string) => {
+      clearInputsPollTimer();
+      if (
+        !mountedRef.current ||
+        expectedEpoch !== requestEpochRef.current ||
+        loadedGenerationRef.current !== expectedGen
+      ) {
+        return;
+      }
+      const delay = getPollIntervalMs();
+      inputsPollTimerRef.current = window.setTimeout(() => {
+        inputsPollTimerRef.current = null;
+        if (
+          !mountedRef.current ||
+          expectedEpoch !== requestEpochRef.current ||
+          loadedGenerationRef.current !== expectedGen
+        ) {
+          return;
+        }
+        if (document.visibilityState === "hidden") {
+          scheduleNextInputsPoll(expectedEpoch, expectedGen);
+          return;
+        }
+        void runInputsPollRef.current?.();
+      }, delay);
+    },
+    [clearInputsPollTimer, getPollIntervalMs],
+  );
+
+  const runInputsPoll = useCallback(async () => {
+    const gen = loadedGenerationRef.current;
+    if (!slug || !gen || !mountedRef.current || !canMountComposer) return;
+    if (inputsPollInFlightRef.current) return;
+
+    clearInputsPollTimer();
+    const epoch = requestEpochRef.current;
+    const ctrl = new AbortController();
+    inputsPollCtrlRef.current = ctrl;
+    inputsPollInFlightRef.current = true;
+    let keepScheduling = true;
+
+    try {
+      const payload = await fetchCreationSessionInputs(slug, ctrl.signal);
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        epoch !== requestEpochRef.current ||
+        loadedGenerationRef.current !== gen
+      ) {
+        keepScheduling = false;
+        return;
+      }
+
+      if (payload.generation && payload.generation !== gen) {
+        requestImmediateIncrementalPoll();
+        return;
+      }
+
+      const prevStatuses = prevInputStatusByIdRef.current;
+      let statusTransitioned = false;
+      const nextStatuses = new Map<string, SessionInputStatus>();
+      for (const item of payload.inputs) {
+        nextStatuses.set(item.inputId, item.status);
+        const prevStatus = prevStatuses.get(item.inputId);
+        if (prevStatus !== undefined && prevStatus !== item.status) {
+          statusTransitioned = true;
+        }
+      }
+      prevInputStatusByIdRef.current = nextStatuses;
+
+      const wasActive = hasActiveRemoteInputsRef.current;
+      const isNowActive = payload.inputs.some(
+        (item) =>
+          item.status === "queued" ||
+          item.status === "claimed" ||
+          item.status === "running",
+      );
+      hasActiveRemoteInputsRef.current = isNowActive;
+      if ((wasActive && !isNowActive) || statusTransitioned) {
+        activePollUntilRef.current = Date.now() + ACTIVE_POLL_TAIL_MS;
+      }
+
+      setInputsPayload(payload);
+      setInputsQueueError(null);
+      setInputRuntimeDisabledOverride(!payload.inputRuntimeEnabled);
+      setUnlockedSession((prev) => {
+        if (!prev) return prev;
+        if (
+          prev.inputEnabled === payload.inputEnabled &&
+          prev.inputRuntimeEnabled === payload.inputRuntimeEnabled &&
+          prev.inputDaemonReady === payload.inputDaemonReady &&
+          prev.inputDaemonBusy === payload.inputDaemonBusy
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          inputEnabled: payload.inputEnabled,
+          inputRuntimeEnabled: payload.inputRuntimeEnabled,
+          inputDaemonReady: payload.inputDaemonReady,
+          inputDaemonBusy: payload.inputDaemonBusy,
+          canInput:
+            prev.accessScope === "write" &&
+            payload.inputEnabled &&
+            payload.inputRuntimeEnabled &&
+            prev.requiresPasscode,
+        };
+      });
+
+      if (statusTransitioned) {
+        requestImmediateIncrementalPoll();
+      } else if (
+        isNowActive &&
+        !pollInFlightRef.current &&
+        pollTimerDelayRef.current > ACTIVE_POLL_INTERVAL_MS
+      ) {
+        scheduleNextPoll(epoch, gen);
+      }
+    } catch (err: unknown) {
+      if (
+        !mountedRef.current ||
+        isAbortLike(err, ctrl.signal) ||
+        epoch !== requestEpochRef.current
+      ) {
+        keepScheduling = false;
+        return;
+      }
+      // /inputs/ 错误与 /steps/ 彻底隔离：绝不触发 enterServiceUnavailable() 或 resetLoadedSessionView()
+      if (isCreationInputDisabledError(err)) {
+        setInputRuntimeDisabledOverride(true);
+        setInputsQueueError(null);
+      } else if (err instanceof CreationApiError && err.status === 403) {
+        keepScheduling = false;
+        setInputsPayload(null);
+        setInputsQueueError(null);
+        requestImmediateIncrementalPoll();
+      } else {
+        setInputsQueueError("远程输入队列状态同步失败，将自动重试。");
+      }
+    } finally {
+      if (inputsPollCtrlRef.current === ctrl) {
+        inputsPollCtrlRef.current = null;
+      }
+      inputsPollInFlightRef.current = false;
+    }
+
+    if (keepScheduling) {
+      scheduleNextInputsPoll(epoch, gen);
+    }
+  }, [
+    slug,
+    canMountComposer,
+    clearInputsPollTimer,
+    requestImmediateIncrementalPoll,
+    scheduleNextInputsPoll,
+    scheduleNextPoll,
+  ]);
+
+  runInputsPollRef.current = runInputsPoll;
+
+  useEffect(() => {
+    const gen = unlockedSession?.generation;
+    if (!gen || serviceUnavailable || loadingInitial || !canMountComposer) {
+      clearInputsPollTimer();
+      inputsPollCtrlRef.current?.abort();
+      inputsPollCtrlRef.current = null;
+      inputsPollInFlightRef.current = false;
+      hasActiveRemoteInputsRef.current = false;
+      prevInputStatusByIdRef.current.clear();
+      if (!canMountComposer) {
+        setInputsPayload(null);
+        setInputsQueueError(null);
+        setInputSubmitError(null);
+      }
+      return;
+    }
+    void runInputsPollRef.current?.();
+    return () => {
+      clearInputsPollTimer();
+      inputsPollCtrlRef.current?.abort();
+      inputsPollCtrlRef.current = null;
+      inputsPollInFlightRef.current = false;
+    };
+  }, [
+    unlockedSession?.generation,
+    serviceUnavailable,
+    loadingInitial,
+    canMountComposer,
+    clearInputsPollTimer,
+  ]);
 
   useEffect(() => {
     const gen = unlockedSession?.generation;
@@ -1586,11 +1912,412 @@ export default function CreationSession() {
     }
   };
 
+  const handleSubmitRemoteInput = useCallback(
+    async (content: string): Promise<boolean> => {
+      if (!slug || !unlockedSession || submittingInput || serviceUnavailable) {
+        return false;
+      }
+      setInputSubmitError(null);
+      setSubmittingInput(true);
+
+      const epochAtSubmit = requestEpochRef.current;
+      const genAtSubmit = unlockedSession.generation;
+      const reqId =
+        pendingClientRequestRef.current &&
+        pendingClientRequestRef.current.content === content
+          ? pendingClientRequestRef.current.id
+          : generateInputClientRequestId();
+      pendingClientRequestRef.current = { content, id: reqId };
+
+      inputSubmitCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      inputSubmitCtrlRef.current = ctrl;
+
+      try {
+        const res = await submitCreationSessionInput(
+          slug,
+          {
+            expectedGeneration: genAtSubmit,
+            content,
+            clientRequestId: reqId,
+          },
+          {
+            csrfToken: viewerSession?.csrfToken ?? "",
+            expectedUserId: viewerUserId,
+            signal: ctrl.signal,
+            refreshSession: async () => refreshViewerSession(),
+          },
+        );
+        if (
+          !mountedRef.current ||
+          ctrl.signal.aborted ||
+          epochAtSubmit !== requestEpochRef.current
+        ) {
+          return false;
+        }
+        pendingClientRequestRef.current = null;
+        hasActiveRemoteInputsRef.current = true;
+        activePollUntilRef.current = Date.now() + ACTIVE_POLL_TAIL_MS;
+        prevInputStatusByIdRef.current.set(res.input.inputId, res.input.status);
+        setInputsPayload((prev) => {
+          const base: SessionInputsPayload = prev ?? {
+            generation: genAtSubmit,
+            inputEnabled: unlockedSession.inputEnabled,
+            inputRuntimeEnabled: true,
+            inputDaemonReady: unlockedSession.inputDaemonReady,
+            inputDaemonBusy: unlockedSession.inputDaemonBusy,
+            pendingCount: 0,
+            maxPendingInputs: 5,
+            inputs: [],
+          };
+          const exists = base.inputs.some(
+            (i) => i.inputId === res.input.inputId,
+          );
+          const nextInputs = exists
+            ? base.inputs.map((i) =>
+                i.inputId === res.input.inputId ? res.input : i,
+              )
+            : [...base.inputs, res.input];
+          const nextPendingCount = nextInputs.filter(
+            (i) =>
+              i.status === "queued" ||
+              i.status === "claimed" ||
+              i.status === "running",
+          ).length;
+          return {
+            ...base,
+            pendingCount: nextPendingCount,
+            inputs: nextInputs,
+          };
+        });
+        showToast({
+          tone: "ok",
+          text: res.deduplicated
+            ? "该指令已在排队队列中"
+            : "指令已提交至本机主会话队列",
+        });
+        if (autoFollowRef.current) {
+          setLiveAppendSeq((n) => n + 1);
+        }
+        void runInputsPollRef.current?.();
+        requestImmediateIncrementalPoll();
+        return true;
+      } catch (err: unknown) {
+        if (
+          !mountedRef.current ||
+          isAbortLike(err, ctrl.signal) ||
+          epochAtSubmit !== requestEpochRef.current
+        ) {
+          return false;
+        }
+        if (isCreationInputDisabledError(err)) {
+          setInputRuntimeDisabledOverride(true);
+          setInputSubmitError(
+            err instanceof CreationApiError
+              ? err.message
+              : "远程输入通道当前维护暂停中，请稍后再试。",
+          );
+          return false;
+        }
+        if (err instanceof CreationApiError && err.status === 403) {
+          pendingClientRequestRef.current = null;
+          showToast({ tone: "error", text: err.message });
+          requestImmediateIncrementalPoll();
+          return false;
+        }
+        if (
+          err instanceof CreationApiError &&
+          err.status === 409 &&
+          err.code === "generation_mismatch"
+        ) {
+          pendingClientRequestRef.current = null;
+          setInputSubmitError(err.message);
+          requestImmediateIncrementalPoll();
+          return false;
+        }
+        if (err instanceof CreationApiError) {
+          if (
+            err.status === 400 ||
+            err.status === 409 ||
+            err.status === 413
+          ) {
+            pendingClientRequestRef.current = null;
+          }
+          setInputSubmitError(err.message);
+          return false;
+        }
+        setInputSubmitError("发送指令失败，请检查网络连接后重试。");
+        return false;
+      } finally {
+        if (inputSubmitCtrlRef.current === ctrl) {
+          inputSubmitCtrlRef.current = null;
+        }
+        if (mountedRef.current && epochAtSubmit === requestEpochRef.current) {
+          setSubmittingInput(false);
+        }
+      }
+    },
+    [
+      slug,
+      unlockedSession,
+      submittingInput,
+      serviceUnavailable,
+      viewerSession?.csrfToken,
+      viewerUserId,
+      refreshViewerSession,
+      requestImmediateIncrementalPoll,
+      showToast,
+    ],
+  );
+
+  const handleCancelRemoteInput = useCallback(
+    async (inputId: string): Promise<void> => {
+      if (
+        !slug ||
+        !unlockedSession ||
+        cancellingInputId !== null ||
+        serviceUnavailable
+      ) {
+        return;
+      }
+      setCancellingInputId(inputId);
+
+      const epochAtCancel = requestEpochRef.current;
+      inputCancelCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      inputCancelCtrlRef.current = ctrl;
+
+      try {
+        const res = await cancelCreationSessionInput(slug, inputId, {
+          csrfToken: viewerSession?.csrfToken ?? "",
+          expectedUserId: viewerUserId,
+          signal: ctrl.signal,
+          refreshSession: async () => refreshViewerSession(),
+        });
+        if (
+          !mountedRef.current ||
+          ctrl.signal.aborted ||
+          epochAtCancel !== requestEpochRef.current
+        ) {
+          return;
+        }
+        prevInputStatusByIdRef.current.set(res.input.inputId, res.input.status);
+        setInputsPayload((prev) => {
+          if (!prev) return prev;
+          const nextInputs = prev.inputs.map((item) =>
+            item.inputId === res.input.inputId ? res.input : item,
+          );
+          const nextPendingCount = nextInputs.filter(
+            (i) =>
+              i.status === "queued" ||
+              i.status === "claimed" ||
+              i.status === "running",
+          ).length;
+          return {
+            ...prev,
+            pendingCount: nextPendingCount,
+            inputs: nextInputs,
+          };
+        });
+        showToast({ tone: "ok", text: "已撤回排队指令" });
+        void runInputsPollRef.current?.();
+      } catch (err: unknown) {
+        if (
+          !mountedRef.current ||
+          isAbortLike(err, ctrl.signal) ||
+          epochAtCancel !== requestEpochRef.current
+        ) {
+          return;
+        }
+        if (isCreationInputDisabledError(err)) {
+          setInputRuntimeDisabledOverride(true);
+          showToast({
+            tone: "error",
+            text:
+              err instanceof CreationApiError
+                ? err.message
+                : "远程输入通道当前维护暂停中。",
+          });
+          return;
+        }
+        if (err instanceof CreationApiError && err.status === 403) {
+          showToast({ tone: "error", text: err.message });
+          if (err.code !== "input_cancel_forbidden") {
+            requestImmediateIncrementalPoll();
+          }
+          return;
+        }
+        if (err instanceof CreationApiError && err.status === 409) {
+          showToast({ tone: "error", text: err.message });
+          void runInputsPollRef.current?.();
+          return;
+        }
+        showToast({
+          tone: "error",
+          text:
+            err instanceof CreationApiError
+              ? err.message
+              : "撤回排队指令失败，请稍后重试。",
+        });
+      } finally {
+        if (inputCancelCtrlRef.current === ctrl) {
+          inputCancelCtrlRef.current = null;
+        }
+        if (mountedRef.current && epochAtCancel === requestEpochRef.current) {
+          setCancellingInputId(null);
+        }
+      }
+    },
+    [
+      slug,
+      unlockedSession,
+      cancellingInputId,
+      serviceUnavailable,
+      viewerSession?.csrfToken,
+      viewerUserId,
+      refreshViewerSession,
+      requestImmediateIncrementalPoll,
+      showToast,
+    ],
+  );
+
+  const handleWriteUpgradeSubmit = useCallback(
+    async (passcode: string): Promise<boolean> => {
+      if (!slug || !unlockedSession || upgradingWriteScope || serviceUnavailable) {
+        return false;
+      }
+      setUpgradeFieldError(null);
+      setUpgradingWriteScope(true);
+
+      const epochAtSubmit = requestEpochRef.current;
+      writeUpgradeCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      writeUpgradeCtrlRef.current = ctrl;
+
+      try {
+        const unlocked = await unlockCreationSession(slug, passcode, {
+          requireScope: "write",
+          csrfToken: viewerSession?.csrfToken ?? "",
+          expectedUserId: viewerUserId,
+          mode: viewModeRef.current,
+          signal: ctrl.signal,
+          refreshSession: async () => refreshViewerSession(),
+        });
+        if (
+          !mountedRef.current ||
+          ctrl.signal.aborted ||
+          epochAtSubmit !== requestEpochRef.current
+        ) {
+          return false;
+        }
+        setUpgradeFieldError(null);
+        if (unlocked.session.generation === loadedGenerationRef.current) {
+          // 同代次原地升权：绝不调用 applyUnlockedPayload 清场或重置滚动位置
+          setInputRuntimeDisabledOverride(!unlocked.session.inputRuntimeEnabled);
+          setUnlockedSession(unlocked.session);
+          notifyCreationSessionUnlocked(slug, syncSenderIdRef.current);
+          showToast({ tone: "ok", text: "已升级为可输入权限" });
+        } else {
+          applyUnlockedPayload(unlocked);
+          notifyCreationSessionUnlocked(slug, syncSenderIdRef.current);
+          showToast({ tone: "ok", text: "已升级为可输入权限并同步最新会话" });
+        }
+        return true;
+      } catch (err: unknown) {
+        if (
+          !mountedRef.current ||
+          isAbortLike(err, ctrl.signal) ||
+          epochAtSubmit !== requestEpochRef.current
+        ) {
+          return false;
+        }
+        if (isCreationServiceUnavailable(err)) {
+          enterServiceUnavailable();
+          return false;
+        }
+        if (err instanceof CreationApiError && err.status === 404) {
+          resetLoadedSessionView();
+          setLockedCard(null);
+          setNotFound(true);
+          return false;
+        }
+        if (
+          err instanceof CreationApiError &&
+          err.status === 403 &&
+          (err.code === "passcode_read_only" || err.code === "invalid_passcode")
+        ) {
+          setUpgradeFieldError(err.message);
+          return false;
+        }
+        showToast({
+          tone: "error",
+          text:
+            err instanceof CreationApiError
+              ? err.message
+              : "权限升级失败，请检查网络连接后重试。",
+        });
+        return false;
+      } finally {
+        if (writeUpgradeCtrlRef.current === ctrl) {
+          writeUpgradeCtrlRef.current = null;
+        }
+        if (mountedRef.current && epochAtSubmit === requestEpochRef.current) {
+          setUpgradingWriteScope(false);
+        }
+      }
+    },
+    [
+      slug,
+      unlockedSession,
+      upgradingWriteScope,
+      serviceUnavailable,
+      viewerSession?.csrfToken,
+      viewerUserId,
+      refreshViewerSession,
+      applyUnlockedPayload,
+      enterServiceUnavailable,
+      resetLoadedSessionView,
+      showToast,
+    ],
+  );
+
   const orderedSteps = useMemo(() => {
     return [...stepsByIndex.values()].sort((a, b) => a.stepIndex - b.stepIndex);
   }, [stepsByIndex]);
 
   const sourceTool = unlockedSession?.sourceTool ?? "agy";
+
+  const visibleQueueInputs = useMemo(() => {
+    if (!canMountComposer || !inputsPayload) return [];
+    return selectVisibleQueueInputs({
+      inputs: inputsPayload.inputs,
+      stepsByIndex,
+      hasMoreHistory,
+      windowStartStepIndex,
+      isResearcherStepFn: (step) => isResearcherStep(step, sourceTool),
+    });
+  }, [
+    canMountComposer,
+    inputsPayload,
+    stepsByIndex,
+    hasMoreHistory,
+    windowStartStepIndex,
+    sourceTool,
+  ]);
+
+  const effectiveInputRuntimeEnabled = Boolean(
+    unlockedSession?.inputRuntimeEnabled &&
+      (inputsPayload?.inputRuntimeEnabled ?? true) &&
+      !inputRuntimeDisabledOverride,
+  );
+  const effectiveInputDaemonReady = Boolean(
+    inputsPayload?.inputDaemonReady ?? unlockedSession?.inputDaemonReady,
+  );
+  const effectiveInputDaemonBusy = Boolean(
+    inputsPayload?.inputDaemonBusy ?? unlockedSession?.inputDaemonBusy,
+  );
+  const effectivePendingCount = inputsPayload?.pendingCount ?? 0;
+  const effectiveMaxPendingInputs = inputsPayload?.maxPendingInputs ?? 5;
 
   const researcherIndexSet = useMemo(() => {
     const set = new Set<number>();
@@ -1675,7 +2402,12 @@ export default function CreationSession() {
             <button
               type="button"
               className="creation-session-action-btn"
-              onClick={() => void runIncrementalPoll()}
+              onClick={() => {
+                void runIncrementalPoll();
+                if (canMountComposer) {
+                  void runInputsPoll();
+                }
+              }}
             >
               ↻ 立即拉取更新
             </button>
@@ -1782,7 +2514,11 @@ export default function CreationSession() {
 
           {!serviceUnavailable && unlockedSession && (
             <section
-              className="creation-terminal"
+              className={`creation-terminal${
+                canMountComposer || canShowWriteUpgrade
+                  ? " creation-terminal--has-input-dock"
+                  : ""
+              }`}
               aria-label="研究会话实时终端"
               data-testid="creation-session-terminal"
             >
@@ -1797,6 +2533,21 @@ export default function CreationSession() {
                     <span className="creation-access-chip">
                       {formatUnlockMethodLabel(unlockedSession.unlockMethod)}
                     </span>
+                    {unlockedSession.inputEnabled &&
+                      unlockedSession.requiresPasscode && (
+                        <span
+                          className={`creation-scope-chip ${
+                            unlockedSession.accessScope === "write"
+                              ? "creation-scope-chip--write"
+                              : "creation-scope-chip--read"
+                          }`}
+                          data-testid="creation-scope-badge"
+                        >
+                          {unlockedSession.accessScope === "write"
+                            ? "可查看与输入"
+                            : "仅查看"}
+                        </span>
+                      )}
                   </div>
                   <span className="creation-session-mono">
                     最近活跃：{formatShortTime(unlockedSession.lastActivityAt ?? unlockedSession.lastHeartbeatAt) || "暂无记录"}
@@ -2000,6 +2751,34 @@ export default function CreationSession() {
                 )}
                 <div ref={streamEndRef} />
               </div>
+
+              {canMountComposer && (
+                <CreationInputComposer
+                  slug={slug}
+                  inputRuntimeEnabled={effectiveInputRuntimeEnabled}
+                  inputDaemonReady={effectiveInputDaemonReady}
+                  inputDaemonBusy={effectiveInputDaemonBusy}
+                  pendingCount={effectivePendingCount}
+                  maxPendingInputs={effectiveMaxPendingInputs}
+                  visibleQueueInputs={visibleQueueInputs}
+                  submitting={submittingInput}
+                  cancellingInputId={cancellingInputId}
+                  queueLoadError={inputsQueueError}
+                  submitError={inputSubmitError}
+                  onSubmitInput={handleSubmitRemoteInput}
+                  onCancelInput={handleCancelRemoteInput}
+                  onClearSubmitError={() => setInputSubmitError(null)}
+                />
+              )}
+
+              {canShowWriteUpgrade && (
+                <CreationInputUpgradeBar
+                  upgrading={upgradingWriteScope}
+                  fieldError={upgradeFieldError}
+                  onUpgradeSubmit={handleWriteUpgradeSubmit}
+                  onClearError={() => setUpgradeFieldError(null)}
+                />
+              )}
             </section>
           )}
     </CreationPageShell>

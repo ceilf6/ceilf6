@@ -5,7 +5,16 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter, Route, Routes } from "react-router";
 import { ToastProvider } from "../components/ToastProvider";
 import { SessionProvider } from "../session/SessionProvider";
-import type { SyncedStep } from "../data/creation";
+import {
+  CreationApiError,
+  postCreationJsonWithCsrf,
+  type SessionInputItem,
+  type SyncedStep,
+} from "../data/creation";
+import {
+  selectVisibleQueueInputs,
+  validateRemoteInputDraft,
+} from "../components/creation/CreationInputComposer";
 import { notifyCreationSessionUnlocked } from "../data/creationUnlockSync";
 import CreationSession, {
   extractResearcherDisplayModel,
@@ -1344,5 +1353,700 @@ describe("CreationSession 实时研究会话终端页", () => {
       "◆ Agent (gemini-4-carbon-high)",
     );
     expect(screen.getByTestId("creation-step-2")).not.toHaveTextContent("顶层中枢");
+  });
+
+  it("远程输入校验与 1-to-1 队列去重：拦截斜杠/零宽字符/超长字节，精确下标不回退文本，同文双发唯一消费且支持历史窗口外收敛", () => {
+    // 1) 客户端校验
+    expect(validateRemoteInputDraft("   ")).toContain("请输入");
+    expect(validateRemoteInputDraft("/compact")).toContain("斜杠命令");
+    expect(validateRemoteInputDraft("  \u200b\u200f/help")).toContain("斜杠命令");
+    expect(validateRemoteInputDraft("ok\x07bad")).toContain("控制字符");
+    expect(validateRemoteInputDraft("中".repeat(3334))).toContain("超出上限");
+    expect(validateRemoteInputDraft("请继续分析下一组实验指标\n第二行补充")).toBeNull();
+
+    const makeInput = (overrides: Partial<SessionInputItem>): SessionInputItem => ({
+      inputId: "cinp_default",
+      status: "completed",
+      content: "继续跑下一轮实验",
+      baseStepIndex: 10,
+      dispatchedStepIndex: null,
+      createdAt: "2026-12-30T08:00:00Z",
+      claimedAt: "2026-12-30T08:00:02Z",
+      dispatchedAt: "2026-12-30T08:00:03Z",
+      finishedAt: "2026-12-30T08:00:10Z",
+      expiresAt: "2026-12-30T08:10:00Z",
+      errorMessage: "",
+      canCancel: false,
+      ...overrides,
+    });
+
+    const stepsByIndex = new Map<number, SyncedStep>([
+      [20, makeStep(20, 20, "继续跑下一轮实验", { kind: "user", modelName: "" })],
+      [21, makeStep(21, 21, "继续跑下一轮实验", { kind: "user", modelName: "研究员 · Codex" })],
+      [25, makeStep(25, 25, "另一条指令", { kind: "user", modelName: "" })],
+    ]);
+
+    const visible = selectVisibleQueueInputs({
+      inputs: [
+        // cancelled 隐藏
+        makeInput({ inputId: "cinp_cancelled", status: "cancelled" }),
+        // 历史窗口外 completed 收敛隐藏（dispatchedStepIndex < windowStartStepIndex）
+        makeInput({
+          inputId: "cinp_old_exact",
+          status: "completed",
+          dispatchedStepIndex: 5,
+          baseStepIndex: 4,
+        }),
+        // 历史窗口外 completed 收敛隐藏（dispatchedStepIndex=null 且 baseStepIndex < windowStartStepIndex）
+        makeInput({
+          inputId: "cinp_old_fallback",
+          status: "completed",
+          dispatchedStepIndex: null,
+          baseStepIndex: 9,
+        }),
+        // dispatchedStepIndex 精确命中步骤 25，隐藏并锁定步骤 25
+        makeInput({
+          inputId: "cinp_exact_hit",
+          status: "completed",
+          content: "另一条指令",
+          dispatchedStepIndex: 25,
+          baseStepIndex: 22,
+        }),
+        // 虽正文与步骤 25 相同，但步骤 25 已被 exact 项消费，因此保留不误隐
+        makeInput({
+          inputId: "cinp_dup_after_exact",
+          status: "completed",
+          content: "另一条指令",
+          dispatchedStepIndex: null,
+          baseStepIndex: 22,
+        }),
+        // dispatchedStepIndex 指向尚未同步的 99，严禁回退到正文匹配步骤 20
+        makeInput({
+          inputId: "cinp_exact_missing_no_fallback",
+          status: "running",
+          content: "继续跑下一轮实验",
+          dispatchedStepIndex: 99,
+          baseStepIndex: 15,
+        }),
+        // dispatchedStepIndex 指向研究员步骤 21（非主会话用户输入），不得误隐
+        makeInput({
+          inputId: "cinp_exact_researcher_ignored",
+          status: "completed",
+          content: "继续跑下一轮实验",
+          dispatchedStepIndex: 21,
+          baseStepIndex: 15,
+        }),
+        // 无下标同正文发了两条：第 1 条消费步骤 20 并隐藏，第 2 条保留（1-to-1 消费，且跳过研究员步骤 21）
+        makeInput({
+          inputId: "cinp_text_1",
+          status: "completed",
+          content: "继续跑下一轮实验",
+          dispatchedStepIndex: null,
+          baseStepIndex: 15,
+        }),
+        makeInput({
+          inputId: "cinp_text_2",
+          status: "completed",
+          content: "继续跑下一轮实验",
+          dispatchedStepIndex: null,
+          baseStepIndex: 15,
+        }),
+        // failed 卡片保留展示供重新填入
+        makeInput({
+          inputId: "cinp_failed",
+          status: "failed",
+          errorMessage: "执行超时",
+        }),
+      ],
+      stepsByIndex,
+      hasMoreHistory: true,
+      windowStartStepIndex: 15,
+      isResearcherStepFn: (s) => isResearcherStep(s, "agy"),
+    });
+
+    expect(visible.map((i) => i.inputId)).toEqual([
+      "cinp_dup_after_exact",
+      "cinp_exact_missing_no_fallback",
+      "cinp_exact_researcher_ignored",
+      "cinp_text_2",
+      "cinp_failed",
+    ]);
+  });
+
+  it("写权限输入区：提交/幂等重试复用 clientRequestId、撤回排队项、失败重填、斜杠拦截与 503 独立熔断不中断只读观看", async () => {
+    window.sessionStorage.clear();
+    let postAttempt = 0;
+    const seenClientRequestIds: string[] = [];
+    let currentInputs: SessionInputItem[] = [
+      {
+        inputId: "cinp_fail_1",
+        status: "failed",
+        content: "需要重试的旧指令",
+        baseStepIndex: 0,
+        dispatchedStepIndex: null,
+        createdAt: "2026-12-30T08:00:00Z",
+        claimedAt: null,
+        dispatchedAt: null,
+        finishedAt: "2026-12-30T08:01:00Z",
+        expiresAt: "2026-12-30T08:10:00Z",
+        errorMessage: "本机执行超时",
+        canCancel: false,
+      },
+    ];
+    let runtimeEnabled = true;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ user: null, csrfToken: "csrf-write", guestCommentsAllowed: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/?")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                stepCount: 1,
+                dialogueCount: 1,
+                currentRevision: 1,
+                accessScope: "write",
+                canInput: runtimeEnabled,
+                inputEnabled: true,
+                inputRuntimeEnabled: runtimeEnabled,
+                inputDaemonReady: true,
+                inputDaemonBusy: false,
+              }),
+              steps: [makeStep(1, 1, "顶层中枢持续待命中。")],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 1,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("/steps/?") && url.includes("since_revision=")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              resyncRequired: false,
+              session: makeUnlockedSessionJson({
+                stepCount: 1,
+                dialogueCount: 1,
+                currentRevision: 1,
+                accessScope: "write",
+                canInput: runtimeEnabled,
+                inputEnabled: true,
+                inputRuntimeEnabled: runtimeEnabled,
+                inputDaemonReady: true,
+                inputDaemonBusy: false,
+              }),
+              steps: [],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                nextRevision: 1,
+                hasMoreRevisions: false,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/harness-study/inputs/" && method === "GET") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              generation: "0123456789abcdef",
+              inputEnabled: true,
+              inputRuntimeEnabled: runtimeEnabled,
+              inputDaemonReady: true,
+              inputDaemonBusy: false,
+              pendingCount: currentInputs.filter((i) =>
+                ["queued", "claimed", "running"].includes(i.status),
+              ).length,
+              maxPendingInputs: 5,
+              inputs: currentInputs,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/harness-study/inputs/" && method === "POST") {
+        postAttempt += 1;
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        seenClientRequestIds.push(String(parsed.clientRequestId ?? ""));
+        if (postAttempt === 1) {
+          return Promise.reject(new TypeError("network glitch"));
+        }
+        if (postAttempt === 2) {
+          const created: SessionInputItem = {
+            inputId: "cinp_new_1",
+            status: "queued",
+            content: String(parsed.content ?? ""),
+            baseStepIndex: 1,
+            dispatchedStepIndex: null,
+            createdAt: "2026-12-30T08:05:00Z",
+            claimedAt: null,
+            dispatchedAt: null,
+            finishedAt: null,
+            expiresAt: "2026-12-30T08:15:00Z",
+            errorMessage: "",
+            canCancel: true,
+          };
+          currentInputs = [...currentInputs, created];
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ input: created, deduplicated: false }),
+              { status: 201, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        runtimeEnabled = false;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: "creation_input_disabled",
+              message: "网页远程输入通道当前维护暂停中，请稍后再试。",
+            }),
+            { status: 503, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (
+        url === "/api/creation/sessions/harness-study/inputs/cinp_new_1/cancel/" &&
+        method === "POST"
+      ) {
+        currentInputs = currentInputs.map((i) =>
+          i.inputId === "cinp_new_1" ? { ...i, status: "cancelled", canCancel: false } : i,
+        );
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              input: currentInputs.find((i) => i.inputId === "cinp_new_1"),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${method} ${url}`));
+    });
+
+    renderSessionRoute();
+
+    expect(await screen.findByTestId("creation-input-composer")).toBeInTheDocument();
+    expect(screen.getByTestId("creation-scope-badge")).toHaveTextContent("可查看与输入");
+    expect(await screen.findByTestId("creation-input-card-cinp_fail_1")).toBeInTheDocument();
+
+    // 1) 斜杠命令本地拦截（含零宽字符）
+    const textarea = screen.getByTestId("creation-input-textarea");
+    fireEvent.change(textarea, { target: { value: "\u200b /plan" } });
+    expect(screen.getByTestId("creation-input-error")).toHaveTextContent("斜杠命令");
+    expect(screen.getByTestId("creation-input-send-btn")).toBeDisabled();
+    expect(postAttempt).toBe(0);
+
+    // 2) 点击失败记录的「重新填入」并发送：第 1 次网络异常，第 2 次复用同一 clientRequestId 成功入队
+    fireEvent.click(screen.getByTestId("creation-input-refill-cinp_fail_1"));
+    expect((textarea as HTMLTextAreaElement).value).toBe("需要重试的旧指令");
+    fireEvent.click(screen.getByTestId("creation-input-send-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("creation-input-error")).toHaveTextContent("发送指令失败");
+    });
+
+    fireEvent.click(screen.getByTestId("creation-input-send-btn"));
+    expect(await screen.findByTestId("creation-input-card-cinp_new_1")).toBeInTheDocument();
+    expect(seenClientRequestIds).toHaveLength(2);
+    expect(seenClientRequestIds[0]).toBe(seenClientRequestIds[1]);
+    expect((textarea as HTMLTextAreaElement).value).toBe("");
+
+    // 3) 撤回排队中的新指令
+    fireEvent.click(screen.getByTestId("creation-input-cancel-cinp_new_1"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("creation-input-card-cinp_new_1")).toBeNull();
+    });
+
+    // 4) 触发 503 creation_input_disabled 独立熔断：仅展示输入区维护横幅，绝不清场或触发全站维护页
+    fireEvent.change(textarea, { target: { value: "触发独立熔断测试" } });
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    expect(await screen.findByTestId("creation-input-maintenance-banner")).toBeInTheDocument();
+    expect(screen.queryByTestId("creation-session-maintenance-banner")).toBeNull();
+    expect(screen.getByText("顶层中枢持续待命中。")).toBeInTheDocument();
+  });
+
+  it("只读态原地升权、403 passcode_read_only 拦截、跨标签原地升权与 /inputs/ 403 平滑降级（零清场）", async () => {
+    window.sessionStorage.clear();
+    let detailFetches = 0;
+    let currentScope: "read" | "write" = "read";
+    let inputsShould403 = false;
+    let unlockCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ user: null, csrfToken: "csrf-up", guestCommentsAllowed: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/?")) {
+        detailFetches += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                stepCount: 1,
+                dialogueCount: 1,
+                currentRevision: 1,
+                accessScope: currentScope,
+                canInput: currentScope === "write",
+                inputEnabled: true,
+                inputRuntimeEnabled: true,
+                inputDaemonReady: true,
+                inputDaemonBusy: false,
+              }),
+              steps: [makeStep(1, 1, "只读态初始对话保留。")],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 1,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/unlock/") && method === "POST") {
+        unlockCalls += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        expect(body.requireScope).toBe("write");
+        if (body.passcode === "READONLYCODE") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: "passcode_read_only",
+                message: "该授权码仅支持只读查看，无网页输入权限。",
+              }),
+              { status: 403, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        currentScope = "write";
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                stepCount: 1,
+                dialogueCount: 1,
+                currentRevision: 1,
+                accessScope: "write",
+                canInput: true,
+                inputEnabled: true,
+                inputRuntimeEnabled: true,
+                inputDaemonReady: true,
+                inputDaemonBusy: false,
+              }),
+              steps: [makeStep(1, 1, "只读态初始对话保留。")],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 1,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/harness-study/inputs/" && method === "GET") {
+        if (inputsShould403) {
+          currentScope = "read";
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: "input_permission_required",
+                message: "当前凭据仅具备只读查看权限。",
+              }),
+              { status: 403, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              generation: "0123456789abcdef",
+              inputEnabled: true,
+              inputRuntimeEnabled: true,
+              inputDaemonReady: true,
+              inputDaemonBusy: false,
+              pendingCount: 0,
+              maxPendingInputs: 5,
+              inputs: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("/steps/?") && url.includes("since_revision=")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              resyncRequired: false,
+              session: makeUnlockedSessionJson({
+                stepCount: 1,
+                dialogueCount: 1,
+                currentRevision: 1,
+                accessScope: currentScope,
+                canInput: currentScope === "write",
+                inputEnabled: true,
+                inputRuntimeEnabled: true,
+                inputDaemonReady: true,
+                inputDaemonBusy: false,
+              }),
+              steps: [],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                nextRevision: 1,
+                hasMoreRevisions: false,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${method} ${url}`));
+    });
+
+    renderSessionRoute();
+
+    expect(await screen.findByTestId("creation-input-upgrade-bar")).toBeInTheDocument();
+    expect(screen.getByTestId("creation-scope-badge")).toHaveTextContent("仅查看");
+    expect(screen.queryByTestId("creation-input-composer")).toBeNull();
+    expect(detailFetches).toBe(1);
+
+    // 1) 展开升级条提交只读码 -> 403 passcode_read_only 内联提示，不破坏阅读态
+    fireEvent.click(screen.getByTestId("creation-input-upgrade-toggle"));
+    fireEvent.change(screen.getByTestId("creation-input-upgrade-passcode"), {
+      target: { value: "READONLYCODE" },
+    });
+    fireEvent.click(screen.getByTestId("creation-input-upgrade-submit"));
+    expect(await screen.findByTestId("creation-input-upgrade-error")).toHaveTextContent(
+      "仅支持只读查看",
+    );
+
+    // 2) 提交读写码 -> 同代次原地切换至输入区，不重拉首屏 detail
+    fireEvent.change(screen.getByTestId("creation-input-upgrade-passcode"), {
+      target: { value: "WRITECODE123" },
+    });
+    fireEvent.click(screen.getByTestId("creation-input-upgrade-submit"));
+    expect(await screen.findByTestId("creation-input-composer")).toBeInTheDocument();
+    expect(screen.getByTestId("creation-scope-badge")).toHaveTextContent("可查看与输入");
+    expect(unlockCalls).toBe(2);
+    expect(detailFetches).toBe(1);
+    expect(screen.getByText("只读态初始对话保留。")).toBeInTheDocument();
+
+    // 3) 模拟写权被撤销：手动刷新触发 /inputs/ 403 -> 自动经 /steps/ 降级回只读升级条，保留现有步骤零清场
+    inputsShould403 = true;
+    fireEvent.click(screen.getByRole("button", { name: /立即拉取更新/ }));
+    expect(await screen.findByTestId("creation-input-upgrade-bar")).toBeInTheDocument();
+    expect(screen.queryByTestId("creation-input-composer")).toBeNull();
+    expect(screen.getByText("只读态初始对话保留。")).toBeInTheDocument();
+    expect(detailFetches).toBe(1);
+
+    // 4) 跨标签升级广播：其他标签升为 write 后发出广播，当前只读页通过 /steps/ 原地升回写权限
+    inputsShould403 = false;
+    currentScope = "write";
+    act(() => {
+      notifyCreationSessionUnlocked("harness-study", "other-tab-sender");
+    });
+    expect(await screen.findByTestId("creation-input-composer")).toBeInTheDocument();
+    expect(detailFetches).toBe(1);
+    expect(screen.getByText("只读态初始对话保留。")).toBeInTheDocument();
+  });
+
+  it("活跃输入期间联动提速：/inputs/ 与 /steps/ 均以 3 秒周期轮询并在状态跃迁时主动拉取步骤", async () => {
+    vi.useFakeTimers();
+    let stepsPollCount = 0;
+    let inputsPollCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ user: null, csrfToken: "csrf-fast", guestCommentsAllowed: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/?")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                stepCount: 1,
+                dialogueCount: 1,
+                currentRevision: 1,
+                accessScope: "write",
+                canInput: true,
+                inputEnabled: true,
+                inputRuntimeEnabled: true,
+                inputDaemonReady: true,
+                inputDaemonBusy: true,
+              }),
+              steps: [makeStep(1, 1, "初始步骤")],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 1,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/harness-study/inputs/") {
+        inputsPollCount += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              generation: "0123456789abcdef",
+              inputEnabled: true,
+              inputRuntimeEnabled: true,
+              inputDaemonReady: true,
+              inputDaemonBusy: true,
+              pendingCount: 1,
+              maxPendingInputs: 5,
+              inputs: [
+                {
+                  inputId: "cinp_active_1",
+                  status: inputsPollCount === 1 ? "queued" : "running",
+                  content: "活跃提速测试",
+                  baseStepIndex: 1,
+                  dispatchedStepIndex: inputsPollCount === 1 ? null : 2,
+                  createdAt: "2026-12-30T08:00:00Z",
+                  claimedAt: null,
+                  dispatchedAt: null,
+                  finishedAt: null,
+                  expiresAt: "2026-12-30T08:10:00Z",
+                  errorMessage: "",
+                  canCancel: inputsPollCount === 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("/steps/?") && url.includes("since_revision=")) {
+        stepsPollCount += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              resyncRequired: false,
+              session: makeUnlockedSessionJson({
+                stepCount: 1,
+                dialogueCount: 1,
+                currentRevision: 1,
+                accessScope: "write",
+                canInput: true,
+                inputEnabled: true,
+                inputRuntimeEnabled: true,
+                inputDaemonReady: true,
+                inputDaemonBusy: true,
+              }),
+              steps: [],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 1,
+                nextRevision: 1,
+                hasMoreRevisions: false,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    renderSessionRoute();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(inputsPollCount).toBeGreaterThanOrEqual(1);
+    const stepsBefore = stepsPollCount;
+
+    // 前进 3.2 秒：在 15s 空闲轮询远未到达前，活跃输入已触发 3s 周期 /inputs/ 与 /steps/ 联动拉取
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_200);
+    });
+    expect(inputsPollCount).toBeGreaterThanOrEqual(2);
+    expect(stepsPollCount).toBeGreaterThan(stepsBefore);
+  });
+
+  it("匿名态 expectedUserId=null 遇 403 csrf_failed 刷新后若检测到其他标签已登录账号，拒绝重放并报 409 account_mismatch", async () => {
+    let postCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/creation/sessions/harness-study/inputs/") {
+        postCalls += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ code: "csrf_failed", message: "CSRF 已失效" }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    await expect(
+      postCreationJsonWithCsrf(
+        "/api/creation/sessions/harness-study/inputs/",
+        { expectedGeneration: "0123456789abcdef", content: "hi", clientRequestId: "req_123456789012" },
+        {
+          csrfToken: "stale-token",
+          expectedUserId: null,
+          refreshSession: async () => ({
+            user: {
+              id: 42,
+              username: "other",
+              displayName: "Other User",
+              avatarColor: "",
+              isStaff: false,
+              isCommentAdmin: false,
+            },
+            csrfToken: "fresh-token",
+            guestCommentsAllowed: true,
+          }),
+        },
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "account_mismatch",
+    } satisfies Partial<CreationApiError>);
+    expect(postCalls).toBe(1);
   });
 });

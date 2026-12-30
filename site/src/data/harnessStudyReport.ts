@@ -1,10 +1,8 @@
 import {
   CreationApiError,
-  type EffectiveSessionStatus,
+  parsePublicSessionCard,
+  parseUnlockedSession,
   type PublicSessionCard,
-  type ReportedSessionState,
-  type RunningTaskItem,
-  type UnlockMethod,
   type UnlockedSessionDetail,
 } from "./creation";
 
@@ -1138,83 +1136,6 @@ export function parseStudyReportMeta(raw: unknown): StudyReportMeta | null {
   };
 }
 
-function parseEffectiveStatus(raw: unknown): EffectiveSessionStatus {
-  if (raw === "running" || raw === "idle" || raw === "archived" || raw === "offline") {
-    return raw;
-  }
-  return "offline";
-}
-
-function parseReportedState(raw: unknown): ReportedSessionState {
-  if (raw === "running" || raw === "idle" || raw === "archived") {
-    return raw;
-  }
-  return "idle";
-}
-
-function parseUnlockMethod(raw: unknown): UnlockMethod {
-  if (
-    raw === "public" ||
-    raw === "owner" ||
-    raw === "permanent_grant" ||
-    raw === "account_passcode" ||
-    raw === "cookie_passcode"
-  ) {
-    return raw;
-  }
-  return null;
-}
-
-function parsePublicCard(raw: Record<string, unknown>): PublicSessionCard {
-  const card: PublicSessionCard = {
-    slug: typeof raw.slug === "string" ? raw.slug : "",
-    title: typeof raw.title === "string" ? raw.title : "",
-    subtitle: typeof raw.subtitle === "string" ? raw.subtitle : "",
-    sourceTool: typeof raw.sourceTool === "string" ? raw.sourceTool : "agy",
-    workspaceLabel: typeof raw.workspaceLabel === "string" ? raw.workspaceLabel : "",
-    effectiveStatus: parseEffectiveStatus(raw.effectiveStatus),
-    stepCount: isFiniteNum(raw.stepCount) ? raw.stepCount : 0,
-    lastHeartbeatAt: typeof raw.lastHeartbeatAt === "string" ? raw.lastHeartbeatAt : null,
-    lastActivityAt: typeof raw.lastActivityAt === "string" ? raw.lastActivityAt : null,
-    requiresPasscode: Boolean(raw.requiresPasscode),
-    unlocked: Boolean(raw.unlocked),
-    unlockMethod: parseUnlockMethod(raw.unlockMethod),
-  };
-  if (typeof raw.isPublished === "boolean") card.isPublished = raw.isPublished;
-  if (typeof raw.isListed === "boolean") card.isListed = raw.isListed;
-  return card;
-}
-
-function parseUnlockedDetail(raw: Record<string, unknown>): UnlockedSessionDetail {
-  const base = parsePublicCard(raw);
-  const runningTasks: RunningTaskItem[] = Array.isArray(raw.runningTasks)
-    ? raw.runningTasks
-        .filter(isRecord)
-        .map((t) => ({
-          id: typeof t.id === "string" ? t.id : "",
-          title: typeof t.title === "string" ? t.title : "",
-          startedAt: typeof t.startedAt === "string" ? t.startedAt : "",
-          status: typeof t.status === "string" ? t.status : "running",
-        }))
-        .filter((t) => Boolean(t.id || t.title))
-    : [];
-  return {
-    ...base,
-    unlocked: true,
-    generation: typeof raw.generation === "string" ? raw.generation : "",
-    currentRevision: isFiniteNum(raw.currentRevision) ? raw.currentRevision : 0,
-    reportedState: parseReportedState(raw.reportedState),
-    gitBranch: typeof raw.gitBranch === "string" ? raw.gitBranch : "",
-    activeModel: typeof raw.activeModel === "string" ? raw.activeModel : "",
-    agentCount: isFiniteNum(raw.agentCount) ? raw.agentCount : 0,
-    dialogueCount: isFiniteNum(raw.dialogueCount) ? raw.dialogueCount : undefined,
-    runningTasks,
-    omittedTaskCount: isFiniteNum(raw.omittedTaskCount) ? raw.omittedTaskCount : 0,
-    sourceSessionId:
-      typeof raw.sourceSessionId === "string" ? raw.sourceSessionId : undefined,
-  };
-}
-
 export async function fetchCreationSessionReport(
   slug: string,
   signal?: AbortSignal,
@@ -1260,12 +1181,12 @@ export async function fetchCreationSessionReport(
   if (!body.session.unlocked) {
     return {
       unlocked: false,
-      session: parsePublicCard(body.session),
+      session: parsePublicSessionCard(body.session),
       report: null,
       reportMeta: null,
     };
   }
-  const session = parseUnlockedDetail(body.session);
+  const session = parseUnlockedSession(body.session);
   if (body.report === null || body.report === undefined) {
     return {
       unlocked: true,

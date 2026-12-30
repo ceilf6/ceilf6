@@ -145,6 +145,32 @@
   flex-direction: column;
 }
 
+.creation-terminal--has-input-dock {
+  margin-bottom: 68px;
+}
+
+.creation-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-family: "Azeret Mono", "Noto Sans SC", monospace;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.creation-scope-chip--write {
+  color: var(--status-ok);
+  background: var(--status-ok-bg);
+  border: 1px solid var(--status-ok-border);
+}
+
+.creation-scope-chip--read {
+  color: var(--text-soft);
+  background: rgba(var(--bg-ink-rgb), 0.56);
+  border: 1px solid rgba(var(--accent-gold-pale-rgb), 0.24);
+}
+
 .creation-terminal-head {
   padding: 16px 20px;
   background: rgba(var(--panel-rgb), 0.78);
