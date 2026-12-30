@@ -1327,3 +1327,115 @@ class RemoteInputAndScopedPasscodeTests(TestCase):
         self.assertFalse(summary["inputDaemonReady"])
         self.assertFalse(summary["inputDaemonBusy"])
 
+    def test_admin_action_permission_guard_readonly_fks_and_reconcile_commit_on_409(
+        self,
+    ) -> None:
+        from django.contrib.admin.sites import AdminSite
+        from django.core.exceptions import PermissionDenied
+        from django.test import RequestFactory
+
+        from creation.admin import (
+            SyncedSessionAccessAdmin,
+            SyncedSessionAccessScopeAdmin,
+            SyncedSessionInputPolicyAdmin,
+            SyncedSessionPasscodeAdmin,
+        )
+
+        rf = RequestFactory()
+        site = AdminSite()
+        view_staff = self._make_user(
+            "readonly-auditor@example.com",
+            is_staff=True,
+            perms=("view_syncedsession",),
+        )
+        view_req = rf.post("/admin/")
+        view_req.user = view_staff
+
+        # 1) Read-only auditor MUST NOT see or execute revoke_selected_passcodes
+        pc_admin = SyncedSessionPasscodeAdmin(SyncedSessionPasscode, site)
+        self.assertNotIn("revoke_selected_passcodes", pc_admin.get_actions(view_req))
+        with self.assertRaises(PermissionDenied):
+            pc_admin.revoke_selected_passcodes(
+                view_req, SyncedSessionPasscode.objects.filter(pk=self.write_pc.pk)
+            )
+        self.write_pc.refresh_from_db()
+        self.assertTrue(self.write_pc.is_active)
+
+        # 2) Edit-mode Admin locks session/user foreign keys so ownership cannot be reassigned
+        su_req = rf.get("/admin/")
+        su_req.user = self._make_user("su-lock@example.com", is_superuser=True, is_staff=True)
+        viewer = self._make_user("locked-fk@example.com")
+        acc = SyncedSessionAccess.objects.create(session=self.session, user=viewer)
+        scope = SyncedSessionAccessScope.objects.create(session=self.session, user=viewer)
+        acc_admin = SyncedSessionAccessAdmin(SyncedSessionAccess, site)
+        scope_admin = SyncedSessionAccessScopeAdmin(SyncedSessionAccessScope, site)
+        pol_admin = SyncedSessionInputPolicyAdmin(SyncedSessionInputPolicy, site)
+
+        self.assertIn("session", acc_admin.get_readonly_fields(su_req, acc))
+        self.assertIn("user", acc_admin.get_readonly_fields(su_req, acc))
+        self.assertNotIn("session", acc_admin.get_readonly_fields(su_req, None))
+
+        self.assertIn("session", scope_admin.get_readonly_fields(su_req, scope))
+        self.assertIn("user", scope_admin.get_readonly_fields(su_req, scope))
+        self.assertNotIn("session", scope_admin.get_readonly_fields(su_req, None))
+
+        self.assertIn("session", pol_admin.get_readonly_fields(su_req, self.policy))
+        self.assertNotIn("session", pol_admin.get_readonly_fields(su_req, None))
+
+        # 3) Heartbeat on expired running lease persists reconciled failed status + scrubbed content despite 409
+        c = Client()
+        self._unlock_client(c, self.write_code)
+        inp_id = self._post_json(
+            c,
+            f"/api/creation/sessions/{self.session.slug}/inputs/",
+            {
+                "expectedGeneration": self.session.generation,
+                "content": "csync_shouldBeScrubbedOnLeaseExpire1234",
+                "clientRequestId": "req_hb_reconcile_01",
+            },
+        ).json()["input"]["inputId"]
+        claimed = self._post_json(
+            Client(),
+            "/api/creation/sync/inputs/claim/",
+            {
+                "slug": self.session.slug,
+                "sourceTool": "agy",
+                "sourceSessionId": self.session.source_session_id,
+            },
+            extra=self.auth_headers,
+        ).json()["input"]
+        self._post_json(
+            Client(),
+            "/api/creation/sync/inputs/heartbeat/",
+            {
+                "slug": self.session.slug,
+                "sourceTool": "agy",
+                "sourceSessionId": self.session.source_session_id,
+                "inputId": inp_id,
+                "claimToken": claimed["claimToken"],
+                "status": "running",
+            },
+            extra=self.auth_headers,
+        )
+        SyncedSessionInput.objects.filter(input_id=inp_id).update(
+            lease_expires_at=timezone.now() - timedelta(seconds=5)
+        )
+        hb_expired = self._post_json(
+            Client(),
+            "/api/creation/sync/inputs/heartbeat/",
+            {
+                "slug": self.session.slug,
+                "sourceTool": "agy",
+                "sourceSessionId": self.session.source_session_id,
+                "inputId": inp_id,
+                "claimToken": claimed["claimToken"],
+                "status": "running",
+            },
+            extra=self.auth_headers,
+        )
+        self.assertEqual(hb_expired.status_code, 409)
+        self.assertEqual(hb_expired.json()["error"], "lease_lost")
+        row_after = SyncedSessionInput.objects.get(input_id=inp_id)
+        self.assertEqual(row_after.status, "failed")
+        self.assertNotIn("csync_shouldBeScrubbed", row_after.content)
+

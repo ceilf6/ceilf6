@@ -6,7 +6,7 @@ from typing import Any
 
 from django import forms
 from django.contrib import admin
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import QuerySet
 from django.http import HttpRequest
@@ -328,6 +328,14 @@ class SyncedSessionAccessAdmin(_CreationFineGrainedPermissionMixin, admin.ModelA
     search_fields = ("session__slug", "note")
     readonly_fields = ("created_at", "updated_at")
 
+    def get_readonly_fields(
+        self, request: HttpRequest, obj: SyncedSessionAccess | None = None
+    ) -> tuple[str, ...]:
+        del request
+        if obj is not None and obj.pk is not None:
+            return ("session", "user", *self.readonly_fields)
+        return self.readonly_fields
+
     def save_model(
         self,
         request: HttpRequest,
@@ -344,6 +352,12 @@ class SyncedSessionAccessAdmin(_CreationFineGrainedPermissionMixin, admin.ModelA
                     .values_list("is_permanent", flat=True)
                     .first()
                 )
+            elif not change:
+                # Clear any orphaned scope row before creating a fresh access grant
+                SyncedSessionAccessScope.objects.filter(
+                    session_id=obj.session_id,
+                    user_id=obj.user_id,
+                ).delete()
             super().save_model(request, obj, form, change)
             if was_permanent and not obj.is_permanent:
                 scope_row = SyncedSessionAccessScope.objects.filter(
@@ -549,10 +563,15 @@ class SyncedSessionPasscodeAdmin(_CreationFineGrainedPermissionMixin, admin.Mode
         del request
         return False
 
-    @admin.action(description="撤销所选分级授权码（同步清理匹配遗留码与排队指令）")
+    @admin.action(
+        permissions=["change"],
+        description="撤销所选分级授权码（同步清理匹配遗留码与排队指令）",
+    )
     def revoke_selected_passcodes(
         self, request: HttpRequest, queryset: QuerySet[SyncedSessionPasscode]
     ) -> None:
+        if not self.has_change_permission(request):
+            raise PermissionDenied("缺少修改分级授权码权限。")
         revoked_total = 0
         cancelled_total = 0
         for row in queryset.filter(is_active=True):
@@ -629,6 +648,14 @@ class SyncedSessionAccessScopeAdmin(_CreationFineGrainedPermissionMixin, admin.M
         "redeemed_passcode_version",
         "updated_at",
     )
+
+    def get_readonly_fields(
+        self, request: HttpRequest, obj: SyncedSessionAccessScope | None = None
+    ) -> tuple[str, ...]:
+        del request
+        if obj is not None and obj.pk is not None:
+            return ("session", "user", *self.readonly_fields)
+        return self.readonly_fields
 
     def save_model(
         self,
@@ -748,6 +775,14 @@ class SyncedSessionInputPolicyAdmin(_CreationFineGrainedPermissionMixin, admin.M
     list_filter = ("input_enabled", "last_worker_busy")
     search_fields = ("session__slug",)
     readonly_fields = ("last_input_poll_at", "last_worker_busy", "updated_at")
+
+    def get_readonly_fields(
+        self, request: HttpRequest, obj: SyncedSessionInputPolicy | None = None
+    ) -> tuple[str, ...]:
+        del request
+        if obj is not None and obj.pk is not None:
+            return ("session", *self.readonly_fields)
+        return self.readonly_fields
 
     def save_model(
         self,

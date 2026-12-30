@@ -828,7 +828,7 @@ class Command(BaseCommand):
                 defaults: dict[str, Any] = {"is_permanent": True}
                 if note:
                     defaults["note"] = note
-                SyncedSessionAccess.objects.update_or_create(
+                _, access_created = SyncedSessionAccess.objects.update_or_create(
                     session=sess,
                     user=user_res.user,
                     defaults=defaults,
@@ -839,6 +839,11 @@ class Command(BaseCommand):
                         user=user_res.user,
                         defaults={"can_write_permanent": True},
                     )
+                elif access_created and not read_only_input:
+                    SyncedSessionAccessScope.objects.filter(
+                        session=sess,
+                        user=user_res.user,
+                    ).delete()
                 elif read_only_input:
                     scope_row, _ = SyncedSessionAccessScope.objects.update_or_create(
                         session=sess,

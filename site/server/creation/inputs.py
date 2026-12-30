@@ -732,6 +732,7 @@ def cancel_session_input_in_tx(
     if not isinstance(input_id, str) or not INPUT_ID_RE.fullmatch(input_id):
         raise SyncRejectError(404, "not_found", "指定的输入任务不存在。")
 
+    deferred_reject: SyncRejectError | None = None
     with transaction.atomic():
         now = timezone.now()
         session = SyncedSession.objects.select_for_update().filter(pk=session_pk).first()
@@ -756,50 +757,51 @@ def cancel_session_input_in_tx(
             .first()
         )
         if row is None:
-            raise SyncRejectError(404, "not_found", "指定的输入任务不存在。")
-
-        if not can_actor_cancel_input(
+            deferred_reject = SyncRejectError(404, "not_found", "指定的输入任务不存在。")
+        elif not can_actor_cancel_input(
             decision=live_decision,
             request_user=request_user,
             row=row,
             effective_status=INPUT_STATUS_QUEUED,
         ):
-            raise SyncRejectError(
+            deferred_reject = SyncRejectError(
                 403,
                 "input_cancel_forbidden",
                 "仅允许撤回本人提交的排队指令。",
             )
-
-        if row.status != INPUT_STATUS_QUEUED:
-            raise SyncRejectError(
+        elif row.status != INPUT_STATUS_QUEUED:
+            deferred_reject = SyncRejectError(
                 409,
                 "input_not_cancellable",
                 "该指令已被本机认领或已结束，无法撤回。",
             )
+        else:
+            row.status = INPUT_STATUS_CANCELLED
+            row.content = row.content_preview
+            row.claim_token = ""
+            row.lease_expires_at = None
+            row.finished_at = now
+            row.save(
+                update_fields=[
+                    "status",
+                    "content",
+                    "claim_token",
+                    "lease_expires_at",
+                    "finished_at",
+                    "updated_at",
+                ]
+            )
+            item = serialize_input_item(
+                row,
+                session_generation=session.generation,
+                now=now,
+                decision=live_decision,
+                request_user=request_user,
+            )
+            return {"input": item}
 
-        row.status = INPUT_STATUS_CANCELLED
-        row.content = row.content_preview
-        row.claim_token = ""
-        row.lease_expires_at = None
-        row.finished_at = now
-        row.save(
-            update_fields=[
-                "status",
-                "content",
-                "claim_token",
-                "lease_expires_at",
-                "finished_at",
-                "updated_at",
-            ]
-        )
-        item = serialize_input_item(
-            row,
-            session_generation=session.generation,
-            now=now,
-            decision=live_decision,
-            request_user=request_user,
-        )
-        return {"input": item}
+    assert deferred_reject is not None
+    raise deferred_reject
 
 
 def claim_next_session_input(
@@ -1183,7 +1185,7 @@ def heartbeat_session_input(
                 "idempotent": True,
             }
 
-        # 2. Reconcile expired leases before evaluating live transitions
+        # 2. Reconcile expired leases before evaluating live transitions (commit via deferred_reject on error)
         reconcile_session_inputs_in_tx(session, now)
         row.refresh_from_db()
         token_matches = bool(
@@ -1193,18 +1195,23 @@ def heartbeat_session_input(
             INPUT_STATUS_CLAIMED,
             INPUT_STATUS_RUNNING,
         ):
-            raise SyncRejectError(409, "lease_lost", "输入任务租约已失效或状态已变更。")
-
-        # 3. Strict transition matrix: `claimed` CANNOT jump directly to `completed`
-        if row.status == INPUT_STATUS_CLAIMED and target_status == INPUT_STATUS_COMPLETED:
-            raise SyncRejectError(
+            deferred_reject = SyncRejectError(
+                409, "lease_lost", "输入任务租约已失效或状态已变更。"
+            )
+        elif row.status == INPUT_STATUS_CLAIMED and target_status == INPUT_STATUS_COMPLETED:
+            # 3. Strict transition matrix: `claimed` CANNOT jump directly to `completed`
+            deferred_reject = SyncRejectError(
                 409,
                 "invalid_state_transition",
                 "必须先完成 claimed -> running 启动屏障后才能上报 completed。",
             )
 
         # 4. Two-phase `claimed -> running` launch barrier (validated BEFORE mutating policy busy state!)
-        if row.status == INPUT_STATUS_CLAIMED and target_status == INPUT_STATUS_RUNNING:
+        if (
+            deferred_reject is None
+            and row.status == INPUT_STATUS_CLAIMED
+            and target_status == INPUT_STATUS_RUNNING
+        ):
             if is_creation_input_disabled():
                 if row.expires_at > now and row.session_generation == session.generation:
                     row.status = INPUT_STATUS_QUEUED
@@ -1538,6 +1545,39 @@ def revoke_session_passcodes_in_tx(
         cancelled = cancel_pending_inputs_in_tx(
             session.pk, now=now, passcode_key_ids=revoked_keys
         )
+        # Also cancel pending inputs for accounts whose sole remaining write authority was one of the revoked keys
+        affected_user_ids = list(
+            SyncedSessionAccessScope.objects.filter(
+                session_id=session.pk,
+                redeemed_passcode_key_id__in=revoked_keys,
+            ).values_list("user_id", flat=True)
+        )
+        if affected_user_ids:
+            extra_rows = list(
+                SyncedSessionInput.objects.select_for_update().filter(
+                    session_id=session.pk,
+                    actor_user_id__in=affected_user_ids,
+                    status__in=(INPUT_STATUS_QUEUED, INPUT_STATUS_CLAIMED),
+                )
+            )
+            for extra_row in extra_rows:
+                if not verify_input_actor_still_writable(session, extra_row):
+                    extra_row.status = INPUT_STATUS_CANCELLED
+                    extra_row.content = extra_row.content_preview
+                    extra_row.claim_token = ""
+                    extra_row.lease_expires_at = None
+                    extra_row.finished_at = now
+                    extra_row.save(
+                        update_fields=[
+                            "status",
+                            "content",
+                            "claim_token",
+                            "lease_expires_at",
+                            "finished_at",
+                            "updated_at",
+                        ]
+                    )
+                    cancelled += 1
         return revoked_keys, cleared_legacy, cancelled
 
 
