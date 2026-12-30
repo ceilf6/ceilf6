@@ -25,7 +25,7 @@ def text(t):
 class Transport:
     """Server double: rejects discontinuous writes, stores rows by index."""
     def __init__(self):
-        self.ack, self.fail, self.rows = -1, False, {}
+        self.ack, self.fail, self.rows, self.patch_count = -1, False, {}, 0
 
     def get_cursor(self, **kw):
         return sync.HttpSyncResponse(200, dict(exists=True, ackStepIndex=self.ack))
@@ -36,11 +36,17 @@ class Transport:
             if self.fail:
                 self.fail = False
                 return sync.HttpSyncResponse(503, {})
-            assert body['prevAckStepIndex'] == self.ack
-            for r in body['steps']:
-                assert r['stepIndex'] not in self.rows
-                self.rows[r['stepIndex']] = r
-            self.ack = body['batchEndStepIndex']
+            if 'prevAckStepIndex' in body:
+                assert body['prevAckStepIndex'] == self.ack
+                for r in body['steps']:
+                    assert r['stepIndex'] not in self.rows
+                    self.rows[r['stepIndex']] = r
+                self.ack = body['batchEndStepIndex']
+            else:
+                self.patch_count += len(body['steps'])
+                for r in body['steps']:
+                    assert 0 <= r['stepIndex'] <= self.ack
+                    self.rows[r['stepIndex']] = r
         return sync.HttpSyncResponse(200, {'ackStepIndex': self.ack})
 
     def texts(self):
@@ -73,17 +79,20 @@ class Home(unittest.TestCase):
         with path.open('a') as f:
             f.write(json.dumps(obj)+'\n')
 
-    def agy(self, sid, n, sec, body):
-        self.write(f'agy/brain/{sid}/.system_generated/logs/transcript.jsonl',
-                   dict(type='PLANNER_RESPONSE', step_index=n, model='g', content=body, created_at=at(sec)))
+    def agy(self, sid, n, sec, body, type_='PLANNER_RESPONSE', model='g'):
+        rec = dict(type=type_, step_index=n, content=body, created_at=at(sec))
+        if type_ == 'PLANNER_RESPONSE':
+            rec['model'] = model
+        self.write(f'agy/brain/{sid}/.system_generated/logs/transcript.jsonl', rec)
 
-    def codex(self, sid, sec, body, type_='AgentMessage', thread=None):
+    def codex(self, sid, sec, body, type_='AgentMessage', thread=None, model='m'):
         path = f'.codex/sessions/2026/12/24/rollout-x-{sid}.jsonl'
         if not (self.home/path).exists():
             self.write(path, dict(type='session_meta', payload=dict(id=sid)))
-            self.write(path, dict(type='turn_context', payload=dict(model='m')))
+            self.write(path, dict(type='turn_context', payload=dict(model=model)))
         self.n += 1
-        item = dict(type=type_, id=str(self.n), content=[dict(type='Text', text=body)])
+        part_type = 'text' if type_ == 'UserMessage' else 'Text'
+        item = dict(type=type_, id=str(self.n), content=[dict(type=part_type, text=body)])
         self.write(path, dict(type='event_msg', timestamp=at(sec),
                               payload=dict(type='item_completed', thread_id=thread or sid, item=item)))
 
@@ -147,21 +156,65 @@ class TestPage(Home):
         self.tick()
         self.assertEqual(self.net.texts(), ['agy0', 'c1', 'k1', 'agy1', 'c2', 'k2', 'b0', 'agy2', 'b1', 'k1 again'])
         self.assertEqual([self.net.rows[i]['modelName'] for i in (0, 1, 2, 3, 6)],
-                         ['g', 'Codex · m', 'Claude · m', 'agy · g', 'agy · g'])
+                         ['g', '研究员 · Codex · m', '研究员 · Claude · m', 'g', '研究员 · agy · g'])
         self.mcode('mvs_1', 11, 'mcode1')
         self.cli('attach', 'mcode', 'mvs_1')
         self.tick()
         self.assertEqual(self.net.texts()[-1], 'mcode1')
-        self.assertEqual(self.net.rows[10]['modelName'], 'mcode · MiniMax-M4')
+        self.assertEqual(self.net.rows[10]['modelName'], '研究员 · mcode · MiniMax-M4')
+
+    def test_attached_user_and_assistant_researcher_labels_and_length_cap(self):
+        long_model = 'ultra-long-researcher-model-' + ('x' * 90)
+        self.agy('hub', 0, 1, 'real user prompt', type_='USER_INPUT')
+        self.agy('hub', 1, 2, 'hub answer', type_='PLANNER_RESPONSE', model='gemini-hub')
+        self.cli('add', 'agy', 'hub')
+        self.tick()
+
+        self.codex('c1', 3, '# Review Board 评审请求 — demo (Round 01)', type_='UserMessage', model=long_model)
+        self.codex('c1', 4, '## 结论: 通过', type_='AgentMessage', model=long_model)
+        self.claude('k1', 5, 'user', message=dict(content='claude dispatch'), origin=dict(kind='human'))
+        self.say('k1', 6, 'claude reply')
+        self.mcode('mvs_r', 7, 'mcode dispatch', role='user')
+        self.mcode('mvs_r', 8, 'mcode reply', role='assistant', model='MiniMax-M4')
+        self.agy('res1', 0, 9, 'agy researcher dispatch', type_='USER_INPUT')
+        self.agy('res1', 1, 10, 'agy researcher reply', type_='PLANNER_RESPONSE', model=long_model)
+        self.cli('attach', 'codex', 'c1')
+        self.cli('attach', 'claude', 'k1')
+        self.cli('attach', 'mcode', 'mvs_r')
+        self.cli('attach', 'agy', 'res1')
+        self.agy('hub', 2, 11, 'second real user prompt', type_='USER_INPUT')
+        self.agy('hub', 3, 12, 'second hub reply', type_='PLANNER_RESPONSE', model='gemini-hub')
+        self.tick()
+
+        rows = [self.net.rows[i] for i in sorted(self.net.rows)]
+        by_text = {r['contentMd']: (r['kind'], r['modelName']) for r in rows}
+        self.assertEqual(by_text['real user prompt'], ('user', ''))
+        self.assertEqual(by_text['hub answer'], ('assistant', 'gemini-hub'))
+        self.assertEqual(by_text['second real user prompt'], ('user', ''))
+        self.assertEqual(by_text['second hub reply'], ('assistant', 'gemini-hub'))
+        self.assertEqual(by_text['# Review Board 评审请求 — demo (Round 01)'], ('user', '研究员 · Codex'))
+        self.assertTrue(by_text['## 结论: 通过'][1].startswith('研究员 · Codex · ultra-long-'))
+        self.assertLessEqual(len(by_text['## 结论: 通过'][1]), 80)
+        self.assertEqual(by_text['claude dispatch'], ('user', '研究员 · Claude'))
+        self.assertEqual(by_text['claude reply'], ('assistant', '研究员 · Claude · m'))
+        self.assertEqual(by_text['mcode dispatch'], ('user', '研究员 · mcode'))
+        self.assertEqual(by_text['mcode reply'], ('assistant', '研究员 · mcode · MiniMax-M4'))
+        self.assertEqual(by_text['agy researcher dispatch'], ('user', '研究员 · agy'))
+        self.assertTrue(by_text['agy researcher reply'][1].startswith('研究员 · agy · ultra-long-'))
+        self.assertLessEqual(len(by_text['agy researcher reply'][1]), 80)
 
     def test_page_without_agy(self):
+        self.claude('k', 0, 'user', message=dict(content='owner ask'), origin=dict(kind='human'))
         self.say('k', 1, 'one')
         self.cli('add', 'claude', 'k')
         self.tick()
-        self.codex('c', 2, 'two')
+        self.codex('c', 2, 'attached ask', type_='UserMessage')
+        self.codex('c', 3, 'two')
         self.cli('attach', 'codex', 'c')
         self.tick()
-        self.assertEqual(self.net.texts(), ['one', 'two'])
+        self.assertEqual(self.net.texts(), ['owner ask', 'one', 'attached ask', 'two'])
+        self.assertEqual([self.net.rows[i]['modelName'] for i in range(4)],
+                         ['', 'Claude · m', '研究员 · Codex', '研究员 · Codex · m'])
 
     def test_attach_while_native_is_ahead(self):
         self.agy('a', 0, 1, 'agy0')
@@ -197,6 +250,61 @@ class TestPage(Home):
         self.agy('a', 1, 3, 'agy1')
         self.tick()
         self.assertEqual(self.net.texts(), ['agy0', 'k', 'agy1'])
+
+    def test_upgrade_patches_live_labels_and_preserves_pruned_history(self):
+        self.agy('hub', 0, 1, 'hub0', model='g')
+        self.cli('add', 'agy', 'hub')
+        self.tick()
+
+        self.codex('c1', 2, '# Review Board 评审请求 — demo (Round 01)', type_='UserMessage', model='m')
+        self.codex('c1', 3, '## 结论: 通过', type_='AgentMessage', model='m')
+        self.claude('k1', 4, 'user', message=dict(content='pruned dispatch'), origin=dict(kind='human'))
+        self.say('k1', 5, 'pruned reply')
+        self.agy('hub', 1, 6, 'hub1', model='g')
+        self.cli('attach', 'codex', 'c1')
+        self.cli('attach', 'claude', 'k1')
+        self.tick()
+
+        # Simulate pre-upgrade server rows & daemon state hashes (legacy labels) plus pruned Claude log
+        ledger_path = self.home/'cfg/paired/page/slots.json'
+        ledger_before = ledger_path.read_text()
+        state_path, _ = sync.session_state_paths(self.home/'state', 'page', 'agy', 'hub')
+        state = json.loads(state_path.read_text())
+        legacy_models = {
+            1: '',           # old attached codex user
+            2: 'Codex · m',  # old attached codex assistant
+            3: '',           # old attached claude user (will be pruned)
+            4: 'Claude · m', # old attached claude assistant (will be pruned)
+            5: 'agy · g',    # old native agy > base
+        }
+        for idx, legacy_model in legacy_models.items():
+            row = dict(self.net.rows[idx], modelName=legacy_model)
+            self.net.rows[idx] = row
+            state['step_hashes'][str(idx)] = sync.compute_step_payload_hash(row)
+        state_path.write_text(json.dumps(state))
+        (self.home/'.claude/projects/p/k1.jsonl').unlink()
+
+        self.net.patch_count = 0
+        self.tick()
+
+        self.assertGreaterEqual(self.net.patch_count, 3)
+        self.assertEqual(ledger_path.read_text(), ledger_before)
+        self.assertEqual(self.net.texts(), [
+            'hub0',
+            '# Review Board 评审请求 — demo (Round 01)',
+            '## 结论: 通过',
+            'pruned dispatch',
+            'pruned reply',
+            'hub1',
+        ])
+        # Live local logs automatically refresh to new canonical labels via cursorless patches
+        self.assertEqual(self.net.rows[0]['modelName'], 'g')
+        self.assertEqual(self.net.rows[1]['modelName'], '研究员 · Codex')
+        self.assertEqual(self.net.rows[2]['modelName'], '研究员 · Codex · m')
+        self.assertEqual(self.net.rows[5]['modelName'], 'g')
+        # Pruned log rows keep their exact online positions & contents untouched (never overwritten)
+        self.assertEqual(self.net.rows[3]['modelName'], '')
+        self.assertEqual(self.net.rows[4]['modelName'], 'Claude · m')
 
 
 class TestVisibility(Home):

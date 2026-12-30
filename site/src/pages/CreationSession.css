@@ -225,6 +225,53 @@
   border-color: rgba(var(--accent-gold-rgb), 0.3);
 }
 
+/* 多角色协同工具栏与角色色标 */
+.creation-role-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid rgba(var(--accent-gold-pale-rgb), 0.14);
+}
+
+.creation-role-legend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-family: "Azeret Mono", "Noto Sans SC", monospace;
+  font-size: 0.76rem;
+}
+
+.creation-role-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.creation-role-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.creation-role-legend-item--user {
+  color: var(--accent-cyan);
+}
+
+.creation-role-legend-item--hub {
+  color: var(--accent-gold-light);
+}
+
+.creation-role-legend-item--researcher {
+  color: var(--role-researcher-fg);
+}
+
 /* 后台运行任务抽屉 */
 .creation-tasks-drawer {
   border-bottom: 1px solid rgba(var(--accent-gold-pale-rgb), 0.16);
@@ -383,13 +430,150 @@
   border-color: rgba(var(--accent-cyan-rgb), 0.28);
 }
 
+.creation-step--hub {
+  border-color: rgba(var(--accent-gold-rgb), 0.26);
+}
+
 .creation-step--tool {
   background: rgba(var(--bg-ink-rgb), 0.52);
   border-color: rgba(var(--accent-gold-pale-rgb), 0.12);
 }
 
+.creation-step--researcher {
+  padding: 0;
+  gap: 0;
+  background: var(--role-researcher-bg);
+  border-color: var(--role-researcher-border);
+  border-left: 3px solid var(--role-researcher-border);
+  overflow: hidden;
+  transition: border-color 0.18s ease;
+}
+
+.creation-step--researcher:hover {
+  border-color: var(--role-researcher-hover-border);
+}
+
+.creation-step--researcher-input {
+  border-left-style: dashed;
+}
+
 .creation-step--error {
   border-color: rgba(var(--danger-border-rgb), 0.45);
+}
+
+.creation-step-toggle-btn {
+  width: 100%;
+  min-height: 40px;
+  padding: 9px 14px;
+  border: none;
+  background: transparent;
+  color: var(--role-researcher-fg);
+  font-family: "Azeret Mono", "Noto Sans SC", monospace;
+  font-size: 0.75rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  cursor: pointer;
+  text-align: left;
+  transition:
+    background-color 0.18s ease,
+    color 0.18s ease;
+}
+
+.creation-step-toggle-btn:hover,
+.creation-step-toggle-btn:focus-visible {
+  background: var(--role-researcher-hover-bg);
+}
+
+.creation-step-toggle-btn:focus-visible {
+  outline: 2px solid var(--role-researcher-fg);
+  outline-offset: -2px;
+}
+
+.creation-step-toggle-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 38%;
+  overflow: hidden;
+  font-weight: 600;
+  color: var(--role-researcher-fg);
+}
+
+.creation-step--researcher.is-expanded .creation-step-toggle-lead {
+  max-width: none;
+}
+
+.creation-step-toggle-chevron {
+  flex-shrink: 0;
+  width: 10px;
+  text-align: center;
+}
+
+.creation-step-toggle-role {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.creation-step-summary {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "Noto Sans SC", "PingFang SC", sans-serif;
+  font-size: 0.83rem;
+  font-weight: 400;
+  color: var(--text-main);
+}
+
+.creation-step-toggle-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  white-space: nowrap;
+  font-size: 0.73rem;
+  color: var(--text-soft);
+}
+
+/* 完整轨迹模式元信息含步号与 Token 统计，折叠头提前切换双行以保留摘要与展开提示完整可见 */
+.creation-step--researcher.creation-step--full .creation-step-toggle-btn {
+  flex-wrap: wrap;
+}
+
+.creation-step--researcher.creation-step--full .creation-step-toggle-lead {
+  flex: 1 1 200px;
+  max-width: none;
+}
+
+.creation-step--researcher.creation-step--full .creation-step-summary {
+  flex: 1 1 100%;
+  order: 3;
+}
+
+.creation-step-toggle-hint {
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--role-researcher-fg);
+  background: var(--role-researcher-bg);
+  border: 1px solid var(--role-researcher-border);
+}
+
+.creation-step-researcher-body {
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--role-researcher-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .creation-step-meta {
@@ -559,6 +743,22 @@
   line-height: 1;
 }
 
+@media (max-width: 900px) {
+  .creation-step-toggle-btn {
+    flex-wrap: wrap;
+  }
+
+  .creation-step-toggle-lead {
+    flex: 1 1 200px;
+    max-width: none;
+  }
+
+  .creation-step-summary {
+    flex: 1 1 100%;
+    order: 3;
+  }
+}
+
 @media (max-width: 640px) {
   .creation-side-dock {
     right: 12px;
@@ -586,5 +786,27 @@
   .creation-tasks-list {
     padding-left: 14px;
     padding-right: 14px;
+  }
+
+  .creation-step-toggle-btn {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding: 9px 12px;
+  }
+
+  .creation-step-summary {
+    flex: 1 1 100%;
+    order: 3;
+  }
+
+  .creation-step-researcher-body {
+    padding: 10px 12px 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .creation-step--researcher,
+  .creation-step-toggle-btn {
+    transition: none;
   }
 }

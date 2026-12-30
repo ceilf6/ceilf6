@@ -117,7 +117,9 @@ describe("routes", () => {
     u2.unmount();
 
     const u3 = at("/creation/online/harness-study");
-    expect(screen.getByTestId("page-creation-session")).toBeInTheDocument();
+    expect(
+      await screen.findByTestId("page-creation-session"),
+    ).toBeInTheDocument();
     u3.unmount();
 
     const u3b = at("/creation/harness-study");

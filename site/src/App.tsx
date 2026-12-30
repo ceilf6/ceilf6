@@ -24,9 +24,9 @@ import Workshop from "./pages/Workshop";
 import TokenSig from "./pages/TokenSig";
 import Creation from "./pages/Creation";
 import CreationOnline from "./pages/CreationOnline";
-import CreationSession from "./pages/CreationSession";
 
 const Note = lazy(() => import("./pages/Note"));
+const CreationSession = lazy(() => import("./pages/CreationSession"));
 const CreationWork = lazy(() => import("./pages/CreationWork"));
 const CreationHarnessStudy = lazy(() => import("./pages/CreationHarnessStudy"));
 const CreationRandom = lazy(() => import("./pages/CreationRandom"));
@@ -53,7 +53,14 @@ export function AppRoutes({ location }: { location?: Location }) {
       <Route path="/" element={<Home />} />
       <Route path="/creation" element={<Creation />} />
       <Route path="/creation/online" element={<CreationOnline />} />
-      <Route path="/creation/online/:slug" element={<CreationSession />} />
+      <Route
+        path="/creation/online/:slug"
+        element={
+          <Suspense fallback={<div className="route-loading" aria-hidden="true" />}>
+            <CreationSession />
+          </Suspense>
+        }
+      />
       <Route
         path="/creation/harness-study"
         element={

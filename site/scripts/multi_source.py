@@ -18,6 +18,30 @@ import agy_session_sync as sync
 SKIP_USER_PREFIXES = ('# AGENTS.md instructions', '<environment_context>', '<skill>',
                       '<permissions instructions>', '<turn_aborted>',
                       '<subagent_notification>', '<system-reminder>')
+RESEARCHER_PREFIX = '研究员'
+MAX_MODEL_NAME_LEN = 80
+
+
+def format_model_label(tool_label, model='', *, attached=False):
+    clean_tool = sync.strip_illegal_control_chars(
+        str(tool_label or ''), allow_newlines=False
+    ).strip()
+    clean_model = sync.strip_illegal_control_chars(
+        str(model or ''), allow_newlines=False
+    ).strip()
+    if clean_tool and clean_model.startswith(clean_tool + ' · '):
+        clean_model = clean_model[len(clean_tool) + 3:].strip()
+    parts = []
+    if attached:
+        parts.append(RESEARCHER_PREFIX)
+    if clean_tool:
+        parts.append(clean_tool)
+    if clean_model:
+        parts.append(clean_model)
+    label = ' · '.join(parts)
+    if len(label) <= MAX_MODEL_NAME_LEN:
+        return label
+    return label[:MAX_MODEL_NAME_LEN].rstrip(' ·')
 
 
 def timestamp(value):
@@ -42,8 +66,9 @@ def scrub(text):
 class LogSource:
     """Incremental reader of one append-only JSONL log. Never writes to it."""
 
-    def __init__(self, session_id):
+    def __init__(self, session_id, *, attached=False):
         self.id = session_id
+        self.attached = bool(attached)
         self.path = None
         self.reset()
 
@@ -87,9 +112,18 @@ class LogSource:
     def emit(self, key, kind, text, when, model):
         if not text or not key:
             return
-        label = self.label + (' · ' + model if model else '')
+        if self.attached:
+            model_name = format_model_label(
+                self.label, model if kind == 'assistant' else '', attached=True
+            )
+        else:
+            model_name = (
+                format_model_label(self.label, model, attached=False)
+                if kind == 'assistant'
+                else ''
+            )
         step = dict(kind=kind, status='done', createdAtSource=when, contentMd=text,
-                    modelName=label if kind == 'assistant' else '',
+                    modelName=model_name,
                     sourceUpdatedNs=int(timestamp(when)*1e9))
         step['_rawDigest'] = digest(json.dumps(step))
         self.rows.setdefault(digest(key), step)
@@ -211,18 +245,23 @@ class McodeSource(LogSource):
         self.emit('mcode:' + key, 'user', scrub(text), when, '')
 
 
-def label_agy(row):
+def label_agy(row, *, attached=False):
+    if attached:
+        raw_model = row.get('modelName') if row['kind'] == 'assistant' else ''
+        label = format_model_label('agy', raw_model, attached=True)
+        return dict(row, modelName=label, _rawDigest='researcher:agy:' + row['_rawDigest'])
     if row['kind'] != 'assistant':
         return row
-    label = 'agy' + (' · ' + row['modelName'] if row.get('modelName') else '')
+    label = format_model_label('agy', row.get('modelName') or '', attached=False)
     return dict(row, modelName=label, _rawDigest='agy:' + row['_rawDigest'])
 
 
 class AgySource:
     """An additional agy session. Same collection scope as a page's own agy session."""
 
-    def __init__(self, session_id):
+    def __init__(self, session_id, *, attached=False):
         self.id = session_id
+        self.attached = bool(attached)
         self.adapter = sync.AgyTranscriptAdapter()
         self.corrupt_seen = {}
         self.ignored = set()
@@ -238,7 +277,7 @@ class AgySource:
                                    corrupt_grace_sec=corrupt_grace_sec, now_sec=now_sec)
         self.corrupt_seen = result.corrupt_first_seen
         self.ignored = result.newly_ignored_corrupt_offsets
-        rows = {digest(f'agy:{self.id}:{i}'): label_agy(row)
+        rows = {digest(f'agy:{self.id}:{i}'): label_agy(row, attached=self.attached)
                 for i, row in sorted(result.raw_steps_by_index.items()) if row['status'] != 'running'}
         return rows, result.discovered_env_vars
 
@@ -272,7 +311,7 @@ def merge(book, native, attached):
     result = {}
     for i, row in native.items():
         j = i + bisect_left(afters, i)
-        result[j] = dict(label_agy(row) if i > book['base'] else row, stepIndex=j)
+        result[j] = dict(row, stepIndex=j)
     for n, (key, after) in enumerate(slots, start=1):
         if key in attached:
             j = after + n
@@ -290,7 +329,11 @@ class MultiSourceAdapter(sync.AgyTranscriptAdapter):
         self.ledger = Path(cfg['transcript_path'])/'slots.json'
         self.state_path, _ = sync.session_state_paths(
             Path(state_dir), cfg['slug'], cfg['source_tool'], cfg['source_session_id'])
-        self.sources = [SOURCES[s['tool']](s['id']) for s in cfg['sources']]
+        owner = (cfg['source_tool'], cfg['source_session_id'])
+        self.sources = [
+            SOURCES[s['tool']](s['id'], attached=((s['tool'], s['id']) != owner))
+            for s in cfg['sources']
+        ]
 
     def load_ledger(self, cfg, native):
         owner = f"{cfg['source_tool']}:{cfg['source_session_id']}"

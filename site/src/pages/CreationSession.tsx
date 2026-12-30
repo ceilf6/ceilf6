@@ -44,10 +44,238 @@ import "./CreationSession.css";
 const POLL_INTERVAL_MS = 15_000;
 const MAINT_BACKOFF_STEPS_MS = [15_000, 30_000, 60_000] as const;
 const MAX_REVISION_PAGES_PER_POLL = 5;
+const RESEARCHER_MODEL_PREFIX = "研究员";
+const RESEARCHER_MODEL_PREFIX_WITH_SEP = "研究员 · ";
+const LEGACY_ATTACHED_MODEL_RE = /^(Codex|Claude|mcode|agy)(?:\s*·\s*(.*))?$/i;
+const CLI_TOOL_PREFIX_RE = /^(?:Codex|Claude|mcode|agy)(?:\s*·\s*|$)/i;
+const SUMMARY_MAX_CHARS = 96;
 
 interface StashedRevisionEntry {
   generation: string;
   step: SyncedStep;
+}
+
+function isLegacyResearcherDispatchPrompt(step: SyncedStep): boolean {
+  if (step.kind !== "user" || step.modelName.trim() !== "") return false;
+  const cleaned = step.contentMd
+    .replace(/\r\n/g, "\n")
+    .replace(/<\/?USER_REQUEST>/gi, "")
+    .trim();
+  if (!cleaned) return false;
+  if (
+    /^#{1,6}\s*Review Board\s*评审请求(?:\s|$|—|-|:|：)/i.test(cleaned) &&
+    /(?:^|\n)\s*(?:-\s*)?(?:board_id|snapshot_id)\s*[:：]|##\s*元数据/i.test(
+      cleaned,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /(?:只读快照|snapshot_worktree)/i.test(cleaned) &&
+    /(?:当前进入讨论区|本轮原会话续评|全量快照会审|专职.{0,12}研究员|协同研究员)/.test(
+      cleaned,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isResearcherStep(step: SyncedStep, sourceTool: string): boolean {
+  const model = step.modelName.trim();
+  if (model) {
+    if (
+      model === RESEARCHER_MODEL_PREFIX ||
+      model.startsWith(RESEARCHER_MODEL_PREFIX_WITH_SEP)
+    ) {
+      return true;
+    }
+    const legacyMatch = LEGACY_ATTACHED_MODEL_RE.exec(model);
+    if (legacyMatch) {
+      const matchedTool = legacyMatch[1].toLowerCase();
+      const primaryTool = sourceTool.trim().toLowerCase();
+      if (matchedTool !== primaryTool) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return isLegacyResearcherDispatchPrompt(step);
+}
+
+/** 剥离协议内的研究员与具体 CLI 工具前缀，仅保留用于展示的模型标识（遵循 ADR-0002 去工具品牌化） */
+export function extractResearcherDisplayModel(step: SyncedStep): string {
+  let raw = step.modelName.trim();
+  if (!raw || raw === RESEARCHER_MODEL_PREFIX) return "";
+  if (raw.startsWith(RESEARCHER_MODEL_PREFIX_WITH_SEP)) {
+    raw = raw.slice(RESEARCHER_MODEL_PREFIX_WITH_SEP.length).trim();
+  }
+  raw = raw.replace(CLI_TOOL_PREFIX_RE, "").trim();
+  return raw;
+}
+
+function truncateSummary(text: string, maxChars = SUMMARY_MAX_CHARS): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  const chars = [...normalized];
+  if (chars.length <= maxChars) return normalized;
+  return `${chars.slice(0, maxChars - 1).join("").trimEnd()}…`;
+}
+
+function cleanInlineMarkdown(raw: string): string {
+  return raw
+    .replace(/<\/?USER_REQUEST>/gi, "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^#{1,6}\s*/, "")
+    .replace(/^>+\s*/, "")
+    .replace(/^(?:[-*+]|\d+\.)\s+/, "")
+    .replace(/\*\*|__|~~|`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function tryExtractStructuredReviewSummary(rawText: string): string | null {
+  const trimmed = rawText.trim();
+  let jsonCandidate = trimmed;
+  if (trimmed.startsWith("```")) {
+    const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed);
+    if (!fenced) return null;
+    jsonCandidate = fenced[1].trim();
+  }
+  if (!jsonCandidate.startsWith("{") || !jsonCandidate.endsWith("}")) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(jsonCandidate);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+    const rec = parsed as Record<string, unknown>;
+    const verdict =
+      typeof rec.verdict === "string"
+        ? cleanInlineMarkdown(rec.verdict)
+        : typeof rec.conclusion === "string"
+          ? cleanInlineMarkdown(rec.conclusion)
+          : "";
+    if (!verdict) return null;
+    let detail = "";
+    if (Array.isArray(rec.findings) && rec.findings.length > 0) {
+      const first = rec.findings[0];
+      if (typeof first === "object" && first !== null && !Array.isArray(first)) {
+        const fRec = first as Record<string, unknown>;
+        const fid = typeof fRec.id === "string" ? fRec.id.trim() : "";
+        const fTitle =
+          typeof fRec.title === "string" ? cleanInlineMarkdown(fRec.title) : "";
+        if (fTitle) {
+          detail = fid ? `[${fid}] ${fTitle}` : fTitle;
+        }
+      }
+    }
+    if (!detail && typeof rec.snapshot_id === "string" && rec.snapshot_id.trim()) {
+      detail = rec.snapshot_id.trim();
+    }
+    return truncateSummary(detail ? `结论：${verdict} · ${detail}` : `结论：${verdict}`);
+  } catch {
+    return null;
+  }
+}
+
+export function extractResearcherSummary(
+  step: SyncedStep,
+  viewMode: CreationViewMode = "dialogue",
+): string {
+  const raw = step.contentMd.replace(/\r\n/g, "\n").replace(/<\/?USER_REQUEST>/gi, "");
+  const lines = raw
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !/^[-*_]{3,}$/.test(line) && !/^(?:`{3,}|~{3,})/.test(line));
+
+  if (lines.length === 0) {
+    if (viewMode === "full") {
+      if (step.toolCalls.length > 0) {
+        const names = step.toolCalls
+          .slice(0, 3)
+          .map((tc) => tc.name)
+          .join(", ");
+        return truncateSummary(
+          `工具调用：${names}${step.toolCalls.length > 3 ? ` 等 ${step.toolCalls.length} 项` : ""}`,
+        );
+      }
+      const thoughtLine = step.thinkingText
+        .replace(/\r\n/g, "\n")
+        .split("\n")
+        .map((line) => cleanInlineMarkdown(line))
+        .find(Boolean);
+      if (thoughtLine) {
+        return truncateSummary(`思考：${thoughtLine}`);
+      }
+    }
+    return "（无摘要预览）";
+  }
+
+  // 按步骤类型分流：派单输入优先识别请求标题与轮次指令，避免误命中派单内嵌的输出模板
+  if (step.kind === "user") {
+    for (const line of lines.slice(0, 5)) {
+      const reqMatch = /^(?:#{1,6}\s*)?(Review Board\s*评审请求.*)$/i.exec(line);
+      if (reqMatch) {
+        return truncateSummary(cleanInlineMarkdown(reqMatch[1]));
+      }
+    }
+    for (const line of lines.slice(0, 8)) {
+      if (/(?:当前进入讨论区|本轮原会话续评|全量快照会审)/.test(line)) {
+        const cleaned = cleanInlineMarkdown(line);
+        if (cleaned) {
+          return truncateSummary(cleaned);
+        }
+      }
+    }
+  } else if (step.kind === "assistant") {
+    // 1) 结构化 JSON 评审回复（如 { verdict, snapshot_id, findings }）
+    const structuredSummary = tryExtractStructuredReviewSummary(raw);
+    if (structuredSummary) {
+      return structuredSummary;
+    }
+
+    // 2) Markdown 评审结论头（## 结论: 通过 | 请求修改 | 需人工判断）
+    for (const line of lines.slice(0, 12)) {
+      const verdictMatch = /^(?:#{1,6}\s*)?(?:\*\*)?结论(?:\*\*)?\s*[:：]\s*(.+)$/.exec(
+        line,
+      );
+      if (!verdictMatch) continue;
+      const verdict = cleanInlineMarkdown(verdictMatch[1]);
+      if (!verdict) continue;
+      let detail = "";
+      for (const candidate of lines) {
+        const findingMatch = /^(?:#{1,6}\s*)?(\[R\d+\]\s*.+)$/.exec(candidate);
+        if (findingMatch) {
+          detail = cleanInlineMarkdown(findingMatch[1]);
+          break;
+        }
+      }
+      if (!detail) {
+        for (const candidate of lines.slice(0, 12)) {
+          const snapMatch = /^(?:#{1,6}\s*)?(?:\*\*)?快照(?:\*\*)?\s*[:：]\s*(.+)$/.exec(
+            candidate,
+          );
+          if (snapMatch) {
+            detail = cleanInlineMarkdown(snapMatch[1]);
+            break;
+          }
+        }
+      }
+      return truncateSummary(detail ? `结论：${verdict} · ${detail}` : `结论：${verdict}`);
+    }
+  }
+
+  // 通用首句非空文本预览
+  for (const line of lines) {
+    const cleaned = cleanInlineMarkdown(line);
+    if (!cleaned) continue;
+    if (cleaned.startsWith("元数据") && lines.length > 1) continue;
+    return truncateSummary(cleaned);
+  }
+  return truncateSummary(cleanInlineMarkdown(lines[0])) || "（无摘要预览）";
 }
 
 function formatShortTime(iso: string | null): string {
@@ -68,7 +296,24 @@ function formatShortTime(iso: string | null): string {
   }
 }
 
-function formatStepRoleLabel(step: SyncedStep): string {
+function formatStepRoleLabel(
+  step: SyncedStep,
+  options: { isResearcher: boolean; hasResearcherSteps: boolean },
+): string {
+  if (options.isResearcher) {
+    const model = extractResearcherDisplayModel(step);
+    switch (step.kind) {
+      case "user":
+        return model ? `◇ 研究员派单 (${model})` : "◇ 研究员派单";
+      case "tool":
+        return model ? `⚙ 研究员工具 (${model})` : "⚙ 研究员工具";
+      case "system":
+        return model ? `◈ 研究员事件 (${model})` : "◈ 研究员事件";
+      case "assistant":
+      default:
+        return model ? `◈ 专职研究员 (${model})` : "◈ 专职研究员";
+    }
+  }
   switch (step.kind) {
     case "user":
       return "> 用户指令 / 课题输入";
@@ -78,6 +323,11 @@ function formatStepRoleLabel(step: SyncedStep): string {
       return "◈ 系统事件";
     case "assistant":
     default:
+      if (options.hasResearcherSteps) {
+        return step.modelName
+          ? `◆ 顶层中枢 (${step.modelName})`
+          : "◆ 顶层中枢";
+      }
       return step.modelName ? `◆ Agent (${step.modelName})` : "◆ Agent 回复";
   }
 }
@@ -89,9 +339,17 @@ function resolveUrlViewMode(sp: URLSearchParams): CreationViewMode {
 function StepCard({
   step,
   viewMode,
+  isResearcher,
+  hasResearcherSteps,
+  researcherExpanded,
+  onToggleResearcher,
 }: {
   step: SyncedStep;
   viewMode: CreationViewMode;
+  isResearcher: boolean;
+  hasResearcherSteps: boolean;
+  researcherExpanded: boolean;
+  onToggleResearcher: (stepIndex: number) => void;
 }) {
   const [thoughtOpen, setThoughtOpen] = useState(false);
   const [toolOutputOpen, setToolOutputOpen] = useState(step.kind !== "tool");
@@ -113,27 +371,13 @@ function StepCard({
       ? formatShortTime(step.createdAtSource)
       : "";
 
-  return (
-    <article
-      className={`creation-step creation-step--${step.kind}${
-        step.status === "error" ? " creation-step--error" : ""
-      }`}
-      data-testid={`creation-step-${step.stepIndex}`}
-      data-step-index={step.stepIndex}
-    >
-      <header className="creation-step-meta">
-        <span className="creation-step-role">
-          <span>{formatStepRoleLabel(step)}</span>
-          {step.status === "running" && (
-            <span className="creation-step-running-tag">生成中</span>
-          )}
-          {step.status === "error" && (
-            <span className="creation-step-error-tag">异常</span>
-          )}
-        </span>
-        {rightMetaText && <span>{rightMetaText}</span>}
-      </header>
+  const roleLabel = formatStepRoleLabel(step, {
+    isResearcher,
+    hasResearcherSteps,
+  });
 
+  const bodyNodes = (
+    <>
       {hasThought && (
         <div className="creation-fold">
           <button
@@ -190,6 +434,104 @@ function StepCard({
         ) : (
           <SessionMarkdown content={step.contentMd} />
         ))}
+    </>
+  );
+
+  if (isResearcher) {
+    const researcherVariant =
+      step.kind === "user"
+        ? "creation-step--researcher-input"
+        : step.kind === "assistant"
+          ? "creation-step--researcher-output"
+          : "creation-step--researcher-meta";
+    const summaryText = extractResearcherSummary(step, viewMode);
+    const bodyId = `creation-researcher-body-${step.stepIndex}`;
+
+    return (
+      <article
+        className={`creation-step creation-step--researcher ${researcherVariant}${
+          isFullMode ? " creation-step--full" : ""
+        }${researcherExpanded ? " is-expanded" : " is-collapsed"}${
+          step.status === "error" ? " creation-step--error" : ""
+        }`}
+        data-testid={`creation-step-${step.stepIndex}`}
+        data-step-index={step.stepIndex}
+        data-step-role="researcher"
+      >
+        <button
+          type="button"
+          className="creation-step-toggle-btn"
+          aria-expanded={researcherExpanded}
+          aria-controls={bodyId}
+          data-testid={`creation-researcher-toggle-${step.stepIndex}`}
+          onClick={() => onToggleResearcher(step.stepIndex)}
+        >
+          <span className="creation-step-toggle-lead">
+            <span className="creation-step-toggle-chevron" aria-hidden="true">
+              {researcherExpanded ? "▾" : "▸"}
+            </span>
+            <span className="creation-step-toggle-role">{roleLabel}</span>
+            {step.status === "running" && (
+              <span className="creation-step-running-tag">生成中</span>
+            )}
+            {step.status === "error" && (
+              <span className="creation-step-error-tag">异常</span>
+            )}
+          </span>
+          {!researcherExpanded && (
+            <span className="creation-step-summary">{summaryText}</span>
+          )}
+          <span className="creation-step-toggle-meta">
+            {rightMetaText && <span>{rightMetaText}</span>}
+            <span className="creation-step-toggle-hint">
+              {researcherExpanded ? "收起" : "展开"}
+            </span>
+          </span>
+        </button>
+
+        {researcherExpanded && (
+          <div
+            id={bodyId}
+            className="creation-step-researcher-body"
+            data-testid={`creation-researcher-body-${step.stepIndex}`}
+          >
+            {bodyNodes}
+          </div>
+        )}
+      </article>
+    );
+  }
+
+  const isHubAssistant = hasResearcherSteps && step.kind === "assistant";
+  const stepRoleAttr =
+    step.kind === "user"
+      ? "user"
+      : isHubAssistant
+        ? "hub"
+        : step.kind;
+
+  return (
+    <article
+      className={`creation-step creation-step--${step.kind}${
+        isHubAssistant ? " creation-step--hub" : ""
+      }${step.status === "error" ? " creation-step--error" : ""}`}
+      data-testid={`creation-step-${step.stepIndex}`}
+      data-step-index={step.stepIndex}
+      data-step-role={stepRoleAttr}
+    >
+      <header className="creation-step-meta">
+        <span className="creation-step-role">
+          <span>{roleLabel}</span>
+          {step.status === "running" && (
+            <span className="creation-step-running-tag">生成中</span>
+          )}
+          {step.status === "error" && (
+            <span className="creation-step-error-tag">异常</span>
+          )}
+        </span>
+        {rightMetaText && <span>{rightMetaText}</span>}
+      </header>
+      {bodyNodes}
     </article>
   );
 }
@@ -228,6 +570,10 @@ export default function CreationSession() {
   const [unlocking, setUnlocking] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(true);
   const [autoFollow, setAutoFollow] = useState(true);
+  const [researchersDefaultOpen, setResearchersDefaultOpen] = useState(false);
+  const [researcherOpenOverrides, setResearcherOpenOverrides] = useState<
+    ReadonlyMap<number, boolean>
+  >(() => new Map());
   const [initialScrollSeq, setInitialScrollSeq] = useState(0);
   const [liveAppendSeq, setLiveAppendSeq] = useState(0);
   const [viewMode, setViewMode] = useState<CreationViewMode>(urlViewMode);
@@ -318,6 +664,8 @@ export default function CreationSession() {
     setNextBeforeStepIndex(null);
     setLoadingHistoryMode(null);
     setUnlocking(false);
+    setResearchersDefaultOpen(false);
+    setResearcherOpenOverrides(new Map());
   }, [clearTimers]);
 
   useEffect(() => {
@@ -1242,6 +1590,57 @@ export default function CreationSession() {
     return [...stepsByIndex.values()].sort((a, b) => a.stepIndex - b.stepIndex);
   }, [stepsByIndex]);
 
+  const sourceTool = unlockedSession?.sourceTool ?? "agy";
+
+  const researcherIndexSet = useMemo(() => {
+    const set = new Set<number>();
+    for (const step of orderedSteps) {
+      if (isResearcherStep(step, sourceTool)) {
+        set.add(step.stepIndex);
+      }
+    }
+    return set;
+  }, [orderedSteps, sourceTool]);
+
+  const researcherStepCount = researcherIndexSet.size;
+  const hasResearcherSteps = researcherStepCount > 0;
+
+  const expandedResearcherCount = useMemo(() => {
+    let count = 0;
+    for (const idx of researcherIndexSet) {
+      if (researcherOpenOverrides.get(idx) ?? researchersDefaultOpen) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [researcherIndexSet, researcherOpenOverrides, researchersDefaultOpen]);
+
+  const allResearchersExpanded =
+    hasResearcherSteps && expandedResearcherCount === researcherStepCount;
+
+  const handleToggleSingleResearcher = useCallback(
+    (stepIndex: number) => {
+      setResearcherOpenOverrides((prev) => {
+        const next = new Map(prev);
+        const current = prev.get(stepIndex) ?? researchersDefaultOpen;
+        const target = !current;
+        if (target === researchersDefaultOpen) {
+          next.delete(stepIndex);
+        } else {
+          next.set(stepIndex, target);
+        }
+        return next;
+      });
+    },
+    [researchersDefaultOpen],
+  );
+
+  const handleToggleAllResearchers = useCallback(() => {
+    const nextOpen = !allResearchersExpanded;
+    setResearchersDefaultOpen(nextOpen);
+    setResearcherOpenOverrides(new Map());
+  }, [allResearchersExpanded]);
+
   const loginNextHref = `/accounts/login/?next=${encodeURIComponent(
     `/creation/online/${slug}`,
   )}`;
@@ -1439,6 +1838,49 @@ export default function CreationSession() {
                     总步数：{unlockedSession.stepCount}
                   </span>
                 </div>
+
+                {hasResearcherSteps && (
+                  <div
+                    className="creation-role-toolbar"
+                    data-testid="creation-role-toolbar"
+                  >
+                    <div className="creation-role-legend" aria-label="角色主题色说明">
+                      <span className="creation-role-legend-item creation-role-legend-item--user">
+                        <span className="creation-role-dot" aria-hidden="true" />
+                        <span>用户输入</span>
+                      </span>
+                      <span className="creation-role-legend-item creation-role-legend-item--hub">
+                        <span className="creation-role-dot" aria-hidden="true" />
+                        <span>顶层中枢</span>
+                      </span>
+                      <span className="creation-role-legend-item creation-role-legend-item--researcher">
+                        <span className="creation-role-dot" aria-hidden="true" />
+                        <span>
+                          {hasMoreHistory
+                            ? `专职研究员（已加载 ${researcherStepCount} 条，默认折叠）`
+                            : `专职研究员（${researcherStepCount} 条，默认折叠）`}
+                        </span>
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className={`creation-session-action-btn${
+                        allResearchersExpanded ? " is-active" : ""
+                      }`}
+                      aria-pressed={allResearchersExpanded}
+                      data-testid="creation-researcher-bulk-toggle"
+                      onClick={handleToggleAllResearchers}
+                    >
+                      {allResearchersExpanded
+                        ? hasMoreHistory
+                          ? `▾ 收起已加载研究员记录（${researcherStepCount}）`
+                          : `▾ 收起全部研究员记录（${researcherStepCount}）`
+                        : hasMoreHistory
+                          ? `▸ 展开已加载研究员记录（${researcherStepCount}）`
+                          : `▸ 展开全部研究员记录（${researcherStepCount}）`}
+                    </button>
+                  </div>
+                )}
               </header>
 
               {(unlockedSession.runningTasks.length > 0 ||
@@ -1537,9 +1979,24 @@ export default function CreationSession() {
                       : "会话已连接，等待首个同步步骤写入…"}
                   </div>
                 ) : (
-                  orderedSteps.map((step) => (
-                    <StepCard key={step.stepIndex} step={step} viewMode={viewMode} />
-                  ))
+                  orderedSteps.map((step) => {
+                    const isResearcher = researcherIndexSet.has(step.stepIndex);
+                    const researcherExpanded = isResearcher
+                      ? (researcherOpenOverrides.get(step.stepIndex) ??
+                        researchersDefaultOpen)
+                      : true;
+                    return (
+                      <StepCard
+                        key={step.stepIndex}
+                        step={step}
+                        viewMode={viewMode}
+                        isResearcher={isResearcher}
+                        hasResearcherSteps={hasResearcherSteps}
+                        researcherExpanded={researcherExpanded}
+                        onToggleResearcher={handleToggleSingleResearcher}
+                      />
+                    );
+                  })
                 )}
                 <div ref={streamEndRef} />
               </div>
