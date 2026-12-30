@@ -619,6 +619,7 @@ export default function CreationSession() {
   const pendingDeferredPollRef = useRef(false);
   const runLockedUnlockProbeRef = useRef<(() => void) | null>(null);
   const pollInFlightRef = useRef(false);
+  const pollSeqRef = useRef(0);
   const pollTimerRef = useRef<number | null>(null);
   const pollTimerDelayRef = useRef<number>(POLL_INTERVAL_MS);
   const inputsPollInFlightRef = useRef(false);
@@ -711,6 +712,7 @@ export default function CreationSession() {
     pendingDeferredPollRef.current = false;
     pendingDeferredInputsPollRef.current = false;
     pollInFlightRef.current = false;
+    pollSeqRef.current += 1;
     inputsPollInFlightRef.current = false;
     inputsPollSeqRef.current += 1;
     activePollUntilRef.current = 0;
@@ -1204,6 +1206,8 @@ export default function CreationSession() {
 
     clearPollTimer();
     const epoch = requestEpochRef.current;
+    const pollSeq = pollSeqRef.current + 1;
+    pollSeqRef.current = pollSeq;
     const ctrl = new AbortController();
     pollCtrlRef.current = ctrl;
     pollInFlightRef.current = true;
@@ -1228,7 +1232,9 @@ export default function CreationSession() {
         if (
           !mountedRef.current ||
           ctrl.signal.aborted ||
-          epoch !== requestEpochRef.current
+          epoch !== requestEpochRef.current ||
+          loadedGenerationRef.current !== gen ||
+          pollSeq !== pollSeqRef.current
         ) {
           return;
         }
@@ -1305,7 +1311,9 @@ export default function CreationSession() {
       if (
         !mountedRef.current ||
         isAbortLike(err, ctrl.signal) ||
-        epoch !== requestEpochRef.current
+        epoch !== requestEpochRef.current ||
+        loadedGenerationRef.current !== gen ||
+        pollSeq !== pollSeqRef.current
       ) {
         return;
       }
@@ -1321,17 +1329,18 @@ export default function CreationSession() {
     } finally {
       if (pollCtrlRef.current === ctrl) {
         pollCtrlRef.current = null;
+        pollInFlightRef.current = false;
+        shouldRerunForUpgrade =
+          pendingDeferredPollRef.current &&
+          mountedRef.current &&
+          epoch === requestEpochRef.current &&
+          loadedGenerationRef.current === gen &&
+          pollSeq === pollSeqRef.current &&
+          !ctrl.signal.aborted;
+        if (shouldRerunForUpgrade) {
+          pendingDeferredPollRef.current = false;
+        }
       }
-      shouldRerunForUpgrade =
-        pendingDeferredPollRef.current &&
-        mountedRef.current &&
-        epoch === requestEpochRef.current &&
-        loadedGenerationRef.current === gen &&
-        !ctrl.signal.aborted;
-      if (shouldRerunForUpgrade) {
-        pendingDeferredPollRef.current = false;
-      }
-      pollInFlightRef.current = false;
     }
 
     if (shouldRerunForUpgrade) {
@@ -1339,7 +1348,9 @@ export default function CreationSession() {
       return;
     }
 
-    scheduleNextPoll(epoch, gen);
+    if (pollSeq === pollSeqRef.current) {
+      scheduleNextPoll(epoch, gen);
+    }
   }, [
     slug,
     clearPollTimer,
@@ -1772,7 +1783,8 @@ export default function CreationSession() {
           if (
             !mountedRef.current ||
             ctrl.signal.aborted ||
-            epoch !== requestEpochRef.current
+            epoch !== requestEpochRef.current ||
+            loadedGenerationRef.current !== gen
           ) {
             return;
           }
@@ -2097,6 +2109,9 @@ export default function CreationSession() {
           ) {
             pendingClientRequestRef.current = null;
           }
+          if (err.status === 429 && err.code === "input_queue_full") {
+            requestImmediateInputsPoll({ force: true });
+          }
           setInputSubmitError(err.message);
           return false;
         }
@@ -2275,12 +2290,21 @@ export default function CreationSession() {
         }
         setUpgradeFieldError(null);
         if (unlocked.session.generation === loadedGenerationRef.current) {
-          // 同代次原地升权：绝不调用 applyUnlockedPayload 清场或重置滚动位置
+          // 同代次原地升权：先递增 pollSeq 并作废在途旧只读 GET /steps/，防止陈旧只读响应回滚刚升级的写权限，同时重排 /steps/ 定时链
+          pollSeqRef.current += 1;
+          pollCtrlRef.current?.abort();
+          pollCtrlRef.current = null;
+          pollInFlightRef.current = false;
+          pendingDeferredPollRef.current = false;
+
           setInputRuntimeDisabledOverride(!unlocked.session.inputRuntimeEnabled);
           setUnlockedSession(unlocked.session);
+          scheduleNextPoll(epochAtSubmit, unlocked.session.generation);
           notifyCreationSessionUnlocked(slug, syncSenderIdRef.current);
           showToast({ tone: "ok", text: "已升级为可输入权限" });
         } else {
+          // 跨代次升权：先彻底清场推进 epoch 并作废旧代次所有在途 /steps/ 与历史翻页请求，再应用新代次首屏
+          resetLoadedSessionView();
           applyUnlockedPayload(unlocked);
           notifyCreationSessionUnlocked(slug, syncSenderIdRef.current);
           showToast({ tone: "ok", text: "已升级为可输入权限并同步最新会话" });
@@ -2340,6 +2364,7 @@ export default function CreationSession() {
       applyUnlockedPayload,
       enterServiceUnavailable,
       resetLoadedSessionView,
+      scheduleNextPoll,
       showToast,
     ],
   );

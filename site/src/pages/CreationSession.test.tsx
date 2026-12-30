@@ -2387,4 +2387,252 @@ describe("CreationSession 实时研究会话终端页", () => {
     expect(unlockPosts).toBe(1);
     expect(screen.queryByTestId("creation-session-terminal")).toBeNull();
   });
+
+  it("R2 CR 回归：同代次升权作废在途旧只读 GET /steps/ 不回滚输入区；跨代次升权作废旧历史翻页不污染新代次；429 input_queue_full 立即强刷队列", async () => {
+    window.sessionStorage.clear();
+    let resolveStaleReadSteps: ((res: Response) => void) | null = null;
+    let resolveStaleHistoryBefore: ((res: Response) => void) | null = null;
+    let inputsGets = 0;
+    let upgradeRound = 0;
+    let currentGen = "aaaa1111aaaa1111";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ user: null, csrfToken: "csrf-r2", guestCommentsAllowed: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/?")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                generation: currentGen,
+                stepCount: 20,
+                dialogueCount: 20,
+                currentRevision: 20,
+                accessScope: "read",
+                canInput: false,
+                inputEnabled: true,
+                inputRuntimeEnabled: true,
+                inputDaemonReady: true,
+                inputDaemonBusy: false,
+              }),
+              steps: [makeStep(15, 15, "只读旧代次步骤-15")],
+              pagination: {
+                generation: currentGen,
+                currentRevision: 20,
+                hasMoreHistory: true,
+                nextBeforeStepIndex: 15,
+                newestStepIndex: 15,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("/steps/?") && url.includes("since_revision=")) {
+        return new Promise<Response>((resolve) => {
+          resolveStaleReadSteps = resolve;
+        });
+      }
+      if (url.includes("/steps/?") && url.includes("before=15")) {
+        return new Promise<Response>((resolve) => {
+          resolveStaleHistoryBefore = resolve;
+        });
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/unlock/") && method === "POST") {
+        upgradeRound += 1;
+        if (upgradeRound === 1) {
+          // 同代次原地升权
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                session: makeUnlockedSessionJson({
+                  generation: currentGen,
+                  stepCount: 20,
+                  dialogueCount: 20,
+                  currentRevision: 20,
+                  accessScope: "write",
+                  canInput: true,
+                  inputEnabled: true,
+                  inputRuntimeEnabled: true,
+                  inputDaemonReady: true,
+                  inputDaemonBusy: false,
+                }),
+                steps: [makeStep(15, 15, "只读旧代次步骤-15")],
+                pagination: {
+                  generation: currentGen,
+                  currentRevision: 20,
+                  hasMoreHistory: true,
+                  nextBeforeStepIndex: 15,
+                  newestStepIndex: 15,
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        // 跨代次升权
+        currentGen = "bbbb2222bbbb2222";
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                generation: currentGen,
+                stepCount: 2,
+                dialogueCount: 2,
+                currentRevision: 2,
+                accessScope: "write",
+                canInput: true,
+                inputEnabled: true,
+                inputRuntimeEnabled: true,
+                inputDaemonReady: true,
+                inputDaemonBusy: false,
+              }),
+              steps: [makeStep(1, 1, "新代次首屏步骤-1")],
+              pagination: {
+                generation: currentGen,
+                currentRevision: 2,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 1,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/harness-study/inputs/" && method === "GET") {
+        inputsGets += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              generation: currentGen,
+              inputEnabled: true,
+              inputRuntimeEnabled: true,
+              inputDaemonReady: true,
+              inputDaemonBusy: false,
+              pendingCount: inputsGets >= 2 ? 5 : 0,
+              maxPendingInputs: 5,
+              inputs: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/harness-study/inputs/" && method === "POST") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: "input_queue_full",
+              message: "当前排队中的远程指令已达上限（5 条）。",
+            }),
+            { status: 429, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${method} ${url}`));
+    });
+
+    // 1) 同代次升权竞态：启动一笔在途只读 GET /steps/ 后立即升权，旧只读响应晚到不得回滚输入区
+    const { unmount } = renderSessionRoute();
+    expect(await screen.findByTestId("creation-input-upgrade-bar")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /立即拉取更新/ }));
+    expect(resolveStaleReadSteps).not.toBeNull();
+
+    fireEvent.click(screen.getByTestId("creation-input-upgrade-toggle"));
+    fireEvent.change(screen.getByTestId("creation-input-upgrade-passcode"), {
+      target: { value: "WRITECODE123" },
+    });
+    fireEvent.click(screen.getByTestId("creation-input-upgrade-submit"));
+    expect(await screen.findByTestId("creation-input-composer")).toBeInTheDocument();
+
+    act(() => {
+      resolveStaleReadSteps?.(
+        new Response(
+          JSON.stringify({
+            resyncRequired: false,
+            session: makeUnlockedSessionJson({
+              generation: "aaaa1111aaaa1111",
+              stepCount: 20,
+              dialogueCount: 20,
+              currentRevision: 20,
+              accessScope: "read",
+              canInput: false,
+              inputEnabled: true,
+              inputRuntimeEnabled: true,
+              inputDaemonReady: true,
+              inputDaemonBusy: false,
+            }),
+            steps: [],
+            pagination: {
+              generation: "aaaa1111aaaa1111",
+              currentRevision: 20,
+              nextRevision: 20,
+              hasMoreRevisions: false,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("creation-input-composer")).toBeInTheDocument();
+    });
+
+    // 2) POST /inputs/ 遇到 429 input_queue_full 立即强刷 GET /inputs/ 同步最新队列计数
+    const getsBefore429 = inputsGets;
+    fireEvent.change(screen.getByTestId("creation-input-textarea"), {
+      target: { value: "触发队列满强刷" },
+    });
+    fireEvent.click(screen.getByTestId("creation-input-send-btn"));
+    await waitFor(() => {
+      expect(inputsGets).toBeGreaterThan(getsBefore429);
+      expect(screen.getByTestId("creation-input-error")).toHaveTextContent("已达上限");
+    });
+
+    unmount();
+
+    // 3) 跨代次升权竞态：在途旧代次历史翻页晚于跨代次升权返回，不得污染新代次步骤流
+    currentGen = "aaaa1111aaaa1111";
+    renderSessionRoute();
+    expect(await screen.findByTestId("creation-input-upgrade-bar")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /加载更早对话/ }));
+    expect(resolveStaleHistoryBefore).not.toBeNull();
+
+    fireEvent.click(screen.getByTestId("creation-input-upgrade-toggle"));
+    fireEvent.change(screen.getByTestId("creation-input-upgrade-passcode"), {
+      target: { value: "WRITECODE_NEWGEN" },
+    });
+    fireEvent.click(screen.getByTestId("creation-input-upgrade-submit"));
+    expect(await screen.findByText("新代次首屏步骤-1")).toBeInTheDocument();
+
+    act(() => {
+      resolveStaleHistoryBefore?.(
+        new Response(
+          JSON.stringify({
+            resyncRequired: false,
+            steps: [makeStep(5, 5, "STALE_OLD_GEN_HISTORY_POLLUTION")],
+            pagination: {
+              generation: "aaaa1111aaaa1111",
+              currentRevision: 20,
+              hasMoreHistory: false,
+              nextBeforeStepIndex: null,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByText("新代次首屏步骤-1")).toBeInTheDocument();
+      expect(screen.queryByText("STALE_OLD_GEN_HISTORY_POLLUTION")).toBeNull();
+    });
+  });
 });
