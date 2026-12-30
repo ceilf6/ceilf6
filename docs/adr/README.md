@@ -44,4 +44,5 @@
 | [0013](0013-creation-random-account-history-and-tag-pool.md) | 研究创作「随机灵感」（`/creation/random`）账号维度无上限存储、常用自定义标签池解耦与领域去耦合文案 | 已采纳 | 2026-12-22 |
 | [0014](0014-creation-multi-source-session-page.md) | 同一在线会话页面合并任意数量的 agy / Codex / Claude Code 会话 | 已采纳 | 2026-12-23 |
 | [0015](0015-creation-session-three-role-theming-and-researcher-collapse.md) | 在线多会话页的三角色主题色区分与专职研究员记录默认折叠 | 已采纳 | 2026-12-30 |
-| [0016](0016-creation-remote-input-and-scoped-passcodes.md) | 在线会话多授权码读写分级与网页端直接输入投递架构 | 已采纳 | 2026-12-30 |
+| [0016](0016-creation-session-fourth-reader-role-theming-and-sync.md) | 在线多会话页扩展第 4 角色「空白阅读员」（`reader`）主题色与按角色挂载同步 | 已采纳 | 2026-12-30 |
+| [0017](0017-creation-remote-input-and-scoped-passcodes.md) | 在线会话多授权码读写分级与网页端直接输入投递架构 | 已采纳 | 2026-12-30 |

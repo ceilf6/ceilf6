@@ -89,6 +89,10 @@ const REQUIRED_ROOT_COMPOSITES = [
   "--role-researcher-hover-bg",
   "--role-researcher-border",
   "--role-researcher-hover-border",
+  "--role-reader-bg",
+  "--role-reader-hover-bg",
+  "--role-reader-border",
+  "--role-reader-hover-border",
   "--action-btn-bg",
   "--action-btn-border",
   "--action-btn-fg",
@@ -112,6 +116,10 @@ const THEME_OVERRIDABLE_ROOT_COMPOSITES = new Set([
   "--role-researcher-hover-bg",
   "--role-researcher-border",
   "--role-researcher-hover-border",
+  "--role-reader-bg",
+  "--role-reader-hover-bg",
+  "--role-reader-border",
+  "--role-reader-hover-border",
   "--action-btn-bg",
   "--action-btn-border",
   "--action-btn-fg",
@@ -786,6 +794,21 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
           fg: "--role-researcher-fg",
           bg: null,
         },
+        {
+          label: "role-reader",
+          fg: "--role-reader-fg",
+          bg: "--role-reader-bg",
+        },
+        {
+          label: "role-reader-hover",
+          fg: "--role-reader-fg",
+          bg: "--role-reader-hover-bg",
+        },
+        {
+          label: "role-reader-text-only",
+          fg: "--role-reader-fg",
+          bg: null,
+        },
         { label: "action-btn", fg: "--action-btn-fg", bg: "--action-btn-bg" },
         { label: "action-btn-text-only", fg: "--action-btn-fg", bg: null },
         {
@@ -825,32 +848,32 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
     }
     expect(contrastViolations).toEqual([]);
 
-    // 校验专职研究员紫罗兰前景色在三套主题下与用户输入青绿及顶层中枢琥珀金均保持清晰色差（防 forest/shore 退化为近似青绿）
+    // 校验专职研究员紫罗兰与空白阅读员晴空钴蓝在三套主题下与用户输入青绿、顶层中枢琥珀金及彼此之间均保持清晰色差
     const roleDistinctViolations: string[] = [];
     for (const theme of PUBLISHED_THEMES) {
       const vars = themeVars[theme];
       const resRgb = rgbOf(vars, "role-researcher-fg");
+      const readerRgb = rgbOf(vars, "role-reader-fg");
       const cyanRgb = rgbOf(vars, "accent-cyan");
       const goldRgb = rgbOf(vars, "accent-gold-light");
-      const distCyan = Math.hypot(
-        resRgb[0] - cyanRgb[0],
-        resRgb[1] - cyanRgb[1],
-        resRgb[2] - cyanRgb[2],
-      );
-      const distGold = Math.hypot(
-        resRgb[0] - goldRgb[0],
-        resRgb[1] - goldRgb[1],
-        resRgb[2] - goldRgb[2],
-      );
-      if (distCyan < 80) {
-        roleDistinctViolations.push(
-          `${theme} --role-researcher-fg 与 --accent-cyan 色差过近 (${distCyan.toFixed(1)} < 80)`,
+      const pairs: ReadonlyArray<[string, number[], string, number[]]> = [
+        ["--role-researcher-fg", resRgb, "--accent-cyan", cyanRgb],
+        ["--role-researcher-fg", resRgb, "--accent-gold-light", goldRgb],
+        ["--role-reader-fg", readerRgb, "--accent-cyan", cyanRgb],
+        ["--role-reader-fg", readerRgb, "--accent-gold-light", goldRgb],
+        ["--role-reader-fg", readerRgb, "--role-researcher-fg", resRgb],
+      ];
+      for (const [nameA, rgbA, nameB, rgbB] of pairs) {
+        const dist = Math.hypot(
+          rgbA[0] - rgbB[0],
+          rgbA[1] - rgbB[1],
+          rgbA[2] - rgbB[2],
         );
-      }
-      if (distGold < 80) {
-        roleDistinctViolations.push(
-          `${theme} --role-researcher-fg 与 --accent-gold-light 色差过近 (${distGold.toFixed(1)} < 80)`,
-        );
+        if (dist < 80) {
+          roleDistinctViolations.push(
+            `${theme} ${nameA} 与 ${nameB} 色差过近 (${dist.toFixed(1)} < 80)`,
+          );
+        }
       }
     }
     expect(roleDistinctViolations).toEqual([]);
