@@ -25,7 +25,7 @@ def text(t):
 class Transport:
     """Server double: rejects discontinuous writes, stores rows by index."""
     def __init__(self):
-        self.ack, self.fail, self.rows = -1, False, {}
+        self.ack, self.fail, self.rows, self.patch_count = -1, False, {}, 0
 
     def get_cursor(self, **kw):
         return sync.HttpSyncResponse(200, dict(exists=True, ackStepIndex=self.ack))
@@ -43,6 +43,7 @@ class Transport:
                     self.rows[r['stepIndex']] = r
                 self.ack = body['batchEndStepIndex']
             else:
+                self.patch_count += len(body['steps'])
                 for r in body['steps']:
                     assert 0 <= r['stepIndex'] <= self.ack
                     self.rows[r['stepIndex']] = r
@@ -249,6 +250,61 @@ class TestPage(Home):
         self.agy('a', 1, 3, 'agy1')
         self.tick()
         self.assertEqual(self.net.texts(), ['agy0', 'k', 'agy1'])
+
+    def test_upgrade_patches_live_labels_and_preserves_pruned_history(self):
+        self.agy('hub', 0, 1, 'hub0', model='g')
+        self.cli('add', 'agy', 'hub')
+        self.tick()
+
+        self.codex('c1', 2, '# Review Board 评审请求 — demo (Round 01)', type_='UserMessage', model='m')
+        self.codex('c1', 3, '## 结论: 通过', type_='AgentMessage', model='m')
+        self.claude('k1', 4, 'user', message=dict(content='pruned dispatch'), origin=dict(kind='human'))
+        self.say('k1', 5, 'pruned reply')
+        self.agy('hub', 1, 6, 'hub1', model='g')
+        self.cli('attach', 'codex', 'c1')
+        self.cli('attach', 'claude', 'k1')
+        self.tick()
+
+        # Simulate pre-upgrade server rows & daemon state hashes (legacy labels) plus pruned Claude log
+        ledger_path = self.home/'cfg/paired/page/slots.json'
+        ledger_before = ledger_path.read_text()
+        state_path, _ = sync.session_state_paths(self.home/'state', 'page', 'agy', 'hub')
+        state = json.loads(state_path.read_text())
+        legacy_models = {
+            1: '',           # old attached codex user
+            2: 'Codex · m',  # old attached codex assistant
+            3: '',           # old attached claude user (will be pruned)
+            4: 'Claude · m', # old attached claude assistant (will be pruned)
+            5: 'agy · g',    # old native agy > base
+        }
+        for idx, legacy_model in legacy_models.items():
+            row = dict(self.net.rows[idx], modelName=legacy_model)
+            self.net.rows[idx] = row
+            state['step_hashes'][str(idx)] = sync.compute_step_payload_hash(row)
+        state_path.write_text(json.dumps(state))
+        (self.home/'.claude/projects/p/k1.jsonl').unlink()
+
+        self.net.patch_count = 0
+        self.tick()
+
+        self.assertGreaterEqual(self.net.patch_count, 3)
+        self.assertEqual(ledger_path.read_text(), ledger_before)
+        self.assertEqual(self.net.texts(), [
+            'hub0',
+            '# Review Board 评审请求 — demo (Round 01)',
+            '## 结论: 通过',
+            'pruned dispatch',
+            'pruned reply',
+            'hub1',
+        ])
+        # Live local logs automatically refresh to new canonical labels via cursorless patches
+        self.assertEqual(self.net.rows[0]['modelName'], 'g')
+        self.assertEqual(self.net.rows[1]['modelName'], '研究员 · Codex')
+        self.assertEqual(self.net.rows[2]['modelName'], '研究员 · Codex · m')
+        self.assertEqual(self.net.rows[5]['modelName'], 'g')
+        # Pruned log rows keep their exact online positions & contents untouched (never overwritten)
+        self.assertEqual(self.net.rows[3]['modelName'], '')
+        self.assertEqual(self.net.rows[4]['modelName'], 'Claude · m')
 
 
 class TestVisibility(Home):

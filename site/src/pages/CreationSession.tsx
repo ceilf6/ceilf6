@@ -46,7 +46,8 @@ const MAINT_BACKOFF_STEPS_MS = [15_000, 30_000, 60_000] as const;
 const MAX_REVISION_PAGES_PER_POLL = 5;
 const RESEARCHER_MODEL_PREFIX = "研究员";
 const RESEARCHER_MODEL_PREFIX_WITH_SEP = "研究员 · ";
-const LEGACY_ATTACHED_MODEL_RE = /^(Codex|Claude|mcode)(?:\s*·\s*(.*))?$/i;
+const LEGACY_ATTACHED_MODEL_RE = /^(Codex|Claude|mcode|agy)(?:\s*·\s*(.*))?$/i;
+const CLI_TOOL_PREFIX_RE = /^(?:Codex|Claude|mcode|agy)(?:\s*·\s*|$)/i;
 const SUMMARY_MAX_CHARS = 96;
 
 interface StashedRevisionEntry {
@@ -54,33 +55,63 @@ interface StashedRevisionEntry {
   step: SyncedStep;
 }
 
-export function isResearcherStep(step: SyncedStep, sourceTool: string): boolean {
-  const model = step.modelName.trim();
-  if (!model) return false;
+function isLegacyResearcherDispatchPrompt(step: SyncedStep): boolean {
+  if (step.kind !== "user" || step.modelName.trim() !== "") return false;
+  const cleaned = step.contentMd
+    .replace(/\r\n/g, "\n")
+    .replace(/<\/?USER_REQUEST>/gi, "")
+    .trim();
+  if (!cleaned) return false;
   if (
-    model === RESEARCHER_MODEL_PREFIX ||
-    model.startsWith(RESEARCHER_MODEL_PREFIX_WITH_SEP)
+    /^#{1,6}\s*Review Board\s*评审请求(?:\s|$|—|-|:|：)/i.test(cleaned) &&
+    /(?:^|\n)\s*(?:-\s*)?(?:board_id|snapshot_id)\s*[:：]|##\s*元数据/i.test(
+      cleaned,
+    )
   ) {
     return true;
   }
-  const legacyMatch = LEGACY_ATTACHED_MODEL_RE.exec(model);
-  if (legacyMatch) {
-    const matchedTool = legacyMatch[1].toLowerCase();
-    const primaryTool = sourceTool.trim().toLowerCase();
-    if (matchedTool !== primaryTool) {
-      return true;
-    }
+  if (
+    /(?:只读快照|snapshot_worktree)/i.test(cleaned) &&
+    /(?:当前进入讨论区|本轮原会话续评|全量快照会审|专职.{0,12}研究员|协同研究员)/.test(
+      cleaned,
+    )
+  ) {
+    return true;
   }
   return false;
 }
 
-export function extractResearcherIdentity(step: SyncedStep): string {
+export function isResearcherStep(step: SyncedStep, sourceTool: string): boolean {
   const model = step.modelName.trim();
-  if (!model || model === RESEARCHER_MODEL_PREFIX) return "";
-  if (model.startsWith(RESEARCHER_MODEL_PREFIX_WITH_SEP)) {
-    return model.slice(RESEARCHER_MODEL_PREFIX_WITH_SEP.length).trim();
+  if (model) {
+    if (
+      model === RESEARCHER_MODEL_PREFIX ||
+      model.startsWith(RESEARCHER_MODEL_PREFIX_WITH_SEP)
+    ) {
+      return true;
+    }
+    const legacyMatch = LEGACY_ATTACHED_MODEL_RE.exec(model);
+    if (legacyMatch) {
+      const matchedTool = legacyMatch[1].toLowerCase();
+      const primaryTool = sourceTool.trim().toLowerCase();
+      if (matchedTool !== primaryTool) {
+        return true;
+      }
+    }
+    return false;
   }
-  return model;
+  return isLegacyResearcherDispatchPrompt(step);
+}
+
+/** 剥离协议内的研究员与具体 CLI 工具前缀，仅保留用于展示的模型标识（遵循 ADR-0002 去工具品牌化） */
+export function extractResearcherDisplayModel(step: SyncedStep): string {
+  let raw = step.modelName.trim();
+  if (!raw || raw === RESEARCHER_MODEL_PREFIX) return "";
+  if (raw.startsWith(RESEARCHER_MODEL_PREFIX_WITH_SEP)) {
+    raw = raw.slice(RESEARCHER_MODEL_PREFIX_WITH_SEP.length).trim();
+  }
+  raw = raw.replace(CLI_TOOL_PREFIX_RE, "").trim();
+  return raw;
 }
 
 function truncateSummary(text: string, maxChars = SUMMARY_MAX_CHARS): string {
@@ -104,7 +135,56 @@ function cleanInlineMarkdown(raw: string): string {
     .trim();
 }
 
-export function extractResearcherSummary(step: SyncedStep): string {
+function tryExtractStructuredReviewSummary(rawText: string): string | null {
+  const trimmed = rawText.trim();
+  let jsonCandidate = trimmed;
+  if (trimmed.startsWith("```")) {
+    const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed);
+    if (!fenced) return null;
+    jsonCandidate = fenced[1].trim();
+  }
+  if (!jsonCandidate.startsWith("{") || !jsonCandidate.endsWith("}")) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(jsonCandidate);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+    const rec = parsed as Record<string, unknown>;
+    const verdict =
+      typeof rec.verdict === "string"
+        ? cleanInlineMarkdown(rec.verdict)
+        : typeof rec.conclusion === "string"
+          ? cleanInlineMarkdown(rec.conclusion)
+          : "";
+    if (!verdict) return null;
+    let detail = "";
+    if (Array.isArray(rec.findings) && rec.findings.length > 0) {
+      const first = rec.findings[0];
+      if (typeof first === "object" && first !== null && !Array.isArray(first)) {
+        const fRec = first as Record<string, unknown>;
+        const fid = typeof fRec.id === "string" ? fRec.id.trim() : "";
+        const fTitle =
+          typeof fRec.title === "string" ? cleanInlineMarkdown(fRec.title) : "";
+        if (fTitle) {
+          detail = fid ? `[${fid}] ${fTitle}` : fTitle;
+        }
+      }
+    }
+    if (!detail && typeof rec.snapshot_id === "string" && rec.snapshot_id.trim()) {
+      detail = rec.snapshot_id.trim();
+    }
+    return truncateSummary(detail ? `结论：${verdict} · ${detail}` : `结论：${verdict}`);
+  } catch {
+    return null;
+  }
+}
+
+export function extractResearcherSummary(
+  step: SyncedStep,
+  viewMode: CreationViewMode = "dialogue",
+): string {
   const raw = step.contentMd.replace(/\r\n/g, "\n").replace(/<\/?USER_REQUEST>/gi, "");
   const lines = raw
     .split("\n")
@@ -112,92 +192,90 @@ export function extractResearcherSummary(step: SyncedStep): string {
     .filter((line) => line && !/^[-*_]{3,}$/.test(line) && !/^(?:`{3,}|~{3,})/.test(line));
 
   if (lines.length === 0) {
-    if (step.toolCalls.length > 0) {
-      const names = step.toolCalls
-        .slice(0, 3)
-        .map((tc) => tc.name)
-        .join(", ");
-      return truncateSummary(
-        `工具调用：${names}${step.toolCalls.length > 3 ? ` 等 ${step.toolCalls.length} 项` : ""}`,
-      );
-    }
-    const thoughtLine = step.thinkingText
-      .replace(/\r\n/g, "\n")
-      .split("\n")
-      .map((line) => cleanInlineMarkdown(line))
-      .find(Boolean);
-    if (thoughtLine) {
-      return truncateSummary(`思考：${thoughtLine}`);
-    }
-    return "（无正文内容）";
-  }
-
-  // 1) Review Board 评审结论头（## 结论: 通过 | 请求修改 | 需人工判断）
-  for (const line of lines.slice(0, 12)) {
-    const verdictMatch = /^(?:#{1,6}\s*)?(?:\*\*)?结论(?:\*\*)?\s*[:：]\s*(.+)$/.exec(
-      line,
-    );
-    if (!verdictMatch) continue;
-    const verdict = cleanInlineMarkdown(verdictMatch[1]);
-    if (!verdict) continue;
-    let detail = "";
-    for (const candidate of lines) {
-      const findingMatch = /^(?:#{1,6}\s*)?(\[R\d+\]\s*.+)$/.exec(candidate);
-      if (findingMatch) {
-        detail = cleanInlineMarkdown(findingMatch[1]);
-        break;
+    if (viewMode === "full") {
+      if (step.toolCalls.length > 0) {
+        const names = step.toolCalls
+          .slice(0, 3)
+          .map((tc) => tc.name)
+          .join(", ");
+        return truncateSummary(
+          `工具调用：${names}${step.toolCalls.length > 3 ? ` 等 ${step.toolCalls.length} 项` : ""}`,
+        );
+      }
+      const thoughtLine = step.thinkingText
+        .replace(/\r\n/g, "\n")
+        .split("\n")
+        .map((line) => cleanInlineMarkdown(line))
+        .find(Boolean);
+      if (thoughtLine) {
+        return truncateSummary(`思考：${thoughtLine}`);
       }
     }
-    if (!detail) {
-      for (const candidate of lines.slice(0, 12)) {
-        const snapMatch = /^(?:#{1,6}\s*)?(?:\*\*)?快照(?:\*\*)?\s*[:：]\s*(.+)$/.exec(
-          candidate,
-        );
-        if (snapMatch) {
-          detail = cleanInlineMarkdown(snapMatch[1]);
-          break;
+    return "（无摘要预览）";
+  }
+
+  // 按步骤类型分流：派单输入优先识别请求标题与轮次指令，避免误命中派单内嵌的输出模板
+  if (step.kind === "user") {
+    for (const line of lines.slice(0, 5)) {
+      const reqMatch = /^(?:#{1,6}\s*)?(Review Board\s*评审请求.*)$/i.exec(line);
+      if (reqMatch) {
+        return truncateSummary(cleanInlineMarkdown(reqMatch[1]));
+      }
+    }
+    for (const line of lines.slice(0, 8)) {
+      if (/(?:当前进入讨论区|本轮原会话续评|全量快照会审)/.test(line)) {
+        const cleaned = cleanInlineMarkdown(line);
+        if (cleaned) {
+          return truncateSummary(cleaned);
         }
       }
     }
-    return truncateSummary(detail ? `结论：${verdict} · ${detail}` : `结论：${verdict}`);
-  }
-
-  // 2) Review Board 评审请求标题（# Review Board 评审请求 — <alias> (Round NN)）
-  for (const line of lines.slice(0, 5)) {
-    const reqMatch = /^(?:#{1,6}\s*)?(Review Board\s*评审请求.*)$/i.exec(line);
-    if (reqMatch) {
-      return truncateSummary(cleanInlineMarkdown(reqMatch[1]));
+  } else if (step.kind === "assistant") {
+    // 1) 结构化 JSON 评审回复（如 { verdict, snapshot_id, findings }）
+    const structuredSummary = tryExtractStructuredReviewSummary(raw);
+    if (structuredSummary) {
+      return structuredSummary;
     }
-  }
 
-  // 3) 协同研究员派单指令（提取席位与轮次指令）
-  let seatName = "";
-  for (const line of lines.slice(0, 6)) {
-    const seatMatch = /席位\s*[`「『（(]?\s*([a-zA-Z0-9_-]{2,32})/.exec(line);
-    if (seatMatch) {
-      seatName = seatMatch[1];
-      break;
-    }
-  }
-  for (const line of lines.slice(0, 8)) {
-    if (/(?:当前进入讨论区|本轮原会话续评|全量快照会审)/.test(line)) {
-      const cleaned = cleanInlineMarkdown(line);
-      if (cleaned) {
-        const withSeat =
-          seatName && !cleaned.includes(seatName) ? `${seatName} · ${cleaned}` : cleaned;
-        return truncateSummary(withSeat);
+    // 2) Markdown 评审结论头（## 结论: 通过 | 请求修改 | 需人工判断）
+    for (const line of lines.slice(0, 12)) {
+      const verdictMatch = /^(?:#{1,6}\s*)?(?:\*\*)?结论(?:\*\*)?\s*[:：]\s*(.+)$/.exec(
+        line,
+      );
+      if (!verdictMatch) continue;
+      const verdict = cleanInlineMarkdown(verdictMatch[1]);
+      if (!verdict) continue;
+      let detail = "";
+      for (const candidate of lines) {
+        const findingMatch = /^(?:#{1,6}\s*)?(\[R\d+\]\s*.+)$/.exec(candidate);
+        if (findingMatch) {
+          detail = cleanInlineMarkdown(findingMatch[1]);
+          break;
+        }
       }
+      if (!detail) {
+        for (const candidate of lines.slice(0, 12)) {
+          const snapMatch = /^(?:#{1,6}\s*)?(?:\*\*)?快照(?:\*\*)?\s*[:：]\s*(.+)$/.exec(
+            candidate,
+          );
+          if (snapMatch) {
+            detail = cleanInlineMarkdown(snapMatch[1]);
+            break;
+          }
+        }
+      }
+      return truncateSummary(detail ? `结论：${verdict} · ${detail}` : `结论：${verdict}`);
     }
   }
 
-  // 4) 通用首句非空文本预览
+  // 通用首句非空文本预览
   for (const line of lines) {
     const cleaned = cleanInlineMarkdown(line);
     if (!cleaned) continue;
     if (cleaned.startsWith("元数据") && lines.length > 1) continue;
     return truncateSummary(cleaned);
   }
-  return truncateSummary(cleanInlineMarkdown(lines[0]));
+  return truncateSummary(cleanInlineMarkdown(lines[0])) || "（无摘要预览）";
 }
 
 function formatShortTime(iso: string | null): string {
@@ -223,17 +301,17 @@ function formatStepRoleLabel(
   options: { isResearcher: boolean; hasResearcherSteps: boolean },
 ): string {
   if (options.isResearcher) {
-    const identity = extractResearcherIdentity(step);
+    const model = extractResearcherDisplayModel(step);
     switch (step.kind) {
       case "user":
-        return identity ? `◇ 研究员派单 · ${identity}` : "◇ 研究员派单";
+        return model ? `◇ 研究员派单 (${model})` : "◇ 研究员派单";
       case "tool":
-        return identity ? `⚙ 研究员工具 · ${identity}` : "⚙ 研究员工具";
+        return model ? `⚙ 研究员工具 (${model})` : "⚙ 研究员工具";
       case "system":
-        return identity ? `◈ 研究员事件 · ${identity}` : "◈ 研究员事件";
+        return model ? `◈ 研究员事件 (${model})` : "◈ 研究员事件";
       case "assistant":
       default:
-        return identity ? `◈ 研究员 · ${identity}` : "◈ 研究员回复";
+        return model ? `◈ 专职研究员 (${model})` : "◈ 专职研究员";
     }
   }
   switch (step.kind) {
@@ -366,14 +444,16 @@ function StepCard({
         : step.kind === "assistant"
           ? "creation-step--researcher-output"
           : "creation-step--researcher-meta";
-    const summaryText = extractResearcherSummary(step);
+    const summaryText = extractResearcherSummary(step, viewMode);
     const bodyId = `creation-researcher-body-${step.stepIndex}`;
 
     return (
       <article
         className={`creation-step creation-step--researcher ${researcherVariant}${
-          researcherExpanded ? " is-expanded" : " is-collapsed"
-        }${step.status === "error" ? " creation-step--error" : ""}`}
+          isFullMode ? " creation-step--full" : ""
+        }${researcherExpanded ? " is-expanded" : " is-collapsed"}${
+          step.status === "error" ? " creation-step--error" : ""
+        }`}
         data-testid={`creation-step-${step.stepIndex}`}
         data-step-index={step.stepIndex}
         data-step-role="researcher"
@@ -1775,7 +1855,11 @@ export default function CreationSession() {
                       </span>
                       <span className="creation-role-legend-item creation-role-legend-item--researcher">
                         <span className="creation-role-dot" aria-hidden="true" />
-                        <span>专职研究员（{researcherStepCount} 条，默认折叠）</span>
+                        <span>
+                          {hasMoreHistory
+                            ? `专职研究员（已加载 ${researcherStepCount} 条，默认折叠）`
+                            : `专职研究员（${researcherStepCount} 条，默认折叠）`}
+                        </span>
                       </span>
                     </div>
                     <button
@@ -1788,8 +1872,12 @@ export default function CreationSession() {
                       onClick={handleToggleAllResearchers}
                     >
                       {allResearchersExpanded
-                        ? `▾ 收起全部研究员记录（${researcherStepCount}）`
-                        : `▸ 展开全部研究员记录（${researcherStepCount}）`}
+                        ? hasMoreHistory
+                          ? `▾ 收起已加载研究员记录（${researcherStepCount}）`
+                          : `▾ 收起全部研究员记录（${researcherStepCount}）`
+                        : hasMoreHistory
+                          ? `▸ 展开已加载研究员记录（${researcherStepCount}）`
+                          : `▸ 展开全部研究员记录（${researcherStepCount}）`}
                     </button>
                   </div>
                 )}

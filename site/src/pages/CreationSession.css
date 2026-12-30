@@ -473,7 +473,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 10px;
   cursor: pointer;
   text-align: left;
   transition:
@@ -495,11 +495,16 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  flex-shrink: 0;
+  flex: 0 1 auto;
   min-width: 0;
-  max-width: 100%;
+  max-width: 38%;
+  overflow: hidden;
   font-weight: 600;
   color: var(--role-researcher-fg);
+}
+
+.creation-step--researcher.is-expanded .creation-step-toggle-lead {
+  max-width: none;
 }
 
 .creation-step-toggle-chevron {
@@ -509,13 +514,14 @@
 }
 
 .creation-step-toggle-role {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .creation-step-summary {
-  flex: 1 1 auto;
+  flex: 1 1 180px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -530,9 +536,26 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  flex-shrink: 0;
+  flex: 0 0 auto;
+  margin-left: auto;
+  white-space: nowrap;
   font-size: 0.73rem;
   color: var(--text-soft);
+}
+
+/* 完整轨迹模式元信息含步号与 Token 统计，折叠头提前切换双行以保留摘要与展开提示完整可见 */
+.creation-step--researcher.creation-step--full .creation-step-toggle-btn {
+  flex-wrap: wrap;
+}
+
+.creation-step--researcher.creation-step--full .creation-step-toggle-lead {
+  flex: 1 1 200px;
+  max-width: none;
+}
+
+.creation-step--researcher.creation-step--full .creation-step-summary {
+  flex: 1 1 100%;
+  order: 3;
 }
 
 .creation-step-toggle-hint {
@@ -718,6 +741,22 @@
 .creation-side-follow-dot {
   font-size: 0.78rem;
   line-height: 1;
+}
+
+@media (max-width: 900px) {
+  .creation-step-toggle-btn {
+    flex-wrap: wrap;
+  }
+
+  .creation-step-toggle-lead {
+    flex: 1 1 200px;
+    max-width: none;
+  }
+
+  .creation-step-summary {
+    flex: 1 1 100%;
+    order: 3;
+  }
 }
 
 @media (max-width: 640px) {
