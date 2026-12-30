@@ -8,9 +8,12 @@ import { SessionProvider } from "../session/SessionProvider";
 import type { SyncedStep } from "../data/creation";
 import { notifyCreationSessionUnlocked } from "../data/creationUnlockSync";
 import CreationSession, {
+  extractPeerDisplayModel,
   extractResearcherDisplayModel,
   extractResearcherSummary,
+  isReaderStep,
   isResearcherStep,
+  resolveCollapsiblePeerRole,
 } from "./CreationSession";
 
 function makeStep(
@@ -1344,5 +1347,174 @@ describe("CreationSession 实时研究会话终端页", () => {
       "◆ Agent (gemini-4-carbon-high)",
     );
     expect(screen.getByTestId("creation-step-2")).not.toHaveTextContent("顶层中枢");
+  });
+
+  it("第 4 角色「空白阅读员」（reader）主题区分、可折叠卡片复用、阅读结论摘要提炼与研究员/阅读员独立批量展开收起", async () => {
+    // 1) 单测函数识别与模型名剥离（遵循 ADR-0002 去工具品牌化）
+    const readerPrompt = makeStep(10, 10, "请站在零代码背景外部读者视角审读本轮阶段汇报与图 1", {
+      kind: "user",
+      modelName: "阅读员 · agy",
+    });
+    const readerVerdict = makeStep(
+      11,
+      11,
+      "## 阅读结论: 打回重写\n\n### [R1] 第二段出现未解释的生造复合名词\n详细审读正文仅在展开后可见。",
+      {
+        kind: "assistant",
+        modelName: "阅读员 · agy · gemini-4-carbon-high",
+      },
+    );
+    expect(isReaderStep(readerPrompt)).toBe(true);
+    expect(isResearcherStep(readerPrompt, "agy")).toBe(false);
+    expect(resolveCollapsiblePeerRole(readerPrompt, "agy")).toBe("reader");
+    expect(extractPeerDisplayModel(readerPrompt)).toBe("");
+    expect(extractPeerDisplayModel(readerVerdict)).toBe("gemini-4-carbon-high");
+    expect(extractResearcherSummary(readerVerdict, "dialogue")).toBe(
+      "阅读结论：打回重写 · [R1] 第二段出现未解释的生造复合名词",
+    );
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ user: null, csrfToken: "csrf-reader", guestCommentsAllowed: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/?")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                stepCount: 6,
+                dialogueCount: 6,
+                currentRevision: 6,
+              }),
+              steps: [
+                makeStep(1, 1, "把本轮阶段对比发给阅读员把关可读性。", {
+                  kind: "user",
+                  modelName: "",
+                }),
+                makeStep(2, 2, "已同步拉起研究员复核数据与空白阅读员冷读图文。", {
+                  kind: "assistant",
+                  modelName: "gemini-4-carbon-high",
+                }),
+                makeStep(3, 3, "## 结论: 通过\n研究员复核细节正文。", {
+                  kind: "assistant",
+                  modelName: "研究员 · Codex · gpt-6.3-astra",
+                }),
+                makeStep(
+                  4,
+                  4,
+                  "请以零仓库背景的外部读者视角审读以下汇报正文：\n\n## 输出格式\n## 阅读结论: 通过 | 打回重写\n派单全文仅在展开后可见。",
+                  {
+                    kind: "user",
+                    modelName: "阅读员 · agy",
+                  },
+                ),
+                makeStep(
+                  5,
+                  5,
+                  "## 阅读结论: 打回重写\n\n### [R1] 图 1 百分比未标明分子分母\n阅读员第一席位审读详情。",
+                  {
+                    kind: "assistant",
+                    modelName: "阅读员 · agy · gemini-4-carbon-high",
+                  },
+                ),
+                makeStep(
+                  6,
+                  6,
+                  "## 阅读结论: 通过\n阅读员第二席位复审通过详情。",
+                  {
+                    kind: "assistant",
+                    modelName: "阅读员 · agy · gemini-4-neon-xhigh",
+                  },
+                ),
+              ],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 6,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 6,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    renderSessionRoute("/creation/online/harness-study");
+
+    expect(await screen.findByText("把本轮阶段对比发给阅读员把关可读性。")).toBeInTheDocument();
+    expect(screen.getByTestId("creation-step-2")).toHaveTextContent(
+      "◆ 顶层中枢 (gemini-4-carbon-high)",
+    );
+
+    // 2) 顶部四角色图例同时展示专职研究员（1 条）与空白阅读员（3 条）
+    const toolbar = screen.getByTestId("creation-role-toolbar");
+    expect(toolbar).toHaveTextContent("专职研究员（1 条，默认折叠）");
+    expect(toolbar).toHaveTextContent("空白阅读员（3 条，默认折叠）");
+
+    // 3) 阅读员派单与输出均带 data-step-role="reader" 与 creation-step--reader，默认单行折叠且去工具品牌化
+    for (const idx of [4, 5, 6]) {
+      const card = screen.getByTestId(`creation-step-${idx}`);
+      expect(card).toHaveAttribute("data-step-role", "reader");
+      expect(card).toHaveClass("creation-step--reader", "is-collapsed");
+      expect(screen.queryByTestId(`creation-reader-body-${idx}`)).toBeNull();
+    }
+    expect(screen.getByTestId("creation-step-4")).toHaveClass("creation-step--reader-input");
+    expect(screen.getByTestId("creation-reader-toggle-4")).toHaveTextContent("◇ 阅读员派单");
+    expect(screen.getByTestId("creation-reader-toggle-4")).not.toHaveTextContent("agy");
+    // 派单内嵌的输出模板不会被误判为结论
+    expect(screen.getByTestId("creation-reader-toggle-4")).toHaveTextContent(
+      "请以零仓库背景的外部读者视角审读以下汇报正文：",
+    );
+    expect(screen.getByTestId("creation-reader-toggle-5")).toHaveTextContent(
+      "◎ 空白阅读员 (gemini-4-carbon-high)",
+    );
+    expect(screen.getByTestId("creation-reader-toggle-5")).not.toHaveTextContent("agy");
+    expect(screen.getByTestId("creation-reader-toggle-5")).toHaveTextContent(
+      "阅读结论：打回重写 · [R1] 图 1 百分比未标明分子分母",
+    );
+    expect(screen.getByTestId("creation-reader-toggle-6")).toHaveTextContent(
+      "◎ 空白阅读员 (gemini-4-neon-xhigh)",
+    );
+    expect(screen.getByTestId("creation-reader-toggle-6")).toHaveTextContent("阅读结论：通过");
+
+    // 4) 单条展开阅读员记录，不影响其他阅读员或研究员卡片
+    fireEvent.click(screen.getByTestId("creation-reader-toggle-5"));
+    expect(screen.getByTestId("creation-reader-body-5")).toHaveTextContent(
+      "阅读员第一席位审读详情。",
+    );
+    expect(screen.queryByTestId("creation-reader-body-4")).toBeNull();
+    expect(screen.queryByTestId("creation-researcher-body-3")).toBeNull();
+
+    // 5) 批量展开全部阅读员记录时，专职研究员记录保持折叠互不干扰
+    const readerBulkBtn = screen.getByTestId("creation-reader-bulk-toggle");
+    const researcherBulkBtn = screen.getByTestId("creation-researcher-bulk-toggle");
+    expect(readerBulkBtn).toHaveTextContent("展开全部阅读员记录（3）");
+    fireEvent.click(readerBulkBtn);
+    expect(readerBulkBtn).toHaveAttribute("aria-pressed", "true");
+    expect(readerBulkBtn).toHaveTextContent("收起全部阅读员记录（3）");
+    expect(screen.getByTestId("creation-reader-body-4")).toHaveTextContent(
+      "派单全文仅在展开后可见。",
+    );
+    expect(screen.getByTestId("creation-reader-body-6")).toHaveTextContent(
+      "阅读员第二席位复审通过详情。",
+    );
+    expect(researcherBulkBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("creation-researcher-body-3")).toBeNull();
+
+    // 再次点击收起全部阅读员记录
+    fireEvent.click(readerBulkBtn);
+    expect(readerBulkBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("creation-reader-body-4")).toBeNull();
+    expect(screen.queryByTestId("creation-reader-body-5")).toBeNull();
+    expect(screen.queryByTestId("creation-reader-body-6")).toBeNull();
   });
 });

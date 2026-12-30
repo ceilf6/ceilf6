@@ -3230,9 +3230,12 @@ def cmd_attach(args: argparse.Namespace) -> int:
     item = next((s for s in cfg.get("sessions") or [] if s.get("slug") == slug), None)
     if item is None:
         raise SystemExit(f"Page {slug!r} is not configured. Use `add` first.")
-    attach(item, args.source_tool, args.source_id.strip(), cfg_path)
+    raw_role = getattr(args, "role", None)
+    attach(item, args.source_tool, args.source_id.strip(), cfg_path, role=raw_role)
     write_config(cfg_path, cfg)
-    print(f"Attached {args.source_tool}:{args.source_id.strip()} to {slug!r}")
+    effective_role = raw_role or "researcher"
+    role_suffix = f" (role={effective_role})" if effective_role != "researcher" else ""
+    print(f"Attached {args.source_tool}:{args.source_id.strip()}{role_suffix} to {slug!r}")
     return 0
 
 
@@ -3268,7 +3271,12 @@ def cmd_status(args: argparse.Namespace) -> int:
             {
                 "slug": slug,
                 "source": f"{st_tool}:{st_id}",
-                "attached": [f"{s['tool']}:{s['id']}" for s in item.get("sources") or []],
+                "attached": [
+                    f"{s['tool']}:{s['id']} ({s['role']})"
+                    if s.get("role") and s.get("role") != "researcher"
+                    else f"{s['tool']}:{s['id']}"
+                    for s in item.get("sources") or []
+                ],
                 "enabled": item.get("enabled", True) is not False,
                 "ackStepIndex": st.get("ack_step_index", -1),
                 "openCount": len(st.get("open_step_indices") or []),
@@ -3480,6 +3488,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_att.add_argument("--slug", required=True)
     p_att.add_argument("--source-tool", required=True)
     p_att.add_argument("--source-id", required=True)
+    p_att.add_argument(
+        "--role",
+        choices=("researcher", "reader"),
+        default=None,
+        help="Role label for the attached session (default: researcher)",
+    )
     p_att.set_defaults(func=cmd_attach)
 
     p_st = sub.add_parser("status", help="Inspect per-session sync cursor & pending gaps")
