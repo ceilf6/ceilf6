@@ -1477,3 +1477,36 @@ class RemoteInputAndScopedPasscodeTests(TestCase):
         self.assertEqual(d_u["accessScope"], "read")
         self.assertFalse(d_u["canInput"])
 
+        # 5) Brand-new provision-viewer (default read-only & --read-only-input) purges orphan Scope with active write key
+        for idx, extra_args in enumerate(((), ("--read-only-input",))):
+            u_orph = self._make_user(f"orphan-key-{idx}@example.com")
+            SyncedSessionAccessScope.objects.create(
+                session=self.session,
+                user=u_orph,
+                can_write_permanent=False,
+                redeemed_passcode_key_id=self.write_pc.key_id,
+                redeemed_passcode_version=self.write_pc.version,
+            )
+            call_command(
+                "creation_admin",
+                "provision-viewer",
+                "--email",
+                u_orph.email,
+                "--grant-slug",
+                self.session.slug,
+                "--grant-only",
+                *extra_args,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            c_orph = Client()
+            c_orph.force_login(u_orph)
+            d_orph = c_orph.get(f"/api/creation/sessions/{self.session.slug}/").json()["session"]
+            self.assertTrue(d_orph["unlocked"])
+            self.assertEqual(d_orph["accessScope"], "read")
+            self.assertFalse(d_orph["canInput"])
+            rem_scope = SyncedSessionAccessScope.objects.filter(
+                session=self.session, user=u_orph
+            ).first()
+            self.assertTrue(rem_scope is None or rem_scope.redeemed_passcode_key_id == "")
+

@@ -839,6 +839,14 @@ class Command(BaseCommand):
                     user=user_res.user,
                     defaults=defaults,
                 )
+                if access_created:
+                    # Brand-new access grant must purge any orphaned Scope row
+                    # (including stale can_write_permanent or redeemed_passcode_*)
+                    # across default read-only, --read-only-input, and --allow-input paths.
+                    SyncedSessionAccessScope.objects.filter(
+                        session=sess,
+                        user=user_res.user,
+                    ).delete()
                 if allow_input:
                     SyncedSessionAccessScope.objects.update_or_create(
                         session=sess,
@@ -868,9 +876,9 @@ class Command(BaseCommand):
                             now=now,
                             actor_user_id=user_res.user.pk,
                         )
-                elif access_created or not was_permanent:
-                    # Upgrading from non-permanent (or creating fresh access) without --allow-input
-                    # must never silently activate a stale can_write_permanent=True row.
+                elif not was_permanent:
+                    # Upgrading an existing non-permanent row without --allow-input
+                    # must never silently activate a stale can_write_permanent=True flag.
                     SyncedSessionAccessScope.objects.filter(
                         session=sess,
                         user=user_res.user,
