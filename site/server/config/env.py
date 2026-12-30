@@ -86,6 +86,8 @@ class RuntimeSettings:
     tokensig_feishu_verification_tokens: tuple[str, ...]
     creation_enabled: bool
     creation_disable_file: Path | None
+    creation_input_enabled: bool
+    creation_input_disable_file: Path | None
     comment_images_enabled: bool
     comment_images_disable_file: Path | None
     allow_guest_comment_images: bool
@@ -462,6 +464,27 @@ def resolve_runtime_settings(
     else:
         creation_disable_file = None
 
+    creation_input_enabled = parse_env_bool(
+        environ, "CREATION_INPUT_ENABLED", default=True
+    )
+    raw_creation_input_disable_file = environ.get(
+        "CREATION_INPUT_DISABLE_FILE", ""
+    ).strip()
+    if raw_creation_input_disable_file:
+        creation_input_disable_file: Path | None = _resolve_path(
+            base_dir,
+            raw_creation_input_disable_file,
+            Path(".creation-input-disabled"),
+        )
+    elif base_dir.parent.parent.name == "releases":
+        creation_input_disable_file = (
+            base_dir.parent.parent.parent
+            / "shared"
+            / ".creation-input-disabled"
+        )
+    else:
+        creation_input_disable_file = None
+
     comment_images_enabled = parse_env_bool(
         environ, "COMMENT_IMAGES_ENABLED", default=True
     )
@@ -525,6 +548,8 @@ def resolve_runtime_settings(
         tokensig_feishu_verification_tokens=tokensig_feishu_verification_tokens,
         creation_enabled=creation_enabled,
         creation_disable_file=creation_disable_file,
+        creation_input_enabled=creation_input_enabled,
+        creation_input_disable_file=creation_input_disable_file,
         comment_images_enabled=comment_images_enabled,
         comment_images_disable_file=comment_images_disable_file,
         allow_guest_comment_images=allow_guest_comment_images,

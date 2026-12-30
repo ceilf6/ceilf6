@@ -44,6 +44,8 @@ TOKENSIG_ROTATE_RATE_LIMITS = ((5, 3600),)
 TOKENSIG_DELETE_DEVICE_RATE_LIMITS = ((30, 60),)
 CREATION_ENABLED = _RUNTIME.creation_enabled
 CREATION_DISABLE_FILE = _RUNTIME.creation_disable_file
+CREATION_INPUT_ENABLED = _RUNTIME.creation_input_enabled
+CREATION_INPUT_DISABLE_FILE = _RUNTIME.creation_input_disable_file
 CREATION_HEARTBEAT_STALE_SECONDS = 180
 CREATION_UNLOCK_RATE_LIMITS = {
     "ip_slug": ((10, 900),),
@@ -52,6 +54,14 @@ CREATION_UNLOCK_RATE_LIMITS = {
 CREATION_SYNC_RATE_LIMITS = {
     "ip": ((360, 60),),
     "token": ((300, 60),),
+}
+CREATION_INPUT_RATE_LIMITS = {
+    "actor": ((10, 60), (60, 3600)),
+    "ip": ((20, 60), (120, 3600)),
+}
+CREATION_SYNC_INPUT_RATE_LIMITS = {
+    "ip": ((1200, 60),),
+    "token": ((900, 60),),
 }
 CREATION_RANDOM_WRITE_RATE_LIMITS = {
     "user": ((120, 60),),

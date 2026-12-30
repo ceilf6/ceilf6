@@ -12,6 +12,8 @@ from creation.random_sparks import (
 )
 from creation.views import (
     session_detail_view,
+    session_input_cancel_view,
+    session_inputs_view,
     session_report_meta_view,
     session_report_view,
     session_steps_view,
@@ -19,6 +21,8 @@ from creation.views import (
     sessions_list_view,
     sync_cursor_view,
     sync_ingest_view,
+    sync_inputs_claim_view,
+    sync_inputs_heartbeat_view,
 )
 
 urlpatterns = [
@@ -35,6 +39,16 @@ urlpatterns = [
         name="creation-session-unlock",
     ),
     path(
+        "sessions/<str:slug>/inputs/",
+        session_inputs_view,
+        name="creation-session-inputs",
+    ),
+    path(
+        "sessions/<str:slug>/inputs/<str:input_id>/cancel/",
+        session_input_cancel_view,
+        name="creation-session-input-cancel",
+    ),
+    path(
         "sessions/<str:slug>/report/",
         session_report_view,
         name="creation-session-report",
@@ -46,6 +60,16 @@ urlpatterns = [
     ),
     path("sync/cursor/", sync_cursor_view, name="creation-sync-cursor"),
     path("sync/", sync_ingest_view, name="creation-sync"),
+    path(
+        "sync/inputs/claim/",
+        sync_inputs_claim_view,
+        name="creation-sync-inputs-claim",
+    ),
+    path(
+        "sync/inputs/heartbeat/",
+        sync_inputs_heartbeat_view,
+        name="creation-sync-inputs-heartbeat",
+    ),
     path("random/state/", random_state_view, name="creation-random-state"),
     path(
         "random/records/save/",
