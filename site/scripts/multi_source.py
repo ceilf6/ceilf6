@@ -12,6 +12,8 @@ import re
 from bisect import bisect_left
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
+import time
 
 import agy_session_sync as sync
 
@@ -37,6 +39,14 @@ def normalize_attached_role(role=None):
     raise ValueError(
         f'Unsupported attached role {role!r}. Choose from: {", ".join(VALID_ATTACHED_ROLES)}.'
     )
+
+
+def safe_attached_role(role=None):
+    try:
+        return normalize_attached_role(role)
+    except ValueError as exc:
+        print(f'[agy-sync] {exc} Falling back to researcher.', file=sys.stderr)
+        return 'researcher'
 
 
 def format_model_label(tool_label, model='', *, attached=False, role='researcher'):
@@ -83,11 +93,15 @@ def scrub(text):
 class LogSource:
     """Incremental reader of append-only JSONL log file(s). Never writes to them."""
 
+    LOCATE_CACHE_TTL_SEC = 30.0
+
     def __init__(self, session_id, *, attached=False, role='researcher'):
         self.id = session_id
         self.attached = bool(attached)
         self.role = normalize_attached_role(role)
         self.path = None
+        self._located_paths = []
+        self._located_at = None
         self.reset()
 
     def reset(self):
@@ -143,11 +157,25 @@ class LogSource:
         self.cursors[path] = dict(offset=self.offset, inode=self.inode, tail=self.tail, model=self.model)
         return True
 
-    def read(self):
+    def _discover_paths(self):
+        now = time.monotonic()
+        if (
+            self._located_paths
+            and self._located_at is not None
+            and (now - self._located_at) < self.LOCATE_CACHE_TTL_SEC
+            and all(p.is_file() for p in self._located_paths)
+        ):
+            return list(self._located_paths)
         paths = self.locate_all(self.id)
         if not paths:
             one = self.locate(self.id)
             paths = [one] if one is not None and one.is_file() else []
+        self._located_paths = list(paths)
+        self._located_at = now
+        return paths
+
+    def read(self):
+        paths = self._discover_paths()
         if not paths:
             return self.rows
         self.path = paths[-1]
@@ -190,10 +218,17 @@ class LogSource:
 
 class CodexSource(LogSource):
     label = 'Codex'
-    patterns = ('.codex/sessions/**/rollout-*{id}.jsonl',
-                '.codex/sessions/**/rollout-*{id}_*.jsonl',
-                '.codex/archived_sessions/rollout-*{id}.jsonl',
-                '.codex/archived_sessions/rollout-*{id}_*.jsonl')
+    patterns = ('.codex/sessions/**/rollout-*{id}*.jsonl',
+                '.codex/archived_sessions/rollout-*{id}*.jsonl')
+
+    @classmethod
+    def locate_all(cls, session_id):
+        exact_suffix = f'-{session_id}.jsonl'
+        seg_marker = f'-{session_id}_'
+        return [
+            p for p in super().locate_all(session_id)
+            if p.name.endswith(exact_suffix) or (seg_marker in p.name and p.name.endswith('.jsonl'))
+        ]
 
     def consume(self, event):
         a = event.get('payload') or {}
@@ -408,7 +443,7 @@ class MultiSourceAdapter(sync.AgyTranscriptAdapter):
             SOURCES[s['tool']](
                 s['id'],
                 attached=((s['tool'], s['id']) != owner),
-                role=(normalize_attached_role(s.get('role')) if (s['tool'], s['id']) != owner else 'researcher'),
+                role=(safe_attached_role(s.get('role')) if (s['tool'], s['id']) != owner else 'researcher'),
             )
             for s in cfg['sources']
         ]
@@ -455,12 +490,13 @@ class MultiSourceAdapter(sync.AgyTranscriptAdapter):
         return result
 
 
-def attach(item, tool, session_id, config_path, *, role='researcher'):
+def attach(item, tool, session_id, config_path, *, role=None):
     """Add one session to a config item in place (or upgrade an attached source's role)."""
     if tool not in SOURCES:
         raise SystemExit(f'Unsupported source tool {tool!r}. Choose from: {", ".join(SOURCES)}.')
     if not re.fullmatch(r'[0-9A-Za-z_-]+', session_id):
         raise SystemExit('Invalid session id.')
+    explicit_role = role is not None and str(role).strip() != ''
     try:
         norm_role = normalize_attached_role(role)
     except ValueError as exc:
@@ -475,8 +511,8 @@ def attach(item, tool, session_id, config_path, *, role='researcher'):
 
     existing = next((s for s in sources if s.get('tool') == tool and s.get('id') == session_id), None)
     if existing is not None:
-        existing_role = normalize_attached_role(existing.get('role'))
-        if existing_role == norm_role:
+        existing_role = safe_attached_role(existing.get('role'))
+        if not explicit_role or existing_role == norm_role:
             raise SystemExit(f'{tool}:{session_id} is already on this page.')
         if norm_role == 'reader':
             existing['role'] = 'reader'

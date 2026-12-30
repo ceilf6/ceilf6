@@ -351,9 +351,15 @@ class TestPage(Home):
         self.assertEqual(self.net.rows[6]['modelName'], '研究员 · Codex')
         self.assertEqual(self.net.rows[7]['modelName'], '研究员 · Codex · gpt-6.3-astra')
 
-        # Duplicate attach with same role still raises SystemExit
+        # Duplicate attach with same role (or omitted --role on an existing reader) raises SystemExit without downgrading
         with self.assertRaises(SystemExit):
             self.cli('attach', 'agy', 'rdr_1', extra=('--role', 'reader'))
+        with self.assertRaises(SystemExit):
+            self.cli('attach', 'agy', 'rdr_1')
+        self.assertEqual(
+            json.loads(self.config.read_text())['sessions'][0]['sources'][1],
+            {'tool': 'agy', 'id': 'rdr_1', 'role': 'reader'},
+        )
         with self.assertRaises(SystemExit):
             self.cli('attach', 'agy', 'hub', extra=('--role', 'reader'))
 
@@ -382,6 +388,13 @@ class TestPage(Home):
             status_items[0]['attached'],
             ['agy:res_a', 'agy:rdr_1 (reader)', 'codex:rdr_2 (reader)'],
         )
+
+        # Hand-edited unknown role falls back to researcher without crashing daemon reload
+        bad_cfg = json.loads(self.config.read_text())
+        bad_cfg['sessions'][0]['sources'][0]['role'] = 'unknown_typo'
+        self.config.write_text(json.dumps(bad_cfg))
+        with mock.patch('sys.stderr', io.StringIO()):
+            self.assertEqual(self.tick()['status'], 'ok')
 
 
 class TestVisibility(Home):

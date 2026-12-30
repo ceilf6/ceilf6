@@ -839,6 +839,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .creation-step--reader,
   .creation-step--researcher,
   .creation-step-toggle-btn {
     transition: none;

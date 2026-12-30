@@ -37,7 +37,7 @@
 
 ## 外部意见
 
-- 待跨厂商独立代码评审（`review-board` `--code` 模式）核验后补充。
+- 跨厂商独立代码评审（`review-board` PR #230 Round 01，`claude` + `dsh`，2026-12-30）：指出 ① 省略 `--role` 重复执行 `attach` 不应将已有 `reader` 静默降级为 `researcher`（仅显式传 `--role` 且角色变化时原地切换），② `LogSource` 多分段日志发现应缓存路径并合并递归 glob 以避免每轮询全量扫目录，③ `MultiSourceAdapter` 对手改配置中的未知 `role` 应告警回退而非中断守护进程热加载，④ `prefers-reduced-motion` 媒体查询须同步覆盖 `.creation-step--reader`；已全部采纳修正。
 
 ## 后果与运维入口
 
