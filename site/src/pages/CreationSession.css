@@ -272,6 +272,17 @@
   color: var(--role-researcher-fg);
 }
 
+.creation-role-legend-item--reader {
+  color: var(--role-reader-fg);
+}
+
+.creation-role-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* 后台运行任务抽屉 */
 .creation-tasks-drawer {
   border-bottom: 1px solid rgba(var(--accent-gold-pale-rgb), 0.16);
@@ -440,19 +451,38 @@
 }
 
 .creation-step--researcher {
+  --step-peer-fg: var(--role-researcher-fg);
+  --step-peer-bg: var(--role-researcher-bg);
+  --step-peer-hover-bg: var(--role-researcher-hover-bg);
+  --step-peer-border: var(--role-researcher-border);
+  --step-peer-hover-border: var(--role-researcher-hover-border);
+}
+
+.creation-step--reader {
+  --step-peer-fg: var(--role-reader-fg);
+  --step-peer-bg: var(--role-reader-bg);
+  --step-peer-hover-bg: var(--role-reader-hover-bg);
+  --step-peer-border: var(--role-reader-border);
+  --step-peer-hover-border: var(--role-reader-hover-border);
+}
+
+.creation-step--reader,
+.creation-step--researcher {
   padding: 0;
   gap: 0;
-  background: var(--role-researcher-bg);
-  border-color: var(--role-researcher-border);
-  border-left: 3px solid var(--role-researcher-border);
+  background: var(--step-peer-bg);
+  border-color: var(--step-peer-border);
+  border-left: 3px solid var(--step-peer-border);
   overflow: hidden;
   transition: border-color 0.18s ease;
 }
 
+.creation-step--reader:hover,
 .creation-step--researcher:hover {
-  border-color: var(--role-researcher-hover-border);
+  border-color: var(--step-peer-hover-border);
 }
 
+.creation-step--reader-input,
 .creation-step--researcher-input {
   border-left-style: dashed;
 }
@@ -467,7 +497,7 @@
   padding: 9px 14px;
   border: none;
   background: transparent;
-  color: var(--role-researcher-fg);
+  color: var(--step-peer-fg);
   font-family: "Azeret Mono", "Noto Sans SC", monospace;
   font-size: 0.75rem;
   display: flex;
@@ -483,11 +513,11 @@
 
 .creation-step-toggle-btn:hover,
 .creation-step-toggle-btn:focus-visible {
-  background: var(--role-researcher-hover-bg);
+  background: var(--step-peer-hover-bg);
 }
 
 .creation-step-toggle-btn:focus-visible {
-  outline: 2px solid var(--role-researcher-fg);
+  outline: 2px solid var(--step-peer-fg);
   outline-offset: -2px;
 }
 
@@ -500,9 +530,10 @@
   max-width: 38%;
   overflow: hidden;
   font-weight: 600;
-  color: var(--role-researcher-fg);
+  color: var(--step-peer-fg);
 }
 
+.creation-step--reader.is-expanded .creation-step-toggle-lead,
 .creation-step--researcher.is-expanded .creation-step-toggle-lead {
   max-width: none;
 }
@@ -544,15 +575,18 @@
 }
 
 /* 完整轨迹模式元信息含步号与 Token 统计，折叠头提前切换双行以保留摘要与展开提示完整可见 */
+.creation-step--reader.creation-step--full .creation-step-toggle-btn,
 .creation-step--researcher.creation-step--full .creation-step-toggle-btn {
   flex-wrap: wrap;
 }
 
+.creation-step--reader.creation-step--full .creation-step-toggle-lead,
 .creation-step--researcher.creation-step--full .creation-step-toggle-lead {
   flex: 1 1 200px;
   max-width: none;
 }
 
+.creation-step--reader.creation-step--full .creation-step-summary,
 .creation-step--researcher.creation-step--full .creation-step-summary {
   flex: 1 1 100%;
   order: 3;
@@ -563,14 +597,14 @@
   border-radius: 999px;
   font-size: 0.7rem;
   font-weight: 600;
-  color: var(--role-researcher-fg);
-  background: var(--role-researcher-bg);
-  border: 1px solid var(--role-researcher-border);
+  color: var(--step-peer-fg);
+  background: var(--step-peer-bg);
+  border: 1px solid var(--step-peer-border);
 }
 
 .creation-step-researcher-body {
   padding: 12px 16px 14px;
-  border-top: 1px solid var(--role-researcher-border);
+  border-top: 1px solid var(--step-peer-border);
   display: flex;
   flex-direction: column;
   gap: 10px;

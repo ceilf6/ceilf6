@@ -46,13 +46,25 @@ const MAINT_BACKOFF_STEPS_MS = [15_000, 30_000, 60_000] as const;
 const MAX_REVISION_PAGES_PER_POLL = 5;
 const RESEARCHER_MODEL_PREFIX = "研究员";
 const RESEARCHER_MODEL_PREFIX_WITH_SEP = "研究员 · ";
+const READER_MODEL_PREFIX = "阅读员";
+const READER_MODEL_PREFIX_WITH_SEP = "阅读员 · ";
 const LEGACY_ATTACHED_MODEL_RE = /^(Codex|Claude|mcode|agy)(?:\s*·\s*(.*))?$/i;
 const CLI_TOOL_PREFIX_RE = /^(?:Codex|Claude|mcode|agy)(?:\s*·\s*|$)/i;
 const SUMMARY_MAX_CHARS = 96;
 
+export type CollapsiblePeerRole = "researcher" | "reader";
+
 interface StashedRevisionEntry {
   generation: string;
   step: SyncedStep;
+}
+
+export function isReaderStep(step: SyncedStep): boolean {
+  const model = step.modelName.trim();
+  return (
+    model === READER_MODEL_PREFIX ||
+    model.startsWith(READER_MODEL_PREFIX_WITH_SEP)
+  );
 }
 
 function isLegacyResearcherDispatchPrompt(step: SyncedStep): boolean {
@@ -82,6 +94,7 @@ function isLegacyResearcherDispatchPrompt(step: SyncedStep): boolean {
 }
 
 export function isResearcherStep(step: SyncedStep, sourceTool: string): boolean {
+  if (isReaderStep(step)) return false;
   const model = step.modelName.trim();
   if (model) {
     if (
@@ -103,16 +116,35 @@ export function isResearcherStep(step: SyncedStep, sourceTool: string): boolean 
   return isLegacyResearcherDispatchPrompt(step);
 }
 
-/** 剥离协议内的研究员与具体 CLI 工具前缀，仅保留用于展示的模型标识（遵循 ADR-0002 去工具品牌化） */
-export function extractResearcherDisplayModel(step: SyncedStep): string {
+export function resolveCollapsiblePeerRole(
+  step: SyncedStep,
+  sourceTool: string,
+): CollapsiblePeerRole | null {
+  if (isReaderStep(step)) return "reader";
+  if (isResearcherStep(step, sourceTool)) return "researcher";
+  return null;
+}
+
+/** 剥离协议内的研究员/阅读员与具体 CLI 工具前缀，仅保留用于展示的模型标识（遵循 ADR-0002 去工具品牌化） */
+export function extractPeerDisplayModel(step: SyncedStep): string {
   let raw = step.modelName.trim();
-  if (!raw || raw === RESEARCHER_MODEL_PREFIX) return "";
+  if (
+    !raw ||
+    raw === RESEARCHER_MODEL_PREFIX ||
+    raw === READER_MODEL_PREFIX
+  ) {
+    return "";
+  }
   if (raw.startsWith(RESEARCHER_MODEL_PREFIX_WITH_SEP)) {
     raw = raw.slice(RESEARCHER_MODEL_PREFIX_WITH_SEP.length).trim();
+  } else if (raw.startsWith(READER_MODEL_PREFIX_WITH_SEP)) {
+    raw = raw.slice(READER_MODEL_PREFIX_WITH_SEP.length).trim();
   }
   raw = raw.replace(CLI_TOOL_PREFIX_RE, "").trim();
   return raw;
 }
+
+export const extractResearcherDisplayModel = extractPeerDisplayModel;
 
 function truncateSummary(text: string, maxChars = SUMMARY_MAX_CHARS): string {
   const normalized = text.replace(/\s+/g, " ").trim();
@@ -237,13 +269,15 @@ export function extractResearcherSummary(
       return structuredSummary;
     }
 
-    // 2) Markdown 评审结论头（## 结论: 通过 | 请求修改 | 需人工判断）
+    // 2) Markdown 评审/阅读把关结论头（## 阅读结论: 通过 | 打回重写 或 ## 结论: 通过 | 请求修改 | 需人工判断）
     for (const line of lines.slice(0, 12)) {
-      const verdictMatch = /^(?:#{1,6}\s*)?(?:\*\*)?结论(?:\*\*)?\s*[:：]\s*(.+)$/.exec(
-        line,
-      );
+      const verdictMatch =
+        /^(?:#{1,6}\s*)?(?:\*\*)?(阅读结论|把关结论|结论)(?:\*\*)?\s*[:：]\s*(.+)$/.exec(
+          line,
+        );
       if (!verdictMatch) continue;
-      const verdict = cleanInlineMarkdown(verdictMatch[1]);
+      const verdictLabel = verdictMatch[1];
+      const verdict = cleanInlineMarkdown(verdictMatch[2]);
       if (!verdict) continue;
       let detail = "";
       for (const candidate of lines) {
@@ -264,7 +298,9 @@ export function extractResearcherSummary(
           }
         }
       }
-      return truncateSummary(detail ? `结论：${verdict} · ${detail}` : `结论：${verdict}`);
+      return truncateSummary(
+        detail ? `${verdictLabel}：${verdict} · ${detail}` : `${verdictLabel}：${verdict}`,
+      );
     }
   }
 
@@ -298,10 +334,24 @@ function formatShortTime(iso: string | null): string {
 
 function formatStepRoleLabel(
   step: SyncedStep,
-  options: { isResearcher: boolean; hasResearcherSteps: boolean },
+  options: { peerRole: CollapsiblePeerRole | null; hasPeerSteps: boolean },
 ): string {
-  if (options.isResearcher) {
-    const model = extractResearcherDisplayModel(step);
+  if (options.peerRole === "reader") {
+    const model = extractPeerDisplayModel(step);
+    switch (step.kind) {
+      case "user":
+        return model ? `◇ 阅读员派单 (${model})` : "◇ 阅读员派单";
+      case "tool":
+        return model ? `⚙ 阅读员工具 (${model})` : "⚙ 阅读员工具";
+      case "system":
+        return model ? `◈ 阅读员事件 (${model})` : "◈ 阅读员事件";
+      case "assistant":
+      default:
+        return model ? `◎ 空白阅读员 (${model})` : "◎ 空白阅读员";
+    }
+  }
+  if (options.peerRole === "researcher") {
+    const model = extractPeerDisplayModel(step);
     switch (step.kind) {
       case "user":
         return model ? `◇ 研究员派单 (${model})` : "◇ 研究员派单";
@@ -323,7 +373,7 @@ function formatStepRoleLabel(
       return "◈ 系统事件";
     case "assistant":
     default:
-      if (options.hasResearcherSteps) {
+      if (options.hasPeerSteps) {
         return step.modelName
           ? `◆ 顶层中枢 (${step.modelName})`
           : "◆ 顶层中枢";
@@ -339,17 +389,17 @@ function resolveUrlViewMode(sp: URLSearchParams): CreationViewMode {
 function StepCard({
   step,
   viewMode,
-  isResearcher,
-  hasResearcherSteps,
-  researcherExpanded,
-  onToggleResearcher,
+  peerRole,
+  hasPeerSteps,
+  peerExpanded,
+  onTogglePeer,
 }: {
   step: SyncedStep;
   viewMode: CreationViewMode;
-  isResearcher: boolean;
-  hasResearcherSteps: boolean;
-  researcherExpanded: boolean;
-  onToggleResearcher: (stepIndex: number) => void;
+  peerRole: CollapsiblePeerRole | null;
+  hasPeerSteps: boolean;
+  peerExpanded: boolean;
+  onTogglePeer: (stepIndex: number, role: CollapsiblePeerRole) => void;
 }) {
   const [thoughtOpen, setThoughtOpen] = useState(false);
   const [toolOutputOpen, setToolOutputOpen] = useState(step.kind !== "tool");
@@ -372,8 +422,8 @@ function StepCard({
       : "";
 
   const roleLabel = formatStepRoleLabel(step, {
-    isResearcher,
-    hasResearcherSteps,
+    peerRole,
+    hasPeerSteps,
   });
 
   const bodyNodes = (
@@ -437,38 +487,39 @@ function StepCard({
     </>
   );
 
-  if (isResearcher) {
-    const researcherVariant =
+  if (peerRole !== null) {
+    const peerBaseClass = `creation-step--${peerRole}`;
+    const peerVariant =
       step.kind === "user"
-        ? "creation-step--researcher-input"
+        ? `${peerBaseClass}-input`
         : step.kind === "assistant"
-          ? "creation-step--researcher-output"
-          : "creation-step--researcher-meta";
+          ? `${peerBaseClass}-output`
+          : `${peerBaseClass}-meta`;
     const summaryText = extractResearcherSummary(step, viewMode);
-    const bodyId = `creation-researcher-body-${step.stepIndex}`;
+    const bodyId = `creation-${peerRole}-body-${step.stepIndex}`;
 
     return (
       <article
-        className={`creation-step creation-step--researcher ${researcherVariant}${
+        className={`creation-step ${peerBaseClass} ${peerVariant}${
           isFullMode ? " creation-step--full" : ""
-        }${researcherExpanded ? " is-expanded" : " is-collapsed"}${
+        }${peerExpanded ? " is-expanded" : " is-collapsed"}${
           step.status === "error" ? " creation-step--error" : ""
         }`}
         data-testid={`creation-step-${step.stepIndex}`}
         data-step-index={step.stepIndex}
-        data-step-role="researcher"
+        data-step-role={peerRole}
       >
         <button
           type="button"
           className="creation-step-toggle-btn"
-          aria-expanded={researcherExpanded}
+          aria-expanded={peerExpanded}
           aria-controls={bodyId}
-          data-testid={`creation-researcher-toggle-${step.stepIndex}`}
-          onClick={() => onToggleResearcher(step.stepIndex)}
+          data-testid={`creation-${peerRole}-toggle-${step.stepIndex}`}
+          onClick={() => onTogglePeer(step.stepIndex, peerRole)}
         >
           <span className="creation-step-toggle-lead">
             <span className="creation-step-toggle-chevron" aria-hidden="true">
-              {researcherExpanded ? "▾" : "▸"}
+              {peerExpanded ? "▾" : "▸"}
             </span>
             <span className="creation-step-toggle-role">{roleLabel}</span>
             {step.status === "running" && (
@@ -478,22 +529,22 @@ function StepCard({
               <span className="creation-step-error-tag">异常</span>
             )}
           </span>
-          {!researcherExpanded && (
+          {!peerExpanded && (
             <span className="creation-step-summary">{summaryText}</span>
           )}
           <span className="creation-step-toggle-meta">
             {rightMetaText && <span>{rightMetaText}</span>}
             <span className="creation-step-toggle-hint">
-              {researcherExpanded ? "收起" : "展开"}
+              {peerExpanded ? "收起" : "展开"}
             </span>
           </span>
         </button>
 
-        {researcherExpanded && (
+        {peerExpanded && (
           <div
             id={bodyId}
             className="creation-step-researcher-body"
-            data-testid={`creation-researcher-body-${step.stepIndex}`}
+            data-testid={`creation-${peerRole}-body-${step.stepIndex}`}
           >
             {bodyNodes}
           </div>
@@ -502,7 +553,7 @@ function StepCard({
     );
   }
 
-  const isHubAssistant = hasResearcherSteps && step.kind === "assistant";
+  const isHubAssistant = hasPeerSteps && step.kind === "assistant";
   const stepRoleAttr =
     step.kind === "user"
       ? "user"
@@ -570,8 +621,13 @@ export default function CreationSession() {
   const [unlocking, setUnlocking] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(true);
   const [autoFollow, setAutoFollow] = useState(true);
-  const [researchersDefaultOpen, setResearchersDefaultOpen] = useState(false);
-  const [researcherOpenOverrides, setResearcherOpenOverrides] = useState<
+  const [peerDefaultOpen, setPeerDefaultOpen] = useState<
+    Record<CollapsiblePeerRole, boolean>
+  >({
+    researcher: false,
+    reader: false,
+  });
+  const [peerOpenOverrides, setPeerOpenOverrides] = useState<
     ReadonlyMap<number, boolean>
   >(() => new Map());
   const [initialScrollSeq, setInitialScrollSeq] = useState(0);
@@ -664,8 +720,8 @@ export default function CreationSession() {
     setNextBeforeStepIndex(null);
     setLoadingHistoryMode(null);
     setUnlocking(false);
-    setResearchersDefaultOpen(false);
-    setResearcherOpenOverrides(new Map());
+    setPeerDefaultOpen({ researcher: false, reader: false });
+    setPeerOpenOverrides(new Map());
   }, [clearTimers]);
 
   useEffect(() => {
@@ -1592,39 +1648,62 @@ export default function CreationSession() {
 
   const sourceTool = unlockedSession?.sourceTool ?? "agy";
 
-  const researcherIndexSet = useMemo(() => {
-    const set = new Set<number>();
+  const peerRoleByIndex = useMemo(() => {
+    const map = new Map<number, CollapsiblePeerRole>();
     for (const step of orderedSteps) {
-      if (isResearcherStep(step, sourceTool)) {
-        set.add(step.stepIndex);
+      const role = resolveCollapsiblePeerRole(step, sourceTool);
+      if (role !== null) {
+        map.set(step.stepIndex, role);
       }
     }
-    return set;
+    return map;
   }, [orderedSteps, sourceTool]);
 
-  const researcherStepCount = researcherIndexSet.size;
-  const hasResearcherSteps = researcherStepCount > 0;
-
-  const expandedResearcherCount = useMemo(() => {
-    let count = 0;
-    for (const idx of researcherIndexSet) {
-      if (researcherOpenOverrides.get(idx) ?? researchersDefaultOpen) {
-        count += 1;
+  const {
+    researcherStepCount,
+    readerStepCount,
+    expandedResearcherCount,
+    expandedReaderCount,
+  } = useMemo(() => {
+    let resTotal = 0;
+    let rdrTotal = 0;
+    let resExpanded = 0;
+    let rdrExpanded = 0;
+    for (const [idx, role] of peerRoleByIndex.entries()) {
+      const isOpen = peerOpenOverrides.get(idx) ?? peerDefaultOpen[role];
+      if (role === "researcher") {
+        resTotal += 1;
+        if (isOpen) resExpanded += 1;
+      } else {
+        rdrTotal += 1;
+        if (isOpen) rdrExpanded += 1;
       }
     }
-    return count;
-  }, [researcherIndexSet, researcherOpenOverrides, researchersDefaultOpen]);
+    return {
+      researcherStepCount: resTotal,
+      readerStepCount: rdrTotal,
+      expandedResearcherCount: resExpanded,
+      expandedReaderCount: rdrExpanded,
+    };
+  }, [peerRoleByIndex, peerOpenOverrides, peerDefaultOpen]);
+
+  const hasResearcherSteps = researcherStepCount > 0;
+  const hasReaderSteps = readerStepCount > 0;
+  const hasPeerSteps = hasResearcherSteps || hasReaderSteps;
 
   const allResearchersExpanded =
     hasResearcherSteps && expandedResearcherCount === researcherStepCount;
+  const allReadersExpanded =
+    hasReaderSteps && expandedReaderCount === readerStepCount;
 
-  const handleToggleSingleResearcher = useCallback(
-    (stepIndex: number) => {
-      setResearcherOpenOverrides((prev) => {
+  const handleToggleSinglePeer = useCallback(
+    (stepIndex: number, role: CollapsiblePeerRole) => {
+      const roleDefault = peerDefaultOpen[role];
+      setPeerOpenOverrides((prev) => {
         const next = new Map(prev);
-        const current = prev.get(stepIndex) ?? researchersDefaultOpen;
+        const current = prev.get(stepIndex) ?? roleDefault;
         const target = !current;
-        if (target === researchersDefaultOpen) {
+        if (target === roleDefault) {
           next.delete(stepIndex);
         } else {
           next.set(stepIndex, target);
@@ -1632,14 +1711,26 @@ export default function CreationSession() {
         return next;
       });
     },
-    [researchersDefaultOpen],
+    [peerDefaultOpen],
   );
 
-  const handleToggleAllResearchers = useCallback(() => {
-    const nextOpen = !allResearchersExpanded;
-    setResearchersDefaultOpen(nextOpen);
-    setResearcherOpenOverrides(new Map());
-  }, [allResearchersExpanded]);
+  const handleToggleAllForRole = useCallback(
+    (role: CollapsiblePeerRole, currentlyAllExpanded: boolean) => {
+      const nextOpen = !currentlyAllExpanded;
+      setPeerDefaultOpen((prev) => ({ ...prev, [role]: nextOpen }));
+      setPeerOpenOverrides((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Map(prev);
+        for (const [idx, idxRole] of peerRoleByIndex.entries()) {
+          if (idxRole === role) {
+            next.delete(idx);
+          }
+        }
+        return next;
+      });
+    },
+    [peerRoleByIndex],
+  );
 
   const loginNextHref = `/accounts/login/?next=${encodeURIComponent(
     `/creation/online/${slug}`,
@@ -1839,7 +1930,7 @@ export default function CreationSession() {
                   </span>
                 </div>
 
-                {hasResearcherSteps && (
+                {hasPeerSteps && (
                   <div
                     className="creation-role-toolbar"
                     data-testid="creation-role-toolbar"
@@ -1853,32 +1944,74 @@ export default function CreationSession() {
                         <span className="creation-role-dot" aria-hidden="true" />
                         <span>顶层中枢</span>
                       </span>
-                      <span className="creation-role-legend-item creation-role-legend-item--researcher">
-                        <span className="creation-role-dot" aria-hidden="true" />
-                        <span>
-                          {hasMoreHistory
-                            ? `专职研究员（已加载 ${researcherStepCount} 条，默认折叠）`
-                            : `专职研究员（${researcherStepCount} 条，默认折叠）`}
+                      {hasResearcherSteps && (
+                        <span className="creation-role-legend-item creation-role-legend-item--researcher">
+                          <span className="creation-role-dot" aria-hidden="true" />
+                          <span>
+                            {hasMoreHistory
+                              ? `专职研究员（已加载 ${researcherStepCount} 条，默认折叠）`
+                              : `专职研究员（${researcherStepCount} 条，默认折叠）`}
+                          </span>
                         </span>
-                      </span>
+                      )}
+                      {hasReaderSteps && (
+                        <span className="creation-role-legend-item creation-role-legend-item--reader">
+                          <span className="creation-role-dot" aria-hidden="true" />
+                          <span>
+                            {hasMoreHistory
+                              ? `空白阅读员（已加载 ${readerStepCount} 条，默认折叠）`
+                              : `空白阅读员（${readerStepCount} 条，默认折叠）`}
+                          </span>
+                        </span>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      className={`creation-session-action-btn${
-                        allResearchersExpanded ? " is-active" : ""
-                      }`}
-                      aria-pressed={allResearchersExpanded}
-                      data-testid="creation-researcher-bulk-toggle"
-                      onClick={handleToggleAllResearchers}
-                    >
-                      {allResearchersExpanded
-                        ? hasMoreHistory
-                          ? `▾ 收起已加载研究员记录（${researcherStepCount}）`
-                          : `▾ 收起全部研究员记录（${researcherStepCount}）`
-                        : hasMoreHistory
-                          ? `▸ 展开已加载研究员记录（${researcherStepCount}）`
-                          : `▸ 展开全部研究员记录（${researcherStepCount}）`}
-                    </button>
+                    <div className="creation-role-actions">
+                      {hasResearcherSteps && (
+                        <button
+                          type="button"
+                          className={`creation-session-action-btn${
+                            allResearchersExpanded ? " is-active" : ""
+                          }`}
+                          aria-pressed={allResearchersExpanded}
+                          data-testid="creation-researcher-bulk-toggle"
+                          onClick={() =>
+                            handleToggleAllForRole(
+                              "researcher",
+                              allResearchersExpanded,
+                            )
+                          }
+                        >
+                          {allResearchersExpanded
+                            ? hasMoreHistory
+                              ? `▾ 收起已加载研究员记录（${researcherStepCount}）`
+                              : `▾ 收起全部研究员记录（${researcherStepCount}）`
+                            : hasMoreHistory
+                              ? `▸ 展开已加载研究员记录（${researcherStepCount}）`
+                              : `▸ 展开全部研究员记录（${researcherStepCount}）`}
+                        </button>
+                      )}
+                      {hasReaderSteps && (
+                        <button
+                          type="button"
+                          className={`creation-session-action-btn${
+                            allReadersExpanded ? " is-active" : ""
+                          }`}
+                          aria-pressed={allReadersExpanded}
+                          data-testid="creation-reader-bulk-toggle"
+                          onClick={() =>
+                            handleToggleAllForRole("reader", allReadersExpanded)
+                          }
+                        >
+                          {allReadersExpanded
+                            ? hasMoreHistory
+                              ? `▾ 收起已加载阅读员记录（${readerStepCount}）`
+                              : `▾ 收起全部阅读员记录（${readerStepCount}）`
+                            : hasMoreHistory
+                              ? `▸ 展开已加载阅读员记录（${readerStepCount}）`
+                              : `▸ 展开全部阅读员记录（${readerStepCount}）`}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
               </header>
@@ -1980,20 +2113,21 @@ export default function CreationSession() {
                   </div>
                 ) : (
                   orderedSteps.map((step) => {
-                    const isResearcher = researcherIndexSet.has(step.stepIndex);
-                    const researcherExpanded = isResearcher
-                      ? (researcherOpenOverrides.get(step.stepIndex) ??
-                        researchersDefaultOpen)
-                      : true;
+                    const peerRole = peerRoleByIndex.get(step.stepIndex) ?? null;
+                    const peerExpanded =
+                      peerRole !== null
+                        ? (peerOpenOverrides.get(step.stepIndex) ??
+                          peerDefaultOpen[peerRole])
+                        : true;
                     return (
                       <StepCard
                         key={step.stepIndex}
                         step={step}
                         viewMode={viewMode}
-                        isResearcher={isResearcher}
-                        hasResearcherSteps={hasResearcherSteps}
-                        researcherExpanded={researcherExpanded}
-                        onToggleResearcher={handleToggleSingleResearcher}
+                        peerRole={peerRole}
+                        hasPeerSteps={hasPeerSteps}
+                        peerExpanded={peerExpanded}
+                        onTogglePeer={handleToggleSinglePeer}
                       />
                     );
                   })

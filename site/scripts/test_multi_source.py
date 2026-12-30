@@ -113,10 +113,10 @@ class Home(unittest.TestCase):
         self.write(f'.minimax/v2/sessions/2026/12/24/06-07-00-000-session_{tok}/messages.jsonl',
                    dict(message_id=f'msg-{self.n}', turn_id='t1', message=msg))
 
-    def cli(self, cmd, tool, sid, slug='page'):
+    def cli(self, cmd, tool, sid, slug='page', extra=()):
         with mock.patch('builtins.print'):
             return sync.main([cmd, '--config', str(self.config), '--slug', slug,
-                              '--source-tool', tool, '--source-id', sid])
+                              '--source-tool', tool, '--source-id', sid, *extra])
 
     def tick(self):
         # A new daemon each time: every tick is also a restart.
@@ -306,6 +306,83 @@ class TestPage(Home):
         self.assertEqual(self.net.rows[3]['modelName'], '')
         self.assertEqual(self.net.rows[4]['modelName'], 'Claude · m')
 
+    def test_reader_role_labels_digest_stability_and_idempotent_role_upgrade(self):
+        # Verify researcher agy digest prefix stays 100% unchanged while reader gets its own prefix
+        sample_row = dict(kind='assistant', modelName='gemini-4-carbon-high', _rawDigest='abc123')
+        res_labeled = ms.label_agy(sample_row, attached=True)
+        reader_labeled = ms.label_agy(sample_row, attached=True, role='reader')
+        self.assertEqual(res_labeled['modelName'], '研究员 · agy · gemini-4-carbon-high')
+        self.assertEqual(res_labeled['_rawDigest'], 'researcher:agy:abc123')
+        self.assertEqual(reader_labeled['modelName'], '阅读员 · agy · gemini-4-carbon-high')
+        self.assertEqual(reader_labeled['_rawDigest'], 'reader:agy:abc123')
+
+        self.agy('hub', 0, 1, 'hub prompt', type_='USER_INPUT')
+        self.agy('hub', 1, 2, 'hub summary', type_='PLANNER_RESPONSE', model='gemini-4-carbon-high')
+        self.cli('add', 'agy', 'hub')
+        self.tick()
+
+        # Attach one researcher (default 2-key entry) and one reader (--role reader -> 3-key entry)
+        self.agy('res_a', 0, 3, 'researcher dispatch', type_='USER_INPUT')
+        self.agy('res_a', 1, 4, '## 结论: 通过', type_='PLANNER_RESPONSE', model='gemini-4-neon-xhigh')
+        self.agy('rdr_1', 0, 5, '请以外部读者视角审读阶段汇报草稿', type_='USER_INPUT')
+        self.agy('rdr_1', 1, 6, '## 阅读结论: 通过', type_='PLANNER_RESPONSE', model='gemini-4-carbon-high')
+        self.codex('rdr_2', 7, 'codex reader prompt', type_='UserMessage', model='gpt-6.3-astra')
+        self.codex('rdr_2', 8, '## 阅读结论: 打回重写', type_='AgentMessage', model='gpt-6.3-astra')
+
+        self.cli('attach', 'agy', 'res_a')
+        self.cli('attach', 'agy', 'rdr_1', extra=('--role', 'reader'))
+        self.cli('attach', 'codex', 'rdr_2')
+        cfg_data = json.loads(self.config.read_text())
+        page_item = cfg_data['sessions'][0]
+        self.assertEqual(
+            page_item['sources'],
+            [
+                {'tool': 'agy', 'id': 'res_a'},
+                {'tool': 'agy', 'id': 'rdr_1', 'role': 'reader'},
+                {'tool': 'codex', 'id': 'rdr_2'},
+            ],
+        )
+        self.tick()
+
+        self.assertEqual(self.net.rows[2]['modelName'], '研究员 · agy')
+        self.assertEqual(self.net.rows[3]['modelName'], '研究员 · agy · gemini-4-neon-xhigh')
+        self.assertEqual(self.net.rows[4]['modelName'], '阅读员 · agy')
+        self.assertEqual(self.net.rows[5]['modelName'], '阅读员 · agy · gemini-4-carbon-high')
+        self.assertEqual(self.net.rows[6]['modelName'], '研究员 · Codex')
+        self.assertEqual(self.net.rows[7]['modelName'], '研究员 · Codex · gpt-6.3-astra')
+
+        # Duplicate attach with same role still raises SystemExit
+        with self.assertRaises(SystemExit):
+            self.cli('attach', 'agy', 'rdr_1', extra=('--role', 'reader'))
+        with self.assertRaises(SystemExit):
+            self.cli('attach', 'agy', 'hub', extra=('--role', 'reader'))
+
+        # Idempotently upgrade existing source rdr_2 from default researcher to reader without moving slots
+        ledger_before = (self.home/'cfg/paired/page/slots.json').read_text()
+        self.cli('attach', 'codex', 'rdr_2', extra=('--role', 'reader'))
+        cfg_after = json.loads(self.config.read_text())
+        self.assertEqual(
+            cfg_after['sessions'][0]['sources'][2],
+            {'tool': 'codex', 'id': 'rdr_2', 'role': 'reader'},
+        )
+        self.net.patch_count = 0
+        self.tick()
+        self.assertEqual((self.home/'cfg/paired/page/slots.json').read_text(), ledger_before)
+        self.assertEqual(self.net.patch_count, 2)
+        self.assertEqual(self.net.rows[6]['modelName'], '阅读员 · Codex')
+        self.assertEqual(self.net.rows[7]['modelName'], '阅读员 · Codex · gpt-6.3-astra')
+
+        # Verify status output exposes reader role cleanly while keeping default researcher format unchanged
+        import io
+        buf = io.StringIO()
+        with mock.patch('sys.stdout', buf):
+            sync.main(['status', '--config', str(self.config), '--state-dir', str(self.home/'state')])
+        status_items = json.loads(buf.getvalue())
+        self.assertEqual(
+            status_items[0]['attached'],
+            ['agy:res_a', 'agy:rdr_1 (reader)', 'codex:rdr_2 (reader)'],
+        )
+
 
 class TestVisibility(Home):
     def test_codex(self):
@@ -355,6 +432,25 @@ class TestVisibility(Home):
         rows = list(ms.McodeSource('mvs_t').read().values())
         self.assertEqual([(r['kind'], r['contentMd'], r['modelName']) for r in rows],
                          [('user', 'hi [本地路径]', ''), ('assistant', 'final answer', 'mcode · MiniMax-M4')])
+
+    def test_codex_segmented_rollout_files(self):
+        sid = '01a2a6b5-seg'
+        self.codex(sid, 1, 'round 1 review', model='gpt-6.3-astra')
+        seg2 = f'.codex/sessions/2026/12/30/rollout-2026-12-30T00-22-46-{sid}_01a2c60b-extra.jsonl'
+        self.write(seg2, dict(type='session_meta', payload=dict(id=sid)))
+        self.write(seg2, dict(type='turn_context', payload=dict(model='gpt-6.3-astra')))
+        item2 = dict(type='AgentMessage', id='seg2-1', content=[dict(type='Text', text='round 5 review')])
+        self.write(seg2, dict(type='event_msg', timestamp=at(5),
+                              payload=dict(type='item_completed', thread_id=sid, item=item2)))
+        src = ms.CodexSource(sid, attached=True)
+        rows = list(src.read().values())
+        self.assertEqual(
+            [(r['kind'], r['contentMd'], r['modelName']) for r in rows],
+            [
+                ('assistant', 'round 1 review', '研究员 · Codex · gpt-6.3-astra'),
+                ('assistant', 'round 5 review', '研究员 · Codex · gpt-6.3-astra'),
+            ],
+        )
 
 
 class TestMerge(unittest.TestCase):

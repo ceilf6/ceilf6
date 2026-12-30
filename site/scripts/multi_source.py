@@ -19,10 +19,27 @@ SKIP_USER_PREFIXES = ('# AGENTS.md instructions', '<environment_context>', '<ski
                       '<permissions instructions>', '<turn_aborted>',
                       '<subagent_notification>', '<system-reminder>')
 RESEARCHER_PREFIX = '研究员'
+READER_PREFIX = '阅读员'
+VALID_ATTACHED_ROLES = ('researcher', 'reader')
+ROLE_PREFIXES = {
+    'researcher': RESEARCHER_PREFIX,
+    'reader': READER_PREFIX,
+}
 MAX_MODEL_NAME_LEN = 80
 
 
-def format_model_label(tool_label, model='', *, attached=False):
+def normalize_attached_role(role=None):
+    if role is None or role == '':
+        return 'researcher'
+    clean = str(role).strip().lower()
+    if clean in ROLE_PREFIXES:
+        return clean
+    raise ValueError(
+        f'Unsupported attached role {role!r}. Choose from: {", ".join(VALID_ATTACHED_ROLES)}.'
+    )
+
+
+def format_model_label(tool_label, model='', *, attached=False, role='researcher'):
     clean_tool = sync.strip_illegal_control_chars(
         str(tool_label or ''), allow_newlines=False
     ).strip()
@@ -33,7 +50,7 @@ def format_model_label(tool_label, model='', *, attached=False):
         clean_model = clean_model[len(clean_tool) + 3:].strip()
     parts = []
     if attached:
-        parts.append(RESEARCHER_PREFIX)
+        parts.append(ROLE_PREFIXES[normalize_attached_role(role)])
     if clean_tool:
         parts.append(clean_tool)
     if clean_model:
@@ -64,11 +81,12 @@ def scrub(text):
 
 
 class LogSource:
-    """Incremental reader of one append-only JSONL log. Never writes to it."""
+    """Incremental reader of append-only JSONL log file(s). Never writes to them."""
 
-    def __init__(self, session_id, *, attached=False):
+    def __init__(self, session_id, *, attached=False, role='researcher'):
         self.id = session_id
         self.attached = bool(attached)
+        self.role = normalize_attached_role(role)
         self.path = None
         self.reset()
 
@@ -77,29 +95,44 @@ class LogSource:
         self.inode = None
         self.tail = b''
         self.model = ''
+        self.cursors = {}
         self.rows = {}
 
     @classmethod
     def locate(cls, session_id):
-        for pattern in cls.patterns:
-            for path in Path.home().glob(pattern.format(id=session_id)):
-                return path
-        return None
+        all_paths = cls.locate_all(session_id)
+        return all_paths[0] if all_paths else None
 
-    def read(self):
-        if self.path is None or not self.path.is_file():
-            # Moved to an archive, or pruned by its tool. Allocated positions stay.
-            self.path = self.locate(self.id)
-            if self.path is None:
-                return self.rows
-        stat = self.path.stat()
-        with self.path.open('rb') as f:
-            f.seek(self.offset - len(self.tail))
-            if (self.inode != stat.st_ino or stat.st_size < self.offset
-                    or f.read(len(self.tail)) != self.tail):
-                self.reset()
-                f.seek(0)
-            self.inode = stat.st_ino
+    @classmethod
+    def locate_all(cls, session_id):
+        if not hasattr(cls, 'patterns'):
+            return []
+        seen = set()
+        found = []
+        for pattern in cls.patterns:
+            for path in sorted(Path.home().glob(pattern.format(id=session_id))):
+                if path not in seen and path.is_file():
+                    seen.add(path)
+                    found.append(path)
+        return found
+
+    def _read_single_path(self, path, carry_model=''):
+        cur = self.cursors.get(path) or dict(offset=0, inode=None, tail=b'', model=carry_model)
+        stat = path.stat()
+        needs_full_rescan = False
+        with path.open('rb') as f:
+            f.seek(max(0, cur['offset'] - len(cur['tail'])))
+            if (cur['inode'] is not None and (cur['inode'] != stat.st_ino or stat.st_size < cur['offset']
+                    or f.read(len(cur['tail'])) != cur['tail'])):
+                needs_full_rescan = True
+        if needs_full_rescan:
+            return False
+        self.offset = cur['offset']
+        self.inode = stat.st_ino
+        self.tail = cur['tail']
+        self.model = cur['model'] or carry_model
+        with path.open('rb') as f:
+            f.seek(self.offset)
             while True:
                 line = f.readline()
                 if not line.endswith(b'\n'):
@@ -107,6 +140,29 @@ class LogSource:
                 self.consume(json.loads(line))
                 self.offset = f.tell()
                 self.tail = (self.tail + line[-96:])[-96:]
+        self.cursors[path] = dict(offset=self.offset, inode=self.inode, tail=self.tail, model=self.model)
+        return True
+
+    def read(self):
+        paths = self.locate_all(self.id)
+        if not paths:
+            one = self.locate(self.id)
+            paths = [one] if one is not None and one.is_file() else []
+        if not paths:
+            return self.rows
+        self.path = paths[-1]
+        for stale in [p for p in self.cursors if p not in paths]:
+            del self.cursors[stale]
+        carry_model = ''
+        for p in paths:
+            if not self._read_single_path(p, carry_model=carry_model):
+                self.reset()
+                carry_model = ''
+                for p2 in paths:
+                    self._read_single_path(p2, carry_model=carry_model)
+                    carry_model = self.cursors[p2]['model'] or carry_model
+                return self.rows
+            carry_model = self.cursors[p]['model'] or carry_model
         return self.rows
 
     def emit(self, key, kind, text, when, model):
@@ -114,7 +170,10 @@ class LogSource:
             return
         if self.attached:
             model_name = format_model_label(
-                self.label, model if kind == 'assistant' else '', attached=True
+                self.label,
+                model if kind == 'assistant' else '',
+                attached=True,
+                role=self.role,
             )
         else:
             model_name = (
@@ -132,7 +191,9 @@ class LogSource:
 class CodexSource(LogSource):
     label = 'Codex'
     patterns = ('.codex/sessions/**/rollout-*{id}.jsonl',
-                '.codex/archived_sessions/rollout-*{id}.jsonl')
+                '.codex/sessions/**/rollout-*{id}_*.jsonl',
+                '.codex/archived_sessions/rollout-*{id}.jsonl',
+                '.codex/archived_sessions/rollout-*{id}_*.jsonl')
 
     def consume(self, event):
         a = event.get('payload') or {}
@@ -207,11 +268,18 @@ class McodeSource(LogSource):
     label = 'mcode'
 
     @classmethod
-    def locate(cls, session_id):
+    def locate_all(cls, session_id):
         token = base64.urlsafe_b64encode(session_id.encode()).decode().rstrip('=')
-        for path in Path.home().glob(f'.minimax/v2/sessions/*/*/*/*-session_{token}/messages.jsonl'):
-            return path
-        return None
+        return [
+            path
+            for path in sorted(Path.home().glob(f'.minimax/v2/sessions/*/*/*/*-session_{token}/messages.jsonl'))
+            if path.is_file()
+        ]
+
+    @classmethod
+    def locate(cls, session_id):
+        found = cls.locate_all(session_id)
+        return found[0] if found else None
 
     def consume(self, event):
         msg = event.get('message') or {}
@@ -245,11 +313,13 @@ class McodeSource(LogSource):
         self.emit('mcode:' + key, 'user', scrub(text), when, '')
 
 
-def label_agy(row, *, attached=False):
+def label_agy(row, *, attached=False, role='researcher'):
+    norm_role = normalize_attached_role(role)
     if attached:
         raw_model = row.get('modelName') if row['kind'] == 'assistant' else ''
-        label = format_model_label('agy', raw_model, attached=True)
-        return dict(row, modelName=label, _rawDigest='researcher:agy:' + row['_rawDigest'])
+        label = format_model_label('agy', raw_model, attached=True, role=norm_role)
+        digest_prefix = 'reader:agy:' if norm_role == 'reader' else 'researcher:agy:'
+        return dict(row, modelName=label, _rawDigest=digest_prefix + row['_rawDigest'])
     if row['kind'] != 'assistant':
         return row
     label = format_model_label('agy', row.get('modelName') or '', attached=False)
@@ -259,9 +329,10 @@ def label_agy(row, *, attached=False):
 class AgySource:
     """An additional agy session. Same collection scope as a page's own agy session."""
 
-    def __init__(self, session_id, *, attached=False):
+    def __init__(self, session_id, *, attached=False, role='researcher'):
         self.id = session_id
         self.attached = bool(attached)
+        self.role = normalize_attached_role(role)
         self.adapter = sync.AgyTranscriptAdapter()
         self.corrupt_seen = {}
         self.ignored = set()
@@ -277,8 +348,11 @@ class AgySource:
                                    corrupt_grace_sec=corrupt_grace_sec, now_sec=now_sec)
         self.corrupt_seen = result.corrupt_first_seen
         self.ignored = result.newly_ignored_corrupt_offsets
-        rows = {digest(f'agy:{self.id}:{i}'): label_agy(row, attached=self.attached)
-                for i, row in sorted(result.raw_steps_by_index.items()) if row['status'] != 'running'}
+        rows = {
+            digest(f'agy:{self.id}:{i}'): label_agy(row, attached=self.attached, role=self.role)
+            for i, row in sorted(result.raw_steps_by_index.items())
+            if row['status'] != 'running'
+        }
         return rows, result.discovered_env_vars
 
 
@@ -331,7 +405,11 @@ class MultiSourceAdapter(sync.AgyTranscriptAdapter):
             Path(state_dir), cfg['slug'], cfg['source_tool'], cfg['source_session_id'])
         owner = (cfg['source_tool'], cfg['source_session_id'])
         self.sources = [
-            SOURCES[s['tool']](s['id'], attached=((s['tool'], s['id']) != owner))
+            SOURCES[s['tool']](
+                s['id'],
+                attached=((s['tool'], s['id']) != owner),
+                role=(normalize_attached_role(s.get('role')) if (s['tool'], s['id']) != owner else 'researcher'),
+            )
             for s in cfg['sources']
         ]
 
@@ -377,17 +455,40 @@ class MultiSourceAdapter(sync.AgyTranscriptAdapter):
         return result
 
 
-def attach(item, tool, session_id, config_path):
-    """Add one session to a config item in place."""
+def attach(item, tool, session_id, config_path, *, role='researcher'):
+    """Add one session to a config item in place (or upgrade an attached source's role)."""
     if tool not in SOURCES:
         raise SystemExit(f'Unsupported source tool {tool!r}. Choose from: {", ".join(SOURCES)}.')
     if not re.fullmatch(r'[0-9A-Za-z_-]+', session_id):
         raise SystemExit('Invalid session id.')
+    try:
+        norm_role = normalize_attached_role(role)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    owner = (item.get('source_tool'), item.get('source_session_id'))
     sources = item.setdefault('sources', [])
-    if dict(tool=tool, id=session_id) in sources or (
-            tool == 'agy' == item['source_tool'] and session_id == item['source_session_id']):
+    if (tool, session_id) == owner and (
+        tool == 'agy' or any(s.get('tool') == tool and s.get('id') == session_id for s in sources)
+    ):
         raise SystemExit(f'{tool}:{session_id} is already on this page.')
+
+    existing = next((s for s in sources if s.get('tool') == tool and s.get('id') == session_id), None)
+    if existing is not None:
+        existing_role = normalize_attached_role(existing.get('role'))
+        if existing_role == norm_role:
+            raise SystemExit(f'{tool}:{session_id} is already on this page.')
+        if norm_role == 'reader':
+            existing['role'] = 'reader'
+        else:
+            existing.pop('role', None)
+        item['transcript_path'] = str(config_path.parent/'paired'/item['slug'])
+        return
+
     if SOURCES[tool].locate(session_id) is None:
         raise SystemExit(f'No local log found for {tool}:{session_id}.')
-    sources.append(dict(tool=tool, id=session_id))
+    entry = dict(tool=tool, id=session_id)
+    if norm_role != 'researcher':
+        entry['role'] = norm_role
+    sources.append(entry)
     item['transcript_path'] = str(config_path.parent/'paired'/item['slug'])
