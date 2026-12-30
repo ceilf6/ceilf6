@@ -85,6 +85,10 @@ const REQUIRED_ROOT_COMPOSITES = [
   "--status-ok-border",
   "--status-warn-bg",
   "--status-warn-border",
+  "--role-researcher-bg",
+  "--role-researcher-hover-bg",
+  "--role-researcher-border",
+  "--role-researcher-hover-border",
   "--action-btn-bg",
   "--action-btn-border",
   "--action-btn-fg",
@@ -104,6 +108,10 @@ const THEME_OVERRIDABLE_ROOT_COMPOSITES = new Set([
   "--status-ok-border",
   "--status-warn-bg",
   "--status-warn-border",
+  "--role-researcher-bg",
+  "--role-researcher-hover-bg",
+  "--role-researcher-border",
+  "--role-researcher-hover-border",
   "--action-btn-bg",
   "--action-btn-border",
   "--action-btn-fg",
@@ -763,6 +771,21 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       }> = [
         { label: "status-ok", fg: "--status-ok", bg: "--status-ok-bg" },
         { label: "status-warn", fg: "--status-warn", bg: "--status-warn-bg" },
+        {
+          label: "role-researcher",
+          fg: "--role-researcher-fg",
+          bg: "--role-researcher-bg",
+        },
+        {
+          label: "role-researcher-hover",
+          fg: "--role-researcher-fg",
+          bg: "--role-researcher-hover-bg",
+        },
+        {
+          label: "role-researcher-text-only",
+          fg: "--role-researcher-fg",
+          bg: null,
+        },
         { label: "action-btn", fg: "--action-btn-fg", bg: "--action-btn-bg" },
         { label: "action-btn-text-only", fg: "--action-btn-fg", bg: null },
         {
@@ -801,6 +824,36 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       }
     }
     expect(contrastViolations).toEqual([]);
+
+    // 校验专职研究员紫罗兰前景色在三套主题下与用户输入青绿及顶层中枢琥珀金均保持清晰色差（防 forest/shore 退化为近似青绿）
+    const roleDistinctViolations: string[] = [];
+    for (const theme of PUBLISHED_THEMES) {
+      const vars = themeVars[theme];
+      const resRgb = rgbOf(vars, "role-researcher-fg");
+      const cyanRgb = rgbOf(vars, "accent-cyan");
+      const goldRgb = rgbOf(vars, "accent-gold-light");
+      const distCyan = Math.hypot(
+        resRgb[0] - cyanRgb[0],
+        resRgb[1] - cyanRgb[1],
+        resRgb[2] - cyanRgb[2],
+      );
+      const distGold = Math.hypot(
+        resRgb[0] - goldRgb[0],
+        resRgb[1] - goldRgb[1],
+        resRgb[2] - goldRgb[2],
+      );
+      if (distCyan < 80) {
+        roleDistinctViolations.push(
+          `${theme} --role-researcher-fg 与 --accent-cyan 色差过近 (${distCyan.toFixed(1)} < 80)`,
+        );
+      }
+      if (distGold < 80) {
+        roleDistinctViolations.push(
+          `${theme} --role-researcher-fg 与 --accent-gold-light 色差过近 (${distGold.toFixed(1)} < 80)`,
+        );
+      }
+    }
+    expect(roleDistinctViolations).toEqual([]);
 
     // 禁止在同一条规则中混搭静止前景色 (--action-btn-fg) 与加深悬停背景 (--action-btn-hover-bg)
     const mismatchedPairViolations: string[] = [];
@@ -845,6 +898,7 @@ describe("前端颜色令牌完整性与单点定义守卫（color-tokens）", (
       ".creation-session-action-btn",
       ".creation-side-follow-btn",
       ".creation-fold-btn",
+      ".creation-step-toggle-btn",
       ".creation-work-back",
       ".creation-netease-link",
       ".creation-lyric-btn",

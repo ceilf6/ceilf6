@@ -5,7 +5,10 @@ import { ToastProvider } from "../components/ToastProvider";
 import { SessionProvider } from "../session/SessionProvider";
 import type { SyncedStep } from "../data/creation";
 import { notifyCreationSessionUnlocked } from "../data/creationUnlockSync";
-import CreationSession from "./CreationSession";
+import CreationSession, {
+  extractResearcherSummary,
+  isResearcherStep,
+} from "./CreationSession";
 
 function makeStep(
   stepIndex: number,
@@ -963,5 +966,251 @@ describe("CreationSession 实时研究会话终端页", () => {
     expect(
       await screen.findByText("跨标签页同步解锁成功展示正文"),
     ).toBeInTheDocument();
+  });
+
+  it("三角色主题区分与专职研究员默认单行折叠、独立展开/收起、批量切换及存量历史兜底识别", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ user: null, csrfToken: "csrf-roles", guestCommentsAllowed: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/?mode=dialogue")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                stepCount: 5,
+                dialogueCount: 5,
+                currentRevision: 5,
+              }),
+              steps: [
+                makeStep(1, 1, "请启动新一轮多角色协同方案讨论。", {
+                  kind: "user",
+                  modelName: "",
+                }),
+                makeStep(2, 2, "已汇总需求并向各专职研究员派发只读快照。", {
+                  kind: "assistant",
+                  modelName: "gemini-4-carbon-high",
+                }),
+                makeStep(
+                  3,
+                  3,
+                  "# Review Board 评审请求 — demo-r01 (Round 01)\n\n## 元数据\n- board_id: abcd1234\n详细派单正文仅在展开后可见。",
+                  {
+                    kind: "user",
+                    modelName: "研究员 · Codex",
+                  },
+                ),
+                makeStep(
+                  4,
+                  4,
+                  "## 结论: 请求修改\n## 快照: commits-r01-deadbeef\n\n### [R1] 边界条件缺失导致回退异常\n- 严重度: major\n完整评审细节正文仅在展开后可见。",
+                  {
+                    kind: "assistant",
+                    modelName: "研究员 · Codex · gpt-6.3-astra",
+                  },
+                ),
+                makeStep(
+                  5,
+                  5,
+                  "## 结论: 通过\n## 快照: commits-r01-deadbeef\n历史存量日志已清理但仍保留旧前缀，展开后可看全文。",
+                  {
+                    kind: "assistant",
+                    modelName: "Claude · claude-opus-5-6",
+                  },
+                ),
+              ],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 5,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 5,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/?mode=full")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                stepCount: 5,
+                dialogueCount: 5,
+                currentRevision: 5,
+              }),
+              steps: [
+                makeStep(4, 4, "## 结论: 通过\n## 快照: commits-r01-deadbeef\n完整轨迹正文", {
+                  kind: "assistant",
+                  modelName: "研究员 · agy · gemini-4-neon-xhigh",
+                  thinkingText: "研究员内部推理思考过程内容",
+                  toolCalls: [{ name: "read_file", status: "done", summary: "src/app.ts" }],
+                }),
+              ],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 5,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 4,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    renderSessionRoute("/creation/online/harness-study");
+
+    // 1) 真实用户输入与顶层中枢默认展开，角色属性与标题清晰区分
+    expect(await screen.findByText("请启动新一轮多角色协同方案讨论。")).toBeInTheDocument();
+    expect(screen.getByTestId("creation-step-1")).toHaveAttribute("data-step-role", "user");
+    expect(screen.getByTestId("creation-step-1")).toHaveClass("creation-step--user");
+
+    const hubCard = screen.getByTestId("creation-step-2");
+    expect(hubCard).toHaveAttribute("data-step-role", "hub");
+    expect(hubCard).toHaveClass("creation-step--hub");
+    expect(hubCard).toHaveTextContent("◆ 顶层中枢 (gemini-4-carbon-high)");
+    expect(hubCard).toHaveTextContent("已汇总需求并向各专职研究员派发只读快照。");
+
+    // 2) 研究员派单输入（step 3）、新前缀输出（step 4）与旧前缀存量输出（step 5）均归入研究员主题并默认单行折叠
+    for (const idx of [3, 4, 5]) {
+      const card = screen.getByTestId(`creation-step-${idx}`);
+      expect(card).toHaveAttribute("data-step-role", "researcher");
+      expect(card).toHaveClass("creation-step--researcher", "is-collapsed");
+      expect(screen.queryByTestId(`creation-researcher-body-${idx}`)).toBeNull();
+    }
+    expect(screen.getByTestId("creation-step-3")).toHaveClass("creation-step--researcher-input");
+    expect(screen.getByTestId("creation-step-3")).not.toHaveClass("creation-step--user");
+    expect(screen.getByTestId("creation-researcher-toggle-3")).toHaveTextContent(
+      "Review Board 评审请求 — demo-r01 (Round 01)",
+    );
+    expect(screen.getByTestId("creation-researcher-toggle-4")).toHaveTextContent(
+      "结论：请求修改 · [R1] 边界条件缺失导致回退异常",
+    );
+    expect(screen.getByTestId("creation-researcher-toggle-5")).toHaveTextContent(
+      "结论：通过 · commits-r01-deadbeef",
+    );
+    expect(screen.queryByText("详细派单正文仅在展开后可见。")).toBeNull();
+    expect(screen.queryByText("完整评审细节正文仅在展开后可见。")).toBeNull();
+
+    // 3) 单条独立点击展开与收起
+    fireEvent.click(screen.getByTestId("creation-researcher-toggle-4"));
+    expect(screen.getByTestId("creation-researcher-body-4")).toHaveTextContent(
+      "完整评审细节正文仅在展开后可见。",
+    );
+    expect(screen.queryByTestId("creation-researcher-body-3")).toBeNull();
+    expect(screen.queryByTestId("creation-researcher-body-5")).toBeNull();
+
+    // 4) 头部角色工具栏批量展开全部 / 收起全部研究员记录
+    const bulkBtn = screen.getByTestId("creation-researcher-bulk-toggle");
+    expect(bulkBtn).toHaveAttribute("aria-pressed", "false");
+    expect(bulkBtn).toHaveTextContent("展开全部研究员记录（3）");
+
+    fireEvent.click(bulkBtn);
+    expect(bulkBtn).toHaveAttribute("aria-pressed", "true");
+    expect(bulkBtn).toHaveTextContent("收起全部研究员记录（3）");
+    expect(screen.getByTestId("creation-researcher-body-3")).toHaveTextContent(
+      "详细派单正文仅在展开后可见。",
+    );
+    expect(screen.getByTestId("creation-researcher-body-5")).toHaveTextContent(
+      "历史存量日志已清理但仍保留旧前缀",
+    );
+
+    fireEvent.click(bulkBtn);
+    expect(bulkBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("creation-researcher-body-3")).toBeNull();
+    expect(screen.queryByTestId("creation-researcher-body-4")).toBeNull();
+    expect(screen.queryByTestId("creation-researcher-body-5")).toBeNull();
+
+    // 5) 切换至 ?view=full 完整轨迹后，研究员步骤依然默认折叠，展开后完整保留 Thought 与 toolCalls
+    fireEvent.click(screen.getByTestId("creation-view-mode-toggle"));
+    const fullToggle = await screen.findByTestId("creation-researcher-toggle-4");
+    expect(screen.queryByTestId("creation-researcher-body-4")).toBeNull();
+    fireEvent.click(fullToggle);
+    expect(screen.getByTestId("creation-researcher-body-4")).toHaveTextContent("read_file");
+    const thoughtBtn = screen.getByRole("button", { name: /Thought/ });
+    fireEvent.click(thoughtBtn);
+    expect(screen.getByTestId("step-thought-4")).toHaveTextContent("研究员内部推理思考过程内容");
+  });
+
+  it("纯单会话页面不展示研究员工具栏，主会话助手保持普通 Agent 标签；主会话与来源同名时旧前缀不误判", async () => {
+    expect(
+      isResearcherStep(makeStep(1, 1, "hello", { modelName: "Claude · claude-opus-5-6" }), "claude"),
+    ).toBe(false);
+    expect(
+      isResearcherStep(makeStep(1, 1, "hello", { modelName: "Claude · claude-opus-5-6" }), "agy"),
+    ).toBe(true);
+    expect(
+      isResearcherStep(makeStep(1, 1, "hello", { kind: "user", modelName: "研究员 · agy" }), "agy"),
+    ).toBe(true);
+    expect(
+      extractResearcherSummary(
+        makeStep(1, 1, "<USER_REQUEST>\n协同研究员（席位 `agy-carbon`）。\n当前进入讨论区 `8ffcee57` 第 `1` 轮全量快照会审\n</USER_REQUEST>", {
+          kind: "user",
+          modelName: "研究员 · agy",
+        }),
+      ),
+    ).toBe("agy-carbon · 当前进入讨论区 8ffcee57 第 1 轮全量快照会审");
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ user: null, csrfToken: "csrf-single", guestCommentsAllowed: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/ai-music/?")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                slug: "ai-music",
+                title: "AI 音乐创作",
+                stepCount: 2,
+                dialogueCount: 2,
+                currentRevision: 2,
+              }),
+              steps: [
+                makeStep(1, 1, "写一段副歌旋律想法", { kind: "user", modelName: "" }),
+                makeStep(2, 2, "可以从降 A 大调切入。", {
+                  kind: "assistant",
+                  modelName: "gemini-4-carbon-high",
+                }),
+              ],
+              pagination: {
+                generation: "0123456789abcdef",
+                currentRevision: 2,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 2,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    renderSessionRoute("/creation/online/ai-music");
+    expect(await screen.findByText("可以从降 A 大调切入。")).toBeInTheDocument();
+    expect(screen.queryByTestId("creation-role-toolbar")).toBeNull();
+    expect(screen.getByTestId("creation-step-2")).toHaveTextContent(
+      "◆ Agent (gemini-4-carbon-high)",
+    );
+    expect(screen.getByTestId("creation-step-2")).not.toHaveTextContent("顶层中枢");
   });
 });

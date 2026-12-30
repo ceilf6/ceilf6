@@ -41,6 +41,8 @@
   --danger-text-rgb: 254, 202, 202;
   --status-ok-rgb: 56, 224, 148;
   --status-warn-rgb: 252, 206, 54;
+  --role-researcher-rgb: 191, 145, 243;
+  --role-researcher-fg-rgb: 216, 186, 252;
   --rc-bg-rgb: 26, 27, 39;
   --rc-title-rgb: 112, 165, 253;
   --rc-icon-rgb: 191, 145, 243;
@@ -74,6 +76,7 @@
   --on-accent: rgb(var(--on-accent-rgb));
   --status-ok: rgb(var(--status-ok-rgb));
   --status-warn: rgb(var(--status-warn-rgb));
+  --role-researcher-fg: rgb(var(--role-researcher-fg-rgb));
   --rc-bg: rgb(var(--rc-bg-rgb));
   --rc-title: rgb(var(--rc-title-rgb));
   --rc-icon: rgb(var(--rc-icon-rgb));
@@ -87,6 +90,10 @@
   --status-ok-border: rgba(var(--status-ok-rgb), 0.42);
   --status-warn-bg: rgba(var(--status-warn-rgb), 0.14);
   --status-warn-border: rgba(var(--status-warn-rgb), 0.44);
+  --role-researcher-bg: rgba(var(--role-researcher-rgb), 0.1);
+  --role-researcher-hover-bg: rgba(var(--role-researcher-rgb), 0.16);
+  --role-researcher-border: rgba(var(--role-researcher-rgb), 0.34);
+  --role-researcher-hover-border: rgba(var(--role-researcher-rgb), 0.56);
   --action-btn-bg: rgba(var(--accent-gold-rgb), 0.13);
   --action-btn-border: rgba(var(--accent-gold-rgb), 0.46);
   --action-btn-fg: var(--accent-gold-light);
@@ -203,6 +210,8 @@
   --danger-text-rgb: 254, 202, 202;
   --status-ok-rgb: 88, 232, 136;
   --status-warn-rgb: 245, 202, 62;
+  --role-researcher-rgb: 188, 152, 240;
+  --role-researcher-fg-rgb: 212, 184, 250;
   --rc-bg-rgb: 11, 26, 18;
   --rc-title-rgb: 143, 224, 106;
   --rc-icon-rgb: 111, 214, 176;
@@ -267,6 +276,8 @@
   --danger-text-rgb: 153, 27, 27;
   --status-ok-rgb: 6, 96, 56;
   --status-warn-rgb: 108, 84, 0;
+  --role-researcher-rgb: 104, 48, 146;
+  --role-researcher-fg-rgb: 96, 42, 138;
   --rc-bg-rgb: 252, 248, 239;
   --rc-title-rgb: 19, 92, 107;
   --rc-icon-rgb: 138, 72, 8;
@@ -287,6 +298,10 @@
   --status-ok-border: rgba(var(--status-ok-rgb), 0.36);
   --status-warn-bg: rgba(var(--status-warn-rgb), 0.11);
   --status-warn-border: rgba(var(--status-warn-rgb), 0.38);
+  --role-researcher-bg: rgba(var(--role-researcher-rgb), 0.08);
+  --role-researcher-hover-bg: rgba(var(--role-researcher-rgb), 0.13);
+  --role-researcher-border: rgba(var(--role-researcher-rgb), 0.32);
+  --role-researcher-hover-border: rgba(var(--role-researcher-rgb), 0.54);
   --action-btn-bg: rgba(var(--accent-gold-rgb), 0.08);
   --action-btn-border: rgba(var(--accent-gold-rgb), 0.44);
   --action-btn-fg: var(--accent-gold);
