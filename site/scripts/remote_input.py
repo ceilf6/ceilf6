@@ -155,7 +155,7 @@ class RemoteInputConfig:
     def from_raw(cls, raw: Any) -> "RemoteInputConfig":
         if not isinstance(raw, dict):
             return cls(enabled=False)
-        enabled = bool(raw.get("enabled", False))
+        enabled = raw.get("enabled") is True
         try:
             poll_interval = max(0.2, float(raw.get("poll_interval_sec", DEFAULT_INPUT_POLL_INTERVAL_SEC)))
         except (TypeError, ValueError):
@@ -563,6 +563,12 @@ def is_session_busy(
         if conv_id
         else None
     )
+    allowed_bins = {"agy"}
+    if remote_cfg.agy_bin:
+        custom_name = Path(remote_cfg.agy_bin).name
+        if custom_name:
+            allowed_bins.add(custom_name)
+    ignored_inspect_bins = frozenset({"ps", "grep", "egrep", "fgrep", "rg", "pgrep"})
     children_by_ppid: dict[int, list[str]] = {}
     live_agy_rows: list[tuple[int, str]] = []
     for pid, ppid, stat, _etime, cmd in ps_rows:
@@ -573,10 +579,14 @@ def is_session_busy(
         if not tokens:
             continue
         exe_base = tokens[0].rsplit("/", 1)[-1]
-        if exe_base != "agy":
-            continue
-        if conv_boundary_re is not None and conv_boundary_re.search(cmd):
+        if (
+            conv_boundary_re is not None
+            and exe_base not in ignored_inspect_bins
+            and conv_boundary_re.search(cmd)
+        ):
             return True, "ps_bound_process", activity
+        if exe_base not in allowed_bins:
+            continue
         live_agy_rows.append((pid, cmd))
 
     has_unbound_interactive_agy = False
@@ -842,11 +852,21 @@ class RemoteInputTurnExecutor:
         if not remote_cfg.enabled or source_tool != "agy" or not source_session_id:
             return {"status": "disabled", "slug": slug}
 
+        normalized_cfg = {
+            **session_cfg,
+            "slug": slug,
+            "source_tool": source_tool,
+            "source_session_id": source_session_id,
+        }
+
         lock_p = input_lock_path(self.state_dir, slug, source_tool, source_session_id)
         with sync.SessionStateLock(lock_p):
+            if shutdown_event.is_set():
+                return {"status": "shutdown", "slug": slug}
+
             with self._activity_lock:
                 busy, busy_reason, pre_activity = is_session_busy(
-                    session_cfg=session_cfg,
+                    session_cfg=normalized_cfg,
                     remote_cfg=remote_cfg,
                     cli_root=self.cli_root,
                     now_sec=self.now_fn(),
@@ -910,7 +930,7 @@ class RemoteInputTurnExecutor:
             if is_blocked_slash_command(prompt_text):
                 self._report_terminal_with_retries(
                     transport=transport,
-                    session_cfg=session_cfg,
+                    session_cfg=normalized_cfg,
                     input_id=input_id,
                     claim_token=claim_token,
                     status="failed",
@@ -925,7 +945,7 @@ class RemoteInputTurnExecutor:
             if not resolved_bin:
                 self._report_terminal_with_retries(
                     transport=transport,
-                    session_cfg=session_cfg,
+                    session_cfg=normalized_cfg,
                     input_id=input_id,
                     claim_token=claim_token,
                     status="failed",
@@ -936,11 +956,11 @@ class RemoteInputTurnExecutor:
                 )
                 return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "agy_bin_missing"}
 
-            workspace_dir = resolve_workspace_dir(session_cfg, self.cli_root)
+            workspace_dir = resolve_workspace_dir(normalized_cfg, self.cli_root)
             if not workspace_dir:
                 self._report_terminal_with_retries(
                     transport=transport,
-                    session_cfg=session_cfg,
+                    session_cfg=normalized_cfg,
                     input_id=input_id,
                     claim_token=claim_token,
                     status="failed",
@@ -951,10 +971,15 @@ class RemoteInputTurnExecutor:
                 )
                 return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "workspace_missing"}
 
+            # Abort BEFORE crossing the irreversible `claimed -> running` barrier if daemon is shutting down;
+            # leaving the item in `claimed` lets the server safely requeue it to `queued` for the next daemon!
+            if shutdown_event.is_set():
+                return {"status": "shutdown", "slug": slug, "inputId": input_id}
+
             # STRICT At-Most-Once launch barrier: MUST receive HTTP 200 ACK for `claimed -> running` BEFORE Popen!
             barrier_resp = self._send_heartbeat(
                 transport=transport,
-                session_cfg=session_cfg,
+                session_cfg=normalized_cfg,
                 input_id=input_id,
                 claim_token=claim_token,
                 status="running",
@@ -970,6 +995,19 @@ class RemoteInputTurnExecutor:
                         "slug": slug,
                         "reason": str(barrier_resp.body.get("error") or f"http_{barrier_resp.status}"),
                     }
+                if (
+                    barrier_resp.network_error is not None
+                    or barrier_resp.status == 0
+                    or barrier_resp.status in sync.TRANSIENT_HTTP_STATUSES
+                ):
+                    return {
+                        "status": "transient",
+                        "slug": slug,
+                        "inputId": input_id,
+                        "httpStatus": barrier_resp.status,
+                        "retryAfter": barrier_resp.retry_after_sec,
+                        "error": str(barrier_resp.body.get("error") or barrier_resp.network_error or ""),
+                    }
                 return {
                     "status": "barrier_aborted",
                     "slug": slug,
@@ -979,7 +1017,7 @@ class RemoteInputTurnExecutor:
                 }
 
             return self._execute_after_barrier(
-                session_cfg=session_cfg,
+                session_cfg=normalized_cfg,
                 remote_cfg=remote_cfg,
                 transport=transport,
                 resolved_bin=resolved_bin,
@@ -1056,15 +1094,21 @@ class RemoteInputTurnExecutor:
 
             proc_lock = threading.Lock()
             stop_hb_event = threading.Event()
+            turn_done_event = threading.Event()
             shared: dict[str, Any] = {
                 "native_idx": None,
                 "remote_idx": None,
                 "kill_reason": None,
+                "turn_finished": False,
             }
 
             def _kill_proc_group(reason: str) -> None:
+                # POSIX guarantees PGID == proc.pid cannot be recycled while `proc` is unreaped
+                # (`turn_finished` only flips True after main thread finishes stdout & reaps `proc`).
+                # Never short-circuit on `proc.poll() is not None`: if the group leader exited early
+                # while a grandchild still holds `stdout` open, we MUST signal the whole process group!
                 with proc_lock:
-                    if proc.poll() is not None:
+                    if shared["turn_finished"]:
                         return
                     if shared["kill_reason"] is None:
                         shared["kill_reason"] = reason
@@ -1078,14 +1122,11 @@ class RemoteInputTurnExecutor:
                             proc.terminate()
                         except OSError:
                             return
-                # Wait briefly outside lock for graceful exit before escalating to SIGKILL
-                try:
-                    proc.wait(timeout=5.0)
+                # Wait outside lock for process group to drain & main thread to reap
+                if turn_done_event.wait(timeout=5.0):
                     return
-                except subprocess.TimeoutExpired:
-                    pass
                 with proc_lock:
-                    if proc.poll() is not None:
+                    if shared["turn_finished"]:
                         return
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
@@ -1181,11 +1222,17 @@ class RemoteInputTurnExecutor:
                             res_obj = ev.get("result")
                             if isinstance(res_obj, dict):
                                 raw_st = res_obj.get("status")
-                                result_status = str(raw_st) if raw_st is not None else "SUCCESS"
-                                if res_obj.get("error"):
-                                    result_error = str(res_obj.get("error"))
+                                if isinstance(raw_st, str) and raw_st.strip():
+                                    result_status = raw_st.strip()
+                                else:
+                                    result_status = None
+                                raw_err = res_obj.get("error")
+                                if raw_err is not None and str(raw_err).strip():
+                                    result_error = str(raw_err).strip()
                             else:
-                                result_status = "SUCCESS"
+                                result_status = None
+                            # Pause watchdog once final result is received so post-result drain isn't overwritten
+                            stop_hb_event.set()
                             break
             finally:
                 if proc.stdout is not None:
@@ -1194,7 +1241,7 @@ class RemoteInputTurnExecutor:
                     except OSError:
                         pass
 
-            # Confirm main agy process exits cleanly; if a grandchild kept it stuck after result, terminate group
+            # Confirm main agy process exits cleanly; if a grandchild or leader hangs post-result, terminate group
             try:
                 rc = proc.wait(timeout=POST_RESULT_WAIT_SEC)
             except subprocess.TimeoutExpired:
@@ -1204,6 +1251,9 @@ class RemoteInputTurnExecutor:
                 except subprocess.TimeoutExpired:
                     rc = -9
 
+            with proc_lock:
+                shared["turn_finished"] = True
+            turn_done_event.set()
             stop_hb_event.set()
             hb_thread.join(timeout=5.0)
 
@@ -1245,7 +1295,11 @@ class RemoteInputTurnExecutor:
                 )
                 return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "daemon_shutdown"}
 
-            succeeded = (result_status == "SUCCESS") or (result_status is None and rc == 0)
+            succeeded = (
+                (not result_error)
+                and (rc == 0)
+                and (result_status in (None, "SUCCESS", "STATUS_SUCCESS"))
+            )
             if succeeded:
                 # For multi-source pages, short-poll `slots.json` briefly so MultiSourceAdapter
                 # running on the 5s sync loop can record the new native step's slot coordinates.
@@ -1278,7 +1332,14 @@ class RemoteInputTurnExecutor:
 
             stderr_tail = _read_tempfile_tail(err_file)
             err_detail = result_error or stderr_tail or f"agy exited with code {rc}"
-            err_code = "result_error" if result_status and result_status != "SUCCESS" else "agy_exit_error"
+            err_code = (
+                "result_error"
+                if (
+                    result_error
+                    or (result_status is not None and result_status not in ("SUCCESS", "STATUS_SUCCESS"))
+                )
+                else "agy_exit_error"
+            )
             self._report_terminal_with_retries(
                 transport=transport,
                 session_cfg=session_cfg,

@@ -204,7 +204,8 @@ class RemoteInputTests(unittest.TestCase):
             transport=transport,
             shutdown_event=threading.Event(),
         )
-        self.assertEqual(res["status"], "barrier_aborted")
+        self.assertEqual(res["status"], "transient")
+        self.assertEqual(res["httpStatus"], 503)
         self.assertFalse(marker_file.exists())
 
         # Poison-pill slash command (with zero-width Cf char) reports failed immediately without running Popen
@@ -624,6 +625,132 @@ print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS'}}}}), flus
             mgr.reconcile({})
         finally:
             mgr.shutdown(timeout_sec=3.0)
+
+    def test_r1_cr_strict_enabled_bool_result_error_zombie_leader_and_shutdown_race(self) -> None:
+        # 1) Fail-closed strict boolean parsing for remote_input.enabled
+        for non_true in ("false", "0", "off", "true", 1, None, []):
+            self.assertFalse(ri.RemoteInputConfig.from_raw({"enabled": non_true}).enabled, repr(non_true))
+        self.assertTrue(ri.RemoteInputConfig.from_raw({"enabled": True}).enabled)
+
+        # 2) Result event missing status + carrying error / rc=1 MUST report failed (never completed!)
+        self._write_transcript([{"step_index": 0, "type": "USER_INPUT", "status": "DONE"}], mtime_offset_sec=-30.0)
+        fake_err_agy = _make_fake_agy_script(
+            self.root,
+            """
+import json, sys
+print(json.dumps({'event': 'result', 'result': {'error': 'quota exceeded'}}), flush=True)
+sys.exit(1)
+""",
+        )
+        session_cfg = {
+            "slug": "err-result-study",
+            "source_tool": "agy",
+            "source_session_id": self.conv_id,
+            "workspace_path": str(self.workspace),
+        }
+        rcfg_err = ri.RemoteInputConfig.from_raw({"enabled": True, "agy_bin": str(fake_err_agy)})
+        tr_err = FakeInputTransport()
+        tr_err.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_555555555555555555555555",
+                        "claimToken": "tok_5555555555555555",
+                        "content": "trigger error result",
+                    },
+                },
+            )
+        )
+        executor = ri.RemoteInputTurnExecutor(
+            state_dir=self.state_dir, cli_root=self.cli_root, ps_provider=lambda: []
+        )
+        res_err = executor.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_err,
+            transport=tr_err,
+            shutdown_event=threading.Event(),
+        )
+        self.assertEqual(res_err["status"], "failed")
+        self.assertEqual(res_err["reason"], "result_error")
+        self.assertEqual(tr_err.heartbeats[-1]["status"], "failed")
+        self.assertIn("quota exceeded", tr_err.heartbeats[-1]["errorMessage"])
+
+        # 3) Group leader exits early (no result event) while grandchild holds stdout pipe -> timeout kills group without deadlocking!
+        fake_zombie_agy = _make_fake_agy_script(
+            self.root,
+            """
+import subprocess, sys
+# Grandchild inherits stdout pipe and sleeps 30s, then group leader exits immediately
+subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+sys.exit(0)
+""",
+        )
+        rcfg_z = ri.RemoteInputConfig(
+            enabled=True,
+            agy_bin=str(fake_zombie_agy),
+            turn_timeout_sec=1.0,
+            heartbeat_interval_sec=0.4,
+            lease_seconds=60,
+            worker_id="test-worker",
+        )
+        tr_z = FakeInputTransport()
+        tr_z.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_666666666666666666666666",
+                        "claimToken": "tok_6666666666666666",
+                        "content": "leader dies grandchild holds pipe",
+                    },
+                },
+            )
+        )
+        t0 = time.monotonic()
+        res_z = executor.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_z,
+            transport=tr_z,
+            shutdown_event=threading.Event(),
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res_z["status"], "failed")
+        self.assertEqual(res_z["reason"], "turn_timeout")
+        self.assertLess(elapsed, 8.0)
+
+        # 4) shutdown_event triggered during claim aborts BEFORE crossing running launch barrier!
+        shutdown_ev = threading.Event()
+        class _ShutdownDuringClaimTransport(FakeInputTransport):
+            def post_input_claim(self, body_bytes: bytes) -> sync.HttpSyncResponse:
+                shutdown_ev.set()
+                return super().post_input_claim(body_bytes)
+
+        tr_sd = _ShutdownDuringClaimTransport()
+        tr_sd.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_777777777777777777777777",
+                        "claimToken": "tok_7777777777777777",
+                        "content": "do not start during shutdown",
+                    },
+                },
+            )
+        )
+        res_sd = executor.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_err,
+            transport=tr_sd,
+            shutdown_event=shutdown_ev,
+        )
+        self.assertEqual(res_sd["status"], "shutdown")
+        # Zero heartbeats sent -> task stayed in `claimed` so server can cleanly requeue it!
+        self.assertEqual(tr_sd.heartbeats, [])
 
 
 if __name__ == "__main__":

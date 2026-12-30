@@ -3336,18 +3336,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         enable_remote_input=True,
     )
     stop_requested = False
+    stop_signal: int | None = None
 
     def _handle_stop_signal(signum: int, _frame: Any) -> None:
-        nonlocal stop_requested
+        # Strictly async-signal-safe: never perform stdio I/O inside signal handlers
+        nonlocal stop_requested, stop_signal
         stop_requested = True
-        print(f"[agy-sync] Received signal {signum}, shutting down gracefully...", flush=True)
+        stop_signal = signum
 
     signal.signal(signal.SIGTERM, _handle_stop_signal)
     signal.signal(signal.SIGINT, _handle_stop_signal)
 
     interval = max(1.0, float(args.interval))
-    print(f"[agy-sync] Starting multi-session sync loop (config={cfg_path}, interval={interval}s)", flush=True)
     try:
+        print(f"[agy-sync] Starting multi-session sync loop (config={cfg_path}, interval={interval}s)", flush=True)
         while not stop_requested:
             res = daemon.tick()
             for slug, info in res.items():
@@ -3356,6 +3358,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             deadline = time.monotonic() + interval
             while not stop_requested and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
+        if stop_signal is not None:
+            print(f"[agy-sync] Received signal {stop_signal}, shutting down gracefully...", flush=True)
     finally:
         daemon.shutdown(timeout_sec=10.0)
     return 0
