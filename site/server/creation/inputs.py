@@ -363,8 +363,10 @@ def verify_input_actor_still_writable(
             and scope_row.can_write_permanent
         ):
             return True
+        has_view_perm = can_view_all_creation_sessions(user)
         if (
-            scope_row is not None
+            (grant is not None or has_view_perm)
+            and scope_row is not None
             and scope_row.redeemed_passcode_key_id
             and scope_row.redeemed_passcode_version is not None
         ):
@@ -464,7 +466,10 @@ def list_session_inputs_readonly(
     policy = SyncedSessionInputPolicy.objects.filter(session_id=session.pk).first()
     summary = get_session_input_runtime_summary(session, now=current_now)
     max_pending = (
-        policy.max_pending_inputs
+        max(
+            MIN_MAX_PENDING_INPUTS,
+            min(MAX_MAX_PENDING_INPUTS, int(policy.max_pending_inputs)),
+        )
         if policy is not None
         else DEFAULT_MAX_PENDING_INPUTS
     )
@@ -667,16 +672,20 @@ def enqueue_session_input_in_tx(
                 "重复的 clientRequestId 对应不同指令内容或提交身份。",
             )
 
+        effective_max_pending = max(
+            MIN_MAX_PENDING_INPUTS,
+            min(MAX_MAX_PENDING_INPUTS, int(policy.max_pending_inputs)),
+        )
         active_count = SyncedSessionInput.objects.filter(
             session_id=session.pk,
             session_generation=session.generation,
             status__in=ACTIVE_INPUT_STATUSES,
         ).count()
-        if active_count >= policy.max_pending_inputs:
+        if active_count >= effective_max_pending:
             raise SyncRejectError(
                 429,
                 "input_queue_full",
-                f"当前排队中的远程指令已达上限（{policy.max_pending_inputs} 条），请等待执行完成或撤回后再发。",
+                f"当前排队中的远程指令已达上限（{effective_max_pending} 条），请等待执行完成或撤回后再发。",
             )
 
         ttl = max(

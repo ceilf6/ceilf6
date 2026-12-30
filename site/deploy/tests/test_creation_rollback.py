@@ -78,7 +78,15 @@ def _strip_remote_input_0004_from_creation_server(staged_server) -> None:
     assert admin_marker in admin_txt, "SyncedSessionPasscodeAdmin block missing in admin.py"
     admin_txt = admin_txt.split(admin_marker, 1)[0] + "\n"
     for snippet in (
-        "from creation.inputs import cancel_pending_inputs_in_tx\n",
+        """from creation.inputs import (
+    MAX_INPUT_TTL_SECONDS,
+    MAX_MAX_PENDING_INPUTS,
+    MIN_INPUT_TTL_SECONDS,
+    MIN_MAX_PENDING_INPUTS,
+    cancel_pending_inputs_in_tx,
+    revoke_session_passcodes_in_tx,
+)
+""",
         "    SyncedSessionAccessScope,\n",
         "    SyncedSessionInput,\n",
         "    SyncedSessionInputPolicy,\n",

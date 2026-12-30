@@ -10,6 +10,9 @@ from __future__ import annotations
 import re
 
 HOME_USER_PATH_RE = re.compile(r"/Users/[A-Za-z0-9._-]+")
+ENV_VAR_REF_RE = re.compile(
+    r"--(?:password|passcode|new-passcode|token|secret)-env(?:\s+|=)(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1"
+)
 IDENT_SEG_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|\d+")
 
 FUSED_SENSITIVE_SEG_RE = re.compile(
@@ -235,6 +238,13 @@ FENCED_BLOCK_RE = re.compile(
 INLINE_BACKTICK_STDIN_RE = re.compile(
     r"`[^`\r\n]*--(?:password|passcode|new-passcode|token|secret)-stdin\b[^`\r\n]*`"
 )
+HEREDOC_OPEN_RE = re.compile(
+    r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2"
+)
+CONT_START_RE = re.compile(r"^[ \t]*(?:\|&?|\|\||&&)(?:[ \t]|$)")
+CONT_END_RE = re.compile(r"(?:\|&?|\|\||&&|\\)[ \t]*\r?\n?$")
+SUBSHELL_CLOSE_PIPE_RE = re.compile(r"^[ \t]*[)}][ \t]*(?:\|&?|\|\||&&)")
+SUBSHELL_OPEN_RE = re.compile(r"(?:^[ \t]*[({]|[({][ \t]*\r?\n?$)")
 URL_USERINFO_RE = re.compile(
     r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@\"'`]+:)([^@\s/\"'`]+)(@)"
 )
@@ -400,7 +410,15 @@ def _split_value_and_trailing_punct(raw_val: str) -> tuple[bool, str, str, str]:
     return False, "", core, trailing
 
 
+def scan_credential_env_vars(text: str) -> set[str]:
+    """Scan `--*-env <VAR>` references in a single prompt so referenced env assignments are redacted."""
+    if not text or "-env" not in text:
+        return set()
+    return {m.group(2) for m in ENV_VAR_REF_RE.finditer(text)}
+
+
 def _scrub_stdin_commands(text: str) -> str:
+    """Bidirectional continuation + heredoc credential-stdin scrubber aligned with `agy_session_sync.py`."""
     if "--" not in text or "-stdin" not in text:
         return text
 
@@ -417,23 +435,135 @@ def _scrub_stdin_commands(text: str) -> str:
 
     text = FENCED_BLOCK_RE.sub(_fenced_repl, text)
     text = INLINE_BACKTICK_STDIN_RE.sub("`[REDACTED: credential-stdin command]`", text)
+
     if not STDIN_FLAG_RE.search(text):
         return text
+
     lines = text.splitlines(keepends=True)
-    out: list[str] = []
-    for ln in lines:
-        if STDIN_FLAG_RE.search(ln):
-            nl = "\n" if ln.endswith(("\n", "\r")) else ""
-            out.append(f"[REDACTED: credential-stdin command]{nl}")
+    n = len(lines)
+    heredoc_open_to_close: dict[int, int] = {}
+    heredoc_close_to_open: dict[int, int] = {}
+
+    idx = 0
+    while idx < n:
+        m = HEREDOC_OPEN_RE.search(lines[idx])
+        if m:
+            delim = m.group(3)
+            cur = idx + 1
+            closed_end: int | None = None
+            while cur < n:
+                if lines[cur].strip() == delim:
+                    closed_end = cur
+                    break
+                cur += 1
+            if closed_end is not None:
+                heredoc_open_to_close[idx] = closed_end
+                heredoc_close_to_open[closed_end] = idx
+                idx = closed_end + 1
+                continue
+        idx += 1
+
+    intervals: list[tuple[int, int]] = []
+    for i, line in enumerate(lines):
+        if not STDIN_FLAG_RE.search(line):
+            continue
+        start = i
+        steps_up = 0
+        while start > 0 and steps_up < 50:
+            steps_up += 1
+            cur_line = lines[start]
+            prev_idx = start - 1
+            prev_line = lines[prev_idx]
+
+            if SUBSHELL_CLOSE_PIPE_RE.search(cur_line):
+                sub_idx = prev_idx
+                found_open: int | None = None
+                for _ in range(25):
+                    if sub_idx < 0:
+                        break
+                    if SUBSHELL_OPEN_RE.search(lines[sub_idx]):
+                        found_open = sub_idx
+                        break
+                    sub_idx -= 1
+                if found_open is not None:
+                    start = found_open
+                    continue
+
+            if CONT_START_RE.search(cur_line):
+                if prev_idx in heredoc_close_to_open:
+                    start = heredoc_close_to_open[prev_idx]
+                else:
+                    start = prev_idx
+                continue
+
+            if prev_idx in heredoc_close_to_open:
+                hd_open = heredoc_close_to_open[prev_idx]
+                if CONT_END_RE.search(lines[hd_open]):
+                    start = hd_open
+                    continue
+
+            if CONT_END_RE.search(prev_line):
+                start = prev_idx
+                continue
+            break
+
+        end = i
+        changed = True
+        while changed:
+            changed = False
+            for k in range(start, end + 1):
+                if k in heredoc_open_to_close and heredoc_open_to_close[k] > end:
+                    end = heredoc_open_to_close[k]
+                    changed = True
+                elif k not in heredoc_open_to_close and HEREDOC_OPEN_RE.search(lines[k]):
+                    if end < n - 1:
+                        end = n - 1
+                        changed = True
+            while end + 1 < n and (
+                CONT_END_RE.search(lines[end]) or CONT_START_RE.search(lines[end + 1])
+            ):
+                end += 1
+                changed = True
+
+        intervals.append((start, end))
+
+    if not intervals:
+        return text
+
+    intervals.sort()
+    merged: list[list[int]] = []
+    for s, e in intervals:
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], e)
         else:
-            out.append(ln)
-    return "".join(out)
+            merged.append([s, e])
+
+    out_lines: list[str] = []
+    cursor = 0
+    for s, e in merged:
+        out_lines.extend(lines[cursor:s])
+        trailing_nl = "\n" if lines[e].endswith(("\n", "\r")) else ""
+        out_lines.append(f"[REDACTED: credential-stdin command]{trailing_nl}")
+        cursor = e + 1
+    out_lines.extend(lines[cursor:])
+    return "".join(out_lines)
 
 
-def sanitize_input_preview(text: str, *, depth: int = 0) -> str:
+def sanitize_input_preview(
+    text: str,
+    known_vars: set[str] | frozenset[str] | None = None,
+    *,
+    depth: int = 0,
+) -> str:
     """Apply stateless Layer-2 redaction aligned with `agy_session_sync.redact_text_layer2`."""
     if not text:
         return ""
+
+    effective_known: frozenset[str] = (
+        frozenset(known_vars)
+        if known_vars is not None
+        else frozenset(scan_credential_env_vars(text))
+    )
 
     text = HOME_USER_PATH_RE.sub("~", text)
     text = _scrub_stdin_commands(text)
@@ -457,6 +587,8 @@ def sanitize_input_preview(text: str, *, depth: int = 0) -> str:
         start_pos = match.start()
         prev_ch = text[start_pos - 1] if start_pos > 0 else ""
 
+        if var_name in effective_known:
+            return f"{var_name}{sep}[REDACTED]{trailing_punct}"
         if not was_quoted and BOOL_NULL_LITERAL_RE.fullmatch(core_val):
             return full_str
         if _is_sensitive_key_name(var_name.lstrip("_")):
@@ -466,7 +598,9 @@ def sanitize_input_preview(text: str, *, depth: int = 0) -> str:
             and depth < 2
             and any(sym in core_val for sym in ("-", "=", ":", "@"))
         ):
-            inner_scrubbed = sanitize_input_preview(core_val, depth=depth + 1)
+            inner_scrubbed = sanitize_input_preview(
+                core_val, effective_known, depth=depth + 1
+            )
             if inner_scrubbed != core_val:
                 return f"{var_name}{sep}{quote_ch}{inner_scrubbed}{quote_ch}{trailing_punct}"
         if sep != "=" or prev_ch in (".", "/"):
@@ -493,10 +627,10 @@ def sanitize_input_preview(text: str, *, depth: int = 0) -> str:
         if "[REDACTED" in val:
             return match.group(0)
         opt_name = opt.lstrip("-")
-        if _is_sensitive_key_name(opt_name):
+        if opt_name in effective_known or _is_sensitive_key_name(opt_name):
             return f"{q1}{opt}{q1}{sep}{q2}[REDACTED]{q2}"
         if depth < 2 and val:
-            inner = sanitize_input_preview(val, depth=depth + 1)
+            inner = sanitize_input_preview(val, effective_known, depth=depth + 1)
             if inner != val:
                 return f"{q1}{opt}{q1}{sep}{q2}{inner}{q2}"
         return match.group(0)
@@ -516,12 +650,12 @@ def sanitize_input_preview(text: str, *, depth: int = 0) -> str:
             return match.group(0)
         opt_name = opt.lstrip("-")
         was_q, q_ch, core_v, trail_p = _split_value_and_trailing_punct(raw_val)
-        if _is_sensitive_key_name(opt_name):
+        if opt_name in effective_known or _is_sensitive_key_name(opt_name):
             if eq_val is not None:
                 return f"{lead}{opt}=[REDACTED]{trail_p}"
             return f"{lead}{opt}{ws_sep}[REDACTED]{trail_p}"
         if was_q and depth < 2 and core_v:
-            inner = sanitize_input_preview(core_v, depth=depth + 1)
+            inner = sanitize_input_preview(core_v, effective_known, depth=depth + 1)
             if inner != core_v:
                 rebuilt = f"{q_ch}{inner}{q_ch}{trail_p}"
                 if eq_val is not None:
@@ -556,7 +690,7 @@ def sanitize_input_preview(text: str, *, depth: int = 0) -> str:
         if "[REDACTED" in val:
             return match.group(0)
         leaf = key_path.split(".")[-1].split("/")[-1].lstrip("_")
-        if _is_sensitive_key_name(leaf):
+        if key_path in effective_known or leaf in effective_known or _is_sensitive_key_name(leaf):
             return f"{prefix}[REDACTED]"
         return match.group(0)
 
@@ -566,7 +700,7 @@ def sanitize_input_preview(text: str, *, depth: int = 0) -> str:
         sep_ch, key_name, val = match.group(1), match.group(2), match.group(3)
         if "[REDACTED" in val:
             return match.group(0)
-        if _is_sensitive_key_name(key_name.lstrip("_")):
+        if key_name in effective_known or _is_sensitive_key_name(key_name.lstrip("_")):
             return f"{sep_ch}{key_name}=[REDACTED]"
         return match.group(0)
 
@@ -585,7 +719,8 @@ def sanitize_input_preview(text: str, *, depth: int = 0) -> str:
         was_q, _qc, core_v, trail_p = _split_value_and_trailing_punct(raw_val)
         if not was_q and BOOL_NULL_LITERAL_RE.fullmatch(core_v):
             return match.group(0)
-        if _is_sensitive_key_name(key_name):
+        leaf = key_name.split(".")[-1].lstrip("_")
+        if key_name in effective_known or leaf in effective_known or _is_sensitive_key_name(key_name):
             return f"{lead}{q}{key_name}{q}{colon_sep}[REDACTED]{trail_p}"
         return match.group(0)
 

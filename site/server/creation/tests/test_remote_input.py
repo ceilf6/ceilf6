@@ -1108,3 +1108,222 @@ class RemoteInputAndScopedPasscodeTests(TestCase):
                 "codex-study",
                 "--enable",
             )
+
+    # ------------------------------------------------------------------
+    # 6. Round 1 CR regression coverage: Admin safety, orphan scope, redaction parity, stale busy
+    # ------------------------------------------------------------------
+
+    def test_deleting_access_row_blocks_orphan_scope_and_admin_hooks_cancel_pending(
+        self,
+    ) -> None:
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+
+        from creation.admin import (
+            SyncedSessionAccessAdmin,
+            SyncedSessionAdminForm,
+            SyncedSessionInputPolicyAdmin,
+            SyncedSessionInputPolicyAdminForm,
+            SyncedSessionPasscodeAdmin,
+        )
+
+        # 1) Orphan SyncedSessionAccessScope without SyncedSessionAccess MUST NOT unlock or stay writable
+        viewer = self._make_user("orphan@example.com")
+        c = Client()
+        c.force_login(viewer)
+        self.assertEqual(self._unlock_client(c, self.write_code).status_code, 200)
+        enq = self._post_json(
+            c,
+            f"/api/creation/sessions/{self.session.slug}/inputs/",
+            {
+                "expectedGeneration": self.session.generation,
+                "content": "待撤回测试任务",
+                "clientRequestId": "req_orphan_scope_01",
+            },
+        )
+        self.assertEqual(enq.status_code, 201)
+        inp_id = enq.json()["input"]["inputId"]
+
+        # Raw deletion of SyncedSessionAccess (leaving SyncedSessionAccessScope behind) immediately revokes read/write
+        SyncedSessionAccess.objects.filter(session=self.session, user=viewer).delete()
+        detail = c.get(f"/api/creation/sessions/{self.session.slug}/").json()["session"]
+        self.assertFalse(detail["unlocked"])
+        # Claim re-verification cancels the queued task instead of dispatching it!
+        claim = self._post_json(
+            Client(),
+            "/api/creation/sync/inputs/claim/",
+            {
+                "slug": self.session.slug,
+                "sourceTool": "agy",
+                "sourceSessionId": self.session.source_session_id,
+            },
+            extra=self.auth_headers,
+        )
+        self.assertEqual(claim.status_code, 200)
+        self.assertIsNone(claim.json()["input"])
+        self.assertEqual(SyncedSessionInput.objects.get(input_id=inp_id).status, "cancelled")
+
+        # 2) SyncedSessionAccessAdmin.delete_model cleans up scope + cancels pending inputs
+        self.assertEqual(self._unlock_client(c, self.write_code).status_code, 200)
+        inp2_id = self._post_json(
+            c,
+            f"/api/creation/sessions/{self.session.slug}/inputs/",
+            {
+                "expectedGeneration": self.session.generation,
+                "content": "后台删授权测试",
+                "clientRequestId": "req_admin_del_acc_1",
+            },
+        ).json()["input"]["inputId"]
+        access_row = SyncedSessionAccess.objects.get(session=self.session, user=viewer)
+        rf = RequestFactory()
+        admin_req = rf.post("/admin/")
+        admin_req.user = self._make_user("su@example.com", is_superuser=True, is_staff=True)
+        access_admin = SyncedSessionAccessAdmin(SyncedSessionAccess, AdminSite())
+        access_admin.delete_model(admin_req, access_row)
+        self.assertFalse(
+            SyncedSessionAccessScope.objects.filter(session=self.session, user=viewer).exists()
+        )
+        self.assertEqual(SyncedSessionInput.objects.get(input_id=inp2_id).status, "cancelled")
+
+        # 3) SyncedSessionPasscodeAdmin: is_active is readonly; delete_model revokes upgraded legacy hash + cancels inputs
+        upg_row, _, _ = upgrade_legacy_passcode_in_tx(
+            slug=self.session.slug,
+            raw_passcode=self.legacy_passcode,
+            scope="write",
+            label="升级待删码",
+        )
+        c_leg = Client()
+        self._unlock_client(c_leg, self.legacy_passcode)
+        leg_inp_id = self._post_json(
+            c_leg,
+            f"/api/creation/sessions/{self.session.slug}/inputs/",
+            {
+                "expectedGeneration": self.session.generation,
+                "content": "遗留码任务",
+                "clientRequestId": "req_admin_del_pc_01",
+            },
+        ).json()["input"]["inputId"]
+        pc_admin = SyncedSessionPasscodeAdmin(SyncedSessionPasscode, AdminSite())
+        self.assertIn("is_active", pc_admin.readonly_fields)
+        pc_admin.delete_model(admin_req, upg_row)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.passcode_hash, "")
+        self.assertEqual(SyncedSessionInput.objects.get(input_id=leg_inp_id).status, "cancelled")
+        self.assertEqual(self._unlock_client(Client(), self.legacy_passcode).status_code, 403)
+
+        # 4) SyncedSessionAdminForm rejects new_passcode colliding with active multi-passcode (no HTTP 500)
+        form = SyncedSessionAdminForm(
+            data={
+                "slug": self.session.slug,
+                "title": self.session.title,
+                "subtitle": self.session.subtitle,
+                "source_tool": self.session.source_tool,
+                "source_session_id": self.session.source_session_id,
+                "workspace_label": self.session.workspace_label,
+                "git_branch": self.session.git_branch,
+                "active_model": self.session.active_model,
+                "reported_state": self.session.reported_state,
+                "agent_count": self.session.agent_count,
+                "running_tasks_json": self.session.running_tasks_json,
+                "omitted_task_count": self.session.omitted_task_count,
+                "is_published": True,
+                "is_listed": True,
+                "requires_passcode": True,
+                "sort_order": 0,
+                "new_passcode": self.write_code,
+            },
+            instance=self.session,
+        )
+        self.assertFalse(form.is_valid())
+
+        # 5) SyncedSessionInputPolicyAdminForm rejects out-of-range bounds & invalid session modes; disabling cancels queue
+        bad_bounds = SyncedSessionInputPolicyAdminForm(
+            data={
+                "session": self.session.pk,
+                "input_enabled": True,
+                "input_ttl_seconds": 10,
+                "max_pending_inputs": 0,
+            },
+            instance=self.policy,
+        )
+        self.assertFalse(bad_bounds.is_valid())
+        self.assertIn("input_ttl_seconds", bad_bounds.errors)
+        self.assertIn("max_pending_inputs", bad_bounds.errors)
+
+        codex_sess = SyncedSession(
+            slug="codex-pol-admin",
+            title="Codex",
+            source_tool="codex",
+            source_session_id="conv-codex-adm",
+        )
+        set_session_passcode(codex_sess, raw_passcode=generate_passcode())
+        codex_sess.save()
+        bad_tool = SyncedSessionInputPolicyAdminForm(
+            data={
+                "session": codex_sess.pk,
+                "input_enabled": True,
+                "input_ttl_seconds": 600,
+                "max_pending_inputs": 5,
+            }
+        )
+        self.assertFalse(bad_tool.is_valid())
+
+        # Disabling via SyncedSessionInputPolicyAdmin cancels queued inputs
+        c_w = Client()
+        self._unlock_client(c_w, self.write_code)
+        pol_inp_id = self._post_json(
+            c_w,
+            f"/api/creation/sessions/{self.session.slug}/inputs/",
+            {
+                "expectedGeneration": self.session.generation,
+                "content": "关策略待取消任务",
+                "clientRequestId": "req_admin_pol_off_1",
+            },
+        ).json()["input"]["inputId"]
+        pol_admin = SyncedSessionInputPolicyAdmin(SyncedSessionInputPolicy, AdminSite())
+        self.policy.input_enabled = False
+        pol_admin.save_model(admin_req, self.policy, form=None, change=True)
+        self.assertEqual(SyncedSessionInput.objects.get(input_id=pol_inp_id).status, "cancelled")
+
+    def test_redaction_multiline_heredoc_env_ref_and_stale_daemon_busy(self) -> None:
+        from creation.redaction import sanitize_input_preview
+        from creation.services import get_session_input_runtime_summary
+
+        # Multi-line continuation + heredoc --passcode-stdin + --token-env custom var
+        multiline_pipe = (
+            "printf 'SUPER_SECRET_PC_999\\n' \\\n"
+            "  | python manage.py creation_admin add-passcode --slug demo --scope write --passcode-stdin\n"
+            "正常说明保留"
+        )
+        scrubbed_pipe = sanitize_input_preview(multiline_pipe)
+        self.assertNotIn("SUPER_SECRET_PC_999", scrubbed_pipe)
+        self.assertIn("[REDACTED: credential-stdin command]", scrubbed_pipe)
+        self.assertIn("正常说明保留", scrubbed_pipe)
+
+        heredoc_text = (
+            "python manage.py creation_admin upgrade-legacy-passcode --slug demo --scope write --passcode-stdin <<EOF\n"
+            "HEREDOC_SECRET_888\n"
+            "EOF\n"
+            "后续文本"
+        )
+        scrubbed_hd = sanitize_input_preview(heredoc_text)
+        self.assertNotIn("HEREDOC_SECRET_888", scrubbed_hd)
+        self.assertIn("[REDACTED: credential-stdin command]", scrubbed_hd)
+        self.assertIn("后续文本", scrubbed_hd)
+
+        env_ref_text = (
+            "export model=MY_SECRET_VALUE_777\n"
+            "python manage.py creation_admin add-passcode --slug demo --scope write --passcode-env model"
+        )
+        scrubbed_env = sanitize_input_preview(env_ref_text)
+        self.assertNotIn("MY_SECRET_VALUE_777", scrubbed_env)
+
+        # Stale worker poll (> 60s) with last_worker_busy=True reports inputDaemonReady=False AND inputDaemonBusy=False
+        SyncedSessionInputPolicy.objects.filter(pk=self.policy.pk).update(
+            last_input_poll_at=timezone.now() - timedelta(seconds=120),
+            last_worker_busy=True,
+        )
+        summary = get_session_input_runtime_summary(self.session)
+        self.assertFalse(summary["inputDaemonReady"])
+        self.assertFalse(summary["inputDaemonBusy"])
+

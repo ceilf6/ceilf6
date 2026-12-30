@@ -526,6 +526,7 @@ def session_unlock_view(request: HttpRequest, slug: str) -> HttpResponse:
                     session_id=session.pk,
                     is_active=True,
                     version=matched_pc.version,
+                    scope=matched_scope,
                 ).update(last_used_at=now)
                 if updated_pc == 0:
                     return json_no_store(
@@ -580,6 +581,7 @@ def session_unlock_view(request: HttpRequest, slug: str) -> HttpResponse:
             session_id=session.pk,
             is_active=True,
             version=matched_pc.version,
+            scope=matched_scope,
         ).update(last_used_at=now)
         if updated_pc == 0:
             return json_no_store(

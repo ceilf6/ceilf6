@@ -594,7 +594,8 @@ def resolve_session_access_decision(
         pc_scope: Literal["read", "write"] | None = None
         pc_key_id: str | None = None
         if (
-            scope_row is not None
+            (grant is not None or has_view_perm)
+            and scope_row is not None
             and scope_row.redeemed_passcode_key_id
             and scope_row.redeemed_passcode_version is not None
         ):
@@ -837,7 +838,7 @@ def get_session_input_runtime_summary(
             daemon_ready = elapsed <= INPUT_DAEMON_READY_SECONDS
         if has_live_active:
             daemon_ready = True
-        daemon_busy = bool(policy.last_worker_busy or has_live_active)
+        daemon_busy = bool((daemon_ready and policy.last_worker_busy) or has_live_active)
     return {
         "inputEnabled": input_enabled,
         "inputRuntimeEnabled": input_runtime_enabled,
