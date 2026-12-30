@@ -1471,3 +1471,11 @@ test("同页合并任意数量的 agy / Codex / Claude Code 会话：固定位�
   });
   assert.equal(res.status, 0, res.stderr);
 });
+
+test("本机远程输入执行器：四层忙检测、两阶段启动屏障、防毒丸、环境变量剥离、超时终止与多源下标映射", () => {
+  const res = spawnSync(findStdlibPython(), ["-B", "-m", "unittest", "test_remote_input"], {
+    cwd: SCRIPTS_DIR,
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, res.stderr);
+});

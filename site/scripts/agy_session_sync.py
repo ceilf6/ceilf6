@@ -21,12 +21,14 @@ import argparse
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -2185,7 +2187,7 @@ class UrllibSyncTransport:
             raw = ""
             try:
                 raw = exc.read().decode("utf-8", errors="replace")
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 pass
             try:
                 parsed = json.loads(raw) if raw.strip() else {}
@@ -2205,7 +2207,7 @@ class UrllibSyncTransport:
                 body=parsed if isinstance(parsed, dict) else {},
                 retry_after_sec=retry_val,
             )
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             return HttpSyncResponse(status=0, body={}, network_error=str(exc))
 
     def get_cursor(
@@ -2223,6 +2225,12 @@ class UrllibSyncTransport:
 
     def post_sync(self, body_bytes: bytes) -> HttpSyncResponse:
         return self._request("POST", "/api/creation/sync/", body_bytes)
+
+    def post_input_claim(self, body_bytes: bytes) -> HttpSyncResponse:
+        return self._request("POST", "/api/creation/sync/inputs/claim/", body_bytes)
+
+    def post_input_heartbeat(self, body_bytes: bytes) -> HttpSyncResponse:
+        return self._request("POST", "/api/creation/sync/inputs/heartbeat/", body_bytes)
 
 
 def classify_sync_error(resp: HttpSyncResponse, *, is_patch_request: bool = False) -> str:
@@ -2982,6 +2990,7 @@ class MultiSessionSyncDaemon:
         state_dir: Path,
         adapter_factory: Callable[[dict[str, Any]], SessionSourceAdapter] | None = None,
         transport_factory: Callable[[str, str], UrllibSyncTransport] | None = None,
+        enable_remote_input: bool = False,
     ) -> None:
         self.config_path = config_path
         self.state_dir = state_dir
@@ -2996,11 +3005,20 @@ class MultiSessionSyncDaemon:
         )
         self._loaded_mtime_ns: int | None = None
         self._workers: dict[str, tuple[str, SessionSyncWorker]] = {}
+        self._remote_input_manager: Any | None = None
+        if enable_remote_input:
+            from remote_input import RemoteInputManager
+            self._remote_input_manager = RemoteInputManager(
+                state_dir=self.state_dir,
+                transport_factory=self.transport_factory,
+            )
 
     def reload_if_needed(self) -> None:
         if not self.config_path.is_file():
             self._workers.clear()
             self._loaded_mtime_ns = None
+            if self._remote_input_manager is not None:
+                self._remote_input_manager.reconcile({})
             return
         try:
             st = self.config_path.stat()
@@ -3029,6 +3047,7 @@ class MultiSessionSyncDaemon:
         hb_interval = float(cfg.get("heartbeat_interval_sec", DEFAULT_HEARTBEAT_INTERVAL_SEC))
 
         next_workers: dict[str, tuple[str, SessionSyncWorker]] = {}
+        active_remote_cfgs: dict[str, tuple[dict[str, Any], str, str]] = {}
         for item in cfg.get("sessions") or []:
             if not isinstance(item, dict) or item.get("enabled", True) is False:
                 continue
@@ -3042,6 +3061,7 @@ class MultiSessionSyncDaemon:
             if not tok:
                 print(f"[agy-sync] Skipping {slug}: missing sync_token", file=sys.stderr)
                 continue
+            active_remote_cfgs[slug] = (dict(item), server_origin, tok)
             fp = json.dumps(
                 {"origin": server_origin, "token": tok, "item": item},
                 ensure_ascii=False,
@@ -3066,6 +3086,12 @@ class MultiSessionSyncDaemon:
 
         self._workers = next_workers
         self._loaded_mtime_ns = st.st_mtime_ns
+        if self._remote_input_manager is not None:
+            self._remote_input_manager.reconcile(active_remote_cfgs)
+
+    def shutdown(self, timeout_sec: float = 10.0) -> None:
+        if self._remote_input_manager is not None:
+            self._remote_input_manager.shutdown(timeout_sec=timeout_sec)
 
     def tick(self, *, now_sec: float | None = None) -> dict[str, dict[str, Any]]:
         self.reload_if_needed()
@@ -3153,8 +3179,11 @@ def cmd_add(args: argparse.Namespace) -> int:
             raise SystemExit(f"Environment variable {args.sync_token_env!r} is empty.")
         cfg["sync_token"] = tok
 
-    if any(isinstance(s, dict) and s.get("slug") == slug and s.get("sources")
-           for s in cfg.get("sessions", [])):
+    existing_entry = next(
+        (s for s in (cfg.get("sessions") or []) if isinstance(s, dict) and s.get("slug") == slug),
+        None,
+    )
+    if existing_entry is not None and existing_entry.get("sources"):
         raise SystemExit(f"Page {slug!r} already merges several sessions. Use `attach` to add another one.")
     sessions: list[dict[str, Any]] = [
         s for s in (cfg.get("sessions") or []) if isinstance(s, dict) and s.get("slug") != slug
@@ -3165,6 +3194,14 @@ def cmd_add(args: argparse.Namespace) -> int:
         "source_session_id": args.source_id.strip(),
         "enabled": True,
     }
+    if existing_entry is not None and isinstance(existing_entry.get("remote_input"), dict):
+        # Preserve existing remote_input opt-in settings when updating metadata for the same agy session
+        if (
+            args.source_tool == "agy"
+            and existing_entry.get("source_tool") == "agy"
+            and existing_entry.get("source_session_id") == entry["source_session_id"]
+        ):
+            entry["remote_input"] = dict(existing_entry["remote_input"])
     if args.workspace:
         entry["workspace_path"] = str(Path(args.workspace).expanduser())
     if args.workspace_label is not None:
@@ -3284,20 +3321,49 @@ def cmd_reset(args: argparse.Namespace) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     cfg_path = Path(args.config).expanduser()
     state_dir = Path(args.state_dir).expanduser()
-    daemon = MultiSessionSyncDaemon(config_path=cfg_path, state_dir=state_dir)
     if args.once:
+        daemon = MultiSessionSyncDaemon(
+            config_path=cfg_path,
+            state_dir=state_dir,
+            enable_remote_input=False,
+        )
         res = daemon.tick()
         print(json.dumps(res, ensure_ascii=False))
         return 0
 
+    daemon = MultiSessionSyncDaemon(
+        config_path=cfg_path,
+        state_dir=state_dir,
+        enable_remote_input=True,
+    )
+    stop_requested = False
+    stop_signal: int | None = None
+
+    def _handle_stop_signal(signum: int, _frame: Any) -> None:
+        # Strictly async-signal-safe: never perform stdio I/O inside signal handlers
+        nonlocal stop_requested, stop_signal
+        stop_requested = True
+        stop_signal = signum
+
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+
     interval = max(1.0, float(args.interval))
-    print(f"[agy-sync] Starting read-only multi-session sync loop (config={cfg_path}, interval={interval}s)", flush=True)
-    while True:
-        res = daemon.tick()
-        for slug, info in res.items():
-            if info.get("status") in ("halt", "error", "transient"):
-                print(f"[agy-sync] {slug}: {info}", file=sys.stderr, flush=True)
-        time.sleep(interval)
+    try:
+        print(f"[agy-sync] Starting multi-session sync loop (config={cfg_path}, interval={interval}s)", flush=True)
+        while not stop_requested:
+            res = daemon.tick()
+            for slug, info in res.items():
+                if info.get("status") in ("halt", "error", "transient"):
+                    print(f"[agy-sync] {slug}: {info}", file=sys.stderr, flush=True)
+            deadline = time.monotonic() + interval
+            while not stop_requested and time.monotonic() < deadline:
+                time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
+        if stop_signal is not None:
+            print(f"[agy-sync] Received signal {stop_signal}, shutting down gracefully...", flush=True)
+    finally:
+        daemon.shutdown(timeout_sec=10.0)
+    return 0
 
 
 def cmd_install_launchd(args: argparse.Namespace) -> int:
@@ -3308,7 +3374,12 @@ def cmd_install_launchd(args: argparse.Namespace) -> int:
     src_script = Path(__file__).resolve()
     if src_script != installed_script:
         shutil.copy2(src_script, installed_script)
-        shutil.copy2(src_script.with_name("multi_source.py"), install_dir / "multi_source.py")
+        src_remote = src_script.with_name("remote_input.py")
+        if src_remote.is_file():
+            shutil.copy2(src_remote, install_dir / "remote_input.py")
+        dest_multi = install_dir / "multi_source.py"
+        if not (getattr(args, "keep_multi_source", False) and dest_multi.is_file()):
+            shutil.copy2(src_script.with_name("multi_source.py"), dest_multi)
     os.chmod(installed_script, 0o755)
 
     cfg_path = Path(args.config).expanduser().resolve()
@@ -3321,6 +3392,7 @@ def cmd_install_launchd(args: argparse.Namespace) -> int:
     plist_dir = Path(args.launch_agents_dir).expanduser().resolve()
     plist_dir.mkdir(parents=True, exist_ok=True)
     plist_path = plist_dir / f"{LAUNCHD_LABEL}.plist"
+    local_bin = str(Path.home() / ".local/bin")
 
     plist_payload = {
         "Label": LAUNCHD_LABEL,
@@ -3342,7 +3414,7 @@ def cmd_install_launchd(args: argparse.Namespace) -> int:
         "StandardOutPath": str(log_dir / "daemon.out.log"),
         "StandardErrorPath": str(log_dir / "daemon.err.log"),
         "EnvironmentVariables": {
-            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": f"{local_bin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "PYTHONUNBUFFERED": "1",
         },
     }
@@ -3438,6 +3510,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ld.add_argument("--python", default=sys.executable)
     p_ld.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL_SEC)
     p_ld.add_argument("--no-load", action="store_true")
+    p_ld.add_argument(
+        "--keep-multi-source",
+        action="store_true",
+        help="Preserve an already-installed multi_source.py in install-dir instead of overwriting it.",
+    )
     p_ld.set_defaults(func=cmd_install_launchd)
 
     return p
