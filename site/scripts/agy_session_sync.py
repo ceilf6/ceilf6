@@ -21,6 +21,7 @@ import argparse
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -2186,7 +2187,7 @@ class UrllibSyncTransport:
             raw = ""
             try:
                 raw = exc.read().decode("utf-8", errors="replace")
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 pass
             try:
                 parsed = json.loads(raw) if raw.strip() else {}
@@ -2206,7 +2207,7 @@ class UrllibSyncTransport:
                 body=parsed if isinstance(parsed, dict) else {},
                 retry_after_sec=retry_val,
             )
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             return HttpSyncResponse(status=0, body={}, network_error=str(exc))
 
     def get_cursor(

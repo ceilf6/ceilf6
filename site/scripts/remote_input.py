@@ -797,7 +797,10 @@ class RemoteInputTurnExecutor:
             payload["errorCode"] = error_code[:48]
         if error_message:
             payload["errorMessage"] = _sanitize_error_summary(error_message, "")[:240]
-        return transport.post_input_heartbeat(sync.encode_sync_payload(payload))
+        try:
+            return transport.post_input_heartbeat(sync.encode_sync_payload(payload))
+        except Exception as exc:
+            return sync.HttpSyncResponse(status=0, body={}, network_error=str(exc))
 
     def _report_terminal_with_retries(
         self,
@@ -1062,6 +1065,21 @@ class RemoteInputTurnExecutor:
         child_env = build_child_env(remote_cfg)
         start_mono = self.monotonic_fn()
 
+        # Re-check shutdown right after barrier HTTP roundtrip before spawning child process
+        if shutdown_event.is_set():
+            self._report_terminal_with_retries(
+                transport=transport,
+                session_cfg=session_cfg,
+                input_id=input_id,
+                claim_token=claim_token,
+                status="failed",
+                lease_seconds=remote_cfg.lease_seconds,
+                shutdown_event=shutdown_event,
+                error_code="daemon_shutdown",
+                error_message="本机同步守护进程正在重启，该指令已中断。",
+            )
+            return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "daemon_shutdown"}
+
         with tempfile.TemporaryFile(mode="w+b") as err_file:
             try:
                 proc = self.popen_factory(
@@ -1102,7 +1120,7 @@ class RemoteInputTurnExecutor:
                 "turn_finished": False,
             }
 
-            def _kill_proc_group(reason: str) -> None:
+            def _kill_proc_group(reason: str, *, from_main_thread: bool = False) -> None:
                 # POSIX guarantees PGID == proc.pid cannot be recycled while `proc` is unreaped
                 # (`turn_finished` only flips True after main thread finishes stdout & reaps `proc`).
                 # Never short-circuit on `proc.poll() is not None`: if the group leader exited early
@@ -1122,9 +1140,17 @@ class RemoteInputTurnExecutor:
                             proc.terminate()
                         except OSError:
                             return
-                # Wait outside lock for process group to drain & main thread to reap
-                if turn_done_event.wait(timeout=5.0):
-                    return
+                if from_main_thread:
+                    # Main thread directly waits on `proc.wait` instead of self-waiting on `turn_done_event`
+                    try:
+                        proc.wait(timeout=5.0)
+                        return
+                    except subprocess.TimeoutExpired:
+                        pass
+                else:
+                    # Background thread waits for main thread to finish stdout drain & reap `proc`
+                    if turn_done_event.wait(timeout=5.0):
+                        return
                 with proc_lock:
                     if shared["turn_finished"]:
                         return
@@ -1141,41 +1167,49 @@ class RemoteInputTurnExecutor:
             def _watchdog_and_heartbeat_loop() -> None:
                 next_hb_mono = self.monotonic_fn() + remote_cfg.heartbeat_interval_sec
                 while not stop_hb_event.is_set():
-                    if shutdown_event.is_set():
-                        _kill_proc_group("daemon_shutdown")
-                        return
-                    now_m = self.monotonic_fn()
-                    if (now_m - start_mono) >= remote_cfg.turn_timeout_sec:
-                        _kill_proc_group("turn_timeout")
-                        return
-                    if now_m >= next_hb_mono:
-                        with proc_lock:
-                            nat = shared["native_idx"]
-                            rem = shared["remote_idx"]
-                        if nat is not None and rem is None:
-                            mapped = map_native_to_remote_step_index(session_cfg, nat)
-                            if mapped is not None:
-                                with proc_lock:
-                                    shared["remote_idx"] = mapped
-                                rem = mapped
-                        hb_resp = self._send_heartbeat(
-                            transport=transport,
-                            session_cfg=session_cfg,
-                            input_id=input_id,
-                            claim_token=claim_token,
-                            status="running",
-                            lease_seconds=remote_cfg.lease_seconds,
-                            dispatched_step_index=rem,
-                        )
-                        if hb_resp.status == 200:
-                            next_hb_mono = self.monotonic_fn() + remote_cfg.heartbeat_interval_sec
-                        elif hb_resp.status in (401, 404, 409, 410):
-                            _kill_proc_group("lease_lost")
+                    try:
+                        if shutdown_event.is_set():
+                            _kill_proc_group("daemon_shutdown")
                             return
-                        else:
-                            # Transient error: retry faster within lease window
-                            retry_delay = min(5.0, hb_resp.retry_after_sec or 5.0)
-                            next_hb_mono = self.monotonic_fn() + retry_delay
+                        now_m = self.monotonic_fn()
+                        if (now_m - start_mono) >= remote_cfg.turn_timeout_sec:
+                            _kill_proc_group("turn_timeout")
+                            return
+                        if now_m >= next_hb_mono:
+                            with proc_lock:
+                                nat = shared["native_idx"]
+                                rem = shared["remote_idx"]
+                            if nat is not None and rem is None:
+                                mapped = map_native_to_remote_step_index(session_cfg, nat)
+                                if mapped is not None:
+                                    with proc_lock:
+                                        shared["remote_idx"] = mapped
+                                    rem = mapped
+                            hb_resp = self._send_heartbeat(
+                                transport=transport,
+                                session_cfg=session_cfg,
+                                input_id=input_id,
+                                claim_token=claim_token,
+                                status="running",
+                                lease_seconds=remote_cfg.lease_seconds,
+                                dispatched_step_index=rem,
+                            )
+                            if hb_resp.status == 200:
+                                next_hb_mono = self.monotonic_fn() + remote_cfg.heartbeat_interval_sec
+                            elif hb_resp.status in (401, 404, 409, 410):
+                                _kill_proc_group("lease_lost")
+                                return
+                            else:
+                                # Transient error: retry faster within lease window
+                                retry_delay = min(5.0, hb_resp.retry_after_sec or 5.0)
+                                next_hb_mono = self.monotonic_fn() + retry_delay
+                    except Exception as exc:  # pragma: no cover - defensive watchdog isolation
+                        print(
+                            f"[agy-remote-input] {slug} watchdog error (retrying): {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        next_hb_mono = self.monotonic_fn() + 5.0
                     stop_hb_event.wait(timeout=min(0.5, remote_cfg.heartbeat_interval_sec))
 
             hb_thread = threading.Thread(
@@ -1245,11 +1279,13 @@ class RemoteInputTurnExecutor:
             try:
                 rc = proc.wait(timeout=POST_RESULT_WAIT_SEC)
             except subprocess.TimeoutExpired:
-                _kill_proc_group("post_result_hang")
-                try:
-                    rc = proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    rc = -9
+                _kill_proc_group("post_result_hang", from_main_thread=True)
+                rc = proc.poll()
+                if rc is None:
+                    try:
+                        rc = proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        rc = -9
 
             with proc_lock:
                 shared["turn_finished"] = True

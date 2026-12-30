@@ -752,6 +752,114 @@ sys.exit(0)
         # Zero heartbeats sent -> task stayed in `claimed` so server can cleanly requeue it!
         self.assertEqual(tr_sd.heartbeats, [])
 
+    def test_r2_cr_http_exception_watchdog_resilience_and_post_result_hang_fast_sigterm(self) -> None:
+        import http.client
+
+        self._write_transcript([{"step_index": 0, "type": "USER_INPUT", "status": "DONE"}], mtime_offset_sec=-30.0)
+        session_cfg = {
+            "slug": "watchdog-resilience",
+            "source_tool": "agy",
+            "source_session_id": self.conv_id,
+            "workspace_path": str(self.workspace),
+        }
+
+        # 1) Heartbeat transport raises http.client.IncompleteRead on first renewal -> watchdog survives and enforces turn_timeout!
+        fake_hang = _make_fake_agy_script(self.root, "import time\ntime.sleep(30)\n")
+        class _FlakyHeartbeatTransport(FakeInputTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            def post_input_heartbeat(self, body_bytes: bytes) -> sync.HttpSyncResponse:
+                self.calls += 1
+                if self.calls == 2:
+                    raise http.client.IncompleteRead(b"partial")
+                return super().post_input_heartbeat(body_bytes)
+
+        tr_flaky = _FlakyHeartbeatTransport()
+        tr_flaky.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_888888888888888888888888",
+                        "claimToken": "tok_8888888888888888",
+                        "content": "flaky hb test",
+                    },
+                },
+            )
+        )
+        rcfg_flaky = ri.RemoteInputConfig(
+            enabled=True,
+            agy_bin=str(fake_hang),
+            turn_timeout_sec=1.2,
+            heartbeat_interval_sec=0.3,
+            lease_seconds=60,
+            worker_id="test-worker",
+        )
+        executor = ri.RemoteInputTurnExecutor(
+            state_dir=self.state_dir, cli_root=self.cli_root, ps_provider=lambda: []
+        )
+        res_flaky = executor.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_flaky,
+            transport=tr_flaky,
+            shutdown_event=threading.Event(),
+        )
+        self.assertEqual(res_flaky["status"], "failed")
+        self.assertEqual(res_flaky["reason"], "turn_timeout")
+        self.assertGreaterEqual(tr_flaky.calls, 3)
+
+        # 2) post_result_hang with clean SIGTERM handler exits immediately without self-waiting 5s or sending SIGKILL
+        sig_log = self.root / "sigterm-clean.txt"
+        fake_post_hang = _make_fake_agy_script(
+            self.root,
+            f"""
+import json, signal, sys, time
+def _on_term(signum, frame):
+    with open({str(sig_log)!r}, 'w', encoding='utf-8') as fh:
+        fh.write('TERM')
+    sys.exit(0)
+signal.signal(signal.SIGTERM, _on_term)
+print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS'}}}}), flush=True)
+time.sleep(20)
+""",
+        )
+        tr_ph = FakeInputTransport()
+        tr_ph.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_999999999999999999999999",
+                        "claimToken": "tok_9999999999999999",
+                        "content": "post result hang clean sigterm",
+                    },
+                },
+            )
+        )
+        rcfg_ph = ri.RemoteInputConfig.from_raw({"enabled": True, "agy_bin": str(fake_post_hang)})
+        orig_wait = ri.POST_RESULT_WAIT_SEC
+        ri.POST_RESULT_WAIT_SEC = 0.4
+        try:
+            t0 = time.monotonic()
+            res_ph = executor.poll_and_execute_once(
+                session_cfg=session_cfg,
+                remote_cfg=rcfg_ph,
+                transport=tr_ph,
+                shutdown_event=threading.Event(),
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            ri.POST_RESULT_WAIT_SEC = orig_wait
+
+        self.assertEqual(res_ph["status"], "completed")
+        self.assertEqual(sig_log.read_text(encoding="utf-8"), "TERM")
+        # Must NOT block for the 5.0s self-wait timeout!
+        self.assertLess(elapsed, 3.0)
+
 
 if __name__ == "__main__":
     unittest.main()
