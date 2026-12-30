@@ -1,0 +1,59 @@
+# ADR-0017：在线会话多授权码读写分级与网页端直接输入投递架构
+
+- **状态**：已采纳
+- **日期**：2026-12-30
+
+## 背景
+
+在 [ADR-0001](0001-creation-multi-session-live-sync-architecture.md) 与 [ADR-0014](0014-creation-multi-source-session-page.md) 落地后，`/creation/online/<slug>`（如 `/creation/online/harness-study`）实现了纯只读的多会话实时同步展示。实际科研协作中，站主与导师常需要在移动端或非本机浏览器直接向本机顶层中枢 `agy` 会话下达自然语言指令，而不是每次都回到本机终端操作。
+
+这一能力打破了早期「纯只读展示」边界，引入三类高风险约束：
+1. **权限分级与存量兼容**：需要支持单会话多授权码、`read`（仅查看）与 `write`（可查看且可输入，`write` 隐含 `read`）两级权限、现有只读授权码无感原地升权，以及撤销/降级时秒级阻断滞留输入；
+2. **ECS 2C2G + SQLite WAL 与无损纯代码回滚**：不能引入 WebSocket/Redis 等重型组件，且绝不能修改既有数据库表结构或外键约束，以确保 `publish-server.sh rollback`（不带 `--restore-db`）与 `sqlite_ops.py verify-schema --allow-newer-migrations` 100% 通过；
+3. **本机高危命令执行的 Fail-Closed 与 At-Most-Once 保障**：网页端输入将驱动本机 `agy --conversation <id> --dangerously-skip-permissions` 执行，必须做到双端白名单、独立热熔断（不中断只读观看）、严禁注入附加研究员会话、防并发撞车、防超时毒丸重复执行。
+
+## 考虑过的方案
+
+- **方案 A（采纳）：四张 `db_constraint=False` 独立扩展表 + 服务端 Pull/Claim 队列 + 本机两阶段启动屏障执行器 + 前端权限/运行态拆分**
+  - **数据层无损扩展**：新增 `SyncedSessionPasscode`、`SyncedSessionAccessScope`、`SyncedSessionInputPolicy`、`SyncedSessionInput` 四张独立表（迁移 `0004_session_passcodes_and_remote_input`），对既有表外键统一 `db_constraint=False`，对既有表零 DDL 变更。多授权码采用 `HMAC-SHA256` 索引实现 O(1) 常量级 PBKDF2 校验，Cookie 中多码条目显式写入 `"v": 0` 令纯代码回滚旧版自动 Fail-Closed。
+  - **独立热熔断与隔离限流**：新增 `/opt/wangjinghong/shared/.creation-input-disabled`（及 `CREATION_INPUT_ENABLED` / `CREATION_INPUT_DISABLE_FILE`）独立开关，仅阻断新入队、新认领与新 `claimed -> running` 启动屏障，同时放行已在途 `running` 续租/终态收尾、允许本人撤回未认领 `queued` 指令，且**完全不影响 `/creation/online` 只读同步与观看**。机器端认领与心跳通道使用独立限流桶，不挤占主同步配额。
+  - **本机严格 At-Most-Once 投递**：`site/scripts/remote_input.py` 以单会话 `fcntl.flock` + 四层保守忙检测（公开 `ConversationService/GetConversation`、进程列表精确匹配、`transcript_full.jsonl` 增量活动缓存与孤立 `running` 宽限期）确保仅在主 `agy` 会话空闲时认领；认领后必须先同步收到服务端 `claimed -> running` HTTP 200 ACK 屏障才允许 `subprocess.Popen` 启动独立进程组 `agy` 子进程，并显式剥离敏感环境变量、开启看门狗进程组终止与多源 `slots.json` 下标补算。
+  - **前端零清场体验与 1-to-1 去重**：`CreationInputComposer` 仅在 `inputEnabled && requiresPasscode && accessScope === "write"` 时挂载，只读用户可见折叠式升级条（同代次原地升权、跨标签广播原地刷新，不丢失滚动位置）；`/inputs/` 错误与 `/steps/` 彻底隔离；活跃输入及结束后 60s 内将 `/steps/` 与 `/inputs/` 联动提速至 3s，并通过精确 `dispatchedStepIndex` 绑定与无下标 1-to-1 归一化正文消费 + 历史窗口外收敛避免重复展示。
+- **方案 B（放弃）：ECS 建立反向 WebSocket / FRP 隧道直连本机 `agy --hub`**
+  - 扩大公网攻击面、增加 ECS 常驻连接内存开销、依赖未文档化的内部 RPC 协议，且在网络抖动或本机休眠时难以提供可靠排队与幂等审计账本。
+- **方案 C（放弃）：直接修改 `SyncedSession` 与 `SyncedSessionAccess` 既有表添加多码与策略列**
+  - 破坏既有回滚门禁（旧版代码回滚后无法兼容新约束或新非空列），违背 [ADR-0001](0001-creation-multi-session-live-sync-architecture.md) 的无损纯代码回滚原则。
+
+## 决策
+
+1. **权限与安全边界**：
+   - 授权码支持 `read` / `write` 两级权限，`write` 自动包含 `read`；公开会话（`requires_passcode=False`）与非 `agy` 主会话硬禁止启用远程输入；
+   - 网页输入必须同时满足服务端 `SyncedSessionInputPolicy.input_enabled=True`、本机配置 `remote_input.enabled=True` 且 `source_tool == "agy"` 双端显式白名单，仅投递顶层主会话，严禁投递多源页面附加的研究员会话；
+   - 客户端与服务端双端 Fail-Closed 拦截前导 `/` 斜杠命令（含前置空白与 Unicode `Cf` 零宽字符剥离）与 10000 UTF-8 字节上限；撤销/降级授权码或禁用输入时同事务取消滞留 `queued`/`claimed` 任务并擦除原文为脱敏预览。
+2. **协议与状态机**：
+   - 访客接口：`GET/POST /api/creation/sessions/<slug>/inputs/`、`POST /api/creation/sessions/<slug>/inputs/<input_id>/cancel/`，以及 `POST /unlock/` 可选 `requireScope: "read" | "write"`；
+   - 机器接口：`POST /api/creation/sync/inputs/claim/`、`POST /api/creation/sync/inputs/heartbeat/`（`Bearer csync_...`，独立限流桶）；
+   - 输入生命周期遵循 `queued -> claimed -> running -> completed | failed`，支持 `queued -> cancelled | expired`；进入终态后擦除敏感原文仅保留与 `agy_session_sync.py` 同源的脱敏预览（`creation/redaction.py`）。
+3. **无损回滚边界**：
+   - 四张新增表对既有表的外键一律 `db_constraint=False`，保留 `SyncedSession.passcode_hash` 兼容旧版只读校验；多码 Cookie `"v": 0` 保证代码回滚旧版后自动拒绝多码并退回安全锁屏，已纳入迁移回滚自动化回归测试。
+
+## 站主判断
+
+- 网页端输入体验应贴近本机直接向主中枢会话输入的多轮上下文效果；
+- 授权码权限采用 `read`（只读）与 `write`（可读可写，写包含读）两级设计，支持将既有授权码平滑升级为读写权限；
+- 开发与代码评审阶段严格限定仅使用 `agy` CLI 下的 Gemini 模型，避免触碰研究团队在用的其他 CLI 订阅额度。
+
+## 外部意见
+
+- 方案与分拆 PR 评审（`review-board` 方案 4 轮 + 后端 PR #224 5 轮 + 守护进程 PR #226 多轮 + 前端 PR 评审，`agy-carbon` + `agy-neon` 独立双席）：重点收紧了 Django Admin 撤销联动与只读字段防篡改、`creation/redaction.py` 与本机脱敏规则逐行对齐、`http.client.HTTPException` 与看门狗线程异常隔离、主线程 `post_result_hang` 快速终止、启动屏障前 `shutdown_event` 二次复验、以及前端匿名/登录态 CSRF 刷新账号一致性与 `/inputs/` 错误隔离；已全部采纳落地。
+
+## 后果与运维入口
+
+- **服务端管理命令（ECS 须严格以 `www-data` 执行）**：
+  - 升级既有授权码：`sudo -E -u www-data /opt/wangjinghong/shared/venv/bin/python /opt/wangjinghong/current/server/manage.py creation_admin upgrade-legacy-passcode --slug <slug> --scope write --label "<备注>" --passcode-stdin`
+  - 新增/查看/撤销多码：`creation_admin add-passcode`、`list-passcodes`、`revoke-passcode`
+  - 开关远程输入策略：`creation_admin set-input-policy --slug <slug> --enable|--disable [--input-ttl 600] [--max-pending-inputs 5]`
+  - 独立秒级熔断（不中断只读观看）：`touch /opt/wangjinghong/shared/.creation-input-disabled`（恢复则 `rm`）
+- **本机守护进程**：
+  - 通过 `python3 site/scripts/agy_session_sync.py install-launchd --keep-multi-source` 安装并同步部署 `remote_input.py`；
+  - 在 `~/.config/agy-session-sync/config.json` 目标会话下显式配置 `"remote_input": {"enabled": true, ...}` 后生效。

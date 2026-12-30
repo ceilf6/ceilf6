@@ -13,6 +13,50 @@ export type UnlockMethod =
 export type SyncedStepKind = "user" | "assistant" | "tool" | "system";
 export type SyncedStepStatus = "running" | "done" | "error";
 export type CreationViewMode = "dialogue" | "full";
+export type SessionAccessScope = "read" | "write";
+export type SessionInputStatus =
+  | "queued"
+  | "claimed"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "expired";
+
+export interface SessionInputItem {
+  inputId: string;
+  status: SessionInputStatus;
+  content: string;
+  baseStepIndex: number;
+  dispatchedStepIndex: number | null;
+  createdAt: string | null;
+  claimedAt: string | null;
+  dispatchedAt: string | null;
+  finishedAt: string | null;
+  expiresAt: string | null;
+  errorMessage: string;
+  canCancel: boolean;
+}
+
+export interface SessionInputsPayload {
+  generation: string;
+  inputEnabled: boolean;
+  inputRuntimeEnabled: boolean;
+  inputDaemonReady: boolean;
+  inputDaemonBusy: boolean;
+  pendingCount: number;
+  maxPendingInputs: number;
+  inputs: SessionInputItem[];
+}
+
+export interface SubmitSessionInputResult {
+  input: SessionInputItem;
+  deduplicated: boolean;
+}
+
+export interface CancelSessionInputResult {
+  input: SessionInputItem;
+}
 
 export interface RunningTaskItem {
   id: string;
@@ -56,6 +100,12 @@ export interface UnlockedSessionDetail extends PublicSessionCard {
   dialogueCount?: number;
   omittedTaskCount: number;
   sourceSessionId?: string;
+  accessScope: SessionAccessScope;
+  canInput: boolean;
+  inputEnabled: boolean;
+  inputRuntimeEnabled: boolean;
+  inputDaemonReady: boolean;
+  inputDaemonBusy: boolean;
 }
 
 export interface SyncedStep {
@@ -170,6 +220,18 @@ export class CreationApiError extends Error {
  */
 export function isCreationServiceUnavailable(error: unknown): boolean {
   return error instanceof CreationApiError && error.status === 503;
+}
+
+/**
+ * 仅命中远程输入独立熔断开关（`.creation-input-disabled`）的 503 错误。
+ * 与全站 `/creation/online` 同步通道熔断彻底隔离，绝不中断只读观看。
+ */
+export function isCreationInputDisabledError(error: unknown): boolean {
+  return (
+    error instanceof CreationApiError &&
+    error.status === 503 &&
+    error.code === "creation_input_disabled"
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -293,7 +355,7 @@ function parseUnlockMethod(raw: unknown): UnlockMethod {
   return null;
 }
 
-function parsePublicSessionCard(raw: unknown): PublicSessionCard {
+export function parsePublicSessionCard(raw: unknown): PublicSessionCard {
   const rec = isRecord(raw) ? raw : {};
   const card: PublicSessionCard = {
     slug: typeof rec.slug === "string" ? rec.slug : "",
@@ -331,7 +393,53 @@ function parseRunningTask(raw: unknown): RunningTaskItem | null {
   };
 }
 
-function parseUnlockedSession(raw: unknown): UnlockedSessionDetail {
+function parseAccessScope(raw: unknown): SessionAccessScope {
+  return raw === "write" ? "write" : "read";
+}
+
+function parseSessionInputStatus(raw: unknown): SessionInputStatus {
+  if (
+    raw === "queued" ||
+    raw === "claimed" ||
+    raw === "running" ||
+    raw === "completed" ||
+    raw === "failed" ||
+    raw === "cancelled" ||
+    raw === "expired"
+  ) {
+    return raw;
+  }
+  return "failed";
+}
+
+function parseSessionInputItem(raw: unknown): SessionInputItem | null {
+  if (!isRecord(raw) || typeof raw.inputId !== "string" || !raw.inputId) {
+    return null;
+  }
+  return {
+    inputId: raw.inputId,
+    status: parseSessionInputStatus(raw.status),
+    content: typeof raw.content === "string" ? raw.content : "",
+    baseStepIndex:
+      typeof raw.baseStepIndex === "number" && Number.isFinite(raw.baseStepIndex)
+        ? raw.baseStepIndex
+        : -1,
+    dispatchedStepIndex:
+      typeof raw.dispatchedStepIndex === "number" &&
+      Number.isFinite(raw.dispatchedStepIndex)
+        ? raw.dispatchedStepIndex
+        : null,
+    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : null,
+    claimedAt: typeof raw.claimedAt === "string" ? raw.claimedAt : null,
+    dispatchedAt: typeof raw.dispatchedAt === "string" ? raw.dispatchedAt : null,
+    finishedAt: typeof raw.finishedAt === "string" ? raw.finishedAt : null,
+    expiresAt: typeof raw.expiresAt === "string" ? raw.expiresAt : null,
+    errorMessage: typeof raw.errorMessage === "string" ? raw.errorMessage : "",
+    canCancel: Boolean(raw.canCancel),
+  };
+}
+
+export function parseUnlockedSession(raw: unknown): UnlockedSessionDetail {
   const base = parsePublicSessionCard(raw);
   const rec = isRecord(raw) ? raw : {};
   const runningTasks = Array.isArray(rec.runningTasks)
@@ -339,6 +447,10 @@ function parseUnlockedSession(raw: unknown): UnlockedSessionDetail {
         .map((item) => parseRunningTask(item))
         .filter((item): item is RunningTaskItem => item !== null)
     : [];
+  const accessScope = parseAccessScope(rec.accessScope);
+  const inputEnabled = Boolean(rec.inputEnabled);
+  const inputRuntimeEnabled =
+    typeof rec.inputRuntimeEnabled === "boolean" ? rec.inputRuntimeEnabled : true;
   return {
     ...base,
     unlocked: true,
@@ -365,6 +477,12 @@ function parseUnlockedSession(raw: unknown): UnlockedSessionDetail {
         : 0,
     sourceSessionId:
       typeof rec.sourceSessionId === "string" ? rec.sourceSessionId : undefined,
+    accessScope,
+    canInput: Boolean(rec.canInput),
+    inputEnabled,
+    inputRuntimeEnabled,
+    inputDaemonReady: Boolean(rec.inputDaemonReady),
+    inputDaemonBusy: Boolean(rec.inputDaemonBusy),
   };
 }
 
@@ -628,7 +746,7 @@ export async function fetchCreationStepsBefore(
 
 export interface PostCreationJsonOptions {
   csrfToken?: string;
-  expectedUserId?: number;
+  expectedUserId?: number | null;
   signal?: AbortSignal;
   refreshSession?: (signal?: AbortSignal) => Promise<ViewerSession | null>;
   refreshCsrfToken?: (signal?: AbortSignal) => Promise<string>;
@@ -668,19 +786,29 @@ async function resolveValidatedCsrfToken(
     }
     options.onSessionRefreshed?.(nextSession);
     if (options.expectedUserId !== undefined) {
-      if (nextSession.user === null) {
-        throw new CreationApiError(
-          "登录状态已过期，请重新登录。",
-          401,
-          "authentication_required",
-        );
-      }
-      if (nextSession.user.id !== options.expectedUserId) {
-        throw new CreationApiError(
-          "当前登录账号已切换，请刷新页面后重试。",
-          409,
-          "account_mismatch",
-        );
+      if (options.expectedUserId === null) {
+        if (nextSession.user !== null) {
+          throw new CreationApiError(
+            "当前登录账号已切换，请刷新页面后重试。",
+            409,
+            "account_mismatch",
+          );
+        }
+      } else {
+        if (nextSession.user === null) {
+          throw new CreationApiError(
+            "登录状态已过期，请重新登录。",
+            401,
+            "authentication_required",
+          );
+        }
+        if (nextSession.user.id !== options.expectedUserId) {
+          throw new CreationApiError(
+            "当前登录账号已切换，请刷新页面后重试。",
+            409,
+            "account_mismatch",
+          );
+        }
       }
     }
     const freshToken = (nextSession.csrfToken ?? "").trim();
@@ -750,9 +878,13 @@ export async function postCreationJsonWithCsrf(
 
 export interface UnlockSessionOptions {
   csrfToken?: string;
+  expectedUserId?: number | null;
+  refreshSession?: (signal?: AbortSignal) => Promise<ViewerSession | null>;
   refreshCsrfToken?: (signal?: AbortSignal) => Promise<string>;
+  onSessionRefreshed?: (session: ViewerSession) => void;
   signal?: AbortSignal;
   mode?: CreationViewMode;
+  requireScope?: SessionAccessScope;
 }
 
 async function defaultRefreshCsrfToken(signal?: AbortSignal): Promise<string> {
@@ -766,13 +898,22 @@ export async function unlockCreationSession(
   options: UnlockSessionOptions = {},
 ): Promise<UnlockedSessionPayload> {
   const modeQs = options.mode ? `?mode=${encodeURIComponent(options.mode)}` : "";
-  const unlockBody = options.mode ? { passcode, mode: options.mode } : { passcode };
+  const unlockBody: Record<string, unknown> = { passcode };
+  if (options.mode) {
+    unlockBody.mode = options.mode;
+  }
+  if (options.requireScope) {
+    unlockBody.requireScope = options.requireScope;
+  }
   const data = await postCreationJsonWithCsrf(
     `/api/creation/sessions/${encodeURIComponent(slug)}/unlock/${modeQs}`,
     unlockBody,
     {
       csrfToken: options.csrfToken,
+      expectedUserId: options.expectedUserId,
+      refreshSession: options.refreshSession,
       refreshCsrfToken: options.refreshCsrfToken,
+      onSessionRefreshed: options.onSessionRefreshed,
       signal: options.signal,
     },
   );
@@ -789,6 +930,108 @@ export async function unlockCreationSession(
     steps,
     pagination,
   };
+}
+
+export async function fetchCreationSessionInputs(
+  slug: string,
+  signal?: AbortSignal,
+): Promise<SessionInputsPayload> {
+  const response = await fetch(
+    `/api/creation/sessions/${encodeURIComponent(slug)}/inputs/`,
+    {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+      signal,
+    },
+  );
+  const data = await parseJsonOrThrow(response);
+  const rawInputs = Array.isArray(data.inputs) ? data.inputs : [];
+  const inputs = rawInputs
+    .map((item) => parseSessionInputItem(item))
+    .filter((item): item is SessionInputItem => item !== null);
+  return {
+    generation: typeof data.generation === "string" ? data.generation : "",
+    inputEnabled: Boolean(data.inputEnabled),
+    inputRuntimeEnabled:
+      typeof data.inputRuntimeEnabled === "boolean"
+        ? data.inputRuntimeEnabled
+        : true,
+    inputDaemonReady: Boolean(data.inputDaemonReady),
+    inputDaemonBusy: Boolean(data.inputDaemonBusy),
+    pendingCount:
+      typeof data.pendingCount === "number" && Number.isFinite(data.pendingCount)
+        ? data.pendingCount
+        : 0,
+    maxPendingInputs:
+      typeof data.maxPendingInputs === "number" &&
+      Number.isFinite(data.maxPendingInputs)
+        ? data.maxPendingInputs
+        : 5,
+    inputs,
+  };
+}
+
+export async function submitCreationSessionInput(
+  slug: string,
+  params: {
+    expectedGeneration: string;
+    content: string;
+    clientRequestId: string;
+  },
+  options: PostCreationJsonOptions = {},
+): Promise<SubmitSessionInputResult> {
+  const data = await postCreationJsonWithCsrf(
+    `/api/creation/sessions/${encodeURIComponent(slug)}/inputs/`,
+    {
+      expectedGeneration: params.expectedGeneration,
+      content: params.content,
+      clientRequestId: params.clientRequestId,
+    },
+    options,
+  );
+  const item = parseSessionInputItem(data.input);
+  if (item === null) {
+    throw new CreationApiError(
+      "服务端返回的输入任务格式异常。",
+      500,
+      "invalid_response",
+    );
+  }
+  return {
+    input: item,
+    deduplicated: Boolean(data.deduplicated),
+  };
+}
+
+export async function cancelCreationSessionInput(
+  slug: string,
+  inputId: string,
+  options: PostCreationJsonOptions = {},
+): Promise<CancelSessionInputResult> {
+  const data = await postCreationJsonWithCsrf(
+    `/api/creation/sessions/${encodeURIComponent(slug)}/inputs/${encodeURIComponent(inputId)}/cancel/`,
+    {},
+    options,
+  );
+  const item = parseSessionInputItem(data.input);
+  if (item === null) {
+    throw new CreationApiError(
+      "服务端返回的撤回任务格式异常。",
+      500,
+      "invalid_response",
+    );
+  }
+  return { input: item };
+}
+
+export function generateInputClientRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `req_${crypto.randomUUID().replace(/-/g, "")}`;
+  }
+  const timePart = Date.now().toString(36);
+  const randPart = `${Math.random().toString(36).slice(2, 12)}${Math.random().toString(36).slice(2, 12)}`;
+  return `req_${timePart}_${randPart}`.slice(0, 48);
 }
 
 export function formatSourceToolLabel(sourceTool: string): string {
