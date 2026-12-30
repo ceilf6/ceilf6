@@ -71,6 +71,12 @@ FORBIDDEN_LOCKED_KEYS = frozenset(
         "sourceSessionId",
         "currentRevision",
         "generation",
+        "accessScope",
+        "canInput",
+        "inputEnabled",
+        "inputRuntimeEnabled",
+        "inputDaemonReady",
+        "inputDaemonBusy",
     }
 )
 
@@ -150,8 +156,21 @@ class CreationArchitectureAndEnvTests(TestCase):
                 {"slug": "harness-study"},
                 "/api/creation/sessions/harness-study/unlock/",
             ),
+            "creation-session-inputs": (
+                {"slug": "harness-study"},
+                "/api/creation/sessions/harness-study/inputs/",
+            ),
+            "creation-session-input-cancel": (
+                {"slug": "harness-study", "input_id": "cinp_0123456789abcdef01234567"},
+                "/api/creation/sessions/harness-study/inputs/cinp_0123456789abcdef01234567/cancel/",
+            ),
             "creation-sync-cursor": ({}, "/api/creation/sync/cursor/"),
             "creation-sync": ({}, "/api/creation/sync/"),
+            "creation-sync-inputs-claim": ({}, "/api/creation/sync/inputs/claim/"),
+            "creation-sync-inputs-heartbeat": (
+                {},
+                "/api/creation/sync/inputs/heartbeat/",
+            ),
         }
         for name, (kwargs, expected_path) in expected_routes.items():
             self.assertEqual(reverse(name, kwargs=kwargs), expected_path)
@@ -168,6 +187,11 @@ class CreationArchitectureAndEnvTests(TestCase):
                 resolved.creation_disable_file,
                 root / "shared" / ".creation-disabled",
             )
+            self.assertTrue(resolved.creation_input_enabled)
+            self.assertEqual(
+                resolved.creation_input_disable_file,
+                root / "shared" / ".creation-input-disabled",
+            )
 
             non_release = root / "local-dev" / "server"
             non_release.mkdir(parents=True)
@@ -175,6 +199,7 @@ class CreationArchitectureAndEnvTests(TestCase):
                 {"DJANGO_DEBUG": "true"}, base_dir=non_release
             )
             self.assertIsNone(resolved_dev.creation_disable_file)
+            self.assertIsNone(resolved_dev.creation_input_disable_file)
 
     def test_golden_payload_hash_vector_and_slug_validator(self) -> None:
         golden_input = {

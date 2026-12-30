@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
+import hmac
 import json
 import re
 import secrets
 import unicodedata
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
@@ -22,6 +24,12 @@ from django.http import HttpRequest, HttpResponseBase
 from django.utils import timezone
 
 from creation.models import (
+    INPUT_STATUS_CANCELLED,
+    INPUT_STATUS_CLAIMED,
+    INPUT_STATUS_QUEUED,
+    INPUT_STATUS_RUNNING,
+    PASSCODE_SCOPE_READ,
+    PASSCODE_SCOPE_WRITE,
     REPORTED_STATE_CHOICES,
     STEP_KIND_CHOICES,
     STEP_STATUS_CHOICES,
@@ -31,6 +39,10 @@ from creation.models import (
     CreationSyncToken,
     SyncedSession,
     SyncedSessionAccess,
+    SyncedSessionAccessScope,
+    SyncedSessionInput,
+    SyncedSessionInputPolicy,
+    SyncedSessionPasscode,
     SyncedSessionReport,
     SyncedSessionStep,
     SyncedSessionTombstone,
@@ -62,6 +74,9 @@ MAX_SQLITE_INT64 = (1 << 63) - 1
 
 SOURCE_TOOL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 GENERATION_HEX_RE = re.compile(r"^[0-9a-f]{16}$")
+PASSCODE_KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+INPUT_DAEMON_READY_SECONDS = 60
+MAX_PASSCODES_PER_SESSION = 32
 
 VALID_REPORTED_STATES = frozenset(key for key, _ in REPORTED_STATE_CHOICES)
 VALID_STEP_KINDS = frozenset(key for key, _ in STEP_KIND_CHOICES)
@@ -164,6 +179,61 @@ def is_creation_disabled() -> bool:
     return False
 
 
+def is_creation_input_disabled() -> bool:
+    """Return True when remote web input is disabled by global kill-switch or dedicated input kill-switch."""
+    if is_creation_disabled():
+        return True
+    if not getattr(settings, "CREATION_INPUT_ENABLED", True):
+        return True
+    disable_file = getattr(settings, "CREATION_INPUT_DISABLE_FILE", None)
+    if disable_file:
+        try:
+            return Path(disable_file).is_file()
+        except OSError:
+            return False
+    return False
+
+
+def compute_passcode_lookup_hmac(session_pk: int, raw_passcode: str) -> str:
+    """Compute O(1) session-scoped HMAC-SHA256 routing digest for multi-passcode lookup."""
+    key = f"{settings.SECRET_KEY}:creation.passcode.lookup.v1".encode("utf-8")
+    msg = f"{session_pk}:{raw_passcode}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_session_passcode_with_scope(
+    session: SyncedSession, raw_passcode: str
+) -> tuple[bool, Literal["read", "write"] | None, SyncedSessionPasscode | None]:
+    """O(1) HMAC-routed multi-passcode + legacy fallback verification (at most 1 PBKDF2 per call)."""
+    cleaned = raw_passcode or ""
+    if session.pk is not None and cleaned:
+        lookup = compute_passcode_lookup_hmac(session.pk, cleaned)
+        row = SyncedSessionPasscode.objects.filter(
+            session_id=session.pk,
+            is_active=True,
+            lookup_hmac=lookup,
+        ).first()
+        if row is not None:
+            if check_password(cleaned, row.passcode_hash):
+                scope: Literal["read", "write"] = (
+                    PASSCODE_SCOPE_WRITE
+                    if row.scope == PASSCODE_SCOPE_WRITE
+                    else PASSCODE_SCOPE_READ
+                )
+                return True, scope, row
+            return False, None, None
+
+    if session.passcode_hash:
+        if cleaned and check_password(cleaned, session.passcode_hash):
+            return True, PASSCODE_SCOPE_READ, None
+        if not cleaned:
+            check_password("", session.passcode_hash)
+        return False, None, None
+
+    check_password(cleaned, _DUMMY_PASSCODE_HASH)
+    return False, None, None
+
+
 def is_strict_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -232,13 +302,72 @@ def set_session_passcode(
 
     with transaction.atomic():
         locked = SyncedSession.objects.select_for_update().get(pk=session.pk)
-        if make_public and SyncedSessionReport.objects.filter(
-            session_id=locked.pk,
-            is_deleted=False,
-        ).exists():
-            raise ValidationError(
-                "该会话关联了受保护的研究看板报告，禁止直接切换为公开模式；请先执行 delete-report 撤下报告。"
+        now = timezone.now()
+        if make_public:
+            if SyncedSessionReport.objects.filter(
+                session_id=locked.pk,
+                is_deleted=False,
+            ).exists():
+                raise ValidationError(
+                    "该会话关联了受保护的研究看板报告，禁止直接切换为公开模式；请先执行 delete-report 撤下报告。"
+                )
+            if SyncedSessionInputPolicy.objects.filter(
+                session_id=locked.pk,
+                input_enabled=True,
+            ).exists():
+                raise ValidationError(
+                    "该会话已启用网页远程输入，禁止直接切换为公开模式；请先关闭远程输入策略。"
+                )
+            if SyncedSessionPasscode.objects.filter(
+                session_id=locked.pk,
+                is_active=True,
+                scope=PASSCODE_SCOPE_WRITE,
+            ).exists():
+                raise ValidationError(
+                    "该会话仍存在活跃的可写授权码，禁止直接切换为公开模式；请先撤销可写授权码。"
+                )
+            SyncedSessionPasscode.objects.filter(
+                session_id=locked.pk,
+                is_active=True,
+            ).update(
+                is_active=False,
+                version=models.F("version") + 1,
+                updated_at=now,
             )
+            _cancel_session_pending_inputs_raw(locked.pk, now=now)
+        else:
+            assert raw_passcode is not None
+            new_lookup = compute_passcode_lookup_hmac(locked.pk, raw_passcode)
+            if SyncedSessionPasscode.objects.filter(
+                session_id=locked.pk,
+                is_active=True,
+                lookup_hmac=new_lookup,
+            ).exists():
+                raise ValidationError(
+                    "新授权码与现存活跃分级授权码重复，请使用不同口令或直接管理对应分级授权码。"
+                )
+            old_hash = locked.passcode_hash
+            if old_hash:
+                matching_keys = list(
+                    SyncedSessionPasscode.objects.filter(
+                        session_id=locked.pk,
+                        is_active=True,
+                        passcode_hash=old_hash,
+                    ).values_list("key_id", flat=True)
+                )
+                if matching_keys:
+                    SyncedSessionPasscode.objects.filter(
+                        session_id=locked.pk,
+                        key_id__in=matching_keys,
+                    ).update(
+                        is_active=False,
+                        version=models.F("version") + 1,
+                        updated_at=now,
+                    )
+                    _cancel_session_pending_inputs_raw(
+                        locked.pk, now=now, passcode_key_ids=matching_keys
+                    )
+
         locked.requires_passcode = next_requires
         locked.passcode_hash = next_hash
         locked.passcode_version += 1
@@ -257,6 +386,31 @@ def set_session_passcode(
     return session
 
 
+def _cancel_session_pending_inputs_raw(
+    session_pk: int,
+    *,
+    now: datetime,
+    passcode_key_ids: Iterable[str] | None = None,
+) -> int:
+    qs = SyncedSessionInput.objects.filter(
+        session_id=session_pk,
+        status__in=(INPUT_STATUS_QUEUED, INPUT_STATUS_CLAIMED),
+    )
+    if passcode_key_ids is not None:
+        key_list = [k for k in passcode_key_ids if k]
+        if not key_list:
+            return 0
+        qs = qs.filter(actor_passcode_key_id__in=key_list)
+    return qs.update(
+        status=INPUT_STATUS_CANCELLED,
+        content=models.F("content_preview"),
+        claim_token="",
+        lease_expires_at=None,
+        finished_at=now,
+        updated_at=now,
+    )
+
+
 def delete_sessions_with_tombstone(sessions: Iterable[SyncedSession]) -> list[str]:
     """Atomically delete sessions and record tombstones so stale daemons receive 410 Gone."""
     deleted_slugs: list[str] = []
@@ -269,6 +423,10 @@ def delete_sessions_with_tombstone(sessions: Iterable[SyncedSession]) -> list[st
                 pks.append(sess.pk)
         if pks:
             SyncedSessionReport.objects.filter(session_id__in=pks).delete()
+            SyncedSessionPasscode.objects.filter(session_id__in=pks).delete()
+            SyncedSessionAccessScope.objects.filter(session_id__in=pks).delete()
+            SyncedSessionInputPolicy.objects.filter(session_id__in=pks).delete()
+            SyncedSessionInput.objects.filter(session_id__in=pks).delete()
             SyncedSession.objects.filter(pk__in=pks).delete()
         now = timezone.now()
         for slug in deleted_slugs:
@@ -277,6 +435,29 @@ def delete_sessions_with_tombstone(sessions: Iterable[SyncedSession]) -> list[st
                 defaults={"deleted_at": now},
             )
     return deleted_slugs
+
+
+@dataclass(frozen=True)
+class SessionAccessDecision:
+    unlocked: bool
+    unlock_method: str | None
+    scope: Literal["read", "write"] | None
+    passcode_key_id: str | None = None
+    is_owner: bool = False
+    has_permanent_write: bool = False
+
+
+def is_creation_session_owner(user: Any) -> bool:
+    """Owner-level write authority: superuser or explicit `creation.change_syncedsession`."""
+    return bool(
+        user is not None
+        and getattr(user, "is_authenticated", False)
+        and getattr(user, "is_active", False)
+        and (
+            getattr(user, "is_superuser", False)
+            or user.has_perm("creation.change_syncedsession")
+        )
+    )
 
 
 def can_view_all_creation_sessions(user: Any) -> bool:
@@ -308,15 +489,32 @@ def load_unlock_cookie_map(request: HttpRequest) -> dict[str, dict[str, Any]]:
         return {}
     cleaned: dict[str, dict[str, Any]] = {}
     for slug, entry in loaded.items():
-        if (
+        if not (
             isinstance(slug, str)
             and isinstance(entry, dict)
             and isinstance(entry.get("n"), str)
             and is_strict_int(entry.get("v"))
         ):
+            continue
+        raw_k = entry.get("k")
+        raw_pv = entry.get("pv")
+        if raw_k is not None or raw_pv is not None:
+            if (
+                isinstance(raw_k, str)
+                and PASSCODE_KEY_ID_RE.fullmatch(raw_k)
+                and is_strict_int(raw_pv)
+                and raw_pv >= 1
+            ):
+                cleaned[slug] = {
+                    "n": entry["n"],
+                    "v": 0,
+                    "k": raw_k,
+                    "pv": raw_pv,
+                }
+        elif entry["v"] >= 1:
             cleaned[slug] = {"n": entry["n"], "v": entry["v"]}
-            if len(cleaned) >= UNLOCK_COOKIE_MAX_ENTRIES:
-                break
+        if len(cleaned) >= UNLOCK_COOKIE_MAX_ENTRIES:
+            break
     return cleaned
 
 
@@ -346,12 +544,19 @@ def delete_unlock_cookie(response: HttpResponseBase) -> None:
     )
 
 
-def resolve_session_access(
+def resolve_session_access_decision(
     request: HttpRequest, session: SyncedSession
-) -> tuple[bool, str | None]:
-    """Determine `(unlocked, unlock_method)` with strict isolation between auth users and anon cookies."""
+) -> SessionAccessDecision:
+    """Resolve full read/write access decision with strict auth/cookie isolation and rollback-safe cookies."""
     if not session.requires_passcode:
-        return True, "public"
+        return SessionAccessDecision(
+            unlocked=True,
+            unlock_method="public",
+            scope=PASSCODE_SCOPE_READ,
+            passcode_key_id=None,
+            is_owner=False,
+            has_permanent_write=False,
+        )
 
     user = getattr(request, "user", None)
     if (
@@ -359,32 +564,175 @@ def resolve_session_access(
         and getattr(user, "is_authenticated", False)
         and getattr(user, "is_active", False)
     ):
-        if can_view_all_creation_sessions(user):
-            return True, "owner"
+        if is_creation_session_owner(user):
+            return SessionAccessDecision(
+                unlocked=True,
+                unlock_method="owner",
+                scope=PASSCODE_SCOPE_WRITE,
+                passcode_key_id=None,
+                is_owner=True,
+                has_permanent_write=True,
+            )
+
+        has_view_perm = can_view_all_creation_sessions(user)
         grant = SyncedSessionAccess.objects.filter(
             session_id=session.pk,
             user_id=user.pk,
         ).first()
-        if grant is not None:
-            if grant.is_permanent:
-                return True, "permanent_grant"
-            if grant.redeemed_passcode_version == session.passcode_version:
-                return True, "account_passcode"
-        return False, None
+        scope_row = SyncedSessionAccessScope.objects.filter(
+            session_id=session.pk,
+            user_id=user.pk,
+        ).first()
+
+        has_perm_read = bool(grant is not None and grant.is_permanent)
+        has_perm_write = bool(
+            has_perm_read
+            and scope_row is not None
+            and scope_row.can_write_permanent
+        )
+
+        pc_scope: Literal["read", "write"] | None = None
+        pc_key_id: str | None = None
+        if (
+            scope_row is not None
+            and scope_row.redeemed_passcode_key_id
+            and scope_row.redeemed_passcode_version is not None
+        ):
+            pc_row = SyncedSessionPasscode.objects.filter(
+                session_id=session.pk,
+                key_id=scope_row.redeemed_passcode_key_id,
+                is_active=True,
+                version=scope_row.redeemed_passcode_version,
+            ).first()
+            if pc_row is not None:
+                pc_scope = (
+                    PASSCODE_SCOPE_WRITE
+                    if pc_row.scope == PASSCODE_SCOPE_WRITE
+                    else PASSCODE_SCOPE_READ
+                )
+                pc_key_id = pc_row.key_id
+
+        has_legacy_read = bool(
+            session.passcode_hash
+            and grant is not None
+            and grant.redeemed_passcode_version == session.passcode_version
+        )
+
+        if has_perm_write:
+            return SessionAccessDecision(
+                unlocked=True,
+                unlock_method="permanent_grant",
+                scope=PASSCODE_SCOPE_WRITE,
+                passcode_key_id=None,
+                is_owner=False,
+                has_permanent_write=True,
+            )
+        if pc_scope == PASSCODE_SCOPE_WRITE:
+            method = (
+                "permanent_grant"
+                if has_perm_read
+                else ("owner" if has_view_perm else "account_passcode")
+            )
+            return SessionAccessDecision(
+                unlocked=True,
+                unlock_method=method,
+                scope=PASSCODE_SCOPE_WRITE,
+                passcode_key_id=pc_key_id,
+                is_owner=False,
+                has_permanent_write=False,
+            )
+        if has_view_perm:
+            return SessionAccessDecision(
+                unlocked=True,
+                unlock_method="owner",
+                scope=PASSCODE_SCOPE_READ,
+                passcode_key_id=None,
+                is_owner=False,
+                has_permanent_write=False,
+            )
+        if has_perm_read:
+            return SessionAccessDecision(
+                unlocked=True,
+                unlock_method="permanent_grant",
+                scope=PASSCODE_SCOPE_READ,
+                passcode_key_id=None,
+                is_owner=False,
+                has_permanent_write=False,
+            )
+        if pc_scope == PASSCODE_SCOPE_READ:
+            return SessionAccessDecision(
+                unlocked=True,
+                unlock_method="account_passcode",
+                scope=PASSCODE_SCOPE_READ,
+                passcode_key_id=pc_key_id,
+                is_owner=False,
+                has_permanent_write=False,
+            )
+        if has_legacy_read:
+            return SessionAccessDecision(
+                unlocked=True,
+                unlock_method="account_passcode",
+                scope=PASSCODE_SCOPE_READ,
+                passcode_key_id=None,
+                is_owner=False,
+                has_permanent_write=False,
+            )
+        return SessionAccessDecision(
+            unlocked=False,
+            unlock_method=None,
+            scope=None,
+        )
 
     # Inactive authenticated account or anonymous visitor:
     if user is not None and getattr(user, "is_authenticated", False):
-        return False, None
+        return SessionAccessDecision(unlocked=False, unlock_method=None, scope=None)
 
     cookie_map = load_unlock_cookie_map(request)
     entry = cookie_map.get(session.slug)
-    if (
-        entry is not None
-        and entry.get("n") == session.auth_nonce
-        and entry.get("v") == session.passcode_version
-    ):
-        return True, "cookie_passcode"
-    return False, None
+    if entry is None or entry.get("n") != session.auth_nonce:
+        return SessionAccessDecision(unlocked=False, unlock_method=None, scope=None)
+
+    if "k" in entry:
+        pc_row = SyncedSessionPasscode.objects.filter(
+            session_id=session.pk,
+            key_id=entry["k"],
+            is_active=True,
+            version=entry["pv"],
+        ).first()
+        if pc_row is None:
+            return SessionAccessDecision(unlocked=False, unlock_method=None, scope=None)
+        pc_scope_val: Literal["read", "write"] = (
+            PASSCODE_SCOPE_WRITE
+            if pc_row.scope == PASSCODE_SCOPE_WRITE
+            else PASSCODE_SCOPE_READ
+        )
+        return SessionAccessDecision(
+            unlocked=True,
+            unlock_method="cookie_passcode",
+            scope=pc_scope_val,
+            passcode_key_id=pc_row.key_id,
+            is_owner=False,
+            has_permanent_write=False,
+        )
+
+    if bool(session.passcode_hash) and entry.get("v") == session.passcode_version:
+        return SessionAccessDecision(
+            unlocked=True,
+            unlock_method="cookie_passcode",
+            scope=PASSCODE_SCOPE_READ,
+            passcode_key_id=None,
+            is_owner=False,
+            has_permanent_write=False,
+        )
+    return SessionAccessDecision(unlocked=False, unlock_method=None, scope=None)
+
+
+def resolve_session_access(
+    request: HttpRequest, session: SyncedSession
+) -> tuple[bool, str | None]:
+    """Backwards-compatible `(unlocked, unlock_method)` wrapper over `resolve_session_access_decision`."""
+    decision = resolve_session_access_decision(request, session)
+    return decision.unlocked, decision.unlock_method
 
 
 def compute_effective_status(
@@ -456,25 +804,89 @@ def get_cached_dialogue_count(session: SyncedSession) -> int:
     return computed
 
 
+def get_session_input_runtime_summary(
+    session: SyncedSession, *, now: datetime | None = None
+) -> dict[str, bool]:
+    """Read-only summary of remote input policy & local daemon readiness for unlocked viewers."""
+    current_now = timezone.now() if now is None else now
+    policy = (
+        SyncedSessionInputPolicy.objects.filter(session_id=session.pk).first()
+        if session.pk is not None
+        else None
+    )
+    input_enabled = bool(
+        session.requires_passcode
+        and session.source_tool == "agy"
+        and policy is not None
+        and policy.input_enabled
+    )
+    input_runtime_enabled = not is_creation_input_disabled()
+    has_live_active = False
+    if input_enabled and session.pk is not None:
+        has_live_active = SyncedSessionInput.objects.filter(
+            session_id=session.pk,
+            session_generation=session.generation,
+            status__in=(INPUT_STATUS_CLAIMED, INPUT_STATUS_RUNNING),
+            lease_expires_at__gt=current_now,
+        ).exists()
+    daemon_ready = False
+    daemon_busy = False
+    if input_enabled and policy is not None:
+        if policy.last_input_poll_at is not None:
+            elapsed = (current_now - policy.last_input_poll_at).total_seconds()
+            daemon_ready = elapsed <= INPUT_DAEMON_READY_SECONDS
+        if has_live_active:
+            daemon_ready = True
+        daemon_busy = bool(policy.last_worker_busy or has_live_active)
+    return {
+        "inputEnabled": input_enabled,
+        "inputRuntimeEnabled": input_runtime_enabled,
+        "inputDaemonReady": daemon_ready,
+        "inputDaemonBusy": daemon_busy,
+    }
+
+
 def serialize_unlocked_session(
     session: SyncedSession,
     *,
     request: HttpRequest,
     unlock_method: str | None,
+    access_decision: SessionAccessDecision | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Serialize full session status bar and running task drawer for authorized viewers."""
+    """Serialize full session status bar, running task drawer, and input authority for authorized viewers."""
+    decision = (
+        access_decision
+        if access_decision is not None
+        else resolve_session_access_decision(request, session)
+    )
+    effective_method = (
+        unlock_method if unlock_method is not None else decision.unlock_method
+    )
+    effective_scope: Literal["read", "write"] = (
+        PASSCODE_SCOPE_WRITE
+        if decision.scope == PASSCODE_SCOPE_WRITE
+        else PASSCODE_SCOPE_READ
+    )
+    current_now = timezone.now() if now is None else now
     payload = serialize_public_session_card(
         session,
         request=request,
-        now=now,
-        access_override=(True, unlock_method),
+        now=current_now,
+        access_override=(True, effective_method),
     )
     try:
         parsed_tasks = json.loads(session.running_tasks_json or "[]")
         running_tasks = parsed_tasks if isinstance(parsed_tasks, list) else []
     except ValueError:
         running_tasks = []
+    input_summary = get_session_input_runtime_summary(session, now=current_now)
+    can_input = bool(
+        effective_scope == PASSCODE_SCOPE_WRITE
+        and input_summary["inputEnabled"]
+        and input_summary["inputRuntimeEnabled"]
+        and session.requires_passcode
+    )
     payload.update(
         {
             "generation": session.generation,
@@ -487,6 +899,9 @@ def serialize_unlocked_session(
             "runningTasks": running_tasks,
             "omittedTaskCount": session.omitted_task_count,
             "sourceSessionId": session.source_session_id,
+            "accessScope": effective_scope,
+            "canInput": can_input,
+            **input_summary,
         }
     )
     return payload
@@ -520,6 +935,7 @@ def build_unlocked_initial_payload(
     *,
     request: HttpRequest,
     unlock_method: str | None,
+    access_decision: SessionAccessDecision | None = None,
     page_size: int = 80,
     view_mode: str = STEP_VIEW_MODE_FULL,
 ) -> dict[str, Any]:
@@ -528,7 +944,7 @@ def build_unlocked_initial_payload(
     gen = session.generation
     snap_rev = session.current_revision
     base_qs = apply_step_view_mode_filter(
-        SyncedSessionStep.objects.filter(session_id=session.pk),
+        SyncedSessionStep.objects.filter(session_id=session_pk),
         view_mode,
     )
     rows = list(base_qs.order_by("-step_index")[: page_size + 1])
@@ -540,7 +956,10 @@ def build_unlocked_initial_payload(
     newest_step_index = asc_rows[-1].step_index if asc_rows else None
     return {
         "session": serialize_unlocked_session(
-            session, request=request, unlock_method=unlock_method
+            session,
+            request=request,
+            unlock_method=unlock_method,
+            access_decision=access_decision,
         ),
         "steps": [serialize_step(row) for row in asc_rows],
         "pagination": {

@@ -40,6 +40,47 @@ STEP_STATUS_CHOICES = (
     (STEP_STATUS_ERROR, "错误"),
 )
 
+PASSCODE_SCOPE_READ = "read"
+PASSCODE_SCOPE_WRITE = "write"
+PASSCODE_SCOPE_CHOICES = (
+    (PASSCODE_SCOPE_READ, "仅查看"),
+    (PASSCODE_SCOPE_WRITE, "可查看与输入"),
+)
+
+INPUT_STATUS_QUEUED = "queued"
+INPUT_STATUS_CLAIMED = "claimed"
+INPUT_STATUS_RUNNING = "running"
+INPUT_STATUS_COMPLETED = "completed"
+INPUT_STATUS_FAILED = "failed"
+INPUT_STATUS_CANCELLED = "cancelled"
+INPUT_STATUS_EXPIRED = "expired"
+INPUT_STATUS_CHOICES = (
+    (INPUT_STATUS_QUEUED, "排队中"),
+    (INPUT_STATUS_CLAIMED, "已认领"),
+    (INPUT_STATUS_RUNNING, "执行中"),
+    (INPUT_STATUS_COMPLETED, "已完成"),
+    (INPUT_STATUS_FAILED, "执行失败"),
+    (INPUT_STATUS_CANCELLED, "已撤回"),
+    (INPUT_STATUS_EXPIRED, "已超时"),
+)
+
+INPUT_ACTOR_OWNER = "owner"
+INPUT_ACTOR_ACCOUNT = "account"
+INPUT_ACTOR_PASSCODE = "passcode"
+INPUT_ACTOR_CHOICES = (
+    (INPUT_ACTOR_OWNER, "站主"),
+    (INPUT_ACTOR_ACCOUNT, "授权账号"),
+    (INPUT_ACTOR_PASSCODE, "授权码访客"),
+)
+
+
+def generate_passcode_key_id() -> str:
+    return secrets.token_hex(8)
+
+
+def generate_input_id() -> str:
+    return f"cinp_{secrets.token_hex(12)}"
+
 
 def validate_session_slug(value: object) -> str:
     """Validate single-segment URL-safe lowercase slug (1..64 chars)."""
@@ -607,5 +648,337 @@ class RandomSparkCustomTag(models.Model):
 
     def __str__(self) -> str:
         return f"user_id={self.user_id} tag={self.tag}"
+
+
+class SyncedSessionPasscode(models.Model):
+    """Per-session scoped passcode supporting multiple read/write passcodes with O(1) HMAC lookup.
+
+    `session` uses `db_constraint=False` so adding this table never introduces an
+    inbound SQLite `NO ACTION` FK against `creation_syncedsession`, preserving
+    code-only rollback compatibility (`verify-schema --allow-newer-migrations`).
+    """
+
+    session = models.ForeignKey(
+        SyncedSession,
+        on_delete=models.CASCADE,
+        db_constraint=False,
+        related_name="passcodes",
+        verbose_name="所属会话",
+    )
+    key_id = models.CharField(
+        max_length=16,
+        unique=True,
+        db_index=True,
+        default=generate_passcode_key_id,
+        editable=False,
+        verbose_name="授权码标识",
+    )
+    label = models.CharField(
+        max_length=80,
+        blank=True,
+        default="",
+        verbose_name="内部备注",
+    )
+    scope = models.CharField(
+        max_length=16,
+        choices=PASSCODE_SCOPE_CHOICES,
+        default=PASSCODE_SCOPE_READ,
+        verbose_name="权限级别",
+    )
+    lookup_hmac = models.CharField(
+        max_length=64,
+        db_index=True,
+        verbose_name="O(1) 路由摘要",
+    )
+    passcode_hash = models.CharField(
+        max_length=256,
+        verbose_name="授权码哈希",
+    )
+    version = models.PositiveIntegerField(
+        default=1,
+        verbose_name="单码版本号",
+    )
+    is_active = models.BooleanField(
+        default=True,
+        db_index=True,
+        verbose_name="启用中",
+    )
+    last_used_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name="最近使用时间",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="创建时间")
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="更新时间")
+
+    class Meta:
+        ordering = ("id",)
+        verbose_name = "会话分级授权码"
+        verbose_name_plural = "会话分级授权码"
+        indexes = (
+            models.Index(
+                fields=("session", "is_active", "lookup_hmac"),
+                name="creation_pc_sess_act_hmac_idx",
+            ),
+            models.Index(
+                fields=("session", "is_active", "id"),
+                name="creation_pc_sess_act_id_idx",
+            ),
+        )
+
+    def __str__(self) -> str:
+        state = "active" if self.is_active else "revoked"
+        return f"session_id={self.session_id} {self.key_id} ({self.scope}, v{self.version}, {state})"
+
+
+class SyncedSessionAccessScope(models.Model):
+    """Per-user write scope and multi-passcode binding extending `SyncedSessionAccess`.
+
+    Uses `db_constraint=False` on both foreign keys to keep code-only rollbacks lossless.
+    """
+
+    session = models.ForeignKey(
+        SyncedSession,
+        on_delete=models.CASCADE,
+        db_constraint=False,
+        related_name="access_scopes",
+        verbose_name="所属会话",
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        db_constraint=False,
+        related_name="creation_session_access_scopes",
+        verbose_name="授权用户",
+    )
+    can_write_permanent = models.BooleanField(
+        default=False,
+        verbose_name="永久远程输入权",
+    )
+    redeemed_passcode_key_id = models.CharField(
+        max_length=16,
+        blank=True,
+        default="",
+        verbose_name="已兑现多码标识",
+    )
+    redeemed_passcode_version = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        verbose_name="已兑现多码版本",
+    )
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="更新时间")
+
+    class Meta:
+        ordering = ("-updated_at",)
+        verbose_name = "账号会话输入权限"
+        verbose_name_plural = "账号会话输入权限"
+        constraints = (
+            models.UniqueConstraint(
+                fields=("session", "user"),
+                name="creation_unique_session_user_scope",
+            ),
+        )
+
+    def __str__(self) -> str:
+        return (
+            f"session_id={self.session_id} user_id={self.user_id} "
+            f"perm_write={self.can_write_permanent} key={self.redeemed_passcode_key_id or '-'}"
+        )
+
+
+class SyncedSessionInputPolicy(models.Model):
+    """Per-session remote web input policy and local input worker heartbeat state.
+
+    `session` uses `db_constraint=False` to preserve code-only rollback compatibility.
+    """
+
+    session = models.OneToOneField(
+        SyncedSession,
+        on_delete=models.CASCADE,
+        db_constraint=False,
+        related_name="input_policy",
+        verbose_name="所属会话",
+    )
+    input_enabled = models.BooleanField(
+        default=False,
+        verbose_name="启用网页远程输入",
+    )
+    input_ttl_seconds = models.PositiveIntegerField(
+        default=600,
+        verbose_name="排队超时秒数",
+    )
+    max_pending_inputs = models.PositiveSmallIntegerField(
+        default=5,
+        verbose_name="最大活跃排队数",
+    )
+    last_input_poll_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name="本机输入通道最近心跳",
+    )
+    last_worker_busy = models.BooleanField(
+        default=False,
+        verbose_name="本机执行器忙碌态",
+    )
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="更新时间")
+
+    class Meta:
+        ordering = ("-updated_at",)
+        verbose_name = "会话远程输入策略"
+        verbose_name_plural = "会话远程输入策略"
+
+    def __str__(self) -> str:
+        return f"session_id={self.session_id} enabled={self.input_enabled}"
+
+
+class SyncedSessionInput(models.Model):
+    """Queued/dispatched web remote input command and audit record.
+
+    Uses `db_constraint=False` on all foreign keys to preserve code-only rollback compatibility.
+    """
+
+    input_id = models.CharField(
+        max_length=32,
+        unique=True,
+        db_index=True,
+        default=generate_input_id,
+        editable=False,
+        verbose_name="输入任务 ID",
+    )
+    session = models.ForeignKey(
+        SyncedSession,
+        on_delete=models.CASCADE,
+        db_constraint=False,
+        related_name="remote_inputs",
+        verbose_name="所属会话",
+    )
+    session_generation = models.CharField(
+        max_length=16,
+        verbose_name="绑定会话代次",
+    )
+    client_request_id = models.CharField(
+        max_length=64,
+        verbose_name="客户端幂等键",
+    )
+    content = models.TextField(verbose_name="输入正文（终态擦除为脱敏预览）")
+    content_sha256 = models.CharField(
+        max_length=64,
+        verbose_name="原始正文 SHA-256",
+    )
+    content_preview = models.TextField(
+        blank=True,
+        default="",
+        verbose_name="脱敏展示文本",
+    )
+    base_step_index = models.IntegerField(
+        default=-1,
+        verbose_name="基线步骤下标",
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=INPUT_STATUS_CHOICES,
+        default=INPUT_STATUS_QUEUED,
+        db_index=True,
+        verbose_name="任务状态",
+    )
+    actor_type = models.CharField(
+        max_length=16,
+        choices=INPUT_ACTOR_CHOICES,
+        verbose_name="提交者类型",
+    )
+    actor_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        db_constraint=False,
+        related_name="creation_remote_inputs",
+        verbose_name="提交账号",
+    )
+    actor_passcode_key_id = models.CharField(
+        max_length=16,
+        blank=True,
+        default="",
+        verbose_name="依赖写权限多码标识",
+    )
+    actor_label = models.CharField(
+        max_length=80,
+        blank=True,
+        default="",
+        verbose_name="内部审计标签",
+    )
+    client_ip_hash = models.CharField(
+        max_length=32,
+        blank=True,
+        default="",
+        verbose_name="脱敏来源哈希",
+    )
+    claim_token = models.CharField(
+        max_length=32,
+        blank=True,
+        default="",
+        verbose_name="本机租约令牌",
+    )
+    worker_id = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        verbose_name="本机执行器标识",
+    )
+    dispatched_step_index = models.IntegerField(
+        null=True,
+        blank=True,
+        verbose_name="远端映射用户步骤下标",
+    )
+    error_code = models.CharField(
+        max_length=48,
+        blank=True,
+        default="",
+        verbose_name="错误码",
+    )
+    error_message = models.CharField(
+        max_length=240,
+        blank=True,
+        default="",
+        verbose_name="脱敏错误提示",
+    )
+    expires_at = models.DateTimeField(
+        db_index=True,
+        verbose_name="排队超时截止时间",
+    )
+    lease_expires_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name="认领/运行租约截止时间",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="创建时间")
+    claimed_at = models.DateTimeField(null=True, blank=True, verbose_name="认领时间")
+    dispatched_at = models.DateTimeField(null=True, blank=True, verbose_name="启动时间")
+    finished_at = models.DateTimeField(null=True, blank=True, verbose_name="结束时间")
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="更新时间")
+
+    class Meta:
+        ordering = ("id",)
+        verbose_name = "会话远程输入任务"
+        verbose_name_plural = "会话远程输入任务"
+        constraints = (
+            models.UniqueConstraint(
+                fields=("session", "client_request_id"),
+                name="creation_unique_session_input_req",
+            ),
+        )
+        indexes = (
+            models.Index(
+                fields=("session", "status", "id"),
+                name="creation_input_sess_st_id_idx",
+            ),
+            models.Index(
+                fields=("session", "-id"),
+                name="creation_input_sess_desc_idx",
+            ),
+        )
+
+    def __str__(self) -> str:
+        return f"{self.input_id} (session_id={self.session_id}, {self.status})"
 
 

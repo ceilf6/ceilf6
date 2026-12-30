@@ -17,8 +17,12 @@ def _strip_creation_from_server(staged_server) -> None:
     for snippet in (
         "    creation_enabled: bool\n",
         "    creation_disable_file: Path | None\n",
+        "    creation_input_enabled: bool\n",
+        "    creation_input_disable_file: Path | None\n",
         "        creation_enabled=creation_enabled,\n",
         "        creation_disable_file=creation_disable_file,\n",
+        "        creation_input_enabled=creation_input_enabled,\n",
+        "        creation_input_disable_file=creation_input_disable_file,\n",
     ):
         env_txt = env_txt.replace(snippet, "")
     env_py.write_text(env_txt, encoding="utf-8")
@@ -28,6 +32,8 @@ def _strip_creation_from_server(staged_server) -> None:
     for snippet in (
         "CREATION_ENABLED = _RUNTIME.creation_enabled\n",
         "CREATION_DISABLE_FILE = _RUNTIME.creation_disable_file\n",
+        "CREATION_INPUT_ENABLED = _RUNTIME.creation_input_enabled\n",
+        "CREATION_INPUT_DISABLE_FILE = _RUNTIME.creation_input_disable_file\n",
         '    "creation.apps.CreationConfig",\n',
         '    "creation.middleware.CreationKillSwitchMiddleware",\n',
         '    "creation.middleware.CreationUnlockCookieMiddleware",\n',
@@ -47,8 +53,133 @@ def _strip_creation_from_server(staged_server) -> None:
         shutil.rmtree(creation_dir)
 
 
+def _strip_remote_input_0004_from_creation_server(staged_server) -> None:
+    """Turn a cloned server directory into a `creation 0003`-only release (without 0004)."""
+    for rel in (
+        "creation/migrations/0004_session_passcodes_and_remote_input.py",
+        "creation/inputs.py",
+        "creation/redaction.py",
+        "creation/tests/test_remote_input.py",
+        "creation/management/commands/creation_admin.py",
+    ):
+        target = staged_server / rel
+        if target.exists():
+            target.unlink()
+
+    models_py = staged_server / "creation" / "models.py"
+    models_txt = models_py.read_text(encoding="utf-8")
+    marker = "\n\nclass SyncedSessionPasscode(models.Model):"
+    assert marker in models_txt, "SyncedSessionPasscode marker missing in models.py"
+    models_py.write_text(models_txt.split(marker, 1)[0] + "\n", encoding="utf-8")
+
+    admin_py = staged_server / "creation" / "admin.py"
+    admin_txt = admin_py.read_text(encoding="utf-8")
+    admin_marker = "\n\n@admin.register(SyncedSessionPasscode)"
+    assert admin_marker in admin_txt, "SyncedSessionPasscodeAdmin block missing in admin.py"
+    admin_txt = admin_txt.split(admin_marker, 1)[0] + "\n"
+    for snippet in (
+        "from creation.inputs import cancel_pending_inputs_in_tx\n",
+        "    SyncedSessionAccessScope,\n",
+        "    SyncedSessionInput,\n",
+        "    SyncedSessionInputPolicy,\n",
+        "    SyncedSessionPasscode,\n",
+    ):
+        assert snippet in admin_txt, f"Snippet missing in admin.py: {snippet!r}"
+        admin_txt = admin_txt.replace(snippet, "")
+    admin_py.write_text(admin_txt, encoding="utf-8")
+
+    services_py = staged_server / "creation" / "services.py"
+    services_txt = services_py.read_text(encoding="utf-8")
+    for snippet in (
+        "    SyncedSessionAccessScope,\n",
+        "    SyncedSessionInput,\n",
+        "    SyncedSessionInputPolicy,\n",
+        "    SyncedSessionPasscode,\n",
+    ):
+        assert snippet in services_txt, f"Snippet missing in services.py: {snippet!r}"
+        services_txt = services_txt.replace(snippet, "")
+    services_py.write_text(services_txt, encoding="utf-8")
+
+    ratelimit_py = staged_server / "creation" / "ratelimit.py"
+    rl_txt = ratelimit_py.read_text(encoding="utf-8")
+    for lock_line in (
+        "_SESSION_INPUT_PROCESS_LOCK = threading.Lock()\n",
+        "_SYNC_INPUT_PROCESS_LOCK = threading.Lock()\n",
+    ):
+        assert lock_line in rl_txt, f"Lock line missing in ratelimit.py: {lock_line!r}"
+        rl_txt = rl_txt.replace(lock_line, "")
+    rl_marker = "\n\ndef consume_session_input_rate_limit("
+    assert rl_marker in rl_txt, "consume_session_input_rate_limit missing in ratelimit.py"
+    ratelimit_py.write_text(rl_txt.split(rl_marker, 1)[0] + "\n", encoding="utf-8")
+
+    views_py = staged_server / "creation" / "views.py"
+    views_txt = views_py.read_text(encoding="utf-8")
+    inputs_import = """from creation.inputs import (
+    MAX_INPUT_BODY_BYTES,
+    cancel_session_input_in_tx,
+    claim_next_session_input,
+    enqueue_session_input_in_tx,
+    heartbeat_session_input,
+    list_session_inputs_readonly,
+)
+"""
+    rl_imports = (
+        "    consume_session_input_rate_limit,\n",
+        "    consume_sync_input_ip_rate_limit,\n",
+        "    consume_sync_input_token_rate_limit,\n",
+    )
+    model_imports = (
+        "    SyncedSessionAccessScope,\n",
+        "    SyncedSessionInputPolicy,\n",
+        "    SyncedSessionPasscode,\n",
+    )
+    assert inputs_import in views_txt, "creation.inputs import block missing in views.py"
+    views_txt = views_txt.replace(inputs_import, "")
+    for snippet in (*rl_imports, *model_imports):
+        assert snippet in views_txt, f"Snippet missing in views.py: {snippet!r}"
+        views_txt = views_txt.replace(snippet, "")
+    view_marker = "\n\ndef _authenticate_sync_input_request("
+    assert view_marker in views_txt, "_authenticate_sync_input_request missing in views.py"
+    views_py.write_text(views_txt.split(view_marker, 1)[0] + "\n", encoding="utf-8")
+
+    urls_py = staged_server / "creation" / "urls.py"
+    urls_txt = urls_py.read_text(encoding="utf-8")
+    for snippet in (
+        """    path(
+        "sessions/<str:slug>/inputs/",
+        session_inputs_view,
+        name="creation-session-inputs",
+    ),
+    path(
+        "sessions/<str:slug>/inputs/<str:input_id>/cancel/",
+        session_input_cancel_view,
+        name="creation-session-input-cancel",
+    ),
+""",
+        """    path(
+        "sync/inputs/claim/",
+        sync_inputs_claim_view,
+        name="creation-sync-inputs-claim",
+    ),
+    path(
+        "sync/inputs/heartbeat/",
+        sync_inputs_heartbeat_view,
+        name="creation-sync-inputs-heartbeat",
+    ),
+""",
+        "    session_input_cancel_view,\n",
+        "    session_inputs_view,\n",
+        "    sync_inputs_claim_view,\n",
+        "    sync_inputs_heartbeat_view,\n",
+    ):
+        assert snippet in urls_txt, f"Snippet missing in urls.py: {snippet!r}"
+        urls_txt = urls_txt.replace(snippet, "")
+    urls_py.write_text(urls_txt, encoding="utf-8")
+
+
 def _strip_random_spark_0003_from_creation_server(staged_server) -> None:
-    """Turn a cloned server directory into a `creation 0002`-only release (without 0003)."""
+    """Turn a cloned server directory into a `creation 0002`-only release (without 0003 or 0004)."""
+    _strip_remote_input_0004_from_creation_server(staged_server)
     for rel in (
         "creation/migrations/0003_random_spark_account_sync.py",
         "creation/random_sparks.py",
@@ -130,13 +261,13 @@ def _strip_report_0002_from_creation_server(staged_server) -> None:
     services_txt = services_py.read_text(encoding="utf-8")
     for snippet in (
         "    SyncedSessionReport,\n",
-        """        if make_public and SyncedSessionReport.objects.filter(
-            session_id=locked.pk,
-            is_deleted=False,
-        ).exists():
-            raise ValidationError(
-                "该会话关联了受保护的研究看板报告，禁止直接切换为公开模式；请先执行 delete-report 撤下报告。"
-            )
+        """            if SyncedSessionReport.objects.filter(
+                session_id=locked.pk,
+                is_deleted=False,
+            ).exists():
+                raise ValidationError(
+                    "该会话关联了受保护的研究看板报告，禁止直接切换为公开模式；请先执行 delete-report 撤下报告。"
+                )
 """,
         "            SyncedSessionReport.objects.filter(session_id__in=pks).delete()\n",
     ):
@@ -605,4 +736,201 @@ class CreationRollbackTests(unittest.TestCase):
         self.assertEqual(
             (sbx_neg.app_root / "current").resolve(),
             (sbx_neg.app_root / "releases" / "neg-v2-bad-random-fk").resolve(),
+        )
+
+    def test_remote_input_0004_rolls_back_to_0003_preserving_rows_while_fk_rejects(
+        self,
+    ) -> None:
+        import sqlite3
+
+        sbx = DeploySandbox()
+        self.addCleanup(sbx.close)
+        cfg = DeployConfig(
+            app_root=sbx.app_root,
+            etc_env=sbx.etc_env,
+            var_dir=sbx.var_dir,
+            lock_file=sbx.lock_file,
+            systemctl_bin=str(sbx.systemctl_bin),
+            health_url=sbx.health_url,
+            keep_releases=10,
+            health_retries=10,
+            health_interval=0.1,
+            health_timeout=2.0,
+        )
+
+        # 1. Deploy release with creation 0001..0003 (before 0004_session_passcodes_and_remote_input)
+        staged_0003 = sbx.clone_staged_server("v1-creation-0003")
+        _strip_remote_input_0004_from_creation_server(staged_0003)
+        remote_server.deploy_release(
+            cfg, staged_server=staged_0003, release_id="v1-creation-0003"
+        )
+
+        # 2. Deploy release adding 0004 (`db_constraint=False` on all 4 new tables)
+        staged_0004 = sbx.clone_staged_server("v2-creation-0004")
+        remote_server.deploy_release(
+            cfg, staged_server=staged_0004, release_id="v2-creation-0004"
+        )
+
+        db_file = sbx.var_dir / "db.sqlite3"
+        with sqlite3.connect(str(db_file)) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO creation_syncedsession (
+                    slug, generation, auth_nonce, title, subtitle, source_tool,
+                    source_session_id, workspace_label, git_branch, active_model,
+                    reported_state, agent_count, running_tasks_json, omitted_task_count,
+                    runtime_updated_ns, step_count, max_step_index, ack_step_index,
+                    max_source_updated_ns, current_revision, is_published, is_listed,
+                    requires_passcode, passcode_hash, passcode_version, sort_order,
+                    created_at, updated_at
+                ) VALUES (
+                    'remote-input-rb', '0123456789abcdef', 'fedcba9876543210fedcba9876543210',
+                    'Remote Input', '', 'agy', 'sess-0004', '', 'main', '', 'idle', 0, '[]', 0,
+                    0, 0, -1, -1, 0, 0, 1, 1, 1, 'pbkdf2_sha256$1$a$b', 1, 0,
+                    '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z'
+                )
+                """
+            )
+            sess_pk = cur.lastrowid
+            conn.execute(
+                """
+                INSERT INTO creation_syncedsessionpasscode (
+                    session_id, key_id, label, scope, lookup_hmac, passcode_hash,
+                    version, is_active, created_at, updated_at
+                ) VALUES (
+                    ?, '0123456789abcdef', 'writer', 'write', 'aabbcc', 'pbkdf2_sha256$1$a$b',
+                    1, 1, '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z'
+                )
+                """,
+                [sess_pk],
+            )
+            conn.execute(
+                """
+                INSERT INTO creation_syncedsessionaccessscope (
+                    session_id, user_id, can_write_permanent,
+                    redeemed_passcode_key_id, redeemed_passcode_version, updated_at
+                ) VALUES (?, 1, 1, '', NULL, '2026-12-30T00:00:00Z')
+                """,
+                [sess_pk],
+            )
+            conn.execute(
+                """
+                INSERT INTO creation_syncedsessioninputpolicy (
+                    session_id, input_enabled, input_ttl_seconds, max_pending_inputs,
+                    last_worker_busy, updated_at
+                ) VALUES (?, 1, 600, 5, 0, '2026-12-30T00:00:00Z')
+                """,
+                [sess_pk],
+            )
+            conn.execute(
+                """
+                INSERT INTO creation_syncedsessioninput (
+                    input_id, session_id, session_generation, client_request_id,
+                    content, content_sha256, content_preview, base_step_index, status,
+                    actor_type, actor_user_id, actor_passcode_key_id, actor_label,
+                    client_ip_hash, claim_token, worker_id, error_code, error_message,
+                    expires_at, created_at, updated_at
+                ) VALUES (
+                    'cinp_0123456789abcdef01234567', ?, '0123456789abcdef', 'req_rollback_001',
+                    'hello world', 'deadbeef', 'hello world', 10, 'queued',
+                    'passcode', NULL, '0123456789abcdef', 'writer',
+                    '11223344', '', '', '', '',
+                    '2026-12-30T01:00:00Z', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z'
+                )
+                """,
+                [sess_pk],
+            )
+            conn.commit()
+
+        # 3. Code-only rollback to `v1-creation-0003` MUST succeed AND preserve all 4 new tables' rows!
+        remote_server.rollback_release(cfg, to_release="v1-creation-0003")
+        self.assertEqual(
+            (sbx.app_root / "current").resolve(),
+            (sbx.app_root / "releases" / "v1-creation-0003").resolve(),
+        )
+        with sqlite3.connect(str(db_file)) as conn:
+            pc_row = conn.execute(
+                "SELECT key_id, scope FROM creation_syncedsessionpasscode WHERE session_id = ?",
+                [sess_pk],
+            ).fetchone()
+            scope_row = conn.execute(
+                "SELECT can_write_permanent FROM creation_syncedsessionaccessscope WHERE session_id = ?",
+                [sess_pk],
+            ).fetchone()
+            pol_row = conn.execute(
+                "SELECT input_enabled, input_ttl_seconds FROM creation_syncedsessioninputpolicy WHERE session_id = ?",
+                [sess_pk],
+            ).fetchone()
+            inp_row = conn.execute(
+                "SELECT input_id, status FROM creation_syncedsessioninput WHERE session_id = ?",
+                [sess_pk],
+            ).fetchone()
+        self.assertEqual(pc_row, ("0123456789abcdef", "write"))
+        self.assertEqual(scope_row, (1,))
+        self.assertEqual(pol_row, (1, 600))
+        self.assertEqual(inp_row, ("cinp_0123456789abcdef01234567", "queued"))
+
+        # 4. Negative control: removing `db_constraint=False` on SyncedSessionInput.session (`0004`)
+        #    introduces an inbound NO ACTION FK on `creation_syncedsession` -> rollback MUST be rejected!
+        sbx_neg = DeploySandbox()
+        self.addCleanup(sbx_neg.close)
+        cfg_neg = DeployConfig(
+            app_root=sbx_neg.app_root,
+            etc_env=sbx_neg.etc_env,
+            var_dir=sbx_neg.var_dir,
+            lock_file=sbx_neg.lock_file,
+            systemctl_bin=str(sbx_neg.systemctl_bin),
+            health_url=sbx_neg.health_url,
+            keep_releases=10,
+            health_retries=10,
+            health_interval=0.1,
+            health_timeout=2.0,
+        )
+        neg_0003 = sbx_neg.clone_staged_server("neg-v1-creation-0003")
+        _strip_remote_input_0004_from_creation_server(neg_0003)
+        remote_server.deploy_release(
+            cfg_neg, staged_server=neg_0003, release_id="neg-v1-creation-0003"
+        )
+
+        neg_0004_bad = sbx_neg.clone_staged_server("neg-v2-bad-input-fk")
+        models_p = neg_0004_bad / "creation" / "models.py"
+        models_before = models_p.read_text(encoding="utf-8")
+        head, tail = models_before.split("class SyncedSessionInput(models.Model):", 1)
+        tail_after = tail.replace("        db_constraint=False,\n", "", 1)
+        self.assertNotEqual(tail_after, tail)
+        models_p.write_text(
+            head + "class SyncedSessionInput(models.Model):" + tail_after,
+            encoding="utf-8",
+        )
+
+        mig4_p = (
+            neg_0004_bad
+            / "creation"
+            / "migrations"
+            / "0004_session_passcodes_and_remote_input.py"
+        )
+        mig4_before = mig4_p.read_text(encoding="utf-8")
+        mig4_head, mig4_tail = mig4_before.split("name='SyncedSessionInput',", 1)
+        mig4_tail_after = mig4_tail.replace(
+            "('session', models.ForeignKey(db_constraint=False, ",
+            "('session', models.ForeignKey(",
+            1,
+        )
+        self.assertNotEqual(mig4_tail_after, mig4_tail)
+        mig4_p.write_text(
+            mig4_head + "name='SyncedSessionInput'," + mig4_tail_after,
+            encoding="utf-8",
+        )
+
+        remote_server.deploy_release(
+            cfg_neg, staged_server=neg_0004_bad, release_id="neg-v2-bad-input-fk"
+        )
+        with self.assertRaisesRegex(
+            DeployError,
+            r"Extra table creation_syncedsessioninput has NO ACTION FK referencing creation_syncedsession",
+        ):
+            remote_server.rollback_release(cfg_neg, to_release="neg-v1-creation-0003")
+        self.assertEqual(
+            (sbx_neg.app_root / "current").resolve(),
+            (sbx_neg.app_root / "releases" / "neg-v2-bad-input-fk").resolve(),
         )

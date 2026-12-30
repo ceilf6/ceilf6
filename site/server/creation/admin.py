@@ -10,11 +10,18 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import QuerySet
 from django.http import HttpRequest
+from django.utils import timezone
 
+from creation.inputs import cancel_pending_inputs_in_tx
 from creation.models import (
+    PASSCODE_SCOPE_WRITE,
     CreationSyncToken,
     SyncedSession,
     SyncedSessionAccess,
+    SyncedSessionAccessScope,
+    SyncedSessionInput,
+    SyncedSessionInputPolicy,
+    SyncedSessionPasscode,
     SyncedSessionReport,
     SyncedSessionStep,
     SyncedSessionTombstone,
@@ -146,6 +153,27 @@ class SyncedSessionAdminForm(forms.ModelForm):
                 raise ValidationError(
                     "该会话关联了受保护的研究看板报告，禁止直接设为公开可读；请先执行 delete-report 撤下报告。"
                 )
+            if (
+                wants_public
+                and SyncedSessionInputPolicy.objects.filter(
+                    session_id=self.instance.pk,
+                    input_enabled=True,
+                ).exists()
+            ):
+                raise ValidationError(
+                    "该会话已启用网页远程输入，禁止直接设为公开可读；请先关闭远程输入策略。"
+                )
+            if (
+                wants_public
+                and SyncedSessionPasscode.objects.filter(
+                    session_id=self.instance.pk,
+                    is_active=True,
+                    scope=PASSCODE_SCOPE_WRITE,
+                ).exists()
+            ):
+                raise ValidationError(
+                    "该会话仍存在活跃的可写授权码，禁止直接设为公开可读；请先撤销可写授权码。"
+                )
         return cleaned
 
 
@@ -216,14 +244,16 @@ class SyncedSessionAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
                     set_session_passcode(obj, raw_passcode=new_passcode)
                 super().save_model(request, obj, form, change)
             else:
-                was_protected = (
+                prev_row = (
                     SyncedSession.objects.select_for_update()
                     .filter(pk=obj.pk)
-                    .values_list("requires_passcode", flat=True)
+                    .values("requires_passcode", "is_published")
                     .first()
                 )
+                was_protected = bool(prev_row["requires_passcode"]) if prev_row else False
+                was_published = bool(prev_row["is_published"]) if prev_row else False
                 transitioning_to_public = clear_passcode or (
-                    bool(was_protected) and not bool(obj.requires_passcode)
+                    was_protected and not bool(obj.requires_passcode)
                 )
                 if transitioning_to_public:
                     # Restore flag before super().save_model so set_session_passcode owns the locked transition & version bump
@@ -233,6 +263,12 @@ class SyncedSessionAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
                     set_session_passcode(obj, make_public=True)
                 elif new_passcode:
                     set_session_passcode(obj, raw_passcode=new_passcode)
+                if was_published and not bool(obj.is_published):
+                    cancel_pending_inputs_in_tx(
+                        obj.pk,
+                        now=timezone.now(),
+                        exclude_owners_and_global_viewers=True,
+                    )
 
     def delete_model(self, request: HttpRequest, obj: SyncedSession) -> None:
         del request
@@ -386,3 +422,109 @@ class RandomSparkCustomTagAdmin(_RandomSparkSuperuserOnlyAdminMixin, admin.Model
     list_display = ("user", "tag", "created_at")
     search_fields = ("tag",)
     readonly_fields = ("created_at",)
+
+
+@admin.register(SyncedSessionPasscode)
+class SyncedSessionPasscodeAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
+    list_display = (
+        "session",
+        "key_id",
+        "label",
+        "scope",
+        "is_active",
+        "version",
+        "last_used_at",
+        "updated_at",
+    )
+    list_filter = ("scope", "is_active")
+    search_fields = ("session__slug", "key_id", "label")
+    readonly_fields = (
+        "session",
+        "key_id",
+        "scope",
+        "version",
+        "last_used_at",
+        "created_at",
+        "updated_at",
+    )
+    exclude = ("passcode_hash", "lookup_hmac")
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        del request
+        return False
+
+
+@admin.register(SyncedSessionAccessScope)
+class SyncedSessionAccessScopeAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
+    list_display = (
+        "session",
+        "user",
+        "can_write_permanent",
+        "redeemed_passcode_key_id",
+        "redeemed_passcode_version",
+        "updated_at",
+    )
+    list_filter = ("can_write_permanent",)
+    search_fields = ("session__slug", "redeemed_passcode_key_id")
+    readonly_fields = ("updated_at",)
+
+
+@admin.register(SyncedSessionInputPolicy)
+class SyncedSessionInputPolicyAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
+    list_display = (
+        "session",
+        "input_enabled",
+        "input_ttl_seconds",
+        "max_pending_inputs",
+        "last_input_poll_at",
+        "last_worker_busy",
+        "updated_at",
+    )
+    list_filter = ("input_enabled", "last_worker_busy")
+    search_fields = ("session__slug",)
+    readonly_fields = ("last_input_poll_at", "last_worker_busy", "updated_at")
+
+
+@admin.register(SyncedSessionInput)
+class SyncedSessionInputAdmin(_CreationFineGrainedPermissionMixin, admin.ModelAdmin):
+    list_display = (
+        "input_id",
+        "session",
+        "status",
+        "actor_type",
+        "actor_label",
+        "dispatched_step_index",
+        "created_at",
+        "finished_at",
+    )
+    list_filter = ("status", "actor_type")
+    search_fields = ("input_id", "session__slug", "actor_label", "error_code")
+    readonly_fields = (
+        "input_id",
+        "session",
+        "session_generation",
+        "client_request_id",
+        "content_preview",
+        "base_step_index",
+        "status",
+        "actor_type",
+        "actor_user",
+        "actor_passcode_key_id",
+        "actor_label",
+        "worker_id",
+        "dispatched_step_index",
+        "error_code",
+        "error_message",
+        "expires_at",
+        "lease_expires_at",
+        "created_at",
+        "claimed_at",
+        "dispatched_at",
+        "finished_at",
+        "updated_at",
+    )
+    exclude = ("content", "content_sha256", "client_ip_hash", "claim_token")
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        del request
+        return False

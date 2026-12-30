@@ -12,16 +12,33 @@ from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
+from comments.ratelimit import get_client_ip
 from config.http import json_no_store
+from creation.inputs import (
+    MAX_INPUT_BODY_BYTES,
+    cancel_session_input_in_tx,
+    claim_next_session_input,
+    enqueue_session_input_in_tx,
+    heartbeat_session_input,
+    list_session_inputs_readonly,
+)
 from creation.models import (
+    PASSCODE_SCOPE_READ,
+    PASSCODE_SCOPE_WRITE,
     CreationSyncToken,
     SyncedSession,
     SyncedSessionAccess,
+    SyncedSessionAccessScope,
+    SyncedSessionInputPolicy,
+    SyncedSessionPasscode,
     SyncedSessionStep,
     SyncedSessionTombstone,
     validate_session_slug,
 )
 from creation.ratelimit import (
+    consume_session_input_rate_limit,
+    consume_sync_input_ip_rate_limit,
+    consume_sync_input_token_rate_limit,
     consume_sync_ip_rate_limit,
     consume_sync_token_rate_limit,
     consume_unlock_rate_limit,
@@ -38,6 +55,7 @@ from creation.services import (
     MAX_SYNC_BODY_BYTES,
     MAX_UNLOCK_BODY_BYTES,
     UNLOCK_COOKIE_NAME,
+    SessionAccessDecision,
     SyncRejectError,
     apply_step_view_mode_filter,
     parse_step_view_mode,
@@ -47,13 +65,14 @@ from creation.services import (
     hash_sync_token,
     ingest_sync_batch,
     is_creation_disabled,
+    is_creation_input_disabled,
     load_unlock_cookie_map,
-    resolve_session_access,
+    resolve_session_access_decision,
     serialize_public_session_card,
     serialize_step,
     serialize_unlocked_session,
     validate_source_identity,
-    verify_session_passcode,
+    verify_session_passcode_with_scope,
     write_unlock_cookie,
 )
 
@@ -164,8 +183,8 @@ def session_detail_view(request: HttpRequest, slug: str) -> HttpResponse:
             status=400,
         )
 
-    unlocked, unlock_method = resolve_session_access(request, session)
-    if not unlocked:
+    decision = resolve_session_access_decision(request, session)
+    if not decision.unlocked:
         return json_no_store(
             {
                 "session": serialize_public_session_card(
@@ -178,7 +197,11 @@ def session_detail_view(request: HttpRequest, slug: str) -> HttpResponse:
         )
 
     payload = build_unlocked_initial_payload(
-        session, request=request, unlock_method=unlock_method, view_mode=view_mode
+        session,
+        request=request,
+        unlock_method=decision.unlock_method,
+        access_decision=decision,
+        view_mode=view_mode,
     )
     return json_no_store(payload, status=200)
 
@@ -193,8 +216,8 @@ def session_steps_view(request: HttpRequest, slug: str) -> HttpResponse:
     if err_res is not None or session is None:
         return err_res  # type: ignore[return-value]
 
-    unlocked, unlock_method = resolve_session_access(request, session)
-    if not unlocked:
+    decision = resolve_session_access_decision(request, session)
+    if not decision.unlocked:
         return json_no_store(
             {
                 "error": "passcode_required",
@@ -271,7 +294,10 @@ def session_steps_view(request: HttpRequest, slug: str) -> HttpResponse:
     gen = session.generation
     snap_rev = session.current_revision
     serialized_session = serialize_unlocked_session(
-        session, request=request, unlock_method=unlock_method
+        session,
+        request=request,
+        unlock_method=decision.unlock_method,
+        access_decision=decision,
     )
 
     if raw_gen != gen or (since_rev is not None and since_rev > snap_rev):
@@ -406,9 +432,43 @@ def session_unlock_view(request: HttpRequest, slug: str) -> HttpResponse:
             status=400,
         )
 
+    raw_require_scope = body.get("requireScope")
+    if raw_require_scope is None or raw_require_scope == "":
+        require_scope = PASSCODE_SCOPE_READ
+    elif isinstance(raw_require_scope, str) and raw_require_scope.strip().lower() in (
+        PASSCODE_SCOPE_READ,
+        PASSCODE_SCOPE_WRITE,
+    ):
+        require_scope = raw_require_scope.strip().lower()
+    else:
+        return json_no_store(
+            {
+                "error": "invalid_payload",
+                "message": "requireScope 仅支持 read 或 write。",
+            },
+            status=400,
+        )
+
     if not session.requires_passcode:
+        if require_scope == PASSCODE_SCOPE_WRITE:
+            return json_no_store(
+                {
+                    "error": "input_not_enabled",
+                    "message": "公开只读会话不支持远程输入权限。",
+                },
+                status=403,
+            )
+        public_decision = SessionAccessDecision(
+            unlocked=True,
+            unlock_method="public",
+            scope=PASSCODE_SCOPE_READ,
+        )
         payload = build_unlocked_initial_payload(
-            session, request=request, unlock_method="public", view_mode=view_mode
+            session,
+            request=request,
+            unlock_method="public",
+            access_decision=public_decision,
+            view_mode=view_mode,
         )
         return json_no_store(payload, status=200)
 
@@ -433,9 +493,21 @@ def session_unlock_view(request: HttpRequest, slug: str) -> HttpResponse:
         res["Retry-After"] = str(retry_after)
         return res
 
-    if not verify_session_passcode(cleaned_passcode, session.passcode_hash):
+    verified, matched_scope, matched_pc = verify_session_passcode_with_scope(
+        session, cleaned_passcode
+    )
+    if not verified or matched_scope is None:
         return json_no_store(
             {"error": "invalid_passcode", "message": "授权码无效或已过期。"},
+            status=403,
+        )
+
+    if require_scope == PASSCODE_SCOPE_WRITE and matched_scope != PASSCODE_SCOPE_WRITE:
+        return json_no_store(
+            {
+                "error": "passcode_read_only",
+                "message": "该授权码仅具备只读查看权限，无法开启网页远程输入。",
+            },
             status=403,
         )
 
@@ -446,28 +518,111 @@ def session_unlock_view(request: HttpRequest, slug: str) -> HttpResponse:
                 {"error": "account_inactive", "message": "当前登录账号已停用。"},
                 status=403,
             )
-        grant, _ = SyncedSessionAccess.objects.update_or_create(
-            session=session,
-            user=user,
-            defaults={"redeemed_passcode_version": session.passcode_version},
-        )
-        method = "permanent_grant" if grant.is_permanent else "account_passcode"
+        now = timezone.now()
+        with transaction.atomic():
+            if matched_pc is not None:
+                updated_pc = SyncedSessionPasscode.objects.filter(
+                    pk=matched_pc.pk,
+                    session_id=session.pk,
+                    is_active=True,
+                    version=matched_pc.version,
+                ).update(last_used_at=now)
+                if updated_pc == 0:
+                    return json_no_store(
+                        {"error": "invalid_passcode", "message": "授权码无效或已过期。"},
+                        status=403,
+                    )
+                # Multi-passcode redemption MUST NOT set SyncedSessionAccess.redeemed_passcode_version
+                # so revoking the multi-passcode immediately revokes access while preserving is_permanent.
+                SyncedSessionAccess.objects.update_or_create(
+                    session=session,
+                    user=user,
+                    defaults={"redeemed_passcode_version": None},
+                )
+                SyncedSessionAccessScope.objects.update_or_create(
+                    session=session,
+                    user=user,
+                    defaults={
+                        "redeemed_passcode_key_id": matched_pc.key_id,
+                        "redeemed_passcode_version": matched_pc.version,
+                    },
+                )
+            else:
+                SyncedSessionAccess.objects.update_or_create(
+                    session=session,
+                    user=user,
+                    defaults={"redeemed_passcode_version": session.passcode_version},
+                )
+                SyncedSessionAccessScope.objects.filter(
+                    session=session, user=user
+                ).update(
+                    redeemed_passcode_key_id="",
+                    redeemed_passcode_version=None,
+                )
+
+        decision = resolve_session_access_decision(request, session)
         payload = build_unlocked_initial_payload(
-            session, request=request, unlock_method=method, view_mode=view_mode
+            session,
+            request=request,
+            unlock_method=decision.unlock_method,
+            access_decision=decision,
+            view_mode=view_mode,
         )
         res = json_no_store(payload, status=200)
         if UNLOCK_COOKIE_NAME in request.COOKIES:
             delete_unlock_cookie(res)
         return res
 
+    now = timezone.now()
+    if matched_pc is not None:
+        updated_pc = SyncedSessionPasscode.objects.filter(
+            pk=matched_pc.pk,
+            session_id=session.pk,
+            is_active=True,
+            version=matched_pc.version,
+        ).update(last_used_at=now)
+        if updated_pc == 0:
+            return json_no_store(
+                {"error": "invalid_passcode", "message": "授权码无效或已过期。"},
+                status=403,
+            )
+
     cookie_entries = load_unlock_cookie_map(request)
     cookie_entries.pop(session.slug, None)
-    cookie_entries[session.slug] = {
-        "n": session.auth_nonce,
-        "v": session.passcode_version,
-    }
+    if matched_pc is not None:
+        cookie_entries[session.slug] = {
+            "n": session.auth_nonce,
+            "v": 0,
+            "k": matched_pc.key_id,
+            "pv": matched_pc.version,
+        }
+        fresh_decision = SessionAccessDecision(
+            unlocked=True,
+            unlock_method="cookie_passcode",
+            scope=matched_scope,
+            passcode_key_id=matched_pc.key_id,
+            is_owner=False,
+            has_permanent_write=False,
+        )
+    else:
+        cookie_entries[session.slug] = {
+            "n": session.auth_nonce,
+            "v": session.passcode_version,
+        }
+        fresh_decision = SessionAccessDecision(
+            unlocked=True,
+            unlock_method="cookie_passcode",
+            scope=PASSCODE_SCOPE_READ,
+            passcode_key_id=None,
+            is_owner=False,
+            has_permanent_write=False,
+        )
     payload = build_unlocked_initial_payload(
-        session, request=request, unlock_method="cookie_passcode", view_mode=view_mode
+        session,
+        request=request,
+        unlock_method="cookie_passcode",
+        access_decision=fresh_decision,
+        view_mode=view_mode,
     )
     res = json_no_store(payload, status=200)
     write_unlock_cookie(res, request, cookie_entries)
@@ -721,8 +876,8 @@ def session_report_view(request: HttpRequest, slug: str) -> HttpResponse:
             if err_res is not None or session is None:
                 return err_res  # type: ignore[return-value]
 
-            unlocked, unlock_method = resolve_session_access(request, session)
-            if not unlocked:
+            decision = resolve_session_access_decision(request, session)
+            if not decision.unlocked:
                 locked_card = serialize_public_session_card(
                     session,
                     request=request,
@@ -740,7 +895,8 @@ def session_report_view(request: HttpRequest, slug: str) -> HttpResponse:
             unlocked_session = serialize_unlocked_session(
                 session,
                 request=request,
-                unlock_method=unlock_method,
+                unlock_method=decision.unlock_method,
+                access_decision=decision,
             )
             report_row = read_active_report_row_for_unlocked_session(session)
 
@@ -784,3 +940,307 @@ def session_report_view(request: HttpRequest, slug: str) -> HttpResponse:
         return json_no_store(result, status=200)
 
     return _method_not_allowed_response("GET, POST")
+
+
+def _authenticate_sync_input_request(
+    request: HttpRequest,
+) -> tuple[str | None, JsonResponse | None]:
+    """Authenticate machine remote-input worker using isolated rate-limit buckets."""
+    if is_creation_disabled():
+        return None, _service_unavailable_response()
+
+    ip_ok, ip_retry = consume_sync_input_ip_rate_limit(request)
+    if not ip_ok:
+        res = json_no_store(
+            {
+                "error": "rate_limited",
+                "message": f"远程输入通道请求过于频繁，请 {ip_retry} 秒后重试。",
+                "retryAfter": ip_retry,
+            },
+            status=429,
+        )
+        res["Retry-After"] = str(ip_retry)
+        return None, res
+
+    auth_header = (request.META.get("HTTP_AUTHORIZATION") or "").strip()
+    if not auth_header.startswith("Bearer "):
+        return None, json_no_store(
+            {"error": "unauthorized", "message": "缺少 Bearer 同步令牌。"},
+            status=401,
+        )
+    raw_token = auth_header[len("Bearer ") :].strip()
+    if not raw_token.startswith("csync_") or len(raw_token) > 256:
+        return None, json_no_store(
+            {"error": "unauthorized", "message": "同步令牌格式无效。"},
+            status=401,
+        )
+
+    digest = hash_sync_token(raw_token)
+    if not CreationSyncToken.objects.filter(token_hash=digest, is_active=True).exists():
+        return None, json_no_store(
+            {"error": "unauthorized", "message": "同步令牌无效或已停用。"},
+            status=401,
+        )
+
+    tok_ok, tok_retry = consume_sync_input_token_rate_limit(digest)
+    if not tok_ok:
+        res = json_no_store(
+            {
+                "error": "rate_limited",
+                "message": f"远程输入令牌频率超限，请 {tok_retry} 秒后重试。",
+                "retryAfter": tok_retry,
+            },
+            status=429,
+        )
+        res["Retry-After"] = str(tok_retry)
+        return None, res
+
+    return digest, None
+
+
+def session_inputs_view(request: HttpRequest, slug: str) -> HttpResponse:
+    """Visitor GET (pure read-only queue list) and POST (enqueue remote input)."""
+    if is_creation_disabled():
+        return _service_unavailable_response()
+    if request.method not in ("GET", "POST"):
+        return _method_not_allowed_response("GET, POST")
+
+    session, err_res = get_visible_session_or_404(request, slug)
+    if err_res is not None or session is None:
+        return err_res  # type: ignore[return-value]
+
+    decision = resolve_session_access_decision(request, session)
+    if not decision.unlocked:
+        return json_no_store(
+            {
+                "error": "passcode_required",
+                "message": "该研究会话受授权码保护，请先解锁后操作。",
+            },
+            status=403,
+        )
+    if decision.scope != PASSCODE_SCOPE_WRITE:
+        return json_no_store(
+            {
+                "error": "input_permission_required",
+                "message": "当前凭据仅具备只读查看权限，无法访问网页远程输入通道。",
+            },
+            status=403,
+        )
+    if not session.requires_passcode or session.source_tool != "agy":
+        return json_no_store(
+            {
+                "error": "input_not_enabled",
+                "message": "该会话不支持网页端远程输入。",
+            },
+            status=403,
+        )
+
+    policy = SyncedSessionInputPolicy.objects.filter(session_id=session.pk).first()
+    if policy is None or not policy.input_enabled:
+        return json_no_store(
+            {
+                "error": "input_not_enabled",
+                "message": "该会话尚未开启网页端远程输入。",
+            },
+            status=403,
+        )
+
+    if request.method == "GET":
+        payload = list_session_inputs_readonly(
+            session,
+            decision=decision,
+            request_user=getattr(request, "user", None),
+        )
+        return json_no_store(payload, status=200)
+
+    if is_creation_input_disabled():
+        return json_no_store(
+            {
+                "error": "creation_input_disabled",
+                "message": "网页远程输入通道当前维护暂停中，请稍后再试。",
+            },
+            status=503,
+        )
+
+    if len(request.body) > MAX_INPUT_BODY_BYTES:
+        return json_no_store(
+            {"error": "payload_too_large", "message": "输入请求体过大。"},
+            status=413,
+        )
+    if not _is_json_content_type(request):
+        return json_no_store(
+            {"error": "invalid_payload", "message": "请求须使用 application/json 格式。"},
+            status=400,
+        )
+    body = _parse_strict_json_object(request.body)
+    if body is None:
+        return json_no_store(
+            {"error": "invalid_payload", "message": "JSON 格式无效。"},
+            status=400,
+        )
+
+    user = getattr(request, "user", None)
+    if user is not None and getattr(user, "is_authenticated", False):
+        actor_key = f"user:{user.pk}"
+    elif decision.passcode_key_id:
+        actor_key = f"pc:{decision.passcode_key_id}"
+    else:
+        actor_key = "anon"
+
+    allowed, retry_after = consume_session_input_rate_limit(
+        request, slug=session.slug, actor_key=actor_key
+    )
+    if not allowed:
+        res = json_no_store(
+            {
+                "error": "rate_limited",
+                "message": f"发送过于频繁，请 {retry_after} 秒后再试。",
+                "retryAfter": retry_after,
+            },
+            status=429,
+        )
+        res["Retry-After"] = str(retry_after)
+        return res
+
+    try:
+        payload, status_code = enqueue_session_input_in_tx(
+            session_pk=session.pk,
+            expected_generation=body.get("expectedGeneration"),
+            raw_content=body.get("content"),
+            raw_client_request_id=body.get("clientRequestId"),
+            decision=decision,
+            request_user=user,
+            client_ip=get_client_ip(request),
+            reverify_access_fn=lambda s: resolve_session_access_decision(request, s),
+        )
+    except SyncRejectError as exc:
+        return json_no_store(exc.to_payload(), status=exc.status)
+
+    return json_no_store(payload, status=status_code)
+
+
+def session_input_cancel_view(
+    request: HttpRequest, slug: str, input_id: str
+) -> HttpResponse:
+    """Cancel a queued remote input (permitted during `.creation-input-disabled` for risk reduction)."""
+    if is_creation_disabled():
+        return _service_unavailable_response()
+    if request.method != "POST":
+        return _method_not_allowed_response("POST")
+
+    session, err_res = get_visible_session_or_404(request, slug)
+    if err_res is not None or session is None:
+        return err_res  # type: ignore[return-value]
+
+    decision = resolve_session_access_decision(request, session)
+    if not decision.unlocked:
+        return json_no_store(
+            {
+                "error": "passcode_required",
+                "message": "该研究会话受授权码保护，请先解锁后操作。",
+            },
+            status=403,
+        )
+    if decision.scope != PASSCODE_SCOPE_WRITE:
+        return json_no_store(
+            {
+                "error": "input_permission_required",
+                "message": "当前凭据无权撤回远程指令。",
+            },
+            status=403,
+        )
+
+    try:
+        payload = cancel_session_input_in_tx(
+            session_pk=session.pk,
+            input_id=input_id,
+            request_user=getattr(request, "user", None),
+            reverify_access_fn=lambda s: resolve_session_access_decision(request, s),
+        )
+    except SyncRejectError as exc:
+        return json_no_store(exc.to_payload(), status=exc.status)
+
+    return json_no_store(payload, status=200)
+
+
+@csrf_exempt
+def sync_inputs_claim_view(request: HttpRequest) -> HttpResponse:
+    """Machine endpoint: claim earliest valid queued input for a target session."""
+    if is_creation_disabled():
+        return _service_unavailable_response()
+    if request.method != "POST":
+        return _method_not_allowed_response("POST")
+
+    token_digest, auth_err = _authenticate_sync_input_request(request)
+    if auth_err is not None or token_digest is None:
+        return auth_err  # type: ignore[return-value]
+
+    if is_creation_input_disabled():
+        return json_no_store(
+            {
+                "error": "creation_input_disabled",
+                "message": "网页远程输入通道已暂停。",
+            },
+            status=503,
+        )
+
+    if len(request.body) > MAX_INPUT_BODY_BYTES:
+        return json_no_store(
+            {"error": "payload_too_large", "message": "请求体过大。"},
+            status=413,
+        )
+    if not _is_json_content_type(request):
+        return json_no_store(
+            {"error": "invalid_payload", "message": "请求须使用 application/json 格式。"},
+            status=400,
+        )
+    envelope = _parse_strict_json_object(request.body)
+    if envelope is None:
+        return json_no_store(
+            {"error": "invalid_payload", "message": "JSON 格式无效。"},
+            status=400,
+        )
+
+    try:
+        result = claim_next_session_input(token_hash=token_digest, envelope=envelope)
+    except SyncRejectError as exc:
+        return json_no_store(exc.to_payload(), status=exc.status)
+
+    return json_no_store(result, status=200)
+
+
+@csrf_exempt
+def sync_inputs_heartbeat_view(request: HttpRequest) -> HttpResponse:
+    """Machine endpoint: two-phase launch barrier, lease renewal, and terminal reports."""
+    if is_creation_disabled():
+        return _service_unavailable_response()
+    if request.method != "POST":
+        return _method_not_allowed_response("POST")
+
+    token_digest, auth_err = _authenticate_sync_input_request(request)
+    if auth_err is not None or token_digest is None:
+        return auth_err  # type: ignore[return-value]
+
+    if len(request.body) > MAX_INPUT_BODY_BYTES:
+        return json_no_store(
+            {"error": "payload_too_large", "message": "请求体过大。"},
+            status=413,
+        )
+    if not _is_json_content_type(request):
+        return json_no_store(
+            {"error": "invalid_payload", "message": "请求须使用 application/json 格式。"},
+            status=400,
+        )
+    envelope = _parse_strict_json_object(request.body)
+    if envelope is None:
+        return json_no_store(
+            {"error": "invalid_payload", "message": "JSON 格式无效。"},
+            status=400,
+        )
+
+    try:
+        result = heartbeat_session_input(token_hash=token_digest, envelope=envelope)
+    except SyncRejectError as exc:
+        return json_no_store(exc.to_payload(), status=exc.status)
+
+    return json_no_store(result, status=200)
