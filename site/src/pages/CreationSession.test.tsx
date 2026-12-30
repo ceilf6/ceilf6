@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { Link, MemoryRouter, Route, Routes } from "react-router";
 import { ToastProvider } from "../components/ToastProvider";
 import { SessionProvider } from "../session/SessionProvider";
 import {
@@ -1361,6 +1361,7 @@ describe("CreationSession 实时研究会话终端页", () => {
     expect(validateRemoteInputDraft("/compact")).toContain("斜杠命令");
     expect(validateRemoteInputDraft("  \u200b\u200f/help")).toContain("斜杠命令");
     expect(validateRemoteInputDraft("ok\x07bad")).toContain("控制字符");
+    expect(validateRemoteInputDraft("ok\u0085c1bad")).toContain("控制字符");
     expect(validateRemoteInputDraft("中".repeat(3334))).toContain("超出上限");
     expect(validateRemoteInputDraft("请继续分析下一组实验指标\n第二行补充")).toBeNull();
 
@@ -2048,5 +2049,342 @@ describe("CreationSession 实时研究会话终端页", () => {
       code: "account_mismatch",
     } satisfies Partial<CreationApiError>);
     expect(postCalls).toBe(1);
+  });
+
+  it("R1 CR 回归：跨 slug 切换零草稿串号覆盖、在途旧 GET /inputs/ 不回滚提交/撤回状态、锁屏解锁遇跨标签登录拒绝重放、队列已满拦截 Cmd+Enter", async () => {
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem(
+      "wjh_creation_input_draft_v1:session-b",
+      "会话 B 原有未发送草稿",
+    );
+
+    let getInputsCall = 0;
+    let resolveStaleGetInputs: ((res: Response) => void) | null = null;
+    let postSubmitCalls = 0;
+    let currentInputs: SessionInputItem[] = [];
+    let maxPending = 1;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/me/") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ user: null, csrfToken: "csrf-r1", guestCommentsAllowed: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/session-a/?")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                slug: "session-a",
+                title: "会话 A",
+                stepCount: 1,
+                dialogueCount: 1,
+                currentRevision: 1,
+                accessScope: "write",
+                canInput: true,
+                inputEnabled: true,
+                inputRuntimeEnabled: true,
+                inputDaemonReady: true,
+                inputDaemonBusy: false,
+              }),
+              steps: [makeStep(1, 1, "会话 A 步骤")],
+              pagination: {
+                generation: "aaaa000011112222",
+                currentRevision: 1,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 1,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/session-b/?")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: makeUnlockedSessionJson({
+                slug: "session-b",
+                title: "会话 B",
+                stepCount: 1,
+                dialogueCount: 1,
+                currentRevision: 1,
+                accessScope: "write",
+                canInput: true,
+                inputEnabled: true,
+                inputRuntimeEnabled: true,
+                inputDaemonReady: true,
+                inputDaemonBusy: false,
+              }),
+              steps: [makeStep(1, 1, "会话 B 步骤")],
+              pagination: {
+                generation: "bbbb000011112222",
+                currentRevision: 1,
+                hasMoreHistory: false,
+                nextBeforeStepIndex: null,
+                newestStepIndex: 1,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/session-a/inputs/" && method === "GET") {
+        getInputsCall += 1;
+        if (getInputsCall === 1) {
+          // 模拟首次在途的旧 GET /inputs/，在 POST /inputs/ 之后才返回空列表
+          return new Promise<Response>((resolve) => {
+            resolveStaleGetInputs = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              generation: "aaaa000011112222",
+              inputEnabled: true,
+              inputRuntimeEnabled: true,
+              inputDaemonReady: true,
+              inputDaemonBusy: false,
+              pendingCount: currentInputs.filter((i) =>
+                ["queued", "claimed", "running"].includes(i.status),
+              ).length,
+              maxPendingInputs: maxPending,
+              inputs: currentInputs,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/session-a/inputs/" && method === "POST") {
+        postSubmitCalls += 1;
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const created: SessionInputItem = {
+          inputId: "cinp_stale_guard_1",
+          status: "queued",
+          content: String(parsed.content ?? ""),
+          baseStepIndex: 1,
+          dispatchedStepIndex: null,
+          createdAt: "2026-12-30T08:05:00Z",
+          claimedAt: null,
+          dispatchedAt: null,
+          finishedAt: null,
+          expiresAt: "2026-12-30T08:15:00Z",
+          errorMessage: "",
+          canCancel: true,
+        };
+        currentInputs = [created];
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ input: created, deduplicated: false }),
+            { status: 201, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/creation/sessions/session-b/inputs/" && method === "GET") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              generation: "bbbb000011112222",
+              inputEnabled: true,
+              inputRuntimeEnabled: true,
+              inputDaemonReady: true,
+              inputDaemonBusy: false,
+              pendingCount: 0,
+              maxPendingInputs: 5,
+              inputs: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("/steps/?") && url.includes("since_revision=")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              resyncRequired: false,
+              session: makeUnlockedSessionJson({
+                slug: url.includes("session-b") ? "session-b" : "session-a",
+                generation: url.includes("session-b")
+                  ? "bbbb000011112222"
+                  : "aaaa000011112222",
+                stepCount: 1,
+                dialogueCount: 1,
+                currentRevision: 1,
+                accessScope: "write",
+                canInput: true,
+                inputEnabled: true,
+                inputRuntimeEnabled: true,
+                inputDaemonReady: true,
+                inputDaemonBusy: false,
+              }),
+              steps: [],
+              pagination: {
+                generation: url.includes("session-b")
+                  ? "bbbb000011112222"
+                  : "aaaa000011112222",
+                currentRevision: 1,
+                nextRevision: 1,
+                hasMoreRevisions: false,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${method} ${url}`));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/creation/online/session-a"]}>
+        <SessionProvider>
+          <ToastProvider>
+            <Link to="/creation/online/session-b" data-testid="switch-to-b">
+              去会话 B
+            </Link>
+            <Routes>
+              <Route path="/creation/online/:slug" element={<CreationSession />} />
+            </Routes>
+          </ToastProvider>
+        </SessionProvider>
+      </MemoryRouter>,
+    );
+
+    const textareaA = (await screen.findByTestId(
+      "creation-input-textarea",
+    )) as HTMLTextAreaElement;
+
+    // 1) 在途旧 GET /inputs/ 尚未结束时提交指令，随后旧 GET 返回空列表 -> 不得回滚新卡片
+    fireEvent.change(textareaA, { target: { value: "会话 A 的新指令" } });
+    fireEvent.click(screen.getByTestId("creation-input-send-btn"));
+    expect(await screen.findByTestId("creation-input-card-cinp_stale_guard_1")).toBeInTheDocument();
+
+    // 手动兑现此前滞留在途的旧 GET /inputs/（模拟竞态晚到）
+    act(() => {
+      resolveStaleGetInputs?.(
+        new Response(
+          JSON.stringify({
+            generation: "aaaa000011112222",
+            inputEnabled: true,
+            inputRuntimeEnabled: true,
+            inputDaemonReady: true,
+            inputDaemonBusy: false,
+            pendingCount: 0,
+            maxPendingInputs: maxPending,
+            inputs: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("creation-input-card-cinp_stale_guard_1")).toBeInTheDocument();
+    });
+
+    // 2) 队列已满（1/1）时按 Cmd/Ctrl+Enter 必须在客户端拦截，不得发送第 2 次 POST
+    fireEvent.change(textareaA, { target: { value: "会话 A 机密草稿" } });
+    fireEvent.keyDown(textareaA, { key: "Enter", metaKey: true });
+    expect(screen.getByTestId("creation-input-error")).toHaveTextContent("已达上限");
+    expect(postSubmitCalls).toBe(1);
+
+    // 3) SPA 内切换到会话 B：会话 B 原有草稿完好无损，绝不被会话 A 草稿覆盖
+    fireEvent.click(screen.getByTestId("switch-to-b"));
+    expect(await screen.findByText("会话 B 步骤")).toBeInTheDocument();
+    const textareaB = (await screen.findByTestId(
+      "creation-input-textarea",
+    )) as HTMLTextAreaElement;
+    expect(textareaB.value).toBe("会话 B 原有未发送草稿");
+    expect(window.sessionStorage.getItem("wjh_creation_input_draft_v1:session-b")).toBe(
+      "会话 B 原有未发送草稿",
+    );
+    expect(window.sessionStorage.getItem("wjh_creation_input_draft_v1:session-a")).toBe(
+      "会话 A 机密草稿",
+    );
+  });
+
+  it("R1 CR 回归：锁屏解锁 handleUnlockSubmit 遇 403 csrf_failed 若跨标签已登录则拒绝重放（防写授权码绑错账号）", async () => {
+    let meCalls = 0;
+    let unlockPosts = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/me/") {
+        meCalls += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              user:
+                meCalls === 1
+                  ? null
+                  : {
+                      id: 99,
+                      username: "hijack-other",
+                      displayName: "Other",
+                      avatarColor: "",
+                      isStaff: false,
+                      isCommentAdmin: false,
+                    },
+              csrfToken: meCalls === 1 ? "anon-csrf" : "user99-csrf",
+              guestCommentsAllowed: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/?")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session: {
+                slug: "harness-study",
+                title: "Agent harness 研究",
+                subtitle: "",
+                sourceTool: "agy",
+                workspaceLabel: "",
+                effectiveStatus: "running",
+                stepCount: 5,
+                lastHeartbeatAt: "2026-12-30T08:00:00Z",
+                lastActivityAt: "2026-12-30T08:00:00Z",
+                requiresPasscode: true,
+                unlocked: false,
+                unlockMethod: null,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.startsWith("/api/creation/sessions/harness-study/unlock/") && method === "POST") {
+        unlockPosts += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ code: "csrf_failed", message: "CSRF 已过期" }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${method} ${url}`));
+    });
+
+    renderSessionRoute();
+    expect(await screen.findByTestId("creation-session-locked")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("访问授权码"), {
+      target: { value: "WRITECODE999" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解锁会话" }));
+
+    await waitFor(() => {
+      const toasts = screen.getAllByTestId("site-toast");
+      expect(toasts.some((t) => t.textContent?.includes("当前登录账号已切换"))).toBe(true);
+    });
+    expect(unlockPosts).toBe(1);
+    expect(screen.queryByTestId("creation-session-terminal")).toBeNull();
   });
 });

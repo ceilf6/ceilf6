@@ -19,7 +19,7 @@ export const MAX_REMOTE_INPUT_BYTES = 10_000;
 const DRAFT_STORAGE_PREFIX = "wjh_creation_input_draft_v1:";
 const LEADING_WS_AND_CF_RE = /^[\s\p{Cf}]+/u;
 // eslint-disable-next-line no-control-regex
-const DISALLOWED_CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const DISALLOWED_CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/;
 const utf8Encoder = new TextEncoder();
 
 export function getUtf8ByteLength(text: string): number {
@@ -261,26 +261,33 @@ export function CreationInputComposer({
   onCancelInput,
   onClearSubmitError,
 }: CreationInputComposerProps) {
-  const [draft, setDraft] = useState<string>(() => readStoredDraft(slug));
+  const [draftState, setDraftState] = useState<{ slug: string; text: string }>(
+    () => ({ slug, text: readStoredDraft(slug) }),
+  );
   const [validationError, setValidationError] = useState<string | null>(null);
   const [dismissedIds, setDismissedIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const prevSlugRef = useRef(slug);
+
+  // 即使在未卸载的 slug 过渡帧中也绝不复用旧会话草稿，且仅在用户显式交互时写 sessionStorage
+  const draft = draftState.slug === slug ? draftState.text : readStoredDraft(slug);
 
   useEffect(() => {
-    if (prevSlugRef.current !== slug) {
-      prevSlugRef.current = slug;
-      setDraft(readStoredDraft(slug));
-      setValidationError(null);
-      setDismissedIds(new Set());
-    }
+    setDraftState((prev) =>
+      prev.slug === slug ? prev : { slug, text: readStoredDraft(slug) },
+    );
+    setValidationError(null);
+    setDismissedIds(new Set());
   }, [slug]);
 
-  useEffect(() => {
-    writeStoredDraft(slug, draft);
-  }, [slug, draft]);
+  const updateDraftForCurrentSlug = useCallback(
+    (nextText: string) => {
+      setDraftState({ slug, text: nextText });
+      writeStoredDraft(slug, nextText);
+    },
+    [slug],
+  );
 
   // 自动适配多行输入框高度（上限由 CSS max-height 约束）
   useEffect(() => {
@@ -338,6 +345,12 @@ export function CreationInputComposer({
 
   const doSubmit = useCallback(async () => {
     if (submitting || !inputRuntimeEnabled) return;
+    if (isQueueFull) {
+      setValidationError(
+        `当前排队中的远程指令已达上限（${maxPendingInputs} 条），请等待执行完成或撤回后再发。`,
+      );
+      return;
+    }
     const err = validateRemoteInputDraft(draft);
     if (err) {
       setValidationError(err);
@@ -346,10 +359,17 @@ export function CreationInputComposer({
     setValidationError(null);
     const ok = await onSubmitInput(draft.trim());
     if (ok) {
-      setDraft("");
-      writeStoredDraft(slug, "");
+      updateDraftForCurrentSlug("");
     }
-  }, [draft, inputRuntimeEnabled, onSubmitInput, slug, submitting]);
+  }, [
+    draft,
+    inputRuntimeEnabled,
+    isQueueFull,
+    maxPendingInputs,
+    onSubmitInput,
+    submitting,
+    updateDraftForCurrentSlug,
+  ]);
 
   const handleFormSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -365,7 +385,7 @@ export function CreationInputComposer({
   };
 
   const handleRefill = (item: SessionInputItem) => {
-    setDraft(item.content);
+    updateDraftForCurrentSlug(item.content);
     setValidationError(null);
     onClearSubmitError();
     textareaRef.current?.focus();
@@ -540,7 +560,7 @@ export function CreationInputComposer({
           aria-invalid={inlineError ? "true" : "false"}
           data-testid="creation-input-textarea"
           onChange={(e) => {
-            setDraft(e.target.value);
+            updateDraftForCurrentSlug(e.target.value);
             if (validationError) setValidationError(null);
             if (submitError) onClearSubmitError();
           }}

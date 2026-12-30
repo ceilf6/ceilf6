@@ -622,6 +622,8 @@ export default function CreationSession() {
   const pollTimerRef = useRef<number | null>(null);
   const pollTimerDelayRef = useRef<number>(POLL_INTERVAL_MS);
   const inputsPollInFlightRef = useRef(false);
+  const inputsPollSeqRef = useRef(0);
+  const pendingDeferredInputsPollRef = useRef(false);
   const inputsPollTimerRef = useRef<number | null>(null);
   const activePollUntilRef = useRef<number>(0);
   const hasActiveRemoteInputsRef = useRef<boolean>(false);
@@ -707,8 +709,10 @@ export default function CreationSession() {
     writeUpgradeCtrlRef.current = null;
     pendingUnlockSyncRef.current = false;
     pendingDeferredPollRef.current = false;
+    pendingDeferredInputsPollRef.current = false;
     pollInFlightRef.current = false;
     inputsPollInFlightRef.current = false;
+    inputsPollSeqRef.current += 1;
     activePollUntilRef.current = 0;
     hasActiveRemoteInputsRef.current = false;
     prevInputStatusByIdRef.current.clear();
@@ -1055,6 +1059,7 @@ export default function CreationSession() {
 
   const canMountComposer = Boolean(
     unlockedSession &&
+      unlockedSession.slug === slug &&
       !serviceUnavailable &&
       unlockedSession.inputEnabled &&
       unlockedSession.requiresPasscode &&
@@ -1063,6 +1068,7 @@ export default function CreationSession() {
 
   const canShowWriteUpgrade = Boolean(
     unlockedSession &&
+      unlockedSession.slug === slug &&
       !serviceUnavailable &&
       unlockedSession.inputEnabled &&
       unlockedSession.requiresPasscode &&
@@ -1138,7 +1144,7 @@ export default function CreationSession() {
 
   // 单飞自适应串行增量轮询（空闲 15s / 远程输入活跃与 60s 尾流 3s）：绝不产生孤儿并行定时器链
   const runIncrementalPollRef = useRef<(() => Promise<void>) | null>(null);
-  const runInputsPollRef = useRef<(() => Promise<void>) | null>(null);
+  const runInputsPollRef = useRef<((options?: { force?: boolean }) => Promise<void>) | null>(null);
 
   const requestImmediateIncrementalPoll = useCallback(() => {
     if (pollInFlightRef.current) {
@@ -1146,6 +1152,18 @@ export default function CreationSession() {
       return;
     }
     void runIncrementalPollRef.current?.();
+  }, []);
+
+  const requestImmediateInputsPoll = useCallback((options?: { force?: boolean }) => {
+    if (options?.force) {
+      void runInputsPollRef.current?.({ force: true });
+      return;
+    }
+    if (inputsPollInFlightRef.current) {
+      pendingDeferredInputsPollRef.current = true;
+      return;
+    }
+    void runInputsPollRef.current?.();
   }, []);
 
   const scheduleNextPoll = useCallback(
@@ -1363,134 +1381,165 @@ export default function CreationSession() {
     [clearInputsPollTimer, getPollIntervalMs],
   );
 
-  const runInputsPoll = useCallback(async () => {
-    const gen = loadedGenerationRef.current;
-    if (!slug || !gen || !mountedRef.current || !canMountComposer) return;
-    if (inputsPollInFlightRef.current) return;
-
-    clearInputsPollTimer();
-    const epoch = requestEpochRef.current;
-    const ctrl = new AbortController();
-    inputsPollCtrlRef.current = ctrl;
-    inputsPollInFlightRef.current = true;
-    let keepScheduling = true;
-
-    try {
-      const payload = await fetchCreationSessionInputs(slug, ctrl.signal);
-      if (
-        !mountedRef.current ||
-        ctrl.signal.aborted ||
-        epoch !== requestEpochRef.current ||
-        loadedGenerationRef.current !== gen
-      ) {
-        keepScheduling = false;
-        return;
-      }
-
-      if (payload.generation && payload.generation !== gen) {
-        requestImmediateIncrementalPoll();
-        return;
-      }
-
-      const prevStatuses = prevInputStatusByIdRef.current;
-      let statusTransitioned = false;
-      const nextStatuses = new Map<string, SessionInputStatus>();
-      for (const item of payload.inputs) {
-        nextStatuses.set(item.inputId, item.status);
-        const prevStatus = prevStatuses.get(item.inputId);
-        if (prevStatus !== undefined && prevStatus !== item.status) {
-          statusTransitioned = true;
-        }
-      }
-      prevInputStatusByIdRef.current = nextStatuses;
-
-      const wasActive = hasActiveRemoteInputsRef.current;
-      const isNowActive = payload.inputs.some(
-        (item) =>
-          item.status === "queued" ||
-          item.status === "claimed" ||
-          item.status === "running",
-      );
-      hasActiveRemoteInputsRef.current = isNowActive;
-      if ((wasActive && !isNowActive) || statusTransitioned) {
-        activePollUntilRef.current = Date.now() + ACTIVE_POLL_TAIL_MS;
-      }
-
-      setInputsPayload(payload);
-      setInputsQueueError(null);
-      setInputRuntimeDisabledOverride(!payload.inputRuntimeEnabled);
-      setUnlockedSession((prev) => {
-        if (!prev) return prev;
-        if (
-          prev.inputEnabled === payload.inputEnabled &&
-          prev.inputRuntimeEnabled === payload.inputRuntimeEnabled &&
-          prev.inputDaemonReady === payload.inputDaemonReady &&
-          prev.inputDaemonBusy === payload.inputDaemonBusy
-        ) {
-          return prev;
-        }
-        return {
-          ...prev,
-          inputEnabled: payload.inputEnabled,
-          inputRuntimeEnabled: payload.inputRuntimeEnabled,
-          inputDaemonReady: payload.inputDaemonReady,
-          inputDaemonBusy: payload.inputDaemonBusy,
-          canInput:
-            prev.accessScope === "write" &&
-            payload.inputEnabled &&
-            payload.inputRuntimeEnabled &&
-            prev.requiresPasscode,
-        };
-      });
-
-      if (statusTransitioned) {
-        requestImmediateIncrementalPoll();
-      } else if (
-        isNowActive &&
-        !pollInFlightRef.current &&
-        pollTimerDelayRef.current > ACTIVE_POLL_INTERVAL_MS
-      ) {
-        scheduleNextPoll(epoch, gen);
-      }
-    } catch (err: unknown) {
-      if (
-        !mountedRef.current ||
-        isAbortLike(err, ctrl.signal) ||
-        epoch !== requestEpochRef.current
-      ) {
-        keepScheduling = false;
-        return;
-      }
-      // /inputs/ 错误与 /steps/ 彻底隔离：绝不触发 enterServiceUnavailable() 或 resetLoadedSessionView()
-      if (isCreationInputDisabledError(err)) {
-        setInputRuntimeDisabledOverride(true);
-        setInputsQueueError(null);
-      } else if (err instanceof CreationApiError && err.status === 403) {
-        keepScheduling = false;
-        setInputsPayload(null);
-        setInputsQueueError(null);
-        requestImmediateIncrementalPoll();
-      } else {
-        setInputsQueueError("远程输入队列状态同步失败，将自动重试。");
-      }
-    } finally {
-      if (inputsPollCtrlRef.current === ctrl) {
+  const runInputsPoll = useCallback(
+    async (options?: { force?: boolean }) => {
+      const gen = loadedGenerationRef.current;
+      if (!slug || !gen || !mountedRef.current || !canMountComposer) return;
+      if (options?.force) {
+        inputsPollSeqRef.current += 1;
+        inputsPollCtrlRef.current?.abort();
         inputsPollCtrlRef.current = null;
+        inputsPollInFlightRef.current = false;
+        pendingDeferredInputsPollRef.current = false;
+      } else if (inputsPollInFlightRef.current) {
+        return;
       }
-      inputsPollInFlightRef.current = false;
-    }
 
-    if (keepScheduling) {
-      scheduleNextInputsPoll(epoch, gen);
-    }
-  }, [
-    slug,
-    canMountComposer,
-    clearInputsPollTimer,
-    requestImmediateIncrementalPoll,
-    scheduleNextInputsPoll,
-    scheduleNextPoll,
-  ]);
+      clearInputsPollTimer();
+      const epoch = requestEpochRef.current;
+      const pollSeq = inputsPollSeqRef.current + 1;
+      inputsPollSeqRef.current = pollSeq;
+      const ctrl = new AbortController();
+      inputsPollCtrlRef.current = ctrl;
+      inputsPollInFlightRef.current = true;
+      let keepScheduling = true;
+      let shouldRerunDeferred = false;
+
+      try {
+        const payload = await fetchCreationSessionInputs(slug, ctrl.signal);
+        if (
+          !mountedRef.current ||
+          ctrl.signal.aborted ||
+          epoch !== requestEpochRef.current ||
+          loadedGenerationRef.current !== gen ||
+          pollSeq !== inputsPollSeqRef.current
+        ) {
+          keepScheduling = false;
+          return;
+        }
+
+        if (payload.generation && payload.generation !== gen) {
+          requestImmediateIncrementalPoll();
+          return;
+        }
+
+        const prevStatuses = prevInputStatusByIdRef.current;
+        let statusTransitioned = false;
+        const nextStatuses = new Map<string, SessionInputStatus>();
+        for (const item of payload.inputs) {
+          nextStatuses.set(item.inputId, item.status);
+          const prevStatus = prevStatuses.get(item.inputId);
+          if (prevStatus !== undefined && prevStatus !== item.status) {
+            statusTransitioned = true;
+          }
+        }
+        prevInputStatusByIdRef.current = nextStatuses;
+
+        const wasActive = hasActiveRemoteInputsRef.current;
+        const isNowActive = payload.inputs.some(
+          (item) =>
+            item.status === "queued" ||
+            item.status === "claimed" ||
+            item.status === "running",
+        );
+        hasActiveRemoteInputsRef.current = isNowActive;
+        if ((wasActive && !isNowActive) || statusTransitioned) {
+          activePollUntilRef.current = Date.now() + ACTIVE_POLL_TAIL_MS;
+        }
+
+        setInputsPayload(payload);
+        setInputsQueueError(null);
+        setInputRuntimeDisabledOverride(!payload.inputRuntimeEnabled);
+        setUnlockedSession((prev) => {
+          if (!prev) return prev;
+          if (
+            prev.inputEnabled === payload.inputEnabled &&
+            prev.inputRuntimeEnabled === payload.inputRuntimeEnabled &&
+            prev.inputDaemonReady === payload.inputDaemonReady &&
+            prev.inputDaemonBusy === payload.inputDaemonBusy
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            inputEnabled: payload.inputEnabled,
+            inputRuntimeEnabled: payload.inputRuntimeEnabled,
+            inputDaemonReady: payload.inputDaemonReady,
+            inputDaemonBusy: payload.inputDaemonBusy,
+            canInput:
+              prev.accessScope === "write" &&
+              payload.inputEnabled &&
+              payload.inputRuntimeEnabled &&
+              prev.requiresPasscode,
+          };
+        });
+
+        if (statusTransitioned) {
+          requestImmediateIncrementalPoll();
+        } else if (
+          isNowActive &&
+          !pollInFlightRef.current &&
+          pollTimerDelayRef.current > ACTIVE_POLL_INTERVAL_MS
+        ) {
+          scheduleNextPoll(epoch, gen);
+        }
+      } catch (err: unknown) {
+        if (
+          !mountedRef.current ||
+          isAbortLike(err, ctrl.signal) ||
+          epoch !== requestEpochRef.current ||
+          pollSeq !== inputsPollSeqRef.current
+        ) {
+          keepScheduling = false;
+          return;
+        }
+        // /inputs/ 错误与 /steps/ 彻底隔离：绝不触发 enterServiceUnavailable() 或 resetLoadedSessionView()
+        if (isCreationInputDisabledError(err)) {
+          setInputRuntimeDisabledOverride(true);
+          setInputsQueueError(null);
+        } else if (err instanceof CreationApiError && err.status === 403) {
+          setInputsPayload(null);
+          setInputsQueueError(null);
+          requestImmediateIncrementalPoll();
+        } else {
+          setInputsQueueError("远程输入队列状态同步失败，将自动重试。");
+        }
+      } finally {
+        const isCurrentCtrl = inputsPollCtrlRef.current === ctrl;
+        if (isCurrentCtrl) {
+          inputsPollCtrlRef.current = null;
+          inputsPollInFlightRef.current = false;
+          shouldRerunDeferred =
+            pendingDeferredInputsPollRef.current &&
+            mountedRef.current &&
+            epoch === requestEpochRef.current &&
+            loadedGenerationRef.current === gen &&
+            pollSeq === inputsPollSeqRef.current &&
+            !ctrl.signal.aborted;
+          if (shouldRerunDeferred) {
+            pendingDeferredInputsPollRef.current = false;
+          }
+        }
+      }
+
+      if (shouldRerunDeferred) {
+        void runInputsPollRef.current?.();
+        return;
+      }
+
+      if (keepScheduling && pollSeq === inputsPollSeqRef.current) {
+        scheduleNextInputsPoll(epoch, gen);
+      }
+    },
+    [
+      slug,
+      canMountComposer,
+      clearInputsPollTimer,
+      requestImmediateIncrementalPoll,
+      scheduleNextInputsPoll,
+      scheduleNextPoll,
+    ],
+  );
 
   runInputsPollRef.current = runInputsPoll;
 
@@ -1852,12 +1901,10 @@ export default function CreationSession() {
     try {
       const unlocked = await unlockCreationSession(slug, trimmed, {
         csrfToken: viewerSession?.csrfToken ?? "",
+        expectedUserId: viewerUserId,
         signal: ctrl.signal,
         mode: viewModeRef.current,
-        refreshCsrfToken: async () => {
-          const latest = await refreshViewerSession();
-          return latest?.csrfToken ?? "";
-        },
+        refreshSession: async () => refreshViewerSession(),
       });
       if (
         !mountedRef.current ||
@@ -1956,6 +2003,13 @@ export default function CreationSession() {
           return false;
         }
         pendingClientRequestRef.current = null;
+        // 先递增序号并作废任何早于本次提交发出的在途 GET /inputs/，防止陈旧快照回滚乐观队列状态
+        inputsPollSeqRef.current += 1;
+        inputsPollCtrlRef.current?.abort();
+        inputsPollCtrlRef.current = null;
+        inputsPollInFlightRef.current = false;
+        pendingDeferredInputsPollRef.current = false;
+
         hasActiveRemoteInputsRef.current = true;
         activePollUntilRef.current = Date.now() + ACTIVE_POLL_TAIL_MS;
         prevInputStatusByIdRef.current.set(res.input.inputId, res.input.status);
@@ -1999,7 +2053,7 @@ export default function CreationSession() {
         if (autoFollowRef.current) {
           setLiveAppendSeq((n) => n + 1);
         }
-        void runInputsPollRef.current?.();
+        requestImmediateInputsPoll({ force: true });
         requestImmediateIncrementalPoll();
         return true;
       } catch (err: unknown) {
@@ -2066,6 +2120,7 @@ export default function CreationSession() {
       viewerUserId,
       refreshViewerSession,
       requestImmediateIncrementalPoll,
+      requestImmediateInputsPoll,
       showToast,
     ],
   );
@@ -2101,6 +2156,13 @@ export default function CreationSession() {
         ) {
           return;
         }
+        // 作废早于本次撤回发出的在途 GET /inputs/，防止陈旧快照把已撤回卡片复活
+        inputsPollSeqRef.current += 1;
+        inputsPollCtrlRef.current?.abort();
+        inputsPollCtrlRef.current = null;
+        inputsPollInFlightRef.current = false;
+        pendingDeferredInputsPollRef.current = false;
+
         prevInputStatusByIdRef.current.set(res.input.inputId, res.input.status);
         setInputsPayload((prev) => {
           if (!prev) return prev;
@@ -2120,7 +2182,7 @@ export default function CreationSession() {
           };
         });
         showToast({ tone: "ok", text: "已撤回排队指令" });
-        void runInputsPollRef.current?.();
+        requestImmediateInputsPoll({ force: true });
       } catch (err: unknown) {
         if (
           !mountedRef.current ||
@@ -2149,7 +2211,7 @@ export default function CreationSession() {
         }
         if (err instanceof CreationApiError && err.status === 409) {
           showToast({ tone: "error", text: err.message });
-          void runInputsPollRef.current?.();
+          requestImmediateInputsPoll({ force: true });
           return;
         }
         showToast({
@@ -2177,6 +2239,7 @@ export default function CreationSession() {
       viewerUserId,
       refreshViewerSession,
       requestImmediateIncrementalPoll,
+      requestImmediateInputsPoll,
       showToast,
     ],
   );
@@ -2754,6 +2817,7 @@ export default function CreationSession() {
 
               {canMountComposer && (
                 <CreationInputComposer
+                  key={slug}
                   slug={slug}
                   inputRuntimeEnabled={effectiveInputRuntimeEnabled}
                   inputDaemonReady={effectiveInputDaemonReady}
@@ -2773,6 +2837,7 @@ export default function CreationSession() {
 
               {canShowWriteUpgrade && (
                 <CreationInputUpgradeBar
+                  key={slug}
                   upgrading={upgradingWriteScope}
                   fieldError={upgradeFieldError}
                   onUpgradeSubmit={handleWriteUpgradeSubmit}
