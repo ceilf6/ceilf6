@@ -454,6 +454,54 @@ def cancel_pending_inputs_in_tx(
     return cancelled
 
 
+def cancel_pending_inputs_for_passcode_keys_in_tx(
+    session: SyncedSession,
+    *,
+    now: datetime,
+    passcode_key_ids: list[str],
+) -> int:
+    """Cancel pending inputs tied to revoked/downgraded keys AND accounts that lost their sole write key."""
+    filtered_keys = [k for k in passcode_key_ids if k]
+    if not filtered_keys:
+        return 0
+    cancelled = cancel_pending_inputs_in_tx(
+        session.pk, now=now, passcode_key_ids=filtered_keys
+    )
+    affected_user_ids = list(
+        SyncedSessionAccessScope.objects.filter(
+            session_id=session.pk,
+            redeemed_passcode_key_id__in=filtered_keys,
+        ).values_list("user_id", flat=True)
+    )
+    if affected_user_ids:
+        extra_rows = list(
+            SyncedSessionInput.objects.select_for_update().filter(
+                session_id=session.pk,
+                actor_user_id__in=affected_user_ids,
+                status__in=(INPUT_STATUS_QUEUED, INPUT_STATUS_CLAIMED),
+            )
+        )
+        for extra_row in extra_rows:
+            if not verify_input_actor_still_writable(session, extra_row):
+                extra_row.status = INPUT_STATUS_CANCELLED
+                extra_row.content = extra_row.content_preview
+                extra_row.claim_token = ""
+                extra_row.lease_expires_at = None
+                extra_row.finished_at = now
+                extra_row.save(
+                    update_fields=[
+                        "status",
+                        "content",
+                        "claim_token",
+                        "lease_expires_at",
+                        "finished_at",
+                        "updated_at",
+                    ]
+                )
+                cancelled += 1
+    return cancelled
+
+
 def list_session_inputs_readonly(
     session: SyncedSession,
     *,
@@ -1475,8 +1523,8 @@ def upgrade_legacy_passcode_in_tx(
                 existing.label = cleaned_label
             existing.save(update_fields=["scope", "passcode_hash", "label", "updated_at"])
             if prev_scope == PASSCODE_SCOPE_WRITE and valid_scope == PASSCODE_SCOPE_READ:
-                cancelled_count = cancel_pending_inputs_in_tx(
-                    session.pk, now=now, passcode_key_ids=[existing.key_id]
+                cancelled_count = cancel_pending_inputs_for_passcode_keys_in_tx(
+                    session, now=now, passcode_key_ids=[existing.key_id]
                 )
             return existing, False, cancelled_count
 
@@ -1542,42 +1590,9 @@ def revoke_session_passcodes_in_tx(
             session.passcode_version += 1
             session.save(update_fields=["passcode_hash", "passcode_version", "updated_at"])
 
-        cancelled = cancel_pending_inputs_in_tx(
-            session.pk, now=now, passcode_key_ids=revoked_keys
+        cancelled = cancel_pending_inputs_for_passcode_keys_in_tx(
+            session, now=now, passcode_key_ids=revoked_keys
         )
-        # Also cancel pending inputs for accounts whose sole remaining write authority was one of the revoked keys
-        affected_user_ids = list(
-            SyncedSessionAccessScope.objects.filter(
-                session_id=session.pk,
-                redeemed_passcode_key_id__in=revoked_keys,
-            ).values_list("user_id", flat=True)
-        )
-        if affected_user_ids:
-            extra_rows = list(
-                SyncedSessionInput.objects.select_for_update().filter(
-                    session_id=session.pk,
-                    actor_user_id__in=affected_user_ids,
-                    status__in=(INPUT_STATUS_QUEUED, INPUT_STATUS_CLAIMED),
-                )
-            )
-            for extra_row in extra_rows:
-                if not verify_input_actor_still_writable(session, extra_row):
-                    extra_row.status = INPUT_STATUS_CANCELLED
-                    extra_row.content = extra_row.content_preview
-                    extra_row.claim_token = ""
-                    extra_row.lease_expires_at = None
-                    extra_row.finished_at = now
-                    extra_row.save(
-                        update_fields=[
-                            "status",
-                            "content",
-                            "claim_token",
-                            "lease_expires_at",
-                            "finished_at",
-                            "updated_at",
-                        ]
-                    )
-                    cancelled += 1
         return revoked_keys, cleared_legacy, cancelled
 
 

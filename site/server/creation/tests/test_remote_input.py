@@ -1439,3 +1439,41 @@ class RemoteInputAndScopedPasscodeTests(TestCase):
         self.assertEqual(row_after.status, "failed")
         self.assertNotIn("csync_shouldBeScrubbed", row_after.content)
 
+        # 4) Toggling is_permanent in Admin or upgrading via read-only provision-viewer resets stale can_write_permanent
+        u_perm = self._make_user("perm-reset@example.com")
+        acc_perm = SyncedSessionAccess.objects.create(
+            session=self.session, user=u_perm, is_permanent=True
+        )
+        scope_perm = SyncedSessionAccessScope.objects.create(
+            session=self.session, user=u_perm, can_write_permanent=True
+        )
+        acc_perm.is_permanent = False
+        acc_admin.save_model(su_req, acc_perm, form=None, change=True)
+        scope_perm.refresh_from_db()
+        self.assertFalse(scope_perm.can_write_permanent)
+
+        # Even if a stale can_write_permanent=True exists on a non-permanent access row,
+        # default read-only provision-viewer resets it rather than silently activating write!
+        SyncedSessionAccessScope.objects.filter(pk=scope_perm.pk).update(
+            can_write_permanent=True
+        )
+        call_command(
+            "creation_admin",
+            "provision-viewer",
+            "--email",
+            u_perm.email,
+            "--grant-slug",
+            self.session.slug,
+            "--grant-only",
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        scope_perm.refresh_from_db()
+        self.assertFalse(scope_perm.can_write_permanent)
+        c_u = Client()
+        c_u.force_login(u_perm)
+        d_u = c_u.get(f"/api/creation/sessions/{self.session.slug}/").json()["session"]
+        self.assertTrue(d_u["unlocked"])
+        self.assertEqual(d_u["accessScope"], "read")
+        self.assertFalse(d_u["canInput"])
+

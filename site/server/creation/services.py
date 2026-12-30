@@ -364,8 +364,12 @@ def set_session_passcode(
                         version=models.F("version") + 1,
                         updated_at=now,
                     )
-                    _cancel_session_pending_inputs_raw(
-                        locked.pk, now=now, passcode_key_ids=matching_keys
+                    from creation.inputs import (
+                        cancel_pending_inputs_for_passcode_keys_in_tx,
+                    )
+
+                    cancel_pending_inputs_for_passcode_keys_in_tx(
+                        locked, now=now, passcode_key_ids=matching_keys
                     )
 
         locked.requires_passcode = next_requires

@@ -359,6 +359,14 @@ class SyncedSessionAccessAdmin(_CreationFineGrainedPermissionMixin, admin.ModelA
                     user_id=obj.user_id,
                 ).delete()
             super().save_model(request, obj, form, change)
+            if change and was_permanent != bool(obj.is_permanent):
+                # Reset permanent write flag on any is_permanent transition (True->False or False->True)
+                # so revoking or later re-enabling permanent read never silently resurrects write privilege.
+                SyncedSessionAccessScope.objects.filter(
+                    session_id=obj.session_id,
+                    user_id=obj.user_id,
+                    can_write_permanent=True,
+                ).update(can_write_permanent=False)
             if was_permanent and not obj.is_permanent:
                 scope_row = SyncedSessionAccessScope.objects.filter(
                     session_id=obj.session_id,

@@ -828,6 +828,12 @@ class Command(BaseCommand):
                 defaults: dict[str, Any] = {"is_permanent": True}
                 if note:
                     defaults["note"] = note
+                prev_access = (
+                    SyncedSessionAccess.objects.select_for_update()
+                    .filter(session=sess, user=user_res.user)
+                    .first()
+                )
+                was_permanent = bool(prev_access is not None and prev_access.is_permanent)
                 _, access_created = SyncedSessionAccess.objects.update_or_create(
                     session=sess,
                     user=user_res.user,
@@ -839,11 +845,6 @@ class Command(BaseCommand):
                         user=user_res.user,
                         defaults={"can_write_permanent": True},
                     )
-                elif access_created and not read_only_input:
-                    SyncedSessionAccessScope.objects.filter(
-                        session=sess,
-                        user=user_res.user,
-                    ).delete()
                 elif read_only_input:
                     scope_row, _ = SyncedSessionAccessScope.objects.update_or_create(
                         session=sess,
@@ -867,6 +868,14 @@ class Command(BaseCommand):
                             now=now,
                             actor_user_id=user_res.user.pk,
                         )
+                elif access_created or not was_permanent:
+                    # Upgrading from non-permanent (or creating fresh access) without --allow-input
+                    # must never silently activate a stale can_write_permanent=True row.
+                    SyncedSessionAccessScope.objects.filter(
+                        session=sess,
+                        user=user_res.user,
+                        can_write_permanent=True,
+                    ).update(can_write_permanent=False)
 
         # 4. Outside write lock: invalidate active DB sessions if an existing account's password changed
         invalidated = 0
