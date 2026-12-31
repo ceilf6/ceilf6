@@ -36,5 +36,5 @@
 
 ## 后果与运维入口
 
-- 新增图册图片时按三档规格（原件、展示图、缩略图）放入 `site/public/albums/imgs/` 并登记到 `site/src/data/albums.json`，由 `site/src/data/albums.test.ts` 自动守卫文件存在性与真实像素尺寸一致。
+- 新增图册图片时按三档规格（原件、展示图、缩略图）放入独立媒体前缀 `site/public/album-media/imgs/`（避免与前端 `/albums` 路由撞目录导致 Nginx `try_files` 301/403，与 `/resume-awards/`、`/creation-media/` 惯例一致），并登记到 `site/src/data/albums.json`，由 `site/src/data/albums.test.ts` 自动守卫文件存在性、真实像素尺寸与禁止存在 `public/albums` 目录。
 - 本步同时更新了 `site/server/analytics/paths.py` 静态埋点白名单，合入主线后需按部署文档执行 `DEPLOY_HOST=<ECS_HOST> bash site/deploy/publish-server.sh deploy` 同步后端白名单。
