@@ -91,7 +91,7 @@ describe("SiteHeader 全站单行顶栏", () => {
     vi.restoreAllMocks();
   });
 
-  it("主导航按顺序渲染「首页 · 研究创作 · 博客论坛 · 项目视频 · 证书画廊 · 数字工坊」六项链接且保留 GitHub 外链", () => {
+  it("主导航按顺序渲染「首页 · 研究创作 · 博客论坛 · 项目视频 · 证书画廊 · 光影图册 · 数字工坊」七项链接且保留 GitHub 外链", () => {
     expect(GITHUB_URL).toBe("https://github.com/ceilf6");
     expect(readmeCards[0].href).toBe(GITHUB_URL);
 
@@ -112,6 +112,7 @@ describe("SiteHeader 全站单行顶栏", () => {
       "博客论坛",
       "项目视频",
       "证书画廊",
+      "光影图册",
       "数字工坊",
     ]);
     expect(navLinks.map((el) => el.getAttribute("data-short-label"))).toEqual([
@@ -120,6 +121,7 @@ describe("SiteHeader 全站单行顶栏", () => {
       "博客",
       "视频",
       "证书",
+      "图册",
       "工坊",
     ]);
     expect(navLinks.map((el) => el.getAttribute("href"))).toEqual([
@@ -128,6 +130,7 @@ describe("SiteHeader 全站单行顶栏", () => {
       "/blog",
       "/vlog",
       "/awards",
+      "/albums",
       "/workshop",
     ]);
     for (const link of navLinks) {
@@ -229,6 +232,8 @@ describe("SiteHeader 全站单行顶栏", () => {
       { path: "/vlog", activeName: "项目视频" },
       { path: "/awards", activeName: "证书画廊" },
       { path: "/awards/viewer", activeName: "证书画廊" },
+      { path: "/albums", activeName: "光影图册" },
+      { path: "/albums/viewer", activeName: "光影图册" },
       { path: "/workshop", activeName: "数字工坊" },
       { path: "/workshop/tokensig", activeName: "数字工坊" },
       { path: "/tokensig", activeName: "数字工坊" },
@@ -242,7 +247,7 @@ describe("SiteHeader 全站单行顶栏", () => {
       );
 
       const nav = screen.getByRole("navigation", { name: "主导航" });
-      for (const label of ["首页", "研究创作", "博客论坛", "项目视频", "证书画廊", "数字工坊"]) {
+      for (const label of ["首页", "研究创作", "博客论坛", "项目视频", "证书画廊", "光影图册", "数字工坊"]) {
         const link = within(nav).getByRole("link", { name: label });
         if (label === activeName) {
           expect(link).toHaveAttribute("aria-current", "page");

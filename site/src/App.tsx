@@ -16,6 +16,7 @@ import { hasPageTransition, isViewerPath, showsGlobalDecor } from "./routePaths"
 import { usePageTracking } from "./analytics/usePageTracking";
 import { ThemeDecor } from "./components/ThemeDecor";
 import Home from "./pages/Home";
+import Albums from "./pages/Albums";
 import Awards from "./pages/Awards";
 import Blog from "./pages/Blog";
 import Vlog from "./pages/Vlog";
@@ -87,6 +88,8 @@ export function AppRoutes({ location }: { location?: Location }) {
       />
       <Route path="/awards" element={<Awards />} />
       <Route path="/awards/viewer" element={<Viewer />} />
+      <Route path="/albums" element={<Albums />} />
+      <Route path="/albums/viewer" element={<Viewer collection="albums" />} />
       <Route path="/blog" element={<Blog />} />
       <Route path="/vlog" element={<Vlog />} />
       <Route path="/workshop" element={<Workshop />} />

@@ -15,6 +15,8 @@ export const STATIC_WHITELIST_PATHS: ReadonlySet<string> = new Set([
   "/",
   "/awards",
   "/awards/viewer",
+  "/albums",
+  "/albums/viewer",
   "/blog",
   "/vlog",
   "/workshop",

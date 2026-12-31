@@ -23,12 +23,15 @@ describe("routePaths", () => {
     expect(normalizePath("/viewer//")).toBe("/viewer");
   });
 
-  it("isViewerPath 覆盖规范路径 /awards/viewer 与旧链 /viewer、/viewer.html", () => {
+  it("isViewerPath 覆盖规范路径 /awards/viewer、/albums/viewer 与旧链 /viewer、/viewer.html", () => {
     for (const p of [
       "/awards/viewer",
       "/awards/viewer/",
       "/Awards/Viewer",
       "/awards/v%69ewer",
+      "/albums/viewer",
+      "/albums/viewer/",
+      "/Albums/Viewer",
       "/viewer",
       "/viewer/",
       "/Viewer",
@@ -38,7 +41,7 @@ describe("routePaths", () => {
     ]) {
       expect(isViewerPath(p)).toBe(true);
     }
-    for (const p of ["/", "/awards", "/viewers", "/blog/viewer", "/viewer%2F", "/awards/viewer%2F"]) {
+    for (const p of ["/", "/awards", "/albums", "/viewers", "/blog/viewer", "/viewer%2F", "/awards/viewer%2F", "/albums/viewer%2F"]) {
       expect(isViewerPath(p)).toBe(false);
     }
   });
@@ -97,6 +100,9 @@ describe("装饰相关路由判断", () => {
       "/awards",
       "/awards/viewer",
       "/awards/viewer/",
+      "/albums",
+      "/albums/viewer",
+      "/albums/viewer/",
       "/blog",
       "/vlog",
       "/workshop",
@@ -133,6 +139,7 @@ describe("装饰相关路由判断", () => {
       "/creation/online/harness-study",
       "/blog",
       "/awards",
+      "/albums",
       "/vlog",
       "/workshop",
       "/workshop/tokensig",
@@ -141,7 +148,7 @@ describe("装饰相关路由判断", () => {
     ]) {
       expect(showsGlobalDecor(p)).toBe(true);
     }
-    for (const p of ["/", "/index.html", "/awards/viewer", "/viewer", "/viewer.html"]) {
+    for (const p of ["/", "/index.html", "/awards/viewer", "/albums/viewer", "/viewer", "/viewer.html"]) {
       expect(showsGlobalDecor(p)).toBe(false);
     }
   });

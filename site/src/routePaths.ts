@@ -25,10 +25,15 @@ export function normalizePath(pathname: string): string {
   return decodePathPreservingEncodedSlashes(pathname).replace(/\/+$/, "").toLowerCase();
 }
 
-/** 沉浸式证书查看器：规范路径 /awards/viewer 与旧链 /viewer、/viewer.html */
+/** 沉浸式图廊查看器：规范路径 /awards/viewer、/albums/viewer 与旧链 /viewer、/viewer.html */
 export function isViewerPath(pathname: string): boolean {
   const p = normalizePath(pathname);
-  return p === "/awards/viewer" || p === "/viewer" || p === "/viewer.html";
+  return (
+    p === "/awards/viewer" ||
+    p === "/albums/viewer" ||
+    p === "/viewer" ||
+    p === "/viewer.html"
+  );
 }
 
 /** 首页：/ 与旧直链 /index.html */
@@ -70,6 +75,8 @@ export function hasPageTransition(pathname: string): boolean {
     isCreationPath(pathname) ||
     p === "/awards" ||
     p === "/awards/viewer" ||
+    p === "/albums" ||
+    p === "/albums/viewer" ||
     p === "/blog" ||
     p === "/vlog" ||
     p === "/workshop" ||
