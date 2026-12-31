@@ -37,7 +37,8 @@ describe("CreationWork 音乐创作历程详情页", () => {
       if (
         url === "/api/notes/creation-up-to-the-moon/comments/" ||
         url === "/api/notes/creation-golden-miles/comments/" ||
-        url === "/api/notes/creation-yutie/comments/"
+        url === "/api/notes/creation-yutie/comments/" ||
+        url === "/api/notes/creation-a-little-room-for-you/comments/"
       ) {
         return Promise.resolve(
           new Response(
@@ -170,6 +171,42 @@ describe("CreationWork 音乐创作历程详情页", () => {
     expect(screen.getByRole("link", { name: "登录" })).toHaveAttribute(
       "href",
       "/accounts/login/?next=%2Fcreation%2Fyutie",
+    );
+  });
+
+  it("单阶段英语作品 /creation/a-little-room-for-you 动态渲染“听感记录与创作历程”、50 句双语歌词与独立评论回跳路径", async () => {
+    const { container } = renderCreationWork("/creation/a-little-room-for-you");
+
+    expect(document.title).toBe("王景宏 · 研究创作 · A Little Room for You");
+    expect(
+      screen.getByRole("heading", { level: 1, name: "A Little Room for You" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "听感记录与创作历程" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/试听对比/)).toBeNull();
+    expect(screen.getByRole("link", { name: /网易云音乐/ })).toHaveAttribute(
+      "href",
+      "https://music.163.com/song?id=3680239830",
+    );
+
+    const firstLyricBtn = screen.getByTestId("creation-lyric-0");
+    expect(
+      firstLyricBtn.querySelector(".creation-lyric-en")?.textContent,
+    ).toBe("You left your umbrella here again");
+    expect(
+      firstLyricBtn.querySelector(".creation-lyric-zh")?.textContent,
+    ).toBe("你又把雨伞落在了这里");
+
+    expect(container.querySelectorAll('[data-testid^="creation-stage-stage-"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-testid^="creation-lyric-"]')).toHaveLength(50);
+
+    expect(
+      await screen.findByText("还没有评论，欢迎留下第一条讨论。"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "登录" })).toHaveAttribute(
+      "href",
+      "/accounts/login/?next=%2Fcreation%2Fa-little-room-for-you",
     );
   });
 

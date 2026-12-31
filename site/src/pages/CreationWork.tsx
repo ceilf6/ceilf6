@@ -394,9 +394,11 @@ export default function CreationWork() {
               >
                 {formatStagesHeading(work.stages.length)}
               </h2>
-              <span className="creation-section-hint">
-                点击任一版本试听对比（自动互斥切歌）
-              </span>
+              {work.stages.length > 1 ? (
+                <span className="creation-section-hint">
+                  点击任一版本试听对比（自动互斥切歌）
+                </span>
+              ) : null}
             </div>
 
             <ol className="creation-stages-list">

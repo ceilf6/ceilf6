@@ -328,6 +328,44 @@ export function assertAudioLazyLoadProbe(report) {
     `驭铁 点击第 1 版试听后未捕获合法 stage-01-whammy-sample.v1.m4a 响应: ${JSON.stringify(yt.m4aRequestsAfterClick)}`,
   );
   assert.equal(yt.errorToastCount, 0, "驭铁 点击试听后不应触发错误 Toast");
+
+  const lr = report.littleRoomWork;
+  assert.ok(lr, "缺少 /creation/a-little-room-for-you 探测结果");
+  assert.equal(
+    lr.pathname,
+    "/creation/a-little-room-for-you",
+    `/creation/a-little-room-for-you 路径异常: ${lr.pathname}`,
+  );
+  assert.equal(lr.heroPlayerMounted, true, "A Little Room for You 主播放器未挂载");
+  assert.equal(lr.stageCount, 1, `A Little Room for You 演进阶段数量异常: ${lr.stageCount}`);
+  assert.equal(lr.lyricsCount, 50, `A Little Room for You 双语歌词行数异常: ${lr.lyricsCount}`);
+  assert.equal(lr.commentsReady, true, "A Little Room for You 评论区未就绪");
+  assert.ok(
+    Array.isArray(lr.commentApiPaths),
+    "A Little Room for You 缺少评论接口请求路径采集数组",
+  );
+  assert.deepEqual(
+    [...new Set(lr.commentApiPaths)],
+    ["/api/notes/creation-a-little-room-for-you/comments/"],
+    `A Little Room for You 评论接口请求路径异常或存在串页: ${JSON.stringify(lr.commentApiPaths)}`,
+  );
+  assert.deepEqual(lr.consoleErrors, [], `A Little Room for You 控制台报错: ${JSON.stringify(lr.consoleErrors)}`);
+  assert.deepEqual(lr.pageErrors, [], `A Little Room for You 未捕获异常: ${JSON.stringify(lr.pageErrors)}`);
+  assert.equal(
+    lr.m4aRequestsBeforeClick.length,
+    0,
+    `A Little Room for You 首屏点击前出现意外音频请求: ${JSON.stringify(lr.m4aRequestsBeforeClick)}`,
+  );
+  assert.ok(
+    lr.m4aRequestsAfterClick.some(
+      (r) =>
+        r.url.includes("/creation-media/a-little-room-for-you/stage-01-lovers-rock-dub.v1.m4a") &&
+        (r.status === 200 || r.status === 206) &&
+        r.mimeType === "audio/mp4",
+    ),
+    `A Little Room for You 点击第 1 版试听后未捕获合法 stage-01-lovers-rock-dub.v1.m4a 响应: ${JSON.stringify(lr.m4aRequestsAfterClick)}`,
+  );
+  assert.equal(lr.errorToastCount, 0, "A Little Room for You 点击试听后不应触发错误 Toast");
 }
 
 function launchAudioProbeChrome({ headless = true } = {}) {
@@ -671,6 +709,29 @@ export async function runCreationAudioVerification({
         expectedAudioSubstr:
           "/creation-media/yutie/stage-01-whammy-sample.v1.m4a",
       }),
+      littleRoomWork: await probeSingleRoute({
+        ws,
+        rpc,
+        url: `${srv.origin}/creation/a-little-room-for-you`,
+        waitReadyExpr: `(() => {
+          const page = document.querySelector('[data-testid="page-creation-work"]');
+          const hero = document.querySelector('[data-testid="creation-hero-play-btn"]');
+          const stages = document.querySelectorAll('[data-testid^="creation-stage-stage-"]');
+          const lyrics = document.querySelectorAll('[data-testid^="creation-lyric-"]');
+          const emptyComments = document.querySelector(".note-comments-empty");
+          if (!page || !hero || stages.length < 1 || !emptyComments) return null;
+          return {
+            pathname: location.pathname,
+            heroPlayerMounted: true,
+            stageCount: stages.length,
+            lyricsCount: lyrics.length,
+            commentsReady: true,
+          };
+        })()`,
+        clickButtonSelector: '[data-testid="creation-stage-play-stage-01"]',
+        expectedAudioSubstr:
+          "/creation-media/a-little-room-for-you/stage-01-lovers-rock-dub.v1.m4a",
+      }),
     };
     assertAudioLazyLoadProbe(report);
     return report;
@@ -693,6 +754,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
             creationWorkAfterClick: report.creationWork.m4aRequestsAfterClick,
             goldenMilesWorkAfterClick: report.goldenMilesWork.m4aRequestsAfterClick,
             yutieWorkAfterClick: report.yutieWork.m4aRequestsAfterClick,
+            littleRoomWorkAfterClick: report.littleRoomWork.m4aRequestsAfterClick,
           },
           null,
           2,
