@@ -61,7 +61,6 @@ DEFAULT_SLOT_POLL_STEP_SEC = 0.5
 DEFAULT_BRIDGE_HEARTBEAT_STALE_SEC = 25.0
 DEFAULT_BRIDGE_PICKUP_TIMEOUT_SEC = 15.0
 DEFAULT_BRIDGE_INJECT_TIMEOUT_SEC = 120.0
-DEFAULT_BRIDGE_SETTLE_FALLBACK_SEC = 45.0
 DEFAULT_BRIDGE_MAX_JOB_AGE_SEC = 600.0
 DEFAULT_ACTIVE_CHECK_CACHE_SEC = 5.0
 MAX_BRIDGE_TOKEN_HISTORY = 100_000
@@ -846,13 +845,15 @@ class TranscriptActivitySnapshot:
     last_step_type: str = ""
     last_step_status: str = ""
     last_step_has_tool_calls: bool = False
+    max_open_running_step_index: int = -1
+    max_settled_step_index: int = -1
 
 
 def is_settled_turn_boundary(snap: TranscriptActivitySnapshot) -> bool:
     """Return True iff the transcript's highest step represents a completed turn boundary."""
     if not snap.exists or snap.max_native_step_index < 0:
         return True
-    if snap.has_open_running_step:
+    if snap.max_open_running_step_index > snap.max_settled_step_index:
         return False
     if snap.last_step_type == "PLANNER_RESPONSE":
         return (
@@ -877,6 +878,7 @@ class _TranscriptActivityCache:
     last_step_type: str = ""
     last_step_status: str = ""
     last_step_has_tool_calls: bool = False
+    max_settled_idx: int = -1
 
 
 class IncrementalTranscriptActivityReader:
@@ -895,6 +897,19 @@ class IncrementalTranscriptActivityReader:
         if sync.BG_TASK_START_RE.search(content_str):
             return False
         return True
+
+    @staticmethod
+    def _is_settled_terminal_step(obj: dict[str, Any]) -> bool:
+        raw_type = str(obj.get("type") or "").strip()
+        if raw_type == "ERROR_MESSAGE":
+            return True
+        if raw_type == "PLANNER_RESPONSE":
+            status_str = str(obj.get("status") or obj.get("state") or "").strip()
+            if status_str in RUNNING_STEP_STATUSES:
+                return False
+            tcs = obj.get("tool_calls")
+            return not (isinstance(tcs, list) and len(tcs) > 0)
+        return False
 
     def read(self, transcript_path: Path | None) -> TranscriptActivitySnapshot:
         if transcript_path is None or not transcript_path.is_file():
@@ -924,15 +939,18 @@ class IncrementalTranscriptActivityReader:
             and cached.size == st.st_size
             and cached.mtime_ns == st.st_mtime_ns
         ):
+            max_open_running = max(cached.open_running_indices, default=-1)
             return TranscriptActivitySnapshot(
                 exists=True,
                 file_mtime=st.st_mtime,
                 max_native_step_index=cached.max_idx,
-                has_open_running_step=bool(cached.open_running_indices),
+                has_open_running_step=max_open_running > cached.max_settled_idx,
                 bg_cmd_candidates=tuple(cached.bg_cmds[-20:]),
                 last_step_type=cached.last_step_type,
                 last_step_status=cached.last_step_status,
                 last_step_has_tool_calls=cached.last_step_has_tool_calls,
+                max_open_running_step_index=max_open_running,
+                max_settled_step_index=cached.max_settled_idx,
             )
 
         try:
@@ -959,6 +977,7 @@ class IncrementalTranscriptActivityReader:
                     last_step_type = cached.last_step_type
                     last_step_status = cached.last_step_status
                     last_step_has_tool_calls = cached.last_step_has_tool_calls
+                    max_settled_idx = cached.max_settled_idx
                     fh.seek(cached.offset)
                 else:
                     open_running = set()
@@ -968,6 +987,7 @@ class IncrementalTranscriptActivityReader:
                     last_step_type = ""
                     last_step_status = ""
                     last_step_has_tool_calls = False
+                    max_settled_idx = -1
                     fh.seek(0)
 
                 offset = fh.tell()
@@ -1000,6 +1020,8 @@ class IncrementalTranscriptActivityReader:
                         open_running.add(raw_idx)
                     else:
                         open_running.discard(raw_idx)
+                    if self._is_settled_terminal_step(obj) and raw_idx > max_settled_idx:
+                        max_settled_idx = raw_idx
 
                     for tc in obj.get("tool_calls") or []:
                         if not isinstance(tc, dict):
@@ -1020,6 +1042,7 @@ class IncrementalTranscriptActivityReader:
                 bg_cmd_candidates=(),
             )
 
+        max_open_running = max(open_running, default=-1)
         self._caches[key] = _TranscriptActivityCache(
             ino=st.st_ino,
             offset=offset,
@@ -1032,16 +1055,19 @@ class IncrementalTranscriptActivityReader:
             last_step_type=last_step_type,
             last_step_status=last_step_status,
             last_step_has_tool_calls=last_step_has_tool_calls,
+            max_settled_idx=max_settled_idx,
         )
         return TranscriptActivitySnapshot(
             exists=True,
             file_mtime=st.st_mtime,
             max_native_step_index=max_idx,
-            has_open_running_step=bool(open_running),
+            has_open_running_step=max_open_running > max_settled_idx,
             bg_cmd_candidates=tuple(bg_cmds[-20:]),
             last_step_type=last_step_type,
             last_step_status=last_step_status,
             last_step_has_tool_calls=last_step_has_tool_calls,
+            max_open_running_step_index=max_open_running,
+            max_settled_step_index=max_settled_idx,
         )
 
 
@@ -1162,8 +1188,10 @@ def is_session_busy(
             return True, "rpc_running", activity
 
     # Layer 2: Non-zombie `ps` process table matching (`ps_bound_process` applies to headless mode only;
-    # in bridge mode the bound interactive `agy` / `agy --hub` process IS the live host, while we still
-    # inspect non-`bridge-wait` child fingerprints and interactive agy presence).
+    # in bridge mode the bound interactive `agy` / `agy --hub` process IS the live host. `--hub` is
+    # intentionally skipped for `ps_child_fingerprint` because a hub daemon hosts multi-conversation
+    # long-running idle background researcher tasks, while standalone non-`--hub` interactive `agy`
+    # processes still inspect non-`bridge-wait` child fingerprints).
     has_unbound_interactive_agy = False
     ps_rows = ps_provider()
     self_pid = os.getpid()
@@ -1210,9 +1238,7 @@ def is_session_busy(
         is_headless_prompt = any(
             t == "--prompt" or t.startswith("--prompt=") or t == "-p" for t in tokens
         )
-        if not is_headless_prompt and (
-            not explicit_ids or remote_cfg.delivery_mode == "bridge"
-        ):
+        if not is_headless_prompt and not explicit_ids:
             has_unbound_interactive_agy = True
         if snippets:
             for ccmd in children_by_ppid.get(pid, ()):
@@ -1227,9 +1253,11 @@ def is_session_busy(
     if activity.exists and (now - activity.file_mtime) < remote_cfg.quiet_grace_sec:
         return True, "transcript_recent_write", activity
 
-    # Layer 4: Open running step (or unsettled bridge turn boundary) within orphan grace or interactive agy
+    # Layer 4: Open running step (not superseded by a newer settled turn) or unsettled bridge turn
+    # In bridge mode, bound TUI processes stay open indefinitely, so orphan_running_grace_sec bounds
+    # Layer 4 to prevent permanent deadlock after a historical/aborted unclosed step.
     if activity.has_open_running_step:
-        if has_unbound_interactive_agy:
+        if remote_cfg.delivery_mode == "headless" and has_unbound_interactive_agy:
             return True, "open_step_with_interactive_agy", activity
         if activity.exists and (now - activity.file_mtime) < remote_cfg.orphan_running_grace_sec:
             return True, "open_step_within_orphan_grace", activity
@@ -1856,14 +1884,17 @@ class RemoteInputTurnExecutor:
         transcript_path = resolve_primary_transcript_file(session_cfg, self.cli_root)
         transcript_offset_before = 0
         transcript_ino_before = 0
+        transcript_mtime_before = 0.0
         if transcript_path is not None and transcript_path.is_file():
             try:
                 st_before = transcript_path.stat()
                 transcript_ino_before = int(st_before.st_ino)
                 transcript_offset_before = max(0, int(st_before.st_size) - 4096)
+                transcript_mtime_before = float(st_before.st_mtime)
             except OSError:
                 transcript_offset_before = 0
                 transcript_ino_before = 0
+                transcript_mtime_before = 0.0
 
         # Persist token BEFORE dropping inbox job so `agy_session_sync.py` always verifies it on first scan
         try:
@@ -1899,6 +1930,8 @@ class RemoteInputTurnExecutor:
         picked_up = False
         picked_mono = 0.0
         last_host_activity_mono = 0.0
+        last_seen_mtime_s2 = transcript_mtime_before
+        last_seen_max_idx_s2 = pre_launch_max_native_idx
         native_idx: int | None = None
         remote_idx: int | None = None
         inject_seen_mono = 0.0
@@ -2054,16 +2087,29 @@ class RemoteInputTurnExecutor:
                         if _maybe_send_running_hb(force=True) == "lease_lost":
                             return {"status": "lease_lost", "slug": slug, "inputId": input_id}
                 else:
-                    # While host session is actively mid-turn, extend post-pickup inject window up to turn_timeout_sec
+                    # Only extend post-pickup inject window when the transcript actually advanced
+                    # after pickup OR has an active/unsettled step still within orphan_running_grace_sec
+                    # (never let an expired >300s orphan RUNNING step or stale tail bypass bridge_inject_timeout_sec).
                     with self._activity_lock:
                         host_act = self.activity_reader.read(transcript_path)
                     now_wall_s2 = self.now_fn()
-                    host_active_now = host_act.exists and (
-                        host_act.has_open_running_step
-                        or not is_settled_turn_boundary(host_act)
-                        or (now_wall_s2 - host_act.file_mtime) < remote_cfg.quiet_grace_sec
+                    host_progressed = host_act.exists and (
+                        host_act.file_mtime > last_seen_mtime_s2
+                        or host_act.max_native_step_index > last_seen_max_idx_s2
                     )
-                    if host_active_now:
+                    if host_progressed:
+                        last_seen_mtime_s2 = max(last_seen_mtime_s2, host_act.file_mtime)
+                        last_seen_max_idx_s2 = max(last_seen_max_idx_s2, host_act.max_native_step_index)
+                    host_within_grace = (
+                        host_act.exists
+                        and (now_wall_s2 - host_act.file_mtime) < remote_cfg.orphan_running_grace_sec
+                        and (
+                            host_act.has_open_running_step
+                            or not is_settled_turn_boundary(host_act)
+                            or (now_wall_s2 - host_act.file_mtime) < remote_cfg.quiet_grace_sec
+                        )
+                    )
+                    if host_progressed or host_within_grace:
                         last_host_activity_mono = now_m
                     if (
                         (now_m - last_host_activity_mono) >= remote_cfg.bridge_inject_timeout_sec
@@ -2090,13 +2136,16 @@ class RemoteInputTurnExecutor:
                     self._wait(0.5, shutdown_event)
                     continue
 
-            # Stage 3: Wait for live turn in `agy --hub` to settle at a real turn boundary (NEVER kill agy --hub!)
+            # Stage 3: Wait for live turn in `agy --hub` / TUI to settle at a real turn boundary (NEVER kill host!)
             with self._activity_lock:
                 act = self.activity_reader.read(transcript_path)
             now_wall = self.now_fn()
+            # Only open RUNNING steps belonging to THIS turn (> native_idx) block convergence;
+            # ancient historical orphans (<= native_idx) must never stall Stage 3.
+            turn_has_open_running = act.max_open_running_step_index > native_idx
             turn_quiet = (
                 act.exists
-                and not act.has_open_running_step
+                and not turn_has_open_running
                 and (now_wall - act.file_mtime) >= remote_cfg.quiet_grace_sec
             )
             converged_turn = (
@@ -2104,12 +2153,32 @@ class RemoteInputTurnExecutor:
                 and is_settled_turn_boundary(act)
                 and turn_quiet
             )
-            silent_fallback = (
+            # Align silent fallback grace with orphan_running_grace_sec (default 300s) so normal 1-5 min
+            # thinking / tool calls never exit Stage 3 prematurely and flip the UI offline before re-arm.
+            fallback_grace_sec = remote_cfg.orphan_running_grace_sec
+            silent_fallback_due = (
                 act.exists
-                and not act.has_open_running_step
-                and (now_wall - act.file_mtime) >= DEFAULT_BRIDGE_SETTLE_FALLBACK_SEC
-                and (now_m - inject_seen_mono) >= DEFAULT_BRIDGE_SETTLE_FALLBACK_SEC
+                and (now_wall - act.file_mtime) >= fallback_grace_sec
+                and (now_m - inject_seen_mono) >= fallback_grace_sec
             )
+            silent_fallback = False
+            if silent_fallback_due:
+                rpc_still_busy: bool | None = None
+                if remote_cfg.hub_url and conv_id:
+                    csrf_val = (
+                        os.environ.get(remote_cfg.hub_csrf_token_env, "").strip()
+                        if remote_cfg.hub_csrf_token_env
+                        else ""
+                    )
+                    if self.rpc_busy_checker is not None:
+                        rpc_still_busy = self.rpc_busy_checker(remote_cfg.hub_url, conv_id, csrf_val)
+                    else:
+                        rpc_still_busy = query_conversation_rpc_busy(
+                            hub_url=remote_cfg.hub_url,
+                            conv_id=conv_id,
+                            csrf_token=csrf_val,
+                        )
+                silent_fallback = rpc_still_busy is not True
             timed_out = (now_m - start_mono) >= remote_cfg.turn_timeout_sec
 
             if converged_turn or silent_fallback or timed_out:

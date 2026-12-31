@@ -1594,6 +1594,212 @@ sys.exit(1)
         )
         self.assertEqual(s_preserved.raw_steps_by_index[1]["kind"], "user")
 
+    def test_r2_cr_historical_orphan_running_step_tui_nondeadlock_stage2_timeout_and_300s_grace(self) -> None:
+        import io
+        from unittest import mock
+
+        # 1) Historical orphan RUNNING step (step 1) superseded by newer settled PLANNER_RESPONSE (step 2):
+        #    - has_open_running_step MUST be False
+        #    - is_settled_turn_boundary MUST be True
+        #    - TUI bridge mode MUST NOT deadlock
+        #    - Bridge Stage 3 MUST settle cleanly right after new PLANNER_RESPONSE (step 4), NOT hang 3600s!
+        slug = "bridge-r2-orphan"
+        tf = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "old"},
+                {"step_index": 1, "type": "GENERIC", "status": "RUNNING", "content": "orphaned crash step"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "later turn settled"},
+            ],
+            mtime_offset_sec=-30.0,
+        )
+        session_cfg = {
+            "slug": slug,
+            "source_tool": "agy",
+            "source_session_id": self.conv_id,
+        }
+        cfg_path = self.root / "r2-orphan-cfg.json"
+        cfg_path.write_text(json.dumps({"sessions": [session_cfg]}), encoding="utf-8")
+        rcfg = ri.RemoteInputConfig.from_raw(
+            {
+                "enabled": True,
+                "delivery_mode": "bridge",
+                "quiet_grace_sec": 0.1,
+                "orphan_running_grace_sec": 300.0,
+                "bridge_pickup_timeout_sec": 2.0,
+                "bridge_inject_timeout_sec": 2.0,
+            }
+        )
+        tui_ps = [(77777, 1, "S+", "10:00", f"agy --conversation={self.conv_id}")]
+        busy_hist, reason_hist, snap_hist = ri.is_session_busy(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg,
+            cli_root=self.cli_root,
+            ps_provider=lambda: tui_ps,
+        )
+        self.assertFalse(busy_hist, reason_hist)
+        self.assertFalse(snap_hist.has_open_running_step)
+        self.assertTrue(ri.is_settled_turn_boundary(snap_hist))
+
+        # Even if an UN-superseded orphan RUNNING step is > 300s old in TUI bridge mode, it MUST NOT deadlock forever!
+        self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "old"},
+                {"step_index": 1, "type": "GENERIC", "status": "RUNNING", "content": "unclosed old step"},
+            ],
+            mtime_offset_sec=-400.0,
+        )
+        busy_exp, reason_exp, _ = ri.is_session_busy(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg,
+            cli_root=self.cli_root,
+            ps_provider=lambda: tui_ps,
+        )
+        self.assertFalse(busy_exp, reason_exp)
+
+        # 2) Stage 2 bridge_inject_timeout MUST still fire on an expired (>300s) unclosed RUNNING step when host never injects!
+        bdir = ri.bridge_session_dir(self.state_dir, slug, "agy", self.conv_id)
+        out_s2 = io.StringIO()
+        def _pickup_without_inject() -> None:
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": self.conv_id}, clear=False):
+                ri.run_bridge_waiter(
+                    slug=slug,
+                    config_path=cfg_path,
+                    state_dir=self.state_dir,
+                    heartbeat_interval_sec=0.5,
+                    poll_interval_sec=0.05,
+                    stdout_stream=out_s2,
+                    max_wait_sec=5.0,
+                )
+        t_s2 = threading.Thread(target=_pickup_without_inject, daemon=True)
+        t_s2.start()
+        for _ in range(40):
+            if ri.check_bridge_waiter_ready(bdir, slug=slug, conv_id=self.conv_id)[0]:
+                break
+            time.sleep(0.05)
+
+        tr_s2 = FakeInputTransport()
+        tr_s2.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_121212121212121212121212",
+                        "claimToken": "tok_1212121212121212",
+                        "content": "host never ingests with expired orphan",
+                    },
+                },
+            )
+        )
+        exec_s2 = ri.RemoteInputTurnExecutor(
+            state_dir=self.state_dir, cli_root=self.cli_root, ps_provider=lambda: tui_ps
+        )
+        t0 = time.monotonic()
+        res_s2 = exec_s2.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg,
+            transport=tr_s2,
+            shutdown_event=threading.Event(),
+        )
+        t_s2.join(timeout=3.0)
+        self.assertEqual(res_s2["status"], "failed")
+        self.assertEqual(res_s2["reason"], "bridge_inject_timeout")
+        self.assertLess(time.monotonic() - t0, 6.0)
+
+        # 3) Stage 3 with historical orphan + simulated >45s (<300s) long thinking before final PLANNER_RESPONSE:
+        #    MUST NOT fire premature 45s silent_fallback; settles ONLY when final PLANNER_RESPONSE arrives!
+        tf = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "old"},
+                {"step_index": 1, "type": "GENERIC", "status": "RUNNING", "content": "historical orphan"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "settled"},
+            ],
+            mtime_offset_sec=-30.0,
+        )
+        fake_clock = {"mono": 1000.0, "wall": 2_000_000.0}
+        final_reply_emitted = {"done": False}
+        wait_ticks = {"n": 0}
+        out_s3 = io.StringIO()
+
+        def _hub_long_think_waiter() -> None:
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": self.conv_id}, clear=False):
+                ri.run_bridge_waiter(
+                    slug=slug,
+                    config_path=cfg_path,
+                    state_dir=self.state_dir,
+                    heartbeat_interval_sec=0.5,
+                    poll_interval_sec=0.05,
+                    now_fn=lambda: fake_clock["wall"],
+                    stdout_stream=out_s3,
+                    max_wait_sec=5.0,
+                )
+            wakeup = out_s3.getvalue()
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 3, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": wakeup}) + "\n")
+            os.utime(tf, (fake_clock["wall"] - 1.0, fake_clock["wall"] - 1.0))
+
+        t_s3 = threading.Thread(target=_hub_long_think_waiter, daemon=True)
+        t_s3.start()
+        for _ in range(40):
+            if ri.check_bridge_waiter_ready(bdir, slug=slug, conv_id=self.conv_id, now_sec=fake_clock["wall"])[0]:
+                break
+            time.sleep(0.05)
+
+        def _fake_sleep(sec: float) -> None:
+            # Wait briefly on real wall clock for waiter thread during Stage 1/2, then jump simulated clock past 60s in Stage 3!
+            if not out_s3.getvalue():
+                time.sleep(0.05)
+                return
+            wait_ticks["n"] += 1
+            if wait_ticks["n"] == 1:
+                # Jump 90 seconds (> old 45s fallback, < 300s orphan_running_grace_sec) while model is still thinking!
+                fake_clock["mono"] += 90.0
+                fake_clock["wall"] += 90.0
+            elif wait_ticks["n"] >= 2 and not final_reply_emitted["done"]:
+                # Confirm Stage 3 did NOT exit at 90s; now emit final PLANNER_RESPONSE (step 4)
+                final_reply_emitted["done"] = True
+                with tf.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "90秒深度思考后完成"}) + "\n")
+                os.utime(tf, (fake_clock["wall"] - 5.0, fake_clock["wall"] - 5.0))
+                fake_clock["mono"] += 5.0
+                fake_clock["wall"] += 5.0
+            else:
+                fake_clock["mono"] += sec
+                fake_clock["wall"] += sec
+
+        tr_s3 = FakeInputTransport()
+        tr_s3.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_343434343434343434343434",
+                        "claimToken": "tok_3434343434343434",
+                        "content": "深度思考90秒测试",
+                    },
+                },
+            )
+        )
+        exec_s3 = ri.RemoteInputTurnExecutor(
+            state_dir=self.state_dir,
+            cli_root=self.cli_root,
+            ps_provider=lambda: tui_ps,
+            now_fn=lambda: fake_clock["wall"],
+            monotonic_fn=lambda: fake_clock["mono"],
+            sleep_fn=_fake_sleep,
+        )
+        res_s3 = exec_s3.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg,
+            transport=tr_s3,
+            shutdown_event=threading.Event(),
+        )
+        t_s3.join(timeout=3.0)
+        self.assertTrue(final_reply_emitted["done"], "Stage 3 exited prematurely at 90s before final PLANNER_RESPONSE!")
+        self.assertEqual(res_s3["status"], "completed")
+        self.assertEqual(res_s3["dispatchedStepIndex"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
