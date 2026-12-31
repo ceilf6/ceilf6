@@ -93,6 +93,9 @@ class RuntimeSettings:
     allow_guest_comment_images: bool
     comment_images_dir: Path
     sqlite_backups_dir: Path
+    git_wrapped_enabled: bool
+    git_wrapped_disable_file: Path | None
+    github_token: str
 
 
 def load_dotenv_file(
@@ -518,6 +521,22 @@ def resolve_runtime_settings(
         else (sqlite_parent / "backups").resolve()
     )
 
+    git_wrapped_enabled = parse_env_bool(
+        environ, "GIT_WRAPPED_ENABLED", default=True
+    )
+    raw_gw_disable = environ.get("GIT_WRAPPED_DISABLE_FILE", "").strip()
+    if raw_gw_disable:
+        git_wrapped_disable_file: Path | None = _resolve_path(
+            base_dir, raw_gw_disable, Path(".git-wrapped-disabled")
+        )
+    elif base_dir.parent.parent.name == "releases":
+        git_wrapped_disable_file = (
+            base_dir.parent.parent.parent / "shared" / ".git-wrapped-disabled"
+        )
+    else:
+        git_wrapped_disable_file = None
+    github_token = environ.get("GITHUB_TOKEN", "").strip()
+
     return RuntimeSettings(
         debug=debug,
         secret_key=secret_key,
@@ -555,4 +574,7 @@ def resolve_runtime_settings(
         allow_guest_comment_images=allow_guest_comment_images,
         comment_images_dir=comment_images_dir,
         sqlite_backups_dir=sqlite_backups_dir,
+        git_wrapped_enabled=git_wrapped_enabled,
+        git_wrapped_disable_file=git_wrapped_disable_file,
+        github_token=github_token,
     )

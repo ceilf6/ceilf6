@@ -44,6 +44,7 @@ class PathNormalizationAndClassificationTests(TestCase):
             ("/Creation/Random/", "/creation/random"),
             ("/Creation/Online/session-1/", "/creation/online/session-1"),
             ("/WORKSHOP/TokenSig/", "/workshop/tokensig"),
+            ("/WORKSHOP/Git-Wrapped/", "/workshop/git-wrapped"),
         )
         for raw, expected in cases:
             with self.subTest(raw=raw):
@@ -60,6 +61,7 @@ class PathNormalizationAndClassificationTests(TestCase):
             "/vlog",
             "/workshop",
             "/workshop/tokensig",
+            "/workshop/git-wrapped",
             "/creation",
             "/creation/online",
             "/creation/harness-study",

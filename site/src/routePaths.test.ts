@@ -108,6 +108,8 @@ describe("装饰相关路由判断", () => {
       "/workshop",
       "/workshop/tokensig",
       "/workshop/tokensig/",
+      "/workshop/git-wrapped",
+      "/workshop/git-wrapped/",
       "/blog/student",
     ]) {
       expect(hasPageTransition(p)).toBe(true);
@@ -143,6 +145,7 @@ describe("装饰相关路由判断", () => {
       "/vlog",
       "/workshop",
       "/workshop/tokensig",
+      "/workshop/git-wrapped",
       "/tokensig",
       "/blog/student",
     ]) {

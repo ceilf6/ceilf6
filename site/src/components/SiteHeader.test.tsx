@@ -236,6 +236,7 @@ describe("SiteHeader 全站单行顶栏", () => {
       { path: "/albums/viewer", activeName: "光影图册" },
       { path: "/workshop", activeName: "数字工坊" },
       { path: "/workshop/tokensig", activeName: "数字工坊" },
+      { path: "/workshop/git-wrapped", activeName: "数字工坊" },
       { path: "/tokensig", activeName: "数字工坊" },
     ];
 

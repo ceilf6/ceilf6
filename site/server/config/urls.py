@@ -58,6 +58,7 @@ urlpatterns = [
         name="api-comment-delete",
     ),
     path("api/tokensig/", include("tokensig.urls")),
+    path("api/workshop/", include("workshop.urls")),
     path("api/creation/", include("creation.urls")),
     path(
         "api/analytics/collect/",

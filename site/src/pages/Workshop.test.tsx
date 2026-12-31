@@ -24,6 +24,11 @@ describe("Workshop 数字工坊页", () => {
     const card = screen.getByTestId("workshop-card-tokensig");
     expect(card).toHaveAttribute("href", "/workshop/tokensig");
     expect(card).toHaveTextContent("tokenSig · 飞书 AI Token 实时签名");
+
+    const wrappedCard = screen.getByTestId("workshop-card-git-wrapped");
+    expect(wrappedCard).toHaveAttribute("href", "/workshop/git-wrapped");
+    expect(wrappedCard).toHaveTextContent("GitHub 年度总结");
+    expect(wrappedCard.textContent).not.toContain("朋友圈");
   });
 
   it("Workshop.css 全部颜色复用 tokens.css 变量，不含裸十六进制或裸 rgb/hsl 色值", () => {
