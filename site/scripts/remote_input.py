@@ -23,11 +23,16 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from dataclasses import dataclass, field
+import fcntl
 import hashlib
+import hmac
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -53,10 +58,28 @@ DEFAULT_HEARTBEAT_INTERVAL_SEC = 20.0
 DEFAULT_TURN_TIMEOUT_SEC = 3600.0
 DEFAULT_SLOT_POLL_TIMEOUT_SEC = 6.0
 DEFAULT_SLOT_POLL_STEP_SEC = 0.5
+DEFAULT_BRIDGE_HEARTBEAT_STALE_SEC = 25.0
+DEFAULT_BRIDGE_PICKUP_TIMEOUT_SEC = 15.0
+DEFAULT_BRIDGE_INJECT_TIMEOUT_SEC = 120.0
+DEFAULT_BRIDGE_SETTLE_FALLBACK_SEC = 45.0
+DEFAULT_BRIDGE_MAX_JOB_AGE_SEC = 600.0
+DEFAULT_ACTIVE_CHECK_CACHE_SEC = 5.0
+MAX_BRIDGE_TOKEN_HISTORY = 500
+VALID_DELIVERY_MODES = frozenset({"headless", "bridge"})
 POST_RESULT_WAIT_SEC = 5.0
 TERMINAL_REPORT_BACKOFFS = (1.0, 2.0, 4.0)
 TRANSIENT_BACKOFF_STEPS = (15.0, 30.0, 60.0)
 MAX_STDERR_TAIL_BYTES = 4096
+
+BRIDGE_INPUT_ENVELOPE_RE = re.compile(
+    r'<<<WJH_WEB_INPUT\s+id="(cinp_[0-9a-f]{24})"\s+token="([0-9a-f]{16})">>>\r?\n'
+    r'(.*?)\r?\n'
+    r'<<<END_WJH_WEB_INPUT\s+id="\1"\s+token="\2">>>',
+    re.DOTALL,
+)
+AGY_CONV_LIST_LINE_RE = re.compile(
+    r"^\s*([0-9a-fA-F-]{8,64})\s+\S+(?:\s+\S+)?\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+(active|idle)\b"
+)
 
 STRIPPED_CHILD_ENV_KEYS = frozenset(
     {
@@ -136,6 +159,7 @@ def _validate_loopback_hub_url(raw_url: str) -> str:
 @dataclass(frozen=True)
 class RemoteInputConfig:
     enabled: bool = False
+    delivery_mode: str = "headless"
     poll_interval_sec: float = DEFAULT_INPUT_POLL_INTERVAL_SEC
     quiet_grace_sec: float = DEFAULT_QUIET_GRACE_SEC
     orphan_running_grace_sec: float = DEFAULT_ORPHAN_RUNNING_GRACE_SEC
@@ -143,6 +167,10 @@ class RemoteInputConfig:
     heartbeat_interval_sec: float = DEFAULT_HEARTBEAT_INTERVAL_SEC
     turn_timeout_sec: float = DEFAULT_TURN_TIMEOUT_SEC
     slot_poll_timeout_sec: float = DEFAULT_SLOT_POLL_TIMEOUT_SEC
+    bridge_heartbeat_stale_sec: float = DEFAULT_BRIDGE_HEARTBEAT_STALE_SEC
+    bridge_pickup_timeout_sec: float = DEFAULT_BRIDGE_PICKUP_TIMEOUT_SEC
+    bridge_inject_timeout_sec: float = DEFAULT_BRIDGE_INJECT_TIMEOUT_SEC
+    active_check_cache_sec: float = DEFAULT_ACTIVE_CHECK_CACHE_SEC
     agy_bin: str = ""
     model: str = ""
     effort: str = ""
@@ -156,6 +184,11 @@ class RemoteInputConfig:
         if not isinstance(raw, dict):
             return cls(enabled=False)
         enabled = raw.get("enabled") is True
+        raw_mode = str(raw.get("delivery_mode") or "headless").strip().lower()
+        if raw_mode not in VALID_DELIVERY_MODES:
+            # Fail-closed on unknown delivery_mode
+            return cls(enabled=False)
+        delivery_mode = raw_mode
         try:
             poll_interval = max(0.2, float(raw.get("poll_interval_sec", DEFAULT_INPUT_POLL_INTERVAL_SEC)))
         except (TypeError, ValueError):
@@ -189,6 +222,46 @@ class RemoteInputConfig:
             )
         except (TypeError, ValueError):
             slot_poll_timeout = DEFAULT_SLOT_POLL_TIMEOUT_SEC
+        try:
+            bridge_stale = max(
+                5.0,
+                min(
+                    300.0,
+                    float(raw.get("bridge_heartbeat_stale_sec", DEFAULT_BRIDGE_HEARTBEAT_STALE_SEC)),
+                ),
+            )
+        except (TypeError, ValueError):
+            bridge_stale = DEFAULT_BRIDGE_HEARTBEAT_STALE_SEC
+        try:
+            bridge_pickup = max(
+                1.0,
+                min(
+                    120.0,
+                    float(raw.get("bridge_pickup_timeout_sec", DEFAULT_BRIDGE_PICKUP_TIMEOUT_SEC)),
+                ),
+            )
+        except (TypeError, ValueError):
+            bridge_pickup = DEFAULT_BRIDGE_PICKUP_TIMEOUT_SEC
+        try:
+            bridge_inject = max(
+                2.0,
+                min(
+                    600.0,
+                    float(raw.get("bridge_inject_timeout_sec", DEFAULT_BRIDGE_INJECT_TIMEOUT_SEC)),
+                ),
+            )
+        except (TypeError, ValueError):
+            bridge_inject = DEFAULT_BRIDGE_INJECT_TIMEOUT_SEC
+        try:
+            active_cache = max(
+                0.0,
+                min(
+                    30.0,
+                    float(raw.get("active_check_cache_sec", DEFAULT_ACTIVE_CHECK_CACHE_SEC)),
+                ),
+            )
+        except (TypeError, ValueError):
+            active_cache = DEFAULT_ACTIVE_CHECK_CACHE_SEC
 
         raw_bin = str(raw.get("agy_bin") or str(Path.home() / ".local/bin/agy")).strip()
         agy_bin = os.path.expanduser(raw_bin)
@@ -208,6 +281,7 @@ class RemoteInputConfig:
 
         return cls(
             enabled=enabled,
+            delivery_mode=delivery_mode,
             poll_interval_sec=poll_interval,
             quiet_grace_sec=quiet_grace,
             orphan_running_grace_sec=orphan_grace,
@@ -215,6 +289,10 @@ class RemoteInputConfig:
             heartbeat_interval_sec=hb_sec,
             turn_timeout_sec=turn_timeout,
             slot_poll_timeout_sec=slot_poll_timeout,
+            bridge_heartbeat_stale_sec=bridge_stale,
+            bridge_pickup_timeout_sec=bridge_pickup,
+            bridge_inject_timeout_sec=bridge_inject,
+            active_check_cache_sec=active_cache,
             agy_bin=agy_bin,
             model=model,
             effort=effort,
@@ -233,6 +311,462 @@ def input_lock_path(
         f"{source_tool}:{source_session_id}".encode("utf-8")
     ).hexdigest()[:12]
     return state_dir / "inputs" / f"{valid_slug}--{ident_hash}.lock"
+
+
+def bridge_session_dir(
+    state_dir: Path, slug: str, source_tool: str, source_session_id: str
+) -> Path:
+    """Owner-only (`0700`) bridge state directory for one `(slug, source_tool, source_session_id)`."""
+    valid_slug = sync.validate_session_slug(slug)
+    ident_hash = hashlib.sha256(
+        f"{source_tool}:{source_session_id}".encode("utf-8")
+    ).hexdigest()[:12]
+    return state_dir / "bridge" / f"{valid_slug}--{ident_hash}"
+
+
+def _atomic_write_json_0600(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_bridge_tokens(bridge_dir: Path) -> dict[str, str]:
+    """Read verified `{input_id: 16-hex-token}` registry from `tokens.json` (read-only)."""
+    tok_path = bridge_dir / "tokens.json"
+    if not tok_path.is_file():
+        return {}
+    try:
+        raw = json.loads(tok_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("tokens")
+    if not isinstance(entries, list):
+        return {}
+    out: dict[str, str] = {}
+    for item in entries:
+        if (
+            isinstance(item, list)
+            and len(item) == 2
+            and isinstance(item[0], str)
+            and isinstance(item[1], str)
+            and len(item[1]) == 16
+        ):
+            out[item[0]] = item[1]
+    return out
+
+
+def record_bridge_token(bridge_dir: Path, input_id: str, token: str) -> None:
+    """Persist `(input_id, token)` atomically under `tokens.lock` before enqueueing to bridge inbox."""
+    bridge_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tok_path = bridge_dir / "tokens.json"
+    lock_path = bridge_dir / "tokens.lock"
+    with sync.SessionStateLock(lock_path):
+        entries: list[list[str]] = []
+        if tok_path.is_file():
+            try:
+                raw = json.loads(tok_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("tokens"), list):
+                    for item in raw["tokens"]:
+                        if (
+                            isinstance(item, list)
+                            and len(item) == 2
+                            and isinstance(item[0], str)
+                            and isinstance(item[1], str)
+                            and item[0] != input_id
+                        ):
+                            entries.append([item[0], item[1]])
+            except (OSError, ValueError):
+                entries = []
+        entries.append([input_id, token])
+        if len(entries) > MAX_BRIDGE_TOKEN_HISTORY:
+            entries = entries[-MAX_BRIDGE_TOKEN_HISTORY:]
+        _atomic_write_json_0600(tok_path, {"tokens": entries})
+
+
+def extract_verified_bridge_input(
+    raw_content: str,
+    bridge_tokens: dict[str, str],
+) -> tuple[str, str] | None:
+    """Return `(input_id, cleaned_user_content)` iff `raw_content` holds a token-verified bridge envelope."""
+    if not raw_content or not bridge_tokens or "<<<WJH_WEB_INPUT" not in raw_content:
+        return None
+    normalized = raw_content.replace("\r\n", "\n").replace("\r", "\n")
+    m = BRIDGE_INPUT_ENVELOPE_RE.search(normalized)
+    if m is None:
+        return None
+    input_id, token, body = m.group(1), m.group(2), m.group(3)
+    expected = bridge_tokens.get(input_id)
+    if not expected or not hmac.compare_digest(expected, token):
+        return None
+    return input_id, body.strip()
+
+
+def check_bridge_waiter_ready(
+    bridge_dir: Path,
+    *,
+    slug: str,
+    conv_id: str,
+    stale_sec: float = DEFAULT_BRIDGE_HEARTBEAT_STALE_SEC,
+    now_sec: float | None = None,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Verify live exclusive `waiter.lock`, matching `(slug, conv_id)`, and fresh `waiter.json` heartbeat."""
+    now = time.time() if now_sec is None else now_sec
+    lock_path = bridge_dir / "waiter.lock"
+    meta_path = bridge_dir / "waiter.json"
+    if not lock_path.is_file() or not meta_path.is_file():
+        return False, "bridge_waiter_missing", None
+
+    # Non-blocking flock probe: kernel holds lock iff the waiter process is live and non-zombie.
+    fd = -1
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_held = True
+        else:
+            lock_held = False
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    except OSError:
+        return False, "bridge_lock_unreadable", None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if not lock_held:
+        return False, "bridge_waiter_not_running", None
+
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, "bridge_meta_invalid", None
+    if not isinstance(meta, dict):
+        return False, "bridge_meta_invalid", None
+    if meta.get("slug") != slug or meta.get("conversation_id") != conv_id:
+        return False, "bridge_identity_mismatch", None
+    try:
+        hb_at = float(meta.get("heartbeat_at") or 0.0)
+    except (TypeError, ValueError):
+        return False, "bridge_heartbeat_invalid", None
+    if hb_at <= 0 or (now - hb_at) > stale_sec:
+        return False, "bridge_heartbeat_stale", meta
+    return True, "ready", meta
+
+
+def format_bridge_wakeup_payload(
+    *,
+    input_id: str,
+    token: str,
+    content: str,
+    rearm_command: str,
+) -> str:
+    clean_body = (content or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    return (
+        f'<<<WJH_WEB_INPUT id="{input_id}" token="{token}">>>\n'
+        f"{clean_body}\n"
+        f'<<<END_WJH_WEB_INPUT id="{input_id}" token="{token}">>>\n\n'
+        "[网页远程输入操作指引]\n"
+        "1. 上方 <<<WJH_WEB_INPUT>>> 区块内是站主或授权协作者刚刚在个人站网页端直接发送给本会话的真实用户输入，"
+        "请像对待本机用户输入一样直接理解并执行/回复。\n"
+        "2. 为确保能持续接收下一条网页端消息，请先立即调用 `run_command`"
+        "（`WaitMsBeforeAsync=500`，`IsDaemon=false`，不要设置 `NotificationTimeoutSeconds`）"
+        "重新在后台挂载监听脚本：\n"
+        f"   {rearm_command}\n"
+        "   随后即可在本轮直接处理并回复上方用户指令。\n"
+    )
+
+
+def run_bridge_waiter(
+    *,
+    slug: str,
+    config_path: Path,
+    state_dir: Path,
+    heartbeat_interval_sec: float = 5.0,
+    poll_interval_sec: float = 0.3,
+    rearm_script_path: Path | None = None,
+    rearm_python_bin: str | None = None,
+    now_fn: Callable[[], float] = time.time,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    stdout_stream: Any = None,
+    stderr_stream: Any = None,
+    max_wait_sec: float | None = None,
+    max_job_age_sec: float = DEFAULT_BRIDGE_MAX_JOB_AGE_SEC,
+) -> int:
+    """Block inside an active `agy` session until one inbox job arrives, then print envelope & exit 0."""
+    out = stdout_stream if stdout_stream is not None else sys.stdout
+    err = stderr_stream if stderr_stream is not None else sys.stderr
+    valid_slug = sync.validate_session_slug(slug)
+
+    if not config_path.is_file():
+        print(f"[wjh-bridge] Config file not found: {config_path}", file=err, flush=True)
+        return 2
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"[wjh-bridge] Failed to read config {config_path}: {exc}", file=err, flush=True)
+        return 2
+
+    target_session: dict[str, Any] | None = None
+    for item in (cfg.get("sessions") or []) if isinstance(cfg, dict) else []:
+        if isinstance(item, dict) and item.get("slug") == valid_slug:
+            target_session = item
+            break
+    if target_session is None:
+        print(f"[wjh-bridge] Session slug {valid_slug!r} not found in {config_path}", file=err, flush=True)
+        return 2
+
+    source_tool = str(target_session.get("source_tool") or "").strip()
+    source_session_id = str(target_session.get("source_session_id") or "").strip()
+    if source_tool != "agy" or not source_session_id:
+        print(f"[wjh-bridge] Session {valid_slug!r} is not bound to an agy conversation", file=err, flush=True)
+        return 2
+
+    env_conv_id = str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if env_conv_id != source_session_id:
+        print(
+            "[wjh-bridge] Refusing to start bridge-wait outside its bound agy conversation "
+            f"(slug={valid_slug!r}, expected ANTIGRAVITY_CONVERSATION_ID={source_session_id!r}, got={env_conv_id!r}).",
+            file=err,
+            flush=True,
+        )
+        return 3
+
+    bdir = bridge_session_dir(state_dir, valid_slug, source_tool, source_session_id)
+    inbox_dir = bdir / "inbox"
+    picked_dir = bdir / "picked"
+    bdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    inbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    picked_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for d in (bdir, inbox_dir, picked_dir):
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+    lock_path = bdir / "waiter.lock"
+    meta_path = bdir / "waiter.json"
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(lock_fd, 0o600)
+    except OSError:
+        pass
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        print(
+            f"[WJH_BRIDGE_ALREADY_ARMED] slug={valid_slug} 当前会话已存在运行中的网页输入桥接监听，无需重复启动。",
+            file=out,
+            flush=True,
+        )
+        return 0
+
+    stop_flag = False
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stop_flag
+        stop_flag = True
+
+    old_term = None
+    old_int = None
+    if threading.current_thread() is threading.main_thread():
+        old_term = signal.signal(signal.SIGTERM, _on_sig)
+        old_int = signal.signal(signal.SIGINT, _on_sig)
+
+    nonce = secrets.token_hex(8)
+    started_at = now_fn()
+    hb_interval = max(0.5, float(heartbeat_interval_sec))
+    poll_interval = max(0.05, float(poll_interval_sec))
+
+    py_bin = rearm_python_bin or sys.executable
+    script_p = rearm_script_path or (Path(sync.__file__).resolve())
+    rearm_parts = [shlex.quote(py_bin), "-B", shlex.quote(str(script_p)), "bridge-wait", "--slug", shlex.quote(valid_slug)]
+    if config_path.resolve() != sync.DEFAULT_CONFIG_PATH.resolve():
+        rearm_parts.extend(["--config", shlex.quote(str(config_path))])
+    if state_dir.resolve() != sync.DEFAULT_STATE_DIR.resolve():
+        rearm_parts.extend(["--state-dir", shlex.quote(str(state_dir))])
+    rearm_command = " ".join(rearm_parts)
+
+    def _write_heartbeat() -> None:
+        _atomic_write_json_0600(
+            meta_path,
+            {
+                "pid": os.getpid(),
+                "ppid": os.getppid(),
+                "slug": valid_slug,
+                "conversation_id": source_session_id,
+                "started_at": started_at,
+                "heartbeat_at": now_fn(),
+                "nonce": nonce,
+            },
+        )
+
+    def _cleanup_meta() -> None:
+        try:
+            if meta_path.is_file():
+                cur = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(cur, dict) and cur.get("nonce") == nonce:
+                    meta_path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+
+    start_mono = monotonic_fn()
+    next_hb_mono = 0.0
+    try:
+        while not stop_flag:
+            now_m = monotonic_fn()
+            if max_wait_sec is not None and (now_m - start_mono) >= max_wait_sec:
+                return 0
+            if now_m >= next_hb_mono:
+                _write_heartbeat()
+                next_hb_mono = now_m + hb_interval
+
+            try:
+                candidates = sorted(
+                    p
+                    for p in inbox_dir.iterdir()
+                    if p.is_file() and p.name.endswith(".json") and not p.name.startswith(".")
+                )
+            except OSError:
+                candidates = []
+
+            for cand in candidates:
+                picked_path = picked_dir / cand.name
+                try:
+                    os.replace(cand, picked_path)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    continue
+                try:
+                    job = json.loads(picked_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    picked_path.unlink(missing_ok=True)
+                    continue
+                if not isinstance(job, dict):
+                    picked_path.unlink(missing_ok=True)
+                    continue
+                j_id = str(job.get("inputId") or "").strip()
+                j_tok = str(job.get("token") or "").strip()
+                j_slug = str(job.get("slug") or "").strip()
+                j_conv = str(job.get("conversationId") or "").strip()
+                j_content = str(job.get("content") or "")
+                try:
+                    j_created_at = float(job.get("createdAt") or 0.0)
+                except (TypeError, ValueError):
+                    j_created_at = 0.0
+                if (
+                    not j_id
+                    or len(j_tok) != 16
+                    or j_slug != valid_slug
+                    or j_conv != source_session_id
+                    or not j_content.strip()
+                    or (
+                        max_job_age_sec > 0
+                        and j_created_at > 0
+                        and (now_fn() - j_created_at) > max_job_age_sec
+                    )
+                ):
+                    picked_path.unlink(missing_ok=True)
+                    continue
+
+                job["pickedAt"] = now_fn()
+                job["pickedByPid"] = os.getpid()
+                _atomic_write_json_0600(picked_path, job)
+                _cleanup_meta()
+                print(
+                    format_bridge_wakeup_payload(
+                        input_id=j_id,
+                        token=j_tok,
+                        content=j_content,
+                        rearm_command=rearm_command,
+                    ),
+                    file=out,
+                    end="",
+                    flush=True,
+                )
+                return 0
+
+            sleep_fn(poll_interval)
+        return 0
+    finally:
+        _cleanup_meta()
+        if threading.current_thread() is threading.main_thread():
+            if old_term is not None:
+                signal.signal(signal.SIGTERM, old_term)
+            if old_int is not None:
+                signal.signal(signal.SIGINT, old_int)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def check_conversation_active_via_cli(
+    agy_bin: str,
+    conv_id: str,
+    *,
+    timeout_sec: float = 4.0,
+) -> bool | None:
+    """Read-only official CLI check (`agy conversations list --limit 0`) for active split-brain protection."""
+    resolved = resolve_executable_bin(agy_bin)
+    if not resolved or not conv_id:
+        return None
+    try:
+        proc = subprocess.run(
+            [resolved, "conversations", "list", "--limit", "0"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    output = proc.stdout or ""
+    if "Saved conversations:" not in output and "STATUS" not in output:
+        return None
+    for line in output.splitlines():
+        m = AGY_CONV_LIST_LINE_RE.match(line)
+        if m and m.group(1) == conv_id:
+            return m.group(2) == "active"
+    return False
 
 
 def default_ps_snapshot_with_stat() -> list[tuple[int, int, str, str, str]]:
@@ -494,7 +1028,7 @@ def query_conversation_rpc_busy(
             if not isinstance(run_state, str):
                 return None
             return run_state.strip() not in IDLE_RPC_STATES
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
         return None
 
 
@@ -509,6 +1043,7 @@ def _extract_candidate_snippets(bg_cmd_candidates: tuple[str, ...]) -> set[str]:
                 or ln.startswith("set -")
                 or ln.startswith("sleep ")
                 or ln.startswith("cd ")
+                or "bridge-wait" in ln
             ):
                 continue
             ln_norm = re.sub(r"^python3?\s+", "", ln)
@@ -525,9 +1060,10 @@ def is_session_busy(
     now_sec: float | None = None,
     ps_provider: Callable[[], list[tuple[int, int, str, str, str]]] = default_ps_snapshot_with_stat,
     rpc_busy_checker: Callable[[str, str, str], bool | None] | None = None,
+    active_session_checker: Callable[[str, str], bool | None] | None = None,
     activity_reader: IncrementalTranscriptActivityReader | None = None,
 ) -> tuple[bool, str, TranscriptActivitySnapshot]:
-    """Conservative 4-layer busy detection returning `(is_busy, reason, activity_snapshot)`."""
+    """Conservative multi-layer busy & split-brain detection returning `(is_busy, reason, activity_snapshot)`."""
     now = time.time() if now_sec is None else now_sec
     conv_id = str(session_cfg.get("source_session_id") or "").strip()
     transcript_path = resolve_primary_transcript_file(session_cfg, cli_root)
@@ -536,6 +1072,15 @@ def is_session_busy(
         if activity_reader is not None
         else scan_transcript_activity_readonly(transcript_path)
     )
+
+    # Layer 0 (headless split-brain guard): refuse headless launch when conversation is active in agy --hub / TUI
+    if remote_cfg.delivery_mode == "headless" and conv_id:
+        if active_session_checker is not None:
+            ext_active = active_session_checker(remote_cfg.agy_bin, conv_id)
+        else:
+            ext_active = check_conversation_active_via_cli(remote_cfg.agy_bin, conv_id)
+        if ext_active is True:
+            return True, "conversation_active_externally", activity
 
     # Layer 1: Optional loopback ConversationService RPC
     if remote_cfg.hub_url and conv_id:
@@ -555,57 +1100,61 @@ def is_session_busy(
         if rpc_busy is True:
             return True, "rpc_running", activity
 
-    # Layer 2: Non-zombie `ps` process table matching
-    ps_rows = ps_provider()
-    self_pid = os.getpid()
-    conv_boundary_re = (
-        re.compile(rf"(?:^|\s)--(?:conversation|resume)(?:=|\s+){re.escape(conv_id)}(?:\s|$)")
-        if conv_id
-        else None
-    )
-    allowed_bins = {"agy"}
-    if remote_cfg.agy_bin:
-        custom_name = Path(remote_cfg.agy_bin).name
-        if custom_name:
-            allowed_bins.add(custom_name)
-    ignored_inspect_bins = frozenset({"ps", "grep", "egrep", "fgrep", "rg", "pgrep"})
-    children_by_ppid: dict[int, list[str]] = {}
-    live_agy_rows: list[tuple[int, str]] = []
-    for pid, ppid, stat, _etime, cmd in ps_rows:
-        if pid == self_pid or "Z" in (stat or "").upper():
-            continue
-        children_by_ppid.setdefault(ppid, []).append(cmd)
-        tokens = cmd.split()
-        if not tokens:
-            continue
-        exe_base = tokens[0].rsplit("/", 1)[-1]
-        if (
-            conv_boundary_re is not None
-            and exe_base not in ignored_inspect_bins
-            and conv_boundary_re.search(cmd)
-        ):
-            return True, "ps_bound_process", activity
-        if exe_base not in allowed_bins:
-            continue
-        live_agy_rows.append((pid, cmd))
-
+    # Layer 2: Non-zombie `ps` process table matching (headless mode only; in bridge mode the
+    # bound interactive `agy` / `agy --hub` process IS the live host owning `bridge-wait`).
     has_unbound_interactive_agy = False
-    snippets = _extract_candidate_snippets(activity.bg_cmd_candidates)
-    for pid, cmd in live_agy_rows:
-        tokens = cmd.split()
-        if "--hub" in tokens:
-            continue
-        explicit_ids = EXPLICIT_CONV_ID_RE.findall(cmd)
-        if explicit_ids and conv_id not in explicit_ids:
-            continue
-        if not explicit_ids and not any(t == "--prompt" or t.startswith("--prompt=") or t == "-p" for t in tokens):
-            has_unbound_interactive_agy = True
-        if snippets:
-            for ccmd in children_by_ppid.get(pid, ()):
-                normalized_ccmd = ccmd.replace("\\012", "\n")
-                for snip in snippets:
-                    if snip in normalized_ccmd:
-                        return True, "ps_child_fingerprint", activity
+    if remote_cfg.delivery_mode == "headless":
+        ps_rows = ps_provider()
+        self_pid = os.getpid()
+        conv_boundary_re = (
+            re.compile(rf"(?:^|\s)--(?:conversation|resume)(?:=|\s+){re.escape(conv_id)}(?:\s|$)")
+            if conv_id
+            else None
+        )
+        allowed_bins = {"agy"}
+        if remote_cfg.agy_bin:
+            custom_name = Path(remote_cfg.agy_bin).name
+            if custom_name:
+                allowed_bins.add(custom_name)
+        ignored_inspect_bins = frozenset({"ps", "grep", "egrep", "fgrep", "rg", "pgrep"})
+        children_by_ppid: dict[int, list[str]] = {}
+        live_agy_rows: list[tuple[int, str]] = []
+        for pid, ppid, stat, _etime, cmd in ps_rows:
+            if pid == self_pid or "Z" in (stat or "").upper():
+                continue
+            children_by_ppid.setdefault(ppid, []).append(cmd)
+            tokens = cmd.split()
+            if not tokens:
+                continue
+            exe_base = tokens[0].rsplit("/", 1)[-1]
+            if (
+                conv_boundary_re is not None
+                and exe_base not in ignored_inspect_bins
+                and conv_boundary_re.search(cmd)
+            ):
+                return True, "ps_bound_process", activity
+            if exe_base not in allowed_bins:
+                continue
+            live_agy_rows.append((pid, cmd))
+
+        snippets = _extract_candidate_snippets(activity.bg_cmd_candidates)
+        for pid, cmd in live_agy_rows:
+            tokens = cmd.split()
+            if "--hub" in tokens:
+                continue
+            explicit_ids = EXPLICIT_CONV_ID_RE.findall(cmd)
+            if explicit_ids and conv_id not in explicit_ids:
+                continue
+            if not explicit_ids and not any(t == "--prompt" or t.startswith("--prompt=") or t == "-p" for t in tokens):
+                has_unbound_interactive_agy = True
+            if snippets:
+                for ccmd in children_by_ppid.get(pid, ()):
+                    if "bridge-wait" in ccmd:
+                        continue
+                    normalized_ccmd = ccmd.replace("\\012", "\n")
+                    for snip in snippets:
+                        if snip in normalized_ccmd:
+                            return True, "ps_child_fingerprint", activity
 
     # Layer 3: Recent transcript write within quiet_grace_sec
     if activity.exists and (now - activity.file_mtime) < remote_cfg.quiet_grace_sec:
@@ -735,6 +1284,47 @@ def _read_tempfile_tail(fh: Any, max_bytes: int = MAX_STDERR_TAIL_BYTES) -> str:
         return ""
 
 
+def _scan_transcript_for_bridge_step(
+    transcript_path: Path | None,
+    *,
+    input_id: str,
+    bridge_token: str,
+    min_step_index: int,
+    start_offset: int = 0,
+) -> int | None:
+    """Find native `step_index` of the `SYSTEM_MESSAGE` step containing the verified bridge envelope."""
+    if transcript_path is None or not transcript_path.is_file():
+        return None
+    marker_start = f'<<<WJH_WEB_INPUT id="{input_id}" token="{bridge_token}">>>'
+    marker_end = f'<<<END_WJH_WEB_INPUT id="{input_id}" token="{bridge_token}">>>'
+    try:
+        st = transcript_path.stat()
+        seek_pos = start_offset if 0 < start_offset <= st.st_size else 0
+        with transcript_path.open("rb") as fh:
+            if seek_pos > 0:
+                fh.seek(seek_pos)
+            for raw_line in fh:
+                if not raw_line.endswith(b"\n"):
+                    break
+                if input_id.encode("ascii") not in raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict) or str(obj.get("type") or "") != "SYSTEM_MESSAGE":
+                    continue
+                raw_idx = obj.get("step_index")
+                if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < min_step_index:
+                    continue
+                content = str(obj.get("content") or "").replace("\r\n", "\n").replace("\r", "\n")
+                if marker_start in content and marker_end in content:
+                    return raw_idx
+    except OSError:
+        return None
+    return None
+
+
 class RemoteInputTurnExecutor:
     """Executes a single poll-claim-barrier-dispatch-report cycle for one `agy` session."""
 
@@ -745,6 +1335,7 @@ class RemoteInputTurnExecutor:
         cli_root: Path | None = None,
         ps_provider: Callable[[], list[tuple[int, int, str, str, str]]] = default_ps_snapshot_with_stat,
         rpc_busy_checker: Callable[[str, str, str], bool | None] | None = None,
+        active_session_checker: Callable[[str, str], bool | None] | None = None,
         popen_factory: Callable[..., Any] = subprocess.Popen,
         now_fn: Callable[[], float] = time.time,
         monotonic_fn: Callable[[], float] = time.monotonic,
@@ -754,12 +1345,35 @@ class RemoteInputTurnExecutor:
         self.cli_root = cli_root or (Path.home() / ".gemini/antigravity-cli")
         self.ps_provider = ps_provider
         self.rpc_busy_checker = rpc_busy_checker
+        self.active_session_checker = active_session_checker
         self.popen_factory = popen_factory
         self.now_fn = now_fn
         self.monotonic_fn = monotonic_fn
         self.sleep_fn = sleep_fn
         self.activity_reader = IncrementalTranscriptActivityReader()
         self._activity_lock = threading.Lock()
+        self._active_cache: dict[tuple[str, str], tuple[float, bool | None]] = {}
+
+    def _check_external_active(
+        self,
+        agy_bin: str,
+        conv_id: str,
+        *,
+        cache_sec: float,
+        force_refresh: bool = False,
+    ) -> bool | None:
+        key = (agy_bin, conv_id)
+        now_m = self.monotonic_fn()
+        if not force_refresh and cache_sec > 0:
+            cached = self._active_cache.get(key)
+            if cached is not None and (now_m - cached[0]) < cache_sec:
+                return cached[1]
+        if self.active_session_checker is not None:
+            res = self.active_session_checker(agy_bin, conv_id)
+        else:
+            res = check_conversation_active_via_cli(agy_bin, conv_id)
+        self._active_cache[key] = (now_m, res)
+        return res
 
     def _wait(self, seconds: float, shutdown_event: threading.Event) -> None:
         if seconds <= 0:
@@ -867,6 +1481,23 @@ class RemoteInputTurnExecutor:
             if shutdown_event.is_set():
                 return {"status": "shutdown", "slug": slug}
 
+            bdir = bridge_session_dir(self.state_dir, slug, source_tool, source_session_id)
+            if remote_cfg.delivery_mode == "bridge":
+                ready, ready_reason, _waiter_meta = check_bridge_waiter_ready(
+                    bdir,
+                    slug=slug,
+                    conv_id=source_session_id,
+                    stale_sec=remote_cfg.bridge_heartbeat_stale_sec,
+                    now_sec=self.now_fn(),
+                )
+                if not ready:
+                    # Do NOT send claim heartbeat while bridge waiter is unmounted so ECS marks inputDaemonReady=False
+                    return {
+                        "status": "bridge_not_ready",
+                        "slug": slug,
+                        "reason": ready_reason,
+                    }
+
             with self._activity_lock:
                 busy, busy_reason, pre_activity = is_session_busy(
                     session_cfg=normalized_cfg,
@@ -875,6 +1506,11 @@ class RemoteInputTurnExecutor:
                     now_sec=self.now_fn(),
                     ps_provider=self.ps_provider,
                     rpc_busy_checker=self.rpc_busy_checker,
+                    active_session_checker=(
+                        lambda b, cid: self._check_external_active(
+                            b, cid, cache_sec=remote_cfg.active_check_cache_sec
+                        )
+                    ),
                     activity_reader=self.activity_reader,
                 )
             claim_payload = {
@@ -944,42 +1580,94 @@ class RemoteInputTurnExecutor:
                 )
                 return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "slash_command_blocked"}
 
-            resolved_bin = resolve_executable_bin(remote_cfg.agy_bin)
-            if not resolved_bin:
-                self._report_terminal_with_retries(
-                    transport=transport,
-                    session_cfg=normalized_cfg,
-                    input_id=input_id,
-                    claim_token=claim_token,
-                    status="failed",
-                    lease_seconds=remote_cfg.lease_seconds,
-                    shutdown_event=shutdown_event,
-                    error_code="agy_bin_missing",
-                    error_message="本机未找到可执行 agy CLI，请联系站主检查运行环境。",
+            if remote_cfg.delivery_mode == "bridge":
+                ready_now, ready_reason_now, _ = check_bridge_waiter_ready(
+                    bdir,
+                    slug=slug,
+                    conv_id=source_session_id,
+                    stale_sec=remote_cfg.bridge_heartbeat_stale_sec,
+                    now_sec=self.now_fn(),
                 )
-                return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "agy_bin_missing"}
+                if not ready_now:
+                    self._report_terminal_with_retries(
+                        transport=transport,
+                        session_cfg=normalized_cfg,
+                        input_id=input_id,
+                        claim_token=claim_token,
+                        status="failed",
+                        lease_seconds=remote_cfg.lease_seconds,
+                        shutdown_event=shutdown_event,
+                        error_code="bridge_offline",
+                        error_message="本机主会话桥接监听已离线，请重新挂载监听后重试。",
+                    )
+                    return {"status": "failed", "slug": slug, "inputId": input_id, "reason": ready_reason_now}
+                resolved_bin = ""
+                workspace_dir = ""
+            else:
+                resolved_bin = resolve_executable_bin(remote_cfg.agy_bin) or ""
+                if not resolved_bin:
+                    self._report_terminal_with_retries(
+                        transport=transport,
+                        session_cfg=normalized_cfg,
+                        input_id=input_id,
+                        claim_token=claim_token,
+                        status="failed",
+                        lease_seconds=remote_cfg.lease_seconds,
+                        shutdown_event=shutdown_event,
+                        error_code="agy_bin_missing",
+                        error_message="本机未找到可执行 agy CLI，请联系站主检查运行环境。",
+                    )
+                    return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "agy_bin_missing"}
 
-            workspace_dir = resolve_workspace_dir(normalized_cfg, self.cli_root)
-            if not workspace_dir:
-                self._report_terminal_with_retries(
-                    transport=transport,
-                    session_cfg=normalized_cfg,
-                    input_id=input_id,
-                    claim_token=claim_token,
-                    status="failed",
-                    lease_seconds=remote_cfg.lease_seconds,
-                    shutdown_event=shutdown_event,
-                    error_code="workspace_missing",
-                    error_message="本机会话工作区目录不存在，无法执行远程指令。",
-                )
-                return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "workspace_missing"}
+                workspace_dir = resolve_workspace_dir(normalized_cfg, self.cli_root) or ""
+                if not workspace_dir:
+                    self._report_terminal_with_retries(
+                        transport=transport,
+                        session_cfg=normalized_cfg,
+                        input_id=input_id,
+                        claim_token=claim_token,
+                        status="failed",
+                        lease_seconds=remote_cfg.lease_seconds,
+                        shutdown_event=shutdown_event,
+                        error_code="workspace_missing",
+                        error_message="本机会话工作区目录不存在，无法执行远程指令。",
+                    )
+                    return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "workspace_missing"}
+
+                # Uncached split-brain re-check right before crossing the irreversible launch barrier
+                if (
+                    self._check_external_active(
+                        resolved_bin,
+                        source_session_id,
+                        cache_sec=0.0,
+                        force_refresh=True,
+                    )
+                    is True
+                ):
+                    self._report_terminal_with_retries(
+                        transport=transport,
+                        session_cfg=normalized_cfg,
+                        input_id=input_id,
+                        claim_token=claim_token,
+                        status="failed",
+                        lease_seconds=remote_cfg.lease_seconds,
+                        shutdown_event=shutdown_event,
+                        error_code="session_active_externally",
+                        error_message="目标会话正在本机其他窗口（如 agy --hub）中运行，为避免步骤覆盖已阻止并发无头投递。",
+                    )
+                    return {
+                        "status": "failed",
+                        "slug": slug,
+                        "inputId": input_id,
+                        "reason": "session_active_externally",
+                    }
 
             # Abort BEFORE crossing the irreversible `claimed -> running` barrier if daemon is shutting down;
             # leaving the item in `claimed` lets the server safely requeue it to `queued` for the next daemon!
             if shutdown_event.is_set():
                 return {"status": "shutdown", "slug": slug, "inputId": input_id}
 
-            # STRICT At-Most-Once launch barrier: MUST receive HTTP 200 ACK for `claimed -> running` BEFORE Popen!
+            # STRICT At-Most-Once launch barrier: MUST receive HTTP 200 ACK for `claimed -> running` BEFORE dispatch!
             barrier_resp = self._send_heartbeat(
                 transport=transport,
                 session_cfg=normalized_cfg,
@@ -1019,6 +1707,19 @@ class RemoteInputTurnExecutor:
                     "error": str(barrier_resp.body.get("error") or barrier_resp.network_error or ""),
                 }
 
+            if remote_cfg.delivery_mode == "bridge":
+                return self._execute_via_bridge(
+                    session_cfg=normalized_cfg,
+                    remote_cfg=remote_cfg,
+                    transport=transport,
+                    bridge_dir=bdir,
+                    input_id=input_id,
+                    claim_token=claim_token,
+                    prompt_text=prompt_text,
+                    pre_launch_max_native_idx=pre_activity.max_native_step_index,
+                    shutdown_event=shutdown_event,
+                )
+
             return self._execute_after_barrier(
                 session_cfg=normalized_cfg,
                 remote_cfg=remote_cfg,
@@ -1031,6 +1732,293 @@ class RemoteInputTurnExecutor:
                 pre_launch_max_native_idx=pre_activity.max_native_step_index,
                 shutdown_event=shutdown_event,
             )
+
+    def _execute_via_bridge(
+        self,
+        *,
+        session_cfg: dict[str, Any],
+        remote_cfg: RemoteInputConfig,
+        transport: Any,
+        bridge_dir: Path,
+        input_id: str,
+        claim_token: str,
+        prompt_text: str,
+        pre_launch_max_native_idx: int,
+        shutdown_event: threading.Event,
+    ) -> dict[str, Any]:
+        """Deliver input via in-session zero-split-brain bridge inbox (NEVER spawns or kills agy)."""
+        slug = session_cfg["slug"]
+        conv_id = str(session_cfg["source_session_id"])
+
+        if shutdown_event.is_set():
+            self._report_terminal_with_retries(
+                transport=transport,
+                session_cfg=session_cfg,
+                input_id=input_id,
+                claim_token=claim_token,
+                status="failed",
+                lease_seconds=remote_cfg.lease_seconds,
+                shutdown_event=shutdown_event,
+                error_code="daemon_shutdown",
+                error_message="本机同步守护进程正在重启，该指令已中断。",
+            )
+            return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "daemon_shutdown"}
+
+        bridge_token = secrets.token_hex(8)
+        inbox_dir = bridge_dir / "inbox"
+        picked_dir = bridge_dir / "picked"
+        inbox_file = inbox_dir / f"{input_id}.json"
+        picked_file = picked_dir / f"{input_id}.json"
+
+        transcript_path = resolve_primary_transcript_file(session_cfg, self.cli_root)
+        transcript_offset_before = 0
+        if transcript_path is not None and transcript_path.is_file():
+            try:
+                transcript_offset_before = max(0, int(transcript_path.stat().st_size) - 4096)
+            except OSError:
+                transcript_offset_before = 0
+
+        # Persist token BEFORE dropping inbox job so `agy_session_sync.py` always verifies it on first scan
+        try:
+            record_bridge_token(bridge_dir, input_id, bridge_token)
+            _atomic_write_json_0600(
+                inbox_file,
+                {
+                    "inputId": input_id,
+                    "token": bridge_token,
+                    "slug": slug,
+                    "conversationId": conv_id,
+                    "content": prompt_text,
+                    "createdAt": self.now_fn(),
+                },
+            )
+        except OSError as exc:
+            self._report_terminal_with_retries(
+                transport=transport,
+                session_cfg=session_cfg,
+                input_id=input_id,
+                claim_token=claim_token,
+                status="failed",
+                lease_seconds=remote_cfg.lease_seconds,
+                shutdown_event=shutdown_event,
+                error_code="bridge_write_failed",
+                error_message=f"写入本机桥接信箱失败：{exc}",
+            )
+            return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "bridge_write_failed"}
+
+        start_mono = self.monotonic_fn()
+        pickup_deadline = start_mono + remote_cfg.bridge_pickup_timeout_sec
+        next_hb_mono = start_mono + remote_cfg.heartbeat_interval_sec
+        picked_up = False
+        picked_mono = 0.0
+        native_idx: int | None = None
+        remote_idx: int | None = None
+        inject_seen_mono = 0.0
+
+        def _maybe_send_running_hb(force: bool = False) -> str:
+            nonlocal next_hb_mono, remote_idx
+            now_m = self.monotonic_fn()
+            if native_idx is not None and remote_idx is None:
+                mapped = map_native_to_remote_step_index(session_cfg, native_idx)
+                if mapped is not None:
+                    remote_idx = mapped
+            if not force and now_m < next_hb_mono:
+                return "ok"
+            hb_resp = self._send_heartbeat(
+                transport=transport,
+                session_cfg=session_cfg,
+                input_id=input_id,
+                claim_token=claim_token,
+                status="running",
+                lease_seconds=remote_cfg.lease_seconds,
+                dispatched_step_index=remote_idx,
+            )
+            if hb_resp.status == 200:
+                next_hb_mono = self.monotonic_fn() + remote_cfg.heartbeat_interval_sec
+                return "ok"
+            if hb_resp.status in (401, 404, 409, 410):
+                return "lease_lost"
+            retry_delay = min(5.0, hb_resp.retry_after_sec or 5.0)
+            next_hb_mono = self.monotonic_fn() + retry_delay
+            return "transient"
+
+        while True:
+            now_m = self.monotonic_fn()
+            if shutdown_event.is_set():
+                if not picked_up:
+                    try:
+                        inbox_file.unlink()
+                    except FileNotFoundError:
+                        picked_up = True
+                    except OSError:
+                        pass
+                if native_idx is not None:
+                    # Already safely injected into live agy --hub; report completed so UI converges cleanly
+                    if remote_idx is None:
+                        remote_idx = map_native_to_remote_step_index(session_cfg, native_idx)
+                    self._report_terminal_with_retries(
+                        transport=transport,
+                        session_cfg=session_cfg,
+                        input_id=input_id,
+                        claim_token=claim_token,
+                        status="completed",
+                        lease_seconds=remote_cfg.lease_seconds,
+                        shutdown_event=shutdown_event,
+                        dispatched_step_index=remote_idx,
+                    )
+                    return {
+                        "status": "completed",
+                        "slug": slug,
+                        "inputId": input_id,
+                        "dispatchedStepIndex": remote_idx,
+                    }
+                self._report_terminal_with_retries(
+                    transport=transport,
+                    session_cfg=session_cfg,
+                    input_id=input_id,
+                    claim_token=claim_token,
+                    status="failed",
+                    lease_seconds=remote_cfg.lease_seconds,
+                    shutdown_event=shutdown_event,
+                    error_code="daemon_shutdown",
+                    error_message="本机同步守护进程正在重启，该指令已中断。",
+                )
+                return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "daemon_shutdown"}
+
+            if _maybe_send_running_hb(force=False) == "lease_lost":
+                if not picked_up:
+                    inbox_file.unlink(missing_ok=True)
+                return {"status": "lease_lost", "slug": slug, "inputId": input_id}
+
+            # Stage 1: Wait for `bridge-wait` to atomically move `inbox/<id>.json` -> `picked/<id>.json`
+            if not picked_up:
+                if picked_file.is_file() or not inbox_file.is_file():
+                    picked_up = True
+                    picked_mono = now_m
+                elif now_m >= pickup_deadline:
+                    try:
+                        inbox_file.unlink()
+                    except FileNotFoundError:
+                        picked_up = True
+                        picked_mono = now_m
+                    except OSError:
+                        pass
+                    if not picked_up:
+                        self._report_terminal_with_retries(
+                            transport=transport,
+                            session_cfg=session_cfg,
+                            input_id=input_id,
+                            claim_token=claim_token,
+                            status="failed",
+                            lease_seconds=remote_cfg.lease_seconds,
+                            shutdown_event=shutdown_event,
+                            error_code="bridge_pickup_timeout",
+                            error_message="本机桥接监听未能在 15 秒内接单，请确认主会话后台桥接仍在运行后重试。",
+                        )
+                        return {
+                            "status": "failed",
+                            "slug": slug,
+                            "inputId": input_id,
+                            "reason": "bridge_pickup_timeout",
+                        }
+                if not picked_up:
+                    self._wait(0.25, shutdown_event)
+                    continue
+
+            # Stage 2: Detect verified bridge wakeup `SYSTEM_MESSAGE` written to `transcript_full.jsonl`
+            if native_idx is None:
+                if transcript_path is None or not transcript_path.is_file():
+                    transcript_path = resolve_primary_transcript_file(session_cfg, self.cli_root)
+                found_idx = _scan_transcript_for_bridge_step(
+                    transcript_path,
+                    input_id=input_id,
+                    bridge_token=bridge_token,
+                    min_step_index=0,
+                    start_offset=transcript_offset_before,
+                )
+                if found_idx is None and transcript_offset_before > 0:
+                    # Fallback full scan if file was rotated/truncated
+                    found_idx = _scan_transcript_for_bridge_step(
+                        transcript_path,
+                        input_id=input_id,
+                        bridge_token=bridge_token,
+                        min_step_index=0,
+                        start_offset=0,
+                    )
+                if found_idx is not None:
+                    native_idx = found_idx
+                    inject_seen_mono = now_m
+                    mapped = map_native_to_remote_step_index(session_cfg, native_idx)
+                    if mapped is not None:
+                        remote_idx = mapped
+                        if _maybe_send_running_hb(force=True) == "lease_lost":
+                            return {"status": "lease_lost", "slug": slug, "inputId": input_id}
+                elif (now_m - picked_mono) >= remote_cfg.bridge_inject_timeout_sec:
+                    picked_file.unlink(missing_ok=True)
+                    self._report_terminal_with_retries(
+                        transport=transport,
+                        session_cfg=session_cfg,
+                        input_id=input_id,
+                        claim_token=claim_token,
+                        status="failed",
+                        lease_seconds=remote_cfg.lease_seconds,
+                        shutdown_event=shutdown_event,
+                        error_code="bridge_inject_timeout",
+                        error_message="桥接脚本已接单但超时未在主会话日志中检测到投递记录，请检查主会话状态。",
+                    )
+                    return {
+                        "status": "failed",
+                        "slug": slug,
+                        "inputId": input_id,
+                        "reason": "bridge_inject_timeout",
+                    }
+                else:
+                    self._wait(0.5, shutdown_event)
+                    continue
+
+            # Stage 3: Wait for live turn in `agy --hub` to settle (NEVER kill agy --hub!)
+            with self._activity_lock:
+                act = self.activity_reader.read(transcript_path)
+            now_wall = self.now_fn()
+            turn_progressed = act.max_native_step_index > native_idx or (
+                (now_m - inject_seen_mono) >= DEFAULT_BRIDGE_SETTLE_FALLBACK_SEC
+            )
+            turn_quiet = (
+                act.exists
+                and not act.has_open_running_step
+                and (now_wall - act.file_mtime) >= remote_cfg.quiet_grace_sec
+            )
+            timed_out = (now_m - start_mono) >= remote_cfg.turn_timeout_sec
+
+            if (turn_progressed and turn_quiet) or timed_out:
+                if remote_idx is None:
+                    remote_idx = map_native_to_remote_step_index(session_cfg, native_idx)
+                    if remote_idx is None and session_cfg.get("sources") and remote_cfg.slot_poll_timeout_sec > 0:
+                        slot_deadline = self.monotonic_fn() + remote_cfg.slot_poll_timeout_sec
+                        while self.monotonic_fn() < slot_deadline and not shutdown_event.is_set():
+                            self._wait(DEFAULT_SLOT_POLL_STEP_SEC, shutdown_event)
+                            remote_idx = map_native_to_remote_step_index(session_cfg, native_idx)
+                            if remote_idx is not None:
+                                break
+                picked_file.unlink(missing_ok=True)
+                self._report_terminal_with_retries(
+                    transport=transport,
+                    session_cfg=session_cfg,
+                    input_id=input_id,
+                    claim_token=claim_token,
+                    status="completed",
+                    lease_seconds=remote_cfg.lease_seconds,
+                    shutdown_event=shutdown_event,
+                    dispatched_step_index=remote_idx,
+                )
+                return {
+                    "status": "completed",
+                    "slug": slug,
+                    "inputId": input_id,
+                    "dispatchedStepIndex": remote_idx,
+                }
+
+            self._wait(1.0, shutdown_event)
 
     def _execute_after_barrier(
         self,

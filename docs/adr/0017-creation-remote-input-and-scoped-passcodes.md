@@ -57,3 +57,20 @@
 - **本机守护进程**：
   - 通过 `python3 site/scripts/agy_session_sync.py install-launchd --keep-multi-source` 安装并同步部署 `remote_input.py`；
   - 在 `~/.config/agy-session-sync/config.json` 目标会话下显式配置 `"remote_input": {"enabled": true, ...}` 后生效。
+
+## 补充修订（2026-12-31）：`agy --hub` 活跃会话零脑裂桥接模式（`delivery_mode: "bridge"`）
+
+### 根因与问题
+
+上线后首次在 `harness-study`（由本机 `agy --hub` 常驻内存持有的活跃会话）真实投递时暴露出架构级脑裂冲突：Antigravity CLI 的无头参数 `-p/--prompt` 只能启动独立嵌入式服务端进程（无法附着到已运行的 `agy --hub`），导致独立进程与 `agy --hub` 各自持有内存中的旧 `step_index` 游标并向同一份 `transcript_full.jsonl` 并发覆写相同步号，进而覆盖用户消息并使前端「已投递待同步」卡片永久停滞。
+
+### 决策更新
+
+1. **双投递模式（`delivery_mode: "headless" | "bridge"`，未知值 Fail-Closed）**：
+   - **`bridge` 模式（活跃 `agy --hub` / 交互式 TUI 会话推荐）**：在目标会话内部以零 token 后台 `run_command` 挂载轻量监听 `agy_session_sync.py bridge-wait --slug <slug>`（绑定 `ANTIGRAVITY_CONVERSATION_ID` 并持独占 `waiter.lock` + 5 秒心跳）；LaunchAgent 通过非阻塞 `flock` 与心跳确认桥接在线后才认领队列，通过 `claimed -> running` 200 ACK 屏障后仅写入 `0600` 权限的 `tokens.json`（单次 16 位随机 hex 防伪令牌）与 `inbox/<input_id>.json`（绝不另起或终止 `agy` 进程）；`bridge-wait` 原子接单、打印带令牌信封及自动续挂指引并退出 0，经由 Antigravity 原生后台任务回调在同一内存上下文中唤醒主会话。
+   - **防伪提权展示**：`AgyTranscriptAdapter` 与 `MultiSourceAdapter` 在解析 `SYSTEM_MESSAGE` 时仅对通过 `tokens.json` 常量时间（`hmac.compare_digest`）校验的 `<<<WJH_WEB_INPUT>>>` 区块提权为干净的 `kind="user"` 气泡，并将 `bridge-wait` 排除在 `runningTasks` 展示与忙检测进程指纹之外。
+   - **离线自动反映（零后端改造）**：桥接未挂载或心跳超时时守护进程跳过 `claim`，服务端 `last_input_poll_at` 自然超过 60s，前端自动呈现「本机接收通道离线或桥接未挂载」且保留服务端排队。
+2. **`headless` 模式 `active` 活跃会话硬防脑裂守卫**：
+   - 在 `is_session_busy` 第 0 层与启动屏障前无缓存复验中调用官方只读命令 `agy conversations list --limit 0`；一旦目标会话状态为 `active`，立即拒绝启动无头 `agy -p` 子进程，彻底杜绝双写脑裂。
+3. **前端陈旧 `completed` 卡片自动收敛**：
+   - `selectVisibleQueueInputs` 新增 120 秒同步宽限期收敛：当 `completed` 终态距 `finishedAt` 已超过 120 秒且页面流已推进越过其锚点下标（`anchorIndex < maxLoadedStepIndex`），自动收敛不再永久挂滞。

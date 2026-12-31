@@ -1521,6 +1521,7 @@ class _TranscriptFileCache:
     bg_cmd_candidates: list[str]
     subagent_spawns: int
     last_cmd_text: str
+    bridge_tokens_ver: tuple[int, int, int] = (0, 0, 0)
 
 
 class AgyTranscriptAdapter(SessionSourceAdapter):
@@ -1532,11 +1533,57 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
         self,
         cli_root: Path | None = None,
         ps_provider: Callable[[], list[tuple[int, int, str, str]]] | None = None,
+        state_dir: Path | None = None,
     ) -> None:
         self.cli_root = cli_root or (Path.home() / ".gemini/antigravity-cli")
         self.ps_provider = ps_provider or self._default_ps_snapshot
+        self.state_dir = state_dir
         self._file_caches: dict[str, _TranscriptFileCache] = {}
+        self._bridge_token_caches: dict[str, tuple[int, int, int, dict[str, str]]] = {}
         self.bytes_read_total: int = 0
+
+    def _load_bridge_tokens_for_session(
+        self, session_cfg: dict[str, Any]
+    ) -> tuple[dict[str, str], tuple[int, int, int]]:
+        state_dir = getattr(self, "state_dir", None)
+        if state_dir is None:
+            return {}, (0, 0, 0)
+        token_caches = getattr(self, "_bridge_token_caches", None)
+        if token_caches is None:
+            token_caches = {}
+            self._bridge_token_caches = token_caches
+        raw_slug = str(session_cfg.get("slug") or "").strip()
+        source_tool = str(session_cfg.get("source_tool") or "agy").strip()
+        source_id = str(session_cfg.get("source_session_id") or "").strip()
+        if not raw_slug or source_tool != "agy" or not source_id:
+            return {}, (0, 0, 0)
+        try:
+            valid_slug = validate_session_slug(raw_slug)
+        except ValueError:
+            return {}, (0, 0, 0)
+        ident_hash = hashlib.sha256(
+            f"{source_tool}:{source_id}".encode("utf-8")
+        ).hexdigest()[:12]
+        tok_path = Path(state_dir) / "bridge" / f"{valid_slug}--{ident_hash}" / "tokens.json"
+        key = str(tok_path)
+        if not tok_path.is_file():
+            token_caches.pop(key, None)
+            return {}, (0, 0, 0)
+        try:
+            st = tok_path.stat()
+        except OSError:
+            return {}, (0, 0, 0)
+        ver = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+        cached = token_caches.get(key)
+        if cached is not None and cached[0] == ver[0] and cached[1] == ver[1] and cached[2] == ver[2]:
+            return cached[3], ver
+        try:
+            from remote_input import load_bridge_tokens
+            tokens = load_bridge_tokens(tok_path.parent)
+        except Exception:
+            return {}, (0, 0, 0)
+        token_caches[key] = (ver[0], ver[1], ver[2], tokens)
+        return tokens, ver
 
     @staticmethod
     def _default_ps_snapshot() -> list[tuple[int, int, str, str]]:
@@ -1610,6 +1657,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
         bg_cmd_candidates: list[str],
         subagent_spawns: int,
         last_cmd_text: str,
+        bridge_tokens: dict[str, str] | None = None,
     ) -> tuple[int, bool, int, str]:
         """Parse complete `\n`-terminated lines from `raw_chunk_bytes` starting at `base_offset`.
 
@@ -1738,7 +1786,18 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
             else:
                 kind = "system"
                 raw_c = str(obj.get("content") or "")
-                if BG_TASK_FINISH_RE.search(raw_c):
+                promoted_bridge = None
+                if raw_type == "SYSTEM_MESSAGE" and bridge_tokens and "<<<WJH_WEB_INPUT" in raw_c:
+                    try:
+                        from remote_input import extract_verified_bridge_input
+                        promoted_bridge = extract_verified_bridge_input(raw_c, bridge_tokens)
+                    except Exception:
+                        promoted_bridge = None
+                if promoted_bridge is not None:
+                    kind = "user"
+                    model_name = ""
+                    content_md = promoted_bridge[1]
+                elif BG_TASK_FINISH_RE.search(raw_c):
                     first_lines = "\n".join(raw_c.splitlines()[:12])
                     content_md = XML_WRAPPER_STRIP_RE.sub("", first_lines).strip()
                 else:
@@ -1801,6 +1860,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
             return result
 
         ignored_frozen = frozenset(ignored_corrupt_offsets)
+        bridge_tokens, bridge_tokens_ver = self._load_bridge_tokens_for_session(session_cfg)
         cache = self._file_caches.get(cache_key)
         bg_cmd_candidates: list[str] = []
         subagent_spawns = 0
@@ -1813,8 +1873,12 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
             and cache.ino == ino
             and cache.ignored_corrupt_snapshot == ignored_frozen
         ):
-            if fsize == cache.last_checked_size and file_mtime_ns == cache.last_checked_mtime_ns:
-                # Zero-read fast path: transcript unchanged since last tick
+            if (
+                fsize == cache.last_checked_size
+                and file_mtime_ns == cache.last_checked_mtime_ns
+                and cache.bridge_tokens_ver == bridge_tokens_ver
+            ):
+                # Zero-read fast path: transcript and bridge token registry unchanged since last tick
                 result.raw_steps_by_index = dict(cache.raw_steps_by_index)
                 result.discovered_env_vars = set(cache.discovered_env_vars)
                 result.last_model = cache.last_model
@@ -1850,6 +1914,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                         bg_cmd_candidates=bg_cmd_candidates,
                         subagent_spawns=subagent_spawns,
                         last_cmd_text=last_cmd_text,
+                        bridge_tokens=bridge_tokens,
                     )
                     consumed_tail = clean_end - cache.parsed_offset
                     combined_guard = (cache.prefix_tail_guard + tail_bytes[:consumed_tail])[-64:]
@@ -1867,6 +1932,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                         bg_cmd_candidates=list(bg_cmd_candidates),
                         subagent_spawns=subagent_spawns,
                         last_cmd_text=last_cmd_text,
+                        bridge_tokens_ver=bridge_tokens_ver,
                     )
                     used_incremental = True
 
@@ -1888,6 +1954,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 bg_cmd_candidates=bg_cmd_candidates,
                 subagent_spawns=subagent_spawns,
                 last_cmd_text=last_cmd_text,
+                bridge_tokens=bridge_tokens,
             )
             self._file_caches[cache_key] = _TranscriptFileCache(
                 ino=ino,
@@ -1903,6 +1970,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 bg_cmd_candidates=list(bg_cmd_candidates),
                 subagent_spawns=subagent_spawns,
                 last_cmd_text=last_cmd_text,
+                bridge_tokens_ver=bridge_tokens_ver,
             )
 
         workspace_path = self._resolve_workspace_path(session_cfg)
@@ -1936,6 +2004,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                         or ln.startswith("set -")
                         or ln.startswith("sleep ")
                         or ln.startswith("cd ")
+                        or "bridge-wait" in ln
                     ):
                         continue
                     ln_norm = re.sub(r"^python3?\s+", "", ln)
@@ -1973,6 +2042,8 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 if not cleaned_cmd or cleaned_cmd.startswith("ps "):
                     continue
                 if cleaned_cmd.startswith("caffeinate -dimsu"):
+                    continue
+                if "bridge-wait" in cleaned_cmd and "agy_session_sync" in cleaned_cmd:
                     continue
                 for prefix in ("zsh -c ", "/bin/zsh -c ", "bash -c ", "/bin/bash -c "):
                     if cleaned_cmd.startswith(prefix):
@@ -2998,7 +3069,9 @@ class MultiSessionSyncDaemon:
             if item.get("sources"):
                 from multi_source import MultiSourceAdapter
                 return MultiSourceAdapter(item, state_dir)
-            return AgyTranscriptAdapter()
+            adapter = AgyTranscriptAdapter()
+            adapter.state_dir = state_dir
+            return adapter
         self.adapter_factory = adapter_factory or make_adapter
         self.transport_factory = transport_factory or (
             lambda origin, token: UrllibSyncTransport(origin, token)
@@ -3458,6 +3531,18 @@ def cmd_install_launchd(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bridge_wait(args: argparse.Namespace) -> int:
+    from remote_input import run_bridge_waiter
+
+    return run_bridge_waiter(
+        slug=args.slug,
+        config_path=Path(args.config).expanduser(),
+        state_dir=Path(args.state_dir).expanduser(),
+        heartbeat_interval_sec=float(args.heartbeat_interval),
+        poll_interval_sec=float(args.poll_interval),
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agy_session_sync",
@@ -3530,6 +3615,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Preserve an already-installed multi_source.py in install-dir instead of overwriting it.",
     )
     p_ld.set_defaults(func=cmd_install_launchd)
+
+    p_bw = sub.add_parser(
+        "bridge-wait",
+        help="Block inside an active agy conversation until one remote web input arrives",
+    )
+    p_bw.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    p_bw.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
+    p_bw.add_argument("--slug", required=True)
+    p_bw.add_argument("--heartbeat-interval", type=float, default=5.0)
+    p_bw.add_argument("--poll-interval", type=float, default=0.3)
+    p_bw.set_defaults(func=cmd_bridge_wait)
 
     return p
 
