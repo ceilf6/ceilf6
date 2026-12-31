@@ -47,3 +47,4 @@
 | [0016](0016-creation-session-fourth-reader-role-theming-and-sync.md) | 在线多会话页扩展第 4 角色「空白阅读员」（`reader`）主题色与按角色挂载同步 | 已采纳 | 2026-12-30 |
 | [0017](0017-creation-remote-input-and-scoped-passcodes.md) | 在线会话多授权码读写分级与网页端直接输入投递架构 | 已采纳 | 2026-12-30 |
 | [0018](0018-albums-gallery-reuse.md) | 一级栏目「光影图册」（`/albums`）与瀑布流/看图器复用边界 | 已采纳 | 2026-12-31 |
+| [0019](0019-workshop-git-wrapped.md) | 数字工坊「GitHub 年度总结」（`/workshop/git-wrapped`）前后端聚合与纯矢量出图架构 | 已采纳 | 2026-12-31 |

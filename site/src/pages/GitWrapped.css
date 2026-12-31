@@ -1,0 +1,257 @@
+.gitwrapped-form-card {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 24px 26px;
+  border-radius: 20px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--card-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gitwrapped-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 120px auto;
+  gap: 14px;
+  align-items: end;
+}
+
+.gitwrapped-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gitwrapped-label {
+  font-family: "Azeret Mono", "Noto Sans SC", sans-serif;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--text-soft);
+}
+
+.gitwrapped-field input,
+.gitwrapped-field select {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--panel-border);
+  background: rgba(var(--bg-ink-rgb), 0.72);
+  color: var(--text-main);
+  font-family: "Azeret Mono", "Noto Sans SC", sans-serif;
+  font-size: 0.94rem;
+  transition:
+    border-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.gitwrapped-field input::placeholder {
+  color: var(--placeholder-fg);
+}
+
+.gitwrapped-field input:focus-visible,
+.gitwrapped-field select:focus-visible {
+  outline: none;
+  border-color: var(--accent-gold);
+  box-shadow: 0 0 0 3px rgba(var(--accent-gold-rgb), 0.22);
+}
+
+.gitwrapped-submit-btn {
+  min-height: 44px;
+  padding: 0 22px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: var(--btn-primary-bg);
+  color: var(--on-accent);
+  font-size: 0.92rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: var(--btn-primary-shadow);
+  transition:
+    background 0.18s ease,
+    transform 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.gitwrapped-submit-btn:hover:not(:disabled),
+.gitwrapped-submit-btn:focus-visible:not(:disabled) {
+  background: var(--btn-primary-hover-bg);
+  box-shadow: var(--btn-primary-play-hover-shadow);
+  transform: translateY(-1px);
+}
+
+.gitwrapped-submit-btn:focus-visible {
+  outline: 2px solid var(--accent-gold);
+  outline-offset: 2px;
+}
+
+.gitwrapped-submit-btn:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+.gitwrapped-inline-error {
+  margin: 0;
+  font-size: 0.85rem;
+  color: rgb(var(--danger-text-rgb));
+}
+
+.gitwrapped-banner-warn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  font-size: 0.88rem;
+  line-height: 1.6;
+  background: var(--status-warn-bg);
+  border: 1px solid var(--status-warn-border);
+  color: var(--text-main);
+}
+
+.gitwrapped-error-banner {
+  padding: 11px 14px;
+  border-radius: 12px;
+  font-size: 0.88rem;
+  color: rgb(var(--danger-text-rgb));
+  background: rgba(var(--danger-bg-rgb), 0.14);
+  border: 1px solid rgba(var(--danger-border-rgb), 0.42);
+}
+
+.gitwrapped-results {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.gitwrapped-results-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.gitwrapped-results-meta {
+  font-family: "Azeret Mono", monospace;
+  font-size: 0.86rem;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.gitwrapped-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+}
+
+.gitwrapped-poster-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  overflow: hidden;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  box-shadow: var(--card-shadow);
+}
+
+.gitwrapped-preview-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+  overflow: hidden;
+}
+
+.gitwrapped-preview-btn:focus-visible {
+  outline: 2px solid var(--accent-gold);
+  outline-offset: -2px;
+}
+
+.gitwrapped-preview-img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  object-fit: cover;
+  transition: transform 0.25s ease;
+}
+
+.gitwrapped-preview-btn:hover .gitwrapped-preview-img {
+  transform: scale(1.012);
+}
+
+.gitwrapped-poster-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-top: 1px solid var(--panel-border);
+}
+
+.gitwrapped-poster-name {
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.gitwrapped-poster-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gitwrapped-action-btn {
+  min-height: 34px;
+  padding: 5px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--action-btn-border);
+  background: var(--action-btn-bg);
+  color: var(--action-btn-fg);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    color 0.18s ease,
+    border-color 0.18s ease,
+    background-color 0.18s ease;
+}
+
+.gitwrapped-action-btn:hover:not(:disabled),
+.gitwrapped-action-btn:focus-visible:not(:disabled) {
+  color: var(--action-btn-hover-fg);
+  background: var(--action-btn-hover-bg);
+  border-color: var(--action-btn-hover-border);
+}
+
+.gitwrapped-action-btn:focus-visible {
+  outline: 2px solid var(--accent-gold);
+  outline-offset: 2px;
+}
+
+.gitwrapped-action-btn:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+@media (max-width: 760px) {
+  .gitwrapped-form-card {
+    padding: 18px 16px;
+  }
+
+  .gitwrapped-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .gitwrapped-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

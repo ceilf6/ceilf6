@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router";
-import { PageTransition } from "../components/PageTransition";
 import { useToast } from "../components/ToastProvider";
 import { TokenSigAccountSection } from "../components/tokensig/TokenSigAccountSection";
 import { TokenSigPreviewStudio } from "../components/tokensig/TokenSigPreviewStudio";
+import { WorkshopPageShell } from "../components/workshop/WorkshopPageShell";
 import {
   DEFAULT_PREVIEW_ICON_KEY,
   DEFAULT_REDIRECT_URL,
@@ -406,30 +405,7 @@ function TokenSigWorkspace({
       : null;
 
   return (
-    <div className="tokensig-container">
-      <div className="tokensig-breadcrumb">
-        <Link to="/workshop" className="tokensig-back-link">
-          ← 返回数字工坊
-        </Link>
-        <a
-          href={TOKENSIG_REPO_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="tokensig-repo-link"
-        >
-          GitHub · ceilf6/tokenSig ↗
-        </a>
-      </div>
-
-      <header className="tokensig-hero">
-        <span className="tokensig-eyebrow">TOKENSIG STUDIO</span>
-        <h1 className="tokensig-headline">飞书 AI Token 实时签名</h1>
-        <p className="tokensig-subtitle">
-          本机 CLI 只读汇总 Claude Code、Codex CLI、Antigravity、Gemini CLI、OpenCode 与
-          Cline/Roo 用量，支持多设备聚合与任意企业飞书租户自助接入。
-        </p>
-      </header>
-
+    <>
       {serviceUnavailable && (
         <div
           className="tokensig-banner tokensig-banner-warn"
@@ -518,7 +494,7 @@ function TokenSigWorkspace({
         onDeleteDevice={handleDeleteDevice}
         onCopy={(id, text) => void handleCopy(id, text)}
       />
-    </div>
+    </>
   );
 }
 
@@ -531,16 +507,29 @@ export default function TokenSig() {
   }, []);
 
   return (
-    <PageTransition testId="page-tokensig">
-      <main className="tokensig-page">
-        <TokenSigWorkspace
-          key={user?.id ?? "guest"}
-          sessionStatus={status}
-          user={user}
-          csrfToken={session?.csrfToken ?? ""}
-          refreshSession={refresh}
-        />
-      </main>
-    </PageTransition>
+    <WorkshopPageShell
+      testId="page-tokensig"
+      eyebrow="TOKENSIG STUDIO"
+      headline="飞书 AI Token 实时签名"
+      subtitle="本机 CLI 只读汇总 Claude Code、Codex CLI、Antigravity、Gemini CLI、OpenCode 与 Cline/Roo 用量，支持多设备聚合与任意企业飞书租户自助接入。"
+      breadcrumbEnd={
+        <a
+          href={TOKENSIG_REPO_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="tokensig-repo-link"
+        >
+          GitHub · ceilf6/tokenSig ↗
+        </a>
+      }
+    >
+      <TokenSigWorkspace
+        key={user?.id ?? "guest"}
+        sessionStatus={status}
+        user={user}
+        csrfToken={session?.csrfToken ?? ""}
+        refreshSession={refresh}
+      />
+    </WorkshopPageShell>
   );
 }

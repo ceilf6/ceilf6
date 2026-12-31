@@ -42,6 +42,13 @@ TOKENSIG_REPORT_RATE_LIMITS = {
 }
 TOKENSIG_ROTATE_RATE_LIMITS = ((5, 3600),)
 TOKENSIG_DELETE_DEVICE_RATE_LIMITS = ((30, 60),)
+GIT_WRAPPED_ENABLED = _RUNTIME.git_wrapped_enabled
+GIT_WRAPPED_DISABLE_FILE = _RUNTIME.git_wrapped_disable_file
+GITHUB_TOKEN = _RUNTIME.github_token
+GIT_WRAPPED_RATE_LIMITS = (
+    (20, 60),
+    (120, 3600),
+)
 CREATION_ENABLED = _RUNTIME.creation_enabled
 CREATION_DISABLE_FILE = _RUNTIME.creation_disable_file
 CREATION_INPUT_ENABLED = _RUNTIME.creation_input_enabled
@@ -130,6 +137,7 @@ INSTALLED_APPS = [
     "comments.apps.CommentsConfig",
     "analytics.apps.AnalyticsConfig",
     "tokensig.apps.TokenSigConfig",
+    "workshop.apps.WorkshopConfig",
     "creation.apps.CreationConfig",
     "allauth",
     "allauth.account",

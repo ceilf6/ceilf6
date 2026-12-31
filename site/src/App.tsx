@@ -31,6 +31,7 @@ const CreationSession = lazy(() => import("./pages/CreationSession"));
 const CreationWork = lazy(() => import("./pages/CreationWork"));
 const CreationHarnessStudy = lazy(() => import("./pages/CreationHarnessStudy"));
 const CreationRandom = lazy(() => import("./pages/CreationRandom"));
+const GitWrapped = lazy(() => import("./pages/GitWrapped"));
 
 /** 兼容旧看图路径（/viewer、/viewer.html），透传 query、hash 与来源 state */
 function LegacyViewerRedirect() {
@@ -94,6 +95,14 @@ export function AppRoutes({ location }: { location?: Location }) {
       <Route path="/vlog" element={<Vlog />} />
       <Route path="/workshop" element={<Workshop />} />
       <Route path="/workshop/tokensig" element={<TokenSig />} />
+      <Route
+        path="/workshop/git-wrapped"
+        element={
+          <Suspense fallback={<div className="route-loading" aria-hidden="true" />}>
+            <GitWrapped />
+          </Suspense>
+        }
+      />
       <Route
         path="/blog/:slug"
         element={

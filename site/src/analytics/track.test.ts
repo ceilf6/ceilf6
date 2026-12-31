@@ -276,6 +276,7 @@ describe("analytics/track", () => {
       "/vlog",
       "/workshop",
       "/workshop/tokensig",
+      "/workshop/git-wrapped",
       "/creation",
       "/creation/online",
       "/creation/harness-study",
