@@ -1572,6 +1572,9 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
         try:
             st = tok_path.stat()
         except OSError:
+            if key in token_caches:
+                c = token_caches[key]
+                return c[3], (c[0], c[1], c[2])
             return {}, (0, 0, 0)
         ver = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
         cached = token_caches.get(key)
@@ -1579,8 +1582,10 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
             return cached[3], ver
         try:
             from remote_input import load_bridge_tokens
-            tokens = load_bridge_tokens(tok_path.parent)
+            tokens = load_bridge_tokens(tok_path.parent, strict=True)
         except Exception:
+            if cached is not None:
+                return cached[3], (cached[0], cached[1], cached[2])
             return {}, (0, 0, 0)
         token_caches[key] = (ver[0], ver[1], ver[2], tokens)
         return tokens, ver
@@ -1735,6 +1740,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
             tool_calls_out: list[dict[str, Any]] = []
             content_md = ""
 
+            promoted_bridge: tuple[str, str] | None = None
             if raw_type == "USER_INPUT":
                 kind = "user"
                 content_md = _clean_user_input_content(
@@ -1786,7 +1792,6 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
             else:
                 kind = "system"
                 raw_c = str(obj.get("content") or "")
-                promoted_bridge = None
                 if raw_type == "SYSTEM_MESSAGE" and bridge_tokens and "<<<WJH_WEB_INPUT" in raw_c:
                     try:
                         from remote_input import extract_verified_bridge_input
@@ -1803,7 +1808,15 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 else:
                     content_md = XML_WRAPPER_STRIP_RE.sub("", raw_c).strip()
 
-            raw_line_sha = hashlib.sha256(line_bytes).hexdigest()
+            digest_input = (
+                b"bridge_promoted:"
+                + promoted_bridge[0].encode("ascii", errors="ignore")
+                + b":"
+                + line_bytes
+                if promoted_bridge is not None
+                else line_bytes
+            )
+            raw_line_sha = hashlib.sha256(digest_input).hexdigest()
             line_digest_int = int(raw_line_sha[:8], 16)
             rank_bonus = 2_000_000_000 if mapped_status != "running" else 1_000_000_000
             source_ns = max(
@@ -1872,11 +1885,11 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
             and not cache.has_pending_tail_or_corrupt
             and cache.ino == ino
             and cache.ignored_corrupt_snapshot == ignored_frozen
+            and cache.bridge_tokens_ver == bridge_tokens_ver
         ):
             if (
                 fsize == cache.last_checked_size
                 and file_mtime_ns == cache.last_checked_mtime_ns
-                and cache.bridge_tokens_ver == bridge_tokens_ver
             ):
                 # Zero-read fast path: transcript and bridge token registry unchanged since last tick
                 result.raw_steps_by_index = dict(cache.raw_steps_by_index)
@@ -3068,7 +3081,9 @@ class MultiSessionSyncDaemon:
         def make_adapter(item):
             if item.get("sources"):
                 from multi_source import MultiSourceAdapter
-                return MultiSourceAdapter(item, state_dir)
+                adapter = MultiSourceAdapter(item, state_dir)
+                adapter.state_dir = state_dir
+                return adapter
             adapter = AgyTranscriptAdapter()
             adapter.state_dir = state_dir
             return adapter

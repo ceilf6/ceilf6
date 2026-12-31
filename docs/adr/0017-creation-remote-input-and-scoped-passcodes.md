@@ -55,7 +55,7 @@
   - 开关远程输入策略：`creation_admin set-input-policy --slug <slug> --enable|--disable [--input-ttl 600] [--max-pending-inputs 5]`
   - 独立秒级熔断（不中断只读观看）：`touch /opt/wangjinghong/shared/.creation-input-disabled`（恢复则 `rm`）
 - **本机守护进程**：
-  - 通过 `python3 site/scripts/agy_session_sync.py install-launchd --keep-multi-source` 安装并同步部署 `remote_input.py`；
+  - 通过 `python3 site/scripts/agy_session_sync.py install-launchd --python /opt/homebrew/bin/python3` 同步安装 `agy_session_sync.py`、`multi_source.py` 与 `remote_input.py`（仅在明确需保留未合入的本地 `multi_source.py` 时才附加 `--keep-multi-source`）；
   - 在 `~/.config/agy-session-sync/config.json` 目标会话下显式配置 `"remote_input": {"enabled": true, ...}` 后生效。
 
 ## 补充修订（2026-12-31）：`agy --hub` 活跃会话零脑裂桥接模式（`delivery_mode: "bridge"`）

@@ -117,7 +117,7 @@ export function selectVisibleQueueInputs({
     .filter((step) => step.kind === "user" && !isResearcherStepFn(step))
     .sort((a, b) => a.stepIndex - b.stepIndex);
 
-  // 第一遍：先锁定精确 dispatchedStepIndex 命中与窗口外/超时陈旧的 completed，防止被无下标项二次消费
+  // 第一遍：先锁定精确 dispatchedStepIndex 命中与历史窗口外已收敛的 completed，防止被无下标项二次消费
   for (const item of inputs) {
     if (item.status === "cancelled") {
       matchedInputIds.add(item.inputId);
@@ -151,25 +151,10 @@ export function selectVisibleQueueInputs({
         matchedInputIds.add(item.inputId);
         continue;
       }
-      if (
-        item.finishedAt &&
-        maxLoadedStepIndex !== null &&
-        anchorIndex >= 0 &&
-        anchorIndex < maxLoadedStepIndex
-      ) {
-        const finishedMs = Date.parse(item.finishedAt);
-        if (
-          Number.isFinite(finishedMs) &&
-          nowMs - finishedMs >= COMPLETED_STALE_CONVERGE_MS
-        ) {
-          matchedInputIds.add(item.inputId);
-          continue;
-        }
-      }
     }
   }
 
-  // 第二遍：仅对 dispatchedStepIndex === null 的 running/completed 按提交顺序做 1-to-1 归一化正文唯一消费绑定
+  // 第二遍：对 dispatchedStepIndex === null 的 running/completed 按提交顺序做 1-to-1 归一化正文唯一消费绑定
   for (const item of inputs) {
     if (matchedInputIds.has(item.inputId)) continue;
     if (
@@ -188,6 +173,26 @@ export function selectVisibleQueueInputs({
     );
     if (matchedStep !== undefined) {
       consumedStepIndices.add(matchedStep.stepIndex);
+      matchedInputIds.add(item.inputId);
+    }
+  }
+
+  // 第三遍：仅对仍未命中任何已加载步骤的超时陈旧 completed 执行兜底收敛（含空会话 baseStepIndex === -1）
+  for (const item of inputs) {
+    if (matchedInputIds.has(item.inputId)) continue;
+    if (item.status !== "completed" || !item.finishedAt || maxLoadedStepIndex === null) {
+      continue;
+    }
+    const anchorIndex =
+      item.dispatchedStepIndex !== null
+        ? item.dispatchedStepIndex
+        : item.baseStepIndex;
+    if (anchorIndex >= maxLoadedStepIndex) continue;
+    const finishedMs = Date.parse(item.finishedAt);
+    if (
+      Number.isFinite(finishedMs) &&
+      nowMs - finishedMs >= COMPLETED_STALE_CONVERGE_MS
+    ) {
       matchedInputIds.add(item.inputId);
     }
   }

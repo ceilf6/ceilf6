@@ -618,7 +618,11 @@ print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS'}}}}), flus
                             "source_tool": "agy",
                             "source_session_id": self.conv_id,
                             "workspace_path": str(self.workspace),
-                            "remote_input": {"enabled": True, "poll_interval_sec": 0.2},
+                            "remote_input": {
+                                "enabled": True,
+                                "poll_interval_sec": 0.2,
+                                "agy_bin": str(fake_agy),
+                            },
                         },
                         "https://www.wangjinghong.com",
                         "csync_dummy",
@@ -1337,6 +1341,258 @@ sys.exit(99)
             self.assertFalse((bdir / "inbox" / "cinp_dddddddddddddddddddddddd.json").exists())
         finally:
             os.close(lock_fd)
+
+    def test_r1_cr_bridge_turn_boundary_early_rearm_cache_invalidation_and_headless_fail_closed(self) -> None:
+        import io
+        from unittest import mock
+
+        # 1) Headless ANSI stripping, unparseable conv line -> None (Fail-Closed), Layer-0 & pre-barrier Fail-Closed
+        fake_ansi_cli = _make_fake_agy_script(
+            self.root,
+            f"""
+import sys
+if sys.argv[1:3] == ['conversations', 'list']:
+    print('Saved conversations:')
+    print('ID                                    STEPS   MODIFIED          STATUS   TITLE')
+    print('\\x1b[32m{self.conv_id}  12  2026-12-31 12:00:05  active   Colored\\x1b[0m')
+    print('77777777-7777-4777-8777-777777777777  WEIRD_NEW_FORMAT_WITHOUT_STATUS')
+    sys.exit(0)
+sys.exit(1)
+""",
+            handle_conv_list=False,
+        )
+        self.assertIs(ri.check_conversation_active_via_cli(str(fake_ansi_cli), self.conv_id), True)
+        self.assertIsNone(
+            ri.check_conversation_active_via_cli(str(fake_ansi_cli), "77777777-7777-4777-8777-777777777777")
+        )
+
+        self._write_transcript(
+            [{"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "ok"}],
+            mtime_offset_sec=-30.0,
+        )
+        session_cfg = {
+            "slug": "r1-cr-guard",
+            "source_tool": "agy",
+            "source_session_id": self.conv_id,
+            "workspace_path": str(self.workspace),
+        }
+        rcfg_hl = ri.RemoteInputConfig.from_raw(
+            {"enabled": True, "delivery_mode": "headless", "agy_bin": str(fake_ansi_cli)}
+        )
+        busy_none, reason_none, _ = ri.is_session_busy(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_hl,
+            cli_root=self.cli_root,
+            ps_provider=lambda: [],
+            active_session_checker=lambda _b, _c: None,
+        )
+        self.assertTrue(busy_none)
+        self.assertEqual(reason_none, "active_check_unavailable")
+
+        # Pre-barrier flips False -> None => Fail-Closed `active_check_failed` without calling Popen
+        probe_calls = {"n": 0}
+        def _flip_to_none(_b: str, _c: str) -> bool | None:
+            probe_calls["n"] += 1
+            return False if probe_calls["n"] == 1 else None
+
+        tr_fc = FakeInputTransport()
+        tr_fc.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_eeeeeeeeeeeeeeeeeeeeeeee",
+                        "claimToken": "tok_eeeeeeeeeeeeeeee",
+                        "content": "must fail closed on None",
+                    },
+                },
+            )
+        )
+        exec_fc = ri.RemoteInputTurnExecutor(
+            state_dir=self.state_dir,
+            cli_root=self.cli_root,
+            ps_provider=lambda: [],
+            active_session_checker=_flip_to_none,
+            popen_factory=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Popen forbidden")),
+        )
+        res_fc = exec_fc.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_hl,
+            transport=tr_fc,
+            shutdown_event=threading.Event(),
+        )
+        self.assertEqual(res_fc["status"], "failed")
+        self.assertEqual(res_fc["reason"], "active_check_failed")
+
+        # 2) Bridge turn-boundary detection: early re-arm (PLANNER_RESPONSE w/ tool_calls + GENERIC bg receipt)
+        # MUST NOT prematurely settle after quiet_grace_sec; only final PLANNER_RESPONSE (no tool_calls) settles!
+        slug_b = "bridge-r1-boundary"
+        tf = self._write_transcript(
+            [{"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "ready"}],
+            mtime_offset_sec=-30.0,
+        )
+        b_session_cfg = {
+            "slug": slug_b,
+            "source_tool": "agy",
+            "source_session_id": self.conv_id,
+        }
+        b_cfg_path = self.root / "b-r1-cfg.json"
+        b_cfg_path.write_text(json.dumps({"sessions": [b_session_cfg]}), encoding="utf-8")
+        rcfg_b = ri.RemoteInputConfig.from_raw(
+            {
+                "enabled": True,
+                "delivery_mode": "bridge",
+                "quiet_grace_sec": 0.1,
+                "bridge_pickup_timeout_sec": 2.0,
+                "bridge_inject_timeout_sec": 3.0,
+            }
+        )
+        bdir = ri.bridge_session_dir(self.state_dir, slug_b, "agy", self.conv_id)
+        out_buf = io.StringIO()
+        final_step_written = threading.Event()
+        stage_observed: dict[str, bool] = {"mid_turn_busy": False}
+
+        def _early_rearm_sim() -> None:
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": self.conv_id}, clear=False):
+                ri.run_bridge_waiter(
+                    slug=slug_b,
+                    config_path=b_cfg_path,
+                    state_dir=self.state_dir,
+                    heartbeat_interval_sec=0.5,
+                    poll_interval_sec=0.05,
+                    stdout_stream=out_buf,
+                    max_wait_sec=5.0,
+                )
+            wakeup = out_buf.getvalue()
+            # Write SYSTEM_MESSAGE (step 1) + early re-arm tool call (step 2) + GENERIC bg receipt (step 3)
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 1, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": wakeup}) + "\n")
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "content": "",
+                            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 agy_session_sync.py bridge-wait"}}],
+                        }
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 3,
+                            "type": "GENERIC",
+                            "status": "RUNNING",
+                            "content": "Tool is running as a background task with task id: conv/task-7",
+                        }
+                    )
+                    + "\n"
+                )
+            old_t = time.time() - 5.0
+            os.utime(tf, (old_t, old_t))
+            # Mid-turn check: even after > quiet_grace_sec silence, bridge busy check MUST see turn_in_progress!
+            busy_mid, reason_mid, snap_mid = ri.is_session_busy(
+                session_cfg=b_session_cfg,
+                remote_cfg=rcfg_b,
+                cli_root=self.cli_root,
+                ps_provider=lambda: [],
+            )
+            stage_observed["mid_turn_busy"] = busy_mid and reason_mid == "turn_in_progress" and not ri.is_settled_turn_boundary(snap_mid)
+            # Pause 0.8s (> quiet_grace_sec) simulating slow model thinking before emitting final reply (step 4)
+            time.sleep(0.8)
+            final_step_written.set()
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 4,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "content": "最终回复完成。",
+                        }
+                    )
+                    + "\n"
+                )
+            old_t2 = time.time() - 5.0
+            os.utime(tf, (old_t2, old_t2))
+
+        t_early = threading.Thread(target=_early_rearm_sim, daemon=True)
+        t_early.start()
+        for _ in range(40):
+            rdy, _, _ = ri.check_bridge_waiter_ready(bdir, slug=slug_b, conv_id=self.conv_id)
+            if rdy:
+                break
+            time.sleep(0.05)
+
+        tr_b = FakeInputTransport()
+        tr_b.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_ffffffffffffffffffffffff",
+                        "claimToken": "tok_ffffffffffffffff",
+                        "content": "测试回合边界防提前收敛",
+                    },
+                },
+            )
+        )
+        exec_b = ri.RemoteInputTurnExecutor(state_dir=self.state_dir, cli_root=self.cli_root, ps_provider=lambda: [])
+        res_b = exec_b.poll_and_execute_once(
+            session_cfg=b_session_cfg,
+            remote_cfg=rcfg_b,
+            transport=tr_b,
+            shutdown_event=threading.Event(),
+        )
+        t_early.join(timeout=3.0)
+        self.assertTrue(stage_observed["mid_turn_busy"])
+        self.assertTrue(final_step_written.is_set(), "Stage 3 settled prematurely before final PLANNER_RESPONSE!")
+        self.assertEqual(res_b["status"], "completed")
+        self.assertEqual(res_b["dispatchedStepIndex"], 1)
+
+        # 3) Bridge token cache invalidation + _rawDigest change + corrupt tokens.json cache preservation + MultiSourceAdapter fallback state_dir
+        adapter = sync.AgyTranscriptAdapter(cli_root=self.cli_root, state_dir=self.state_dir, ps_provider=lambda: [])
+        # Temporarily move tokens.json aside to scan unpromoted first
+        tok_path = bdir / "tokens.json"
+        saved_tok_bytes = tok_path.read_bytes()
+        tok_path.unlink()
+        s_unpromoted = adapter.scan(
+            b_session_cfg,
+            corrupt_first_seen={},
+            ignored_corrupt_offsets=set(),
+            corrupt_grace_sec=30.0,
+            now_sec=time.time(),
+        )
+        self.assertEqual(s_unpromoted.raw_steps_by_index[1]["kind"], "system")
+        unpromoted_digest = s_unpromoted.raw_steps_by_index[1]["_rawDigest"]
+
+        # Restore tokens.json -> bridge_tokens_ver changes -> forces re-parse -> promotes to user & changes _rawDigest!
+        tok_path.write_bytes(saved_tok_bytes)
+        s_promoted = adapter.scan(
+            b_session_cfg,
+            corrupt_first_seen={},
+            ignored_corrupt_offsets=set(),
+            corrupt_grace_sec=30.0,
+            now_sec=time.time(),
+        )
+        self.assertEqual(s_promoted.raw_steps_by_index[1]["kind"], "user")
+        self.assertEqual(s_promoted.raw_steps_by_index[1]["contentMd"], "测试回合边界防提前收敛")
+        self.assertNotEqual(s_promoted.raw_steps_by_index[1]["_rawDigest"], unpromoted_digest)
+
+        # Transient corrupt tokens.json preserves previously cached tokens instead of demoting historical bubbles!
+        tok_path.write_text("{corrupt", encoding="utf-8")
+        s_preserved = adapter.scan(
+            b_session_cfg,
+            corrupt_first_seen={},
+            ignored_corrupt_offsets=set(),
+            corrupt_grace_sec=30.0,
+            now_sec=time.time(),
+        )
+        self.assertEqual(s_preserved.raw_steps_by_index[1]["kind"], "user")
 
 
 if __name__ == "__main__":

@@ -64,7 +64,7 @@ DEFAULT_BRIDGE_INJECT_TIMEOUT_SEC = 120.0
 DEFAULT_BRIDGE_SETTLE_FALLBACK_SEC = 45.0
 DEFAULT_BRIDGE_MAX_JOB_AGE_SEC = 600.0
 DEFAULT_ACTIVE_CHECK_CACHE_SEC = 5.0
-MAX_BRIDGE_TOKEN_HISTORY = 500
+MAX_BRIDGE_TOKEN_HISTORY = 100_000
 VALID_DELIVERY_MODES = frozenset({"headless", "bridge"})
 POST_RESULT_WAIT_SEC = 5.0
 TERMINAL_REPORT_BACKOFFS = (1.0, 2.0, 4.0)
@@ -77,8 +77,9 @@ BRIDGE_INPUT_ENVELOPE_RE = re.compile(
     r'<<<END_WJH_WEB_INPUT\s+id="\1"\s+token="\2">>>',
     re.DOTALL,
 )
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 AGY_CONV_LIST_LINE_RE = re.compile(
-    r"^\s*([0-9a-fA-F-]{8,64})\s+\S+(?:\s+\S+)?\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+(active|idle)\b"
+    r"^\s*([0-9a-fA-F-]{8,64})\s+\S+(?:\s+\S+)?\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(active|idle)\b"
 )
 
 STRIPPED_CHILD_ENV_KEYS = frozenset(
@@ -349,7 +350,7 @@ def _atomic_write_json_0600(path: Path, payload: Any) -> None:
         raise
 
 
-def load_bridge_tokens(bridge_dir: Path) -> dict[str, str]:
+def load_bridge_tokens(bridge_dir: Path, *, strict: bool = False) -> dict[str, str]:
     """Read verified `{input_id: 16-hex-token}` registry from `tokens.json` (read-only)."""
     tok_path = bridge_dir / "tokens.json"
     if not tok_path.is_file():
@@ -357,11 +358,17 @@ def load_bridge_tokens(bridge_dir: Path) -> dict[str, str]:
     try:
         raw = json.loads(tok_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        if strict:
+            raise
         return {}
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("tokens.json root is not a JSON object")
         return {}
     entries = raw.get("tokens")
     if not isinstance(entries, list):
+        if strict:
+            raise ValueError("tokens.json missing tokens list")
         return {}
     out: dict[str, str] = {}
     for item in entries:
@@ -437,12 +444,12 @@ def check_bridge_waiter_ready(
     if not lock_path.is_file() or not meta_path.is_file():
         return False, "bridge_waiter_missing", None
 
-    # Non-blocking flock probe: kernel holds lock iff the waiter process is live and non-zombie.
+    # Non-blocking shared flock probe: only an active waiter holding LOCK_EX triggers BlockingIOError.
     fd = -1
     try:
         fd = os.open(str(lock_path), os.O_RDONLY)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             lock_held = True
         else:
@@ -495,11 +502,10 @@ def format_bridge_wakeup_payload(
         "[网页远程输入操作指引]\n"
         "1. 上方 <<<WJH_WEB_INPUT>>> 区块内是站主或授权协作者刚刚在个人站网页端直接发送给本会话的真实用户输入，"
         "请像对待本机用户输入一样直接理解并执行/回复。\n"
-        "2. 为确保能持续接收下一条网页端消息，请先立即调用 `run_command`"
+        "2. 请先完成本轮指令所需的思考与工具调用；在准备输出最终回复收尾之前，再调用 `run_command`"
         "（`WaitMsBeforeAsync=500`，`IsDaemon=false`，不要设置 `NotificationTimeoutSeconds`）"
-        "重新在后台挂载监听脚本：\n"
+        "重新在后台挂载监听脚本，随后直接输出最终回复以继续接收下一条网页端消息：\n"
         f"   {rearm_command}\n"
-        "   随后即可在本轮直接处理并回复上方用户指令。\n"
     )
 
 
@@ -578,9 +584,16 @@ def run_bridge_waiter(
         os.fchmod(lock_fd, 0o600)
     except OSError:
         pass
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    acquired = False
+    for attempt in range(5):
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+            break
+        except BlockingIOError:
+            if attempt < 4:
+                sleep_fn(0.02)
+    if not acquired:
         os.close(lock_fd)
         print(
             f"[WJH_BRIDGE_ALREADY_ARMED] slug={valid_slug} 当前会话已存在运行中的网页输入桥接监听，无需重复启动。",
@@ -759,13 +772,17 @@ def check_conversation_active_via_cli(
         return None
     if proc.returncode != 0:
         return None
-    output = proc.stdout or ""
+    output = ANSI_ESCAPE_RE.sub("", proc.stdout or "")
     if "Saved conversations:" not in output and "STATUS" not in output:
         return None
+    conv_token_re = re.compile(rf"(?:^|\s){re.escape(conv_id)}(?:\s|$)")
     for line in output.splitlines():
         m = AGY_CONV_LIST_LINE_RE.match(line)
         if m and m.group(1) == conv_id:
             return m.group(2) == "active"
+        if conv_token_re.search(line):
+            # Target conversation appeared in output, but format didn't match -> Fail-Closed (unknown)
+            return None
     return False
 
 
@@ -826,6 +843,25 @@ class TranscriptActivitySnapshot:
     max_native_step_index: int
     has_open_running_step: bool
     bg_cmd_candidates: tuple[str, ...]
+    last_step_type: str = ""
+    last_step_status: str = ""
+    last_step_has_tool_calls: bool = False
+
+
+def is_settled_turn_boundary(snap: TranscriptActivitySnapshot) -> bool:
+    """Return True iff the transcript's highest step represents a completed turn boundary."""
+    if not snap.exists or snap.max_native_step_index < 0:
+        return True
+    if snap.has_open_running_step:
+        return False
+    if snap.last_step_type == "PLANNER_RESPONSE":
+        return (
+            snap.last_step_status not in RUNNING_STEP_STATUSES
+            and not snap.last_step_has_tool_calls
+        )
+    if snap.last_step_type == "ERROR_MESSAGE":
+        return True
+    return False
 
 
 @dataclass
@@ -838,6 +874,9 @@ class _TranscriptActivityCache:
     max_idx: int
     open_running_indices: set[int]
     bg_cmds: list[str]
+    last_step_type: str = ""
+    last_step_status: str = ""
+    last_step_has_tool_calls: bool = False
 
 
 class IncrementalTranscriptActivityReader:
@@ -891,6 +930,9 @@ class IncrementalTranscriptActivityReader:
                 max_native_step_index=cached.max_idx,
                 has_open_running_step=bool(cached.open_running_indices),
                 bg_cmd_candidates=tuple(cached.bg_cmds[-20:]),
+                last_step_type=cached.last_step_type,
+                last_step_status=cached.last_step_status,
+                last_step_has_tool_calls=cached.last_step_has_tool_calls,
             )
 
         try:
@@ -914,12 +956,18 @@ class IncrementalTranscriptActivityReader:
                     max_idx = cached.max_idx
                     bg_cmds = list(cached.bg_cmds)
                     tail_guard = cached.tail_guard
+                    last_step_type = cached.last_step_type
+                    last_step_status = cached.last_step_status
+                    last_step_has_tool_calls = cached.last_step_has_tool_calls
                     fh.seek(cached.offset)
                 else:
                     open_running = set()
                     max_idx = -1
                     bg_cmds = []
                     tail_guard = b""
+                    last_step_type = ""
+                    last_step_status = ""
+                    last_step_has_tool_calls = False
                     fh.seek(0)
 
                 offset = fh.tell()
@@ -942,8 +990,12 @@ class IncrementalTranscriptActivityReader:
                     raw_idx = obj.get("step_index")
                     if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 0:
                         continue
-                    if raw_idx > max_idx:
+                    if raw_idx >= max_idx:
                         max_idx = raw_idx
+                        last_step_type = str(obj.get("type") or "").strip()
+                        last_step_status = str(obj.get("status") or obj.get("state") or "").strip()
+                        tcs = obj.get("tool_calls")
+                        last_step_has_tool_calls = isinstance(tcs, list) and len(tcs) > 0
                     if self._is_active_non_bg_running(obj):
                         open_running.add(raw_idx)
                     else:
@@ -977,6 +1029,9 @@ class IncrementalTranscriptActivityReader:
             max_idx=max_idx,
             open_running_indices=open_running,
             bg_cmds=bg_cmds[-20:],
+            last_step_type=last_step_type,
+            last_step_status=last_step_status,
+            last_step_has_tool_calls=last_step_has_tool_calls,
         )
         return TranscriptActivitySnapshot(
             exists=True,
@@ -984,6 +1039,9 @@ class IncrementalTranscriptActivityReader:
             max_native_step_index=max_idx,
             has_open_running_step=bool(open_running),
             bg_cmd_candidates=tuple(bg_cmds[-20:]),
+            last_step_type=last_step_type,
+            last_step_status=last_step_status,
+            last_step_has_tool_calls=last_step_has_tool_calls,
         )
 
 
@@ -1074,6 +1132,7 @@ def is_session_busy(
     )
 
     # Layer 0 (headless split-brain guard): refuse headless launch when conversation is active in agy --hub / TUI
+    # or when `agy conversations list` fails/cannot be parsed for an existing executable (Fail-Closed).
     if remote_cfg.delivery_mode == "headless" and conv_id:
         if active_session_checker is not None:
             ext_active = active_session_checker(remote_cfg.agy_bin, conv_id)
@@ -1081,6 +1140,8 @@ def is_session_busy(
             ext_active = check_conversation_active_via_cli(remote_cfg.agy_bin, conv_id)
         if ext_active is True:
             return True, "conversation_active_externally", activity
+        if ext_active is None and resolve_executable_bin(remote_cfg.agy_bin) is not None:
+            return True, "active_check_unavailable", activity
 
     # Layer 1: Optional loopback ConversationService RPC
     if remote_cfg.hub_url and conv_id:
@@ -1100,72 +1161,85 @@ def is_session_busy(
         if rpc_busy is True:
             return True, "rpc_running", activity
 
-    # Layer 2: Non-zombie `ps` process table matching (headless mode only; in bridge mode the
-    # bound interactive `agy` / `agy --hub` process IS the live host owning `bridge-wait`).
+    # Layer 2: Non-zombie `ps` process table matching (`ps_bound_process` applies to headless mode only;
+    # in bridge mode the bound interactive `agy` / `agy --hub` process IS the live host, while we still
+    # inspect non-`bridge-wait` child fingerprints and interactive agy presence).
     has_unbound_interactive_agy = False
-    if remote_cfg.delivery_mode == "headless":
-        ps_rows = ps_provider()
-        self_pid = os.getpid()
-        conv_boundary_re = (
-            re.compile(rf"(?:^|\s)--(?:conversation|resume)(?:=|\s+){re.escape(conv_id)}(?:\s|$)")
-            if conv_id
-            else None
-        )
-        allowed_bins = {"agy"}
-        if remote_cfg.agy_bin:
-            custom_name = Path(remote_cfg.agy_bin).name
-            if custom_name:
-                allowed_bins.add(custom_name)
-        ignored_inspect_bins = frozenset({"ps", "grep", "egrep", "fgrep", "rg", "pgrep"})
-        children_by_ppid: dict[int, list[str]] = {}
-        live_agy_rows: list[tuple[int, str]] = []
-        for pid, ppid, stat, _etime, cmd in ps_rows:
-            if pid == self_pid or "Z" in (stat or "").upper():
-                continue
-            children_by_ppid.setdefault(ppid, []).append(cmd)
-            tokens = cmd.split()
-            if not tokens:
-                continue
-            exe_base = tokens[0].rsplit("/", 1)[-1]
-            if (
-                conv_boundary_re is not None
-                and exe_base not in ignored_inspect_bins
-                and conv_boundary_re.search(cmd)
-            ):
-                return True, "ps_bound_process", activity
-            if exe_base not in allowed_bins:
-                continue
-            live_agy_rows.append((pid, cmd))
+    ps_rows = ps_provider()
+    self_pid = os.getpid()
+    conv_boundary_re = (
+        re.compile(rf"(?:^|\s)--(?:conversation|resume)(?:=|\s+){re.escape(conv_id)}(?:\s|$)")
+        if conv_id
+        else None
+    )
+    allowed_bins = {"agy"}
+    if remote_cfg.agy_bin:
+        custom_name = Path(remote_cfg.agy_bin).name
+        if custom_name:
+            allowed_bins.add(custom_name)
+    ignored_inspect_bins = frozenset({"ps", "grep", "egrep", "fgrep", "rg", "pgrep"})
+    children_by_ppid: dict[int, list[str]] = {}
+    live_agy_rows: list[tuple[int, str]] = []
+    for pid, ppid, stat, _etime, cmd in ps_rows:
+        if pid == self_pid or "Z" in (stat or "").upper():
+            continue
+        children_by_ppid.setdefault(ppid, []).append(cmd)
+        tokens = cmd.split()
+        if not tokens:
+            continue
+        exe_base = tokens[0].rsplit("/", 1)[-1]
+        if (
+            remote_cfg.delivery_mode == "headless"
+            and conv_boundary_re is not None
+            and exe_base not in ignored_inspect_bins
+            and conv_boundary_re.search(cmd)
+        ):
+            return True, "ps_bound_process", activity
+        if exe_base not in allowed_bins:
+            continue
+        live_agy_rows.append((pid, cmd))
 
-        snippets = _extract_candidate_snippets(activity.bg_cmd_candidates)
-        for pid, cmd in live_agy_rows:
-            tokens = cmd.split()
-            if "--hub" in tokens:
-                continue
-            explicit_ids = EXPLICIT_CONV_ID_RE.findall(cmd)
-            if explicit_ids and conv_id not in explicit_ids:
-                continue
-            if not explicit_ids and not any(t == "--prompt" or t.startswith("--prompt=") or t == "-p" for t in tokens):
-                has_unbound_interactive_agy = True
-            if snippets:
-                for ccmd in children_by_ppid.get(pid, ()):
-                    if "bridge-wait" in ccmd:
-                        continue
-                    normalized_ccmd = ccmd.replace("\\012", "\n")
-                    for snip in snippets:
-                        if snip in normalized_ccmd:
-                            return True, "ps_child_fingerprint", activity
+    snippets = _extract_candidate_snippets(activity.bg_cmd_candidates)
+    for pid, cmd in live_agy_rows:
+        tokens = cmd.split()
+        if "--hub" in tokens:
+            continue
+        explicit_ids = EXPLICIT_CONV_ID_RE.findall(cmd)
+        if explicit_ids and conv_id not in explicit_ids:
+            continue
+        is_headless_prompt = any(
+            t == "--prompt" or t.startswith("--prompt=") or t == "-p" for t in tokens
+        )
+        if not is_headless_prompt and (
+            not explicit_ids or remote_cfg.delivery_mode == "bridge"
+        ):
+            has_unbound_interactive_agy = True
+        if snippets:
+            for ccmd in children_by_ppid.get(pid, ()):
+                if "bridge-wait" in ccmd:
+                    continue
+                normalized_ccmd = ccmd.replace("\\012", "\n")
+                for snip in snippets:
+                    if snip in normalized_ccmd:
+                        return True, "ps_child_fingerprint", activity
 
     # Layer 3: Recent transcript write within quiet_grace_sec
     if activity.exists and (now - activity.file_mtime) < remote_cfg.quiet_grace_sec:
         return True, "transcript_recent_write", activity
 
-    # Layer 4: Open running step with unbound interactive agy or within orphan grace window
+    # Layer 4: Open running step (or unsettled bridge turn boundary) within orphan grace or interactive agy
     if activity.has_open_running_step:
         if has_unbound_interactive_agy:
             return True, "open_step_with_interactive_agy", activity
         if activity.exists and (now - activity.file_mtime) < remote_cfg.orphan_running_grace_sec:
             return True, "open_step_within_orphan_grace", activity
+    if (
+        remote_cfg.delivery_mode == "bridge"
+        and activity.exists
+        and not is_settled_turn_boundary(activity)
+        and (now - activity.file_mtime) < remote_cfg.orphan_running_grace_sec
+    ):
+        return True, "turn_in_progress", activity
 
     return False, "idle", activity
 
@@ -1362,16 +1436,17 @@ class RemoteInputTurnExecutor:
         cache_sec: float,
         force_refresh: bool = False,
     ) -> bool | None:
-        key = (agy_bin, conv_id)
+        normalized_bin = resolve_executable_bin(agy_bin) or agy_bin
+        key = (normalized_bin, conv_id)
         now_m = self.monotonic_fn()
         if not force_refresh and cache_sec > 0:
             cached = self._active_cache.get(key)
             if cached is not None and (now_m - cached[0]) < cache_sec:
                 return cached[1]
         if self.active_session_checker is not None:
-            res = self.active_session_checker(agy_bin, conv_id)
+            res = self.active_session_checker(normalized_bin, conv_id)
         else:
-            res = check_conversation_active_via_cli(agy_bin, conv_id)
+            res = check_conversation_active_via_cli(normalized_bin, conv_id)
         self._active_cache[key] = (now_m, res)
         return res
 
@@ -1634,16 +1709,24 @@ class RemoteInputTurnExecutor:
                     )
                     return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "workspace_missing"}
 
-                # Uncached split-brain re-check right before crossing the irreversible launch barrier
-                if (
-                    self._check_external_active(
-                        resolved_bin,
-                        source_session_id,
-                        cache_sec=0.0,
-                        force_refresh=True,
+                # Uncached Fail-Closed split-brain re-check right before crossing the irreversible launch barrier
+                ext_active_now = self._check_external_active(
+                    resolved_bin,
+                    source_session_id,
+                    cache_sec=0.0,
+                    force_refresh=True,
+                )
+                if ext_active_now is not False:
+                    err_code = (
+                        "session_active_externally"
+                        if ext_active_now is True
+                        else "active_check_failed"
                     )
-                    is True
-                ):
+                    err_msg = (
+                        "目标会话正在本机其他窗口（如 agy --hub）中运行，为避免步骤覆盖已阻止并发无头投递。"
+                        if ext_active_now is True
+                        else "无法确认目标会话的活跃状态，为避免并发写入已中止投递，请稍后重试。"
+                    )
                     self._report_terminal_with_retries(
                         transport=transport,
                         session_cfg=normalized_cfg,
@@ -1652,14 +1735,14 @@ class RemoteInputTurnExecutor:
                         status="failed",
                         lease_seconds=remote_cfg.lease_seconds,
                         shutdown_event=shutdown_event,
-                        error_code="session_active_externally",
-                        error_message="目标会话正在本机其他窗口（如 agy --hub）中运行，为避免步骤覆盖已阻止并发无头投递。",
+                        error_code=err_code,
+                        error_message=err_msg,
                     )
                     return {
                         "status": "failed",
                         "slug": slug,
                         "inputId": input_id,
-                        "reason": "session_active_externally",
+                        "reason": err_code,
                     }
 
             # Abort BEFORE crossing the irreversible `claimed -> running` barrier if daemon is shutting down;
@@ -1772,11 +1855,15 @@ class RemoteInputTurnExecutor:
 
         transcript_path = resolve_primary_transcript_file(session_cfg, self.cli_root)
         transcript_offset_before = 0
+        transcript_ino_before = 0
         if transcript_path is not None and transcript_path.is_file():
             try:
-                transcript_offset_before = max(0, int(transcript_path.stat().st_size) - 4096)
+                st_before = transcript_path.stat()
+                transcript_ino_before = int(st_before.st_ino)
+                transcript_offset_before = max(0, int(st_before.st_size) - 4096)
             except OSError:
                 transcript_offset_before = 0
+                transcript_ino_before = 0
 
         # Persist token BEFORE dropping inbox job so `agy_session_sync.py` always verifies it on first scan
         try:
@@ -1811,6 +1898,7 @@ class RemoteInputTurnExecutor:
         next_hb_mono = start_mono + remote_cfg.heartbeat_interval_sec
         picked_up = False
         picked_mono = 0.0
+        last_host_activity_mono = 0.0
         native_idx: int | None = None
         remote_idx: int | None = None
         inject_seen_mono = 0.0
@@ -1895,12 +1983,14 @@ class RemoteInputTurnExecutor:
                 if picked_file.is_file() or not inbox_file.is_file():
                     picked_up = True
                     picked_mono = now_m
+                    last_host_activity_mono = now_m
                 elif now_m >= pickup_deadline:
                     try:
                         inbox_file.unlink()
                     except FileNotFoundError:
                         picked_up = True
                         picked_mono = now_m
+                        last_host_activity_mono = now_m
                     except OSError:
                         pass
                     if not picked_up:
@@ -1936,15 +2026,25 @@ class RemoteInputTurnExecutor:
                     min_step_index=0,
                     start_offset=transcript_offset_before,
                 )
-                if found_idx is None and transcript_offset_before > 0:
-                    # Fallback full scan if file was rotated/truncated
-                    found_idx = _scan_transcript_for_bridge_step(
-                        transcript_path,
-                        input_id=input_id,
-                        bridge_token=bridge_token,
-                        min_step_index=0,
-                        start_offset=0,
-                    )
+                if found_idx is None and transcript_path is not None and transcript_offset_before > 0:
+                    # Only fall back to full scan if transcript file rotated (inode changed) or truncated
+                    try:
+                        st_cur = transcript_path.stat()
+                        if (
+                            int(st_cur.st_ino) != transcript_ino_before
+                            or int(st_cur.st_size) < transcript_offset_before
+                        ):
+                            transcript_ino_before = int(st_cur.st_ino)
+                            transcript_offset_before = 0
+                            found_idx = _scan_transcript_for_bridge_step(
+                                transcript_path,
+                                input_id=input_id,
+                                bridge_token=bridge_token,
+                                min_step_index=0,
+                                start_offset=0,
+                            )
+                    except OSError:
+                        pass
                 if found_idx is not None:
                     native_idx = found_idx
                     inject_seen_mono = now_m
@@ -1953,44 +2053,66 @@ class RemoteInputTurnExecutor:
                         remote_idx = mapped
                         if _maybe_send_running_hb(force=True) == "lease_lost":
                             return {"status": "lease_lost", "slug": slug, "inputId": input_id}
-                elif (now_m - picked_mono) >= remote_cfg.bridge_inject_timeout_sec:
-                    picked_file.unlink(missing_ok=True)
-                    self._report_terminal_with_retries(
-                        transport=transport,
-                        session_cfg=session_cfg,
-                        input_id=input_id,
-                        claim_token=claim_token,
-                        status="failed",
-                        lease_seconds=remote_cfg.lease_seconds,
-                        shutdown_event=shutdown_event,
-                        error_code="bridge_inject_timeout",
-                        error_message="桥接脚本已接单但超时未在主会话日志中检测到投递记录，请检查主会话状态。",
-                    )
-                    return {
-                        "status": "failed",
-                        "slug": slug,
-                        "inputId": input_id,
-                        "reason": "bridge_inject_timeout",
-                    }
                 else:
+                    # While host session is actively mid-turn, extend post-pickup inject window up to turn_timeout_sec
+                    with self._activity_lock:
+                        host_act = self.activity_reader.read(transcript_path)
+                    now_wall_s2 = self.now_fn()
+                    host_active_now = host_act.exists and (
+                        host_act.has_open_running_step
+                        or not is_settled_turn_boundary(host_act)
+                        or (now_wall_s2 - host_act.file_mtime) < remote_cfg.quiet_grace_sec
+                    )
+                    if host_active_now:
+                        last_host_activity_mono = now_m
+                    if (
+                        (now_m - last_host_activity_mono) >= remote_cfg.bridge_inject_timeout_sec
+                        or (now_m - start_mono) >= remote_cfg.turn_timeout_sec
+                    ):
+                        picked_file.unlink(missing_ok=True)
+                        self._report_terminal_with_retries(
+                            transport=transport,
+                            session_cfg=session_cfg,
+                            input_id=input_id,
+                            claim_token=claim_token,
+                            status="failed",
+                            lease_seconds=remote_cfg.lease_seconds,
+                            shutdown_event=shutdown_event,
+                            error_code="bridge_inject_timeout",
+                            error_message="桥接脚本已接单但超时未在主会话日志中检测到投递记录，请检查主会话状态。",
+                        )
+                        return {
+                            "status": "failed",
+                            "slug": slug,
+                            "inputId": input_id,
+                            "reason": "bridge_inject_timeout",
+                        }
                     self._wait(0.5, shutdown_event)
                     continue
 
-            # Stage 3: Wait for live turn in `agy --hub` to settle (NEVER kill agy --hub!)
+            # Stage 3: Wait for live turn in `agy --hub` to settle at a real turn boundary (NEVER kill agy --hub!)
             with self._activity_lock:
                 act = self.activity_reader.read(transcript_path)
             now_wall = self.now_fn()
-            turn_progressed = act.max_native_step_index > native_idx or (
-                (now_m - inject_seen_mono) >= DEFAULT_BRIDGE_SETTLE_FALLBACK_SEC
-            )
             turn_quiet = (
                 act.exists
                 and not act.has_open_running_step
                 and (now_wall - act.file_mtime) >= remote_cfg.quiet_grace_sec
             )
+            converged_turn = (
+                act.max_native_step_index > native_idx
+                and is_settled_turn_boundary(act)
+                and turn_quiet
+            )
+            silent_fallback = (
+                act.exists
+                and not act.has_open_running_step
+                and (now_wall - act.file_mtime) >= DEFAULT_BRIDGE_SETTLE_FALLBACK_SEC
+                and (now_m - inject_seen_mono) >= DEFAULT_BRIDGE_SETTLE_FALLBACK_SEC
+            )
             timed_out = (now_m - start_mono) >= remote_cfg.turn_timeout_sec
 
-            if (turn_progressed and turn_quiet) or timed_out:
+            if converged_turn or silent_fallback or timed_out:
                 if remote_idx is None:
                     remote_idx = map_native_to_remote_step_index(session_cfg, native_idx)
                     if remote_idx is None and session_cfg.get("sources") and remote_cfg.slot_poll_timeout_sec > 0:
