@@ -87,6 +87,13 @@ test("startCreationDistServer 对 .m4a 返回 audio/mp4 与 HTTP 206 Range 切�
         `${srv.origin}/api/notes/creation-a-little-room-for-you/comments/`,
       );
       assert.equal(lrCommentsRes.status, 200);
+      assert.match(
+        lrCommentsRes.headers.get("content-type") ?? "",
+        /application\/json/,
+      );
+      const lrCommentsJson = await lrCommentsRes.json();
+      assert.deepEqual(lrCommentsJson.items, []);
+      assert.equal(lrCommentsJson.repliesEnabled, true);
 
       const rangeRes = await fetch(`${srv.origin}/sample.v1.m4a`, {
         headers: { Range: "bytes=4-11" },

@@ -184,6 +184,7 @@ describe("CreationWork 音乐创作历程详情页", () => {
     expect(
       screen.getByRole("heading", { level: 2, name: "听感记录与创作历程" }),
     ).toBeInTheDocument();
+    expect(screen.queryByText(/试听对比/)).toBeNull();
     expect(screen.getByRole("link", { name: /网易云音乐/ })).toHaveAttribute(
       "href",
       "https://music.163.com/song?id=3680239830",
