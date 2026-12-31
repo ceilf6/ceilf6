@@ -37,6 +37,8 @@ STATIC_WHITELIST_PATHS: frozenset[str] = frozenset(
         "/",
         "/awards",
         "/awards/viewer",
+        "/albums",
+        "/albums/viewer",
         "/blog",
         "/vlog",
         "/workshop",

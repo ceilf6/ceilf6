@@ -85,6 +85,13 @@ const NAV_ITEMS: readonly NavItem[] = [
       pathname === "/awards" || pathname.startsWith("/awards/"),
   },
   {
+    label: "光影图册",
+    shortLabel: "图册",
+    to: "/albums",
+    matches: (pathname) =>
+      pathname === "/albums" || pathname.startsWith("/albums/"),
+  },
+  {
     label: "数字工坊",
     shortLabel: "工坊",
     to: "/workshop",

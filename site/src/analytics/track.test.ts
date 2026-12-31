@@ -270,6 +270,8 @@ describe("analytics/track", () => {
       "/",
       "/awards",
       "/awards/viewer",
+      "/albums",
+      "/albums/viewer",
       "/blog",
       "/vlog",
       "/workshop",

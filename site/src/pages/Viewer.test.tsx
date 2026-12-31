@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { BrowserRouter, MemoryRouter, Route, Routes, useLocation } from "react-router";
+import { albums } from "../data/albums";
 import { awards } from "../data/awards";
 import { WaterfallGallery } from "../components/WaterfallGallery";
 import Viewer from "./Viewer";
@@ -180,6 +181,36 @@ describe("Viewer", () => {
     fireEvent.click(screen.getByAltText(awards[0].alt));
     expect(screen.getByTestId("home-probe")).toBeInTheDocument();
     unmount();
+  });
+
+  it("collection='albums' 查看光影图册：标题、原件链接、单图隐藏翻页且关闭回到 /albums", () => {
+    render(
+      <MemoryRouter initialEntries={[{ pathname: "/albums/viewer", search: "?img=0", state: { from: "/albums" } }]}>
+        <Routes>
+          <Route path="/albums/viewer" element={<Viewer collection="albums" />} />
+          <Route path="/albums" element={<div data-testid="albums-probe" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(document.title).toBe(`王景宏 · 光影图册 · ${albums[0].alt}`);
+    const img = screen.getByAltText(albums[0].alt);
+    expect(img).toHaveAttribute("src", albums[0].display);
+    if (albums.length === 1) {
+      expect(screen.queryByTitle("上一张 (←)")).toBeNull();
+      expect(screen.queryByTitle("下一张 (→)")).toBeNull();
+    }
+
+    fireEvent.load(img);
+    const link = screen.getByText("查看原件").closest("a");
+    expect(link).toHaveAttribute("href", albums[0].src);
+
+    // 单图下按左右键不应重进 loading 态
+    fireEvent.keyDown(document, { key: "ArrowRight" });
+    expect(screen.getByText("查看原件")).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByTestId("albums-probe")).toBeInTheDocument();
   });
 });
 
