@@ -12,6 +12,10 @@ const gitWrappedCss = readFileSync(
   resolve(process.cwd(), "src/pages/GitWrapped.css"),
   "utf8",
 );
+const workshopShellCss = readFileSync(
+  resolve(process.cwd(), "src/components/workshop/WorkshopPageShell.css"),
+  "utf8",
+);
 
 const MOCK_SUMMARY: GitWrappedSummary = {
   user: {
@@ -72,7 +76,7 @@ describe("GitWrapped 页面", () => {
     vi.restoreAllMocks();
   });
 
-  it("渲染简洁标题且不出现朋友圈等限定用语，并校验空值与非法 GitHub ID", async () => {
+  it("复用共享工坊壳层、渲染简洁标题且不出现朋友圈等限定用语，并校验空值与非法 GitHub ID", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     renderPage();
 
@@ -80,6 +84,9 @@ describe("GitWrapped 页面", () => {
     expect(
       screen.getByRole("heading", { level: 1, name: "GitHub 年度总结" }),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "← 返回数字工坊" }),
+    ).toHaveClass("workshop-subpage-back-link");
     expect(document.body.textContent).not.toContain("朋友圈");
 
     fireEvent.click(screen.getByRole("button", { name: "生成 4 张图片" }));
@@ -148,33 +155,75 @@ describe("GitWrapped 页面", () => {
     });
     expect(createUrlSpy).toHaveBeenCalledTimes(1);
     expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(await screen.findByTestId("site-toast")).toHaveTextContent("已下载 瑞士极简 PNG");
   });
 
-  it("上游返回 404 时展示清晰内联错误提示", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({ code: "user_not_found", message: "未找到 GitHub 用户 @ghostx。" }),
-        { status: 404, headers: { "Content-Type": "application/json" } },
-      ),
-    );
+  it("上游返回 404 时仅展示内联错误横幅且不重复弹出错误 Toast，且新查询失败会清理旧用户结果", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(MOCK_SUMMARY), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ code: "user_not_found", message: "未找到 GitHub 用户 @ghostx。" }),
+          { status: 404, headers: { "Content-Type": "application/json" } },
+        ),
+      );
 
     renderPage();
+    fireEvent.change(screen.getByLabelText("GitHub ID"), {
+      target: { value: "ceilf6" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "生成 4 张图片" }));
+    expect(await screen.findByTestId("gitwrapped-results")).toBeInTheDocument();
+
+    // 再查一个不存在的用户 B：应立刻清理旧海报并仅展示内联错误横幅（无 Toast 重复播报）
     fireEvent.change(screen.getByLabelText("GitHub ID"), {
       target: { value: "ghostx" },
     });
     fireEvent.click(screen.getByRole("button", { name: "生成 4 张图片" }));
 
-    await waitFor(() => {
-      expect(
-        screen.getAllByText("未找到 GitHub 用户 @ghostx。").length,
-      ).toBeGreaterThan(0);
-    });
+    const errBanner = await screen.findByTestId("gitwrapped-error-banner");
+    expect(errBanner).toHaveAttribute("role", "alert");
+    expect(errBanner).toHaveTextContent("未找到 GitHub 用户 @ghostx。");
     expect(screen.queryByTestId("gitwrapped-results")).toBeNull();
+    expect(screen.queryByTestId("site-toast")).toBeNull();
   });
 
-  it("GitWrapped.css 全部颜色复用 tokens.css 令牌，不含裸色字面量", () => {
-    expect(gitWrappedCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(gitWrappedCss).not.toMatch(/\brgba?\(\s*\d+/i);
-    expect(gitWrappedCss).not.toMatch(/\bhsla?\(\s*\d+/i);
+  it("后端 503 service_unavailable 渲染内联语义黄维护横幅（role=status），不弹自动消失的错误 Toast", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: "service_unavailable",
+          message: "GitHub 年度总结服务维护中，请稍后再试。",
+        }),
+        { status: 503, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    renderPage();
+    fireEvent.change(screen.getByLabelText("GitHub ID"), {
+      target: { value: "ceilf6" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "生成 4 张图片" }));
+
+    const warnBanner = await screen.findByTestId("gitwrapped-maintenance-banner");
+    expect(warnBanner).toHaveAttribute("role", "status");
+    expect(warnBanner).toHaveTextContent("GitHub 年度总结服务维护中，请稍后再试。");
+    expect(screen.queryByTestId("gitwrapped-error-banner")).toBeNull();
+    expect(screen.queryByTestId("site-toast")).toBeNull();
+  });
+
+  it("GitWrapped.css 与 WorkshopPageShell.css 全部颜色复用 tokens.css 令牌，不含裸色字面量", () => {
+    for (const css of [gitWrappedCss, workshopShellCss]) {
+      expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+      expect(css).not.toMatch(/\brgba?\(\s*\d+/i);
+      expect(css).not.toMatch(/\bhsla?\(\s*\d+/i);
+    }
+    expect(gitWrappedCss).toContain("var(--status-warn-bg)");
+    expect(gitWrappedCss).toContain("var(--status-warn-border)");
   });
 });

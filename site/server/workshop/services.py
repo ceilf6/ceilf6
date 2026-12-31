@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import logging
 import re
+import time
 from datetime import date
 from typing import Any
 from urllib import error as urlerror
@@ -24,17 +26,23 @@ GITHUB_USERNAME_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$"
 )
 MIN_WRAPPED_YEAR = 2008
-USER_AGENT = "wangjinghong-git-wrapped/1.0 (+https://www.wangjinghong.com/workshop/git-wrapped)"
+USER_AGENT = (
+    "wangjinghong-git-wrapped/1.0 "
+    "(+https://www.wangjinghong.com/workshop/git-wrapped)"
+)
 
 GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
 GITHUB_REST_ORIGIN = "https://api.github.com"
 ALLOWED_AVATAR_HOSTS = frozenset({"avatars.githubusercontent.com", "github.com"})
 MAX_AVATAR_BYTES = 2 * 1024 * 1024
+MAX_AVATAR_DIMENSION = 4096
 AVATAR_TARGET_SIZE = 160
 
+TOTAL_UPSTREAM_BUDGET_SEC = 14.0
 CACHE_TTL_SUCCESS = 1800  # 30 minutes
+CACHE_TTL_DEGRADED = 60  # 1 minute when optional calendar HTML degraded
 CACHE_TTL_NOT_FOUND = 300  # 5 minutes
-CACHE_VERSION = "v1"
+CACHE_VERSION = "v2"
 
 HIGHLIGHT_ACHIEVEMENT_ORDER = (
     "Pull Shark",
@@ -175,6 +183,30 @@ def validate_year(raw: str | None) -> int:
     return year
 
 
+def _remaining_timeout(deadline: float | None, step_cap: float) -> float:
+    if deadline is None:
+        return step_cap
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.15:
+        raise GitWrappedError(
+            "upstream_unavailable",
+            "连接 GitHub 服务超时，请稍后重试。",
+            status=502,
+        )
+    return min(step_cap, remaining)
+
+
+def _decode_json(raw_bytes: bytes) -> Any:
+    try:
+        return json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise GitWrappedError(
+            "upstream_error",
+            "GitHub 上游返回格式异常，请稍后重试。",
+            status=502,
+        ) from exc
+
+
 def _http_request(
     url: str,
     *,
@@ -206,7 +238,9 @@ def _http_request(
             err_body = exc.read(65536)
         except Exception:
             pass
-        resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        resp_headers = (
+            {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        )
         return exc.code, err_body, resp_headers
     except (urlerror.URLError, TimeoutError, OSError) as exc:
         raise GitWrappedError(
@@ -246,7 +280,6 @@ def compute_rank(
     ) / 12.0
     percentile = max(0.1, min(99.0, (1.0 - score) * 100.0))
 
-    # Align ultra-high activity tier (`>= 10,000` annual contributions or <= 1.25% weighted CDF) with Rank S
     if percentile <= 1.25 or total_contributions >= 10000:
         grade = "S"
     elif percentile <= 12.5:
@@ -278,15 +311,19 @@ def compute_rank(
     return grade, top_label
 
 
-def sanitize_avatar_to_data_url(avatar_url: str | None) -> str | None:
+def sanitize_avatar_to_data_url(
+    avatar_url: str | None, *, deadline: float | None = None
+) -> str | None:
     """Fetch allowed GitHub avatar host and re-encode cleanly to square PNG data URL."""
     if not avatar_url or not isinstance(avatar_url, str):
         return None
     parsed = urlparse.urlparse(avatar_url)
-    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_AVATAR_HOSTS:
+    if (
+        parsed.scheme != "https"
+        or (parsed.hostname or "").lower() not in ALLOWED_AVATAR_HOSTS
+    ):
         return None
 
-    # Request compact size from GitHub avatar CDN when applicable
     fetch_url = avatar_url
     if (parsed.hostname or "").lower() == "avatars.githubusercontent.com":
         query = urlparse.parse_qs(parsed.query)
@@ -296,8 +333,9 @@ def sanitize_avatar_to_data_url(avatar_url: str | None) -> str | None:
         )
 
     try:
+        timeout = _remaining_timeout(deadline, 4.0)
         status, raw_bytes, _ = _http_request(
-            fetch_url, timeout=4.0, max_bytes=MAX_AVATAR_BYTES
+            fetch_url, timeout=timeout, max_bytes=MAX_AVATAR_BYTES
         )
     except GitWrappedError:
         return None
@@ -306,6 +344,14 @@ def sanitize_avatar_to_data_url(avatar_url: str | None) -> str | None:
 
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
+            width, height = img.size
+            if (
+                width <= 0
+                or height <= 0
+                or width > MAX_AVATAR_DIMENSION
+                or height > MAX_AVATAR_DIMENSION
+            ):
+                return None
             img.load()
             rgba = ImageOps.exif_transpose(img).convert("RGBA")
             fitted = ImageOps.fit(
@@ -317,16 +363,19 @@ def sanitize_avatar_to_data_url(avatar_url: str | None) -> str | None:
             fitted.save(out, format="PNG", optimize=True)
             encoded = base64.b64encode(out.getvalue()).decode("ascii")
             return f"data:image/png;base64,{encoded}"
-    except (UnidentifiedImageError, OSError, ValueError):
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
         return None
 
 
-def fetch_official_achievements(username: str) -> list[dict[str, str]]:
-    """Best-effort fetch of public GitHub achievement badges with short timeout."""
+def fetch_official_achievements(
+    username: str, *, deadline: float | None = None
+) -> list[dict[str, str]]:
+    """Best-effort fetch of public GitHub achievement badges with strict per-card slicing."""
     url = f"https://github.com/{urlparse.quote(username)}?tab=achievements"
     try:
+        timeout = _remaining_timeout(deadline, 2.5)
         status, raw_bytes, _ = _http_request(
-            url, timeout=2.5, max_bytes=1024 * 1024
+            url, timeout=timeout, max_bytes=1024 * 1024
         )
     except GitWrappedError:
         return []
@@ -334,12 +383,15 @@ def fetch_official_achievements(username: str) -> list[dict[str, str]]:
         return []
 
     html = raw_bytes.decode("utf-8", errors="ignore")
+    matches = list(re.finditer(r'alt="Achievement:\s*([^"]+)"', html))
     found: dict[str, str] = {}
-    for match in re.finditer(r'alt="Achievement:\s*([^"]+)"', html):
+    for idx, match in enumerate(matches):
         name = match.group(1).strip()
         if not name or len(name) > 64:
             continue
-        chunk = html[match.start() : match.start() + 520]
+        next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(html)
+        slice_end = min(match.start() + 520, next_start)
+        chunk = html[match.start() : slice_end]
         tier_match = re.search(r"achievement-tier-label[^>]*>\s*([^<\s]+)", chunk)
         tier = tier_match.group(1).strip() if tier_match else "x1"
         if tier.lower().startswith("x"):
@@ -353,6 +405,44 @@ def fetch_official_achievements(username: str) -> list[dict[str, str]]:
         key=lambda item: (order_map.get(item[0], 999), item[0]),
     )
     return [{"name": name, "tier": tier} for name, tier in ordered[:5]]
+
+
+def _fetch_optional_enrichment(
+    username: str, avatar_url: str | None, *, deadline: float
+) -> tuple[str | None, list[dict[str, str]]]:
+    """Fetch sanitized avatar and official achievements in parallel under shared deadline."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        avatar_future = pool.submit(
+            sanitize_avatar_to_data_url, avatar_url, deadline=deadline
+        )
+        badges_future = pool.submit(
+            fetch_official_achievements, username, deadline=deadline
+        )
+        avatar_data = avatar_future.result()
+        badges = badges_future.result()
+    return avatar_data, badges
+
+
+def _compute_prev_year_trailing_streak(
+    prev_year_days: list[dict[str, Any]] | None, year: int
+) -> int:
+    """Count contiguous active days ending on `{year-1}-12-31`."""
+    if not prev_year_days:
+        return 0
+    by_date = {
+        str(d.get("date", "")): max(0, int(d.get("count") or 0))
+        for d in prev_year_days
+    }
+    cur = date(year - 1, 12, 31)
+    start = date(year - 1, 1, 1)
+    trailing = 0
+    while cur >= start:
+        if by_date.get(cur.isoformat(), 0) > 0:
+            trailing += 1
+            cur = date.fromordinal(cur.toordinal() - 1)
+        else:
+            break
+    return trailing
 
 
 def _summarize_calendar(
@@ -377,43 +467,60 @@ def _summarize_calendar(
         if days_in_week:
             normalized_weeks.append(days_in_week)
 
-    total_days = len(year_days)
-    active_days = sum(1 for d in year_days if d["count"] > 0)
-    calendar_total = sum(d["count"] for d in year_days)
+    year_days.sort(key=lambda d: d["date"])
+
+    today_iso = timezone.localdate().isoformat()
+    if year == current_wrapped_year():
+        cutoff_iso = min(today_iso, f"{year}-12-31")
+    else:
+        cutoff_iso = f"{year}-12-31"
+
+    elapsed_days = [d for d in year_days if d["date"] <= cutoff_iso]
+    total_days = len(elapsed_days)
+    active_days = sum(1 for d in elapsed_days if d["count"] > 0)
+    calendar_total = sum(d["count"] for d in elapsed_days)
+
+    prev_trailing = _compute_prev_year_trailing_streak(prev_year_days, year)
 
     longest_streak = 0
-    cur_streak = 0
-    for d in year_days:
-        if d["count"] > 0:
-            cur_streak += 1
-            if cur_streak > longest_streak:
-                longest_streak = cur_streak
-        else:
-            cur_streak = 0
+    cur_in_year = 0
+    continuous_streak = 0
+    cur_continuous = 0
+    prev_ord: int | None = None
 
-    # Continuous streak into the end of the selected year (spanning prior year if available)
-    combined_days = list(prev_year_days or []) + year_days
-    # Determine cutoff: for current year, stop at today (Shanghai) so future empty days don't zero streak
-    today_iso = timezone.localdate().isoformat()
-    effective_days = [
-        d for d in combined_days if d["date"] <= today_iso or year < current_wrapped_year()
-    ]
-    trailing_streak = 0
-    for d in reversed(effective_days):
+    for d in elapsed_days:
+        try:
+            d_ord = date.fromisoformat(d["date"]).toordinal()
+        except ValueError:
+            continue
+        is_contiguous = prev_ord is None or d_ord == prev_ord + 1
         if d["count"] > 0:
-            trailing_streak += 1
+            if is_contiguous and cur_in_year > 0:
+                cur_in_year += 1
+                cur_continuous += 1
+            else:
+                cur_in_year = 1
+                if d["date"] == f"{year}-01-01" and prev_trailing > 0:
+                    cur_continuous = prev_trailing + 1
+                else:
+                    cur_continuous = 1
+            if cur_in_year > longest_streak:
+                longest_streak = cur_in_year
+            if cur_continuous > continuous_streak:
+                continuous_streak = cur_continuous
         else:
-            break
-    continuous_streak = max(longest_streak, trailing_streak)
+            cur_in_year = 0
+            cur_continuous = 0
+        prev_ord = d_ord
 
     peak_day = (
-        max(year_days, key=lambda d: d["count"])
-        if year_days
+        max(elapsed_days, key=lambda d: d["count"])
+        if elapsed_days
         else {"date": f"{year}-01-01", "count": 0, "weekday": 0}
     )
 
     monthly_totals = [0] * 12
-    for d in year_days:
+    for d in elapsed_days:
         try:
             m_idx = int(d["date"][5:7]) - 1
             if 0 <= m_idx < 12:
@@ -436,7 +543,31 @@ def _summarize_calendar(
     }
 
 
-def _fetch_via_graphql(username: str, year: int, token: str) -> dict[str, Any]:
+def _raise_for_graphql_errors(errors: list[dict[str, Any]], username: str) -> None:
+    if any(str(e.get("type") or "").upper() == "NOT_FOUND" for e in errors):
+        raise GitWrappedError(
+            "user_not_found", f"未找到 GitHub 用户 @{username}。", status=404
+        )
+    if any(
+        str(e.get("type") or "").upper() in {"RATE_LIMITED", "FORBIDDEN"}
+        or "rate limit" in str(e.get("message") or "").lower()
+        for e in errors
+    ):
+        raise GitWrappedError(
+            "upstream_rate_limited",
+            "GitHub 接口请求频率受限，请稍后再试。",
+            status=503,
+        )
+    raise GitWrappedError(
+        "upstream_error",
+        "拉取 GitHub 数据不完整，请稍后重试。",
+        status=502,
+    )
+
+
+def _fetch_via_graphql(
+    username: str, year: int, token: str, *, deadline: float
+) -> tuple[dict[str, Any], int]:
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
@@ -453,7 +584,11 @@ def _fetch_via_graphql(username: str, year: int, token: str) -> dict[str, Any]:
         {"query": _GRAPHQL_USER_YEAR_QUERY, "variables": variables}
     ).encode("utf-8")
     status, raw_bytes, _ = _http_request(
-        GITHUB_GRAPHQL_URL, method="POST", headers=headers, body=body, timeout=12.0
+        GITHUB_GRAPHQL_URL,
+        method="POST",
+        headers=headers,
+        body=body,
+        timeout=_remaining_timeout(deadline, 10.0),
     )
     if status == 401:
         raise GitWrappedError(
@@ -474,28 +609,44 @@ def _fetch_via_graphql(username: str, year: int, token: str) -> dict[str, Any]:
             status=502,
         )
 
-    payload = json.loads(raw_bytes.decode("utf-8"))
+    payload = _decode_json(raw_bytes)
+    if not isinstance(payload, dict):
+        raise GitWrappedError("upstream_error", "GitHub 返回格式异常。", status=502)
+
     errors = payload.get("errors") or []
+    if errors:
+        _raise_for_graphql_errors(errors, username)
+
     user = (payload.get("data") or {}).get("user")
-    if user is None:
-        if any(e.get("type") == "NOT_FOUND" for e in errors):
-            raise GitWrappedError(
-                "user_not_found",
-                f"未找到 GitHub 用户 @{username}。",
-                status=404,
-            )
+    if not isinstance(user, dict):
+        raise GitWrappedError(
+            "user_not_found", f"未找到 GitHub 用户 @{username}。", status=404
+        )
+
+    repos_conn = user.get("repositories")
+    cc = user.get("contributionsCollection")
+    if not isinstance(repos_conn, dict) or not isinstance(cc, dict):
         raise GitWrappedError(
             "upstream_error",
-            "拉取 GitHub 用户信息失败，请稍后重试。",
+            "拉取 GitHub 核心统计字段缺失，请稍后重试。",
+            status=502,
+        )
+    cal = cc.get("contributionCalendar")
+    if not isinstance(cal, dict):
+        raise GitWrappedError(
+            "upstream_error",
+            "拉取 GitHub 贡献日历缺失，请稍后重试。",
             status=502,
         )
 
-    # Aggregate original public repositories (paginate up to 3 pages total)
-    repos_conn = user.get("repositories") or {}
     repo_nodes = list(repos_conn.get("nodes") or [])
     page_info = repos_conn.get("pageInfo") or {}
     pages_fetched = 1
-    while page_info.get("hasNextPage") and page_info.get("endCursor") and pages_fetched < 3:
+    while (
+        page_info.get("hasNextPage")
+        and page_info.get("endCursor")
+        and pages_fetched < 3
+    ):
         page_body = json.dumps(
             {
                 "query": _GRAPHQL_REPOS_PAGE_QUERY,
@@ -506,28 +657,57 @@ def _fetch_via_graphql(username: str, year: int, token: str) -> dict[str, Any]:
             }
         ).encode("utf-8")
         p_status, p_bytes, _ = _http_request(
-            GITHUB_GRAPHQL_URL, method="POST", headers=headers, body=page_body, timeout=8.0
+            GITHUB_GRAPHQL_URL,
+            method="POST",
+            headers=headers,
+            body=page_body,
+            timeout=_remaining_timeout(deadline, 5.0),
         )
+        if p_status in {403, 429}:
+            raise GitWrappedError(
+                "upstream_rate_limited",
+                "GitHub 接口请求频率受限，请稍后再试。",
+                status=503,
+            )
         if p_status != 200:
-            break
-        p_data = json.loads(p_bytes.decode("utf-8"))
-        p_repos = ((p_data.get("data") or {}).get("user") or {}).get("repositories") or {}
+            raise GitWrappedError(
+                "upstream_error",
+                "拉取 GitHub 仓库列表失败，请稍后重试。",
+                status=502,
+            )
+        p_data = _decode_json(p_bytes)
+        if isinstance(p_data, dict) and p_data.get("errors"):
+            _raise_for_graphql_errors(p_data["errors"], username)
+        p_repos = (
+            ((p_data.get("data") or {}).get("user") or {}).get("repositories")
+            if isinstance(p_data, dict)
+            else None
+        )
+        if not isinstance(p_repos, dict):
+            raise GitWrappedError(
+                "upstream_error",
+                "拉取 GitHub 仓库分页数据异常，请稍后重试。",
+                status=502,
+            )
         repo_nodes.extend(p_repos.get("nodes") or [])
         page_info = p_repos.get("pageInfo") or {}
         pages_fetched += 1
 
-    orig_repos = [r for r in repo_nodes if not r.get("isFork")]
+    orig_repos = [r for r in repo_nodes if isinstance(r, dict) and not r.get("isFork")]
     total_stars = sum(int(r.get("stargazerCount") or 0) for r in orig_repos)
     total_forks = sum(int(r.get("forkCount") or 0) for r in orig_repos)
-    top_repo_stars = max((int(r.get("stargazerCount") or 0) for r in orig_repos), default=0)
+    top_repo_stars = max(
+        (int(r.get("stargazerCount") or 0) for r in orig_repos), default=0
+    )
 
-    cc = user.get("contributionsCollection") or {}
-    cal = cc.get("contributionCalendar") or {}
     prev_cc = user.get("prevYear") or {}
     prev_cal = prev_cc.get("contributionCalendar") or {}
     prev_total = int(prev_cal.get("totalContributions") or 0)
     prev_days = [
-        {"date": str(d.get("date", "")), "count": max(0, int(d.get("contributionCount") or 0))}
+        {
+            "date": str(d.get("date", "")),
+            "count": max(0, int(d.get("contributionCount") or 0)),
+        }
         for w in (prev_cal.get("weeks") or [])
         for d in (w.get("contributionDays") or [])
         if str(d.get("date", "")).startswith(f"{year - 1}-")
@@ -561,36 +741,63 @@ def _fetch_via_graphql(username: str, year: int, token: str) -> dict[str, Any]:
         else None
     )
 
-    return {
-        "user": {
-            "login": user["login"],
-            "name": user.get("name") or "",
-            "avatarDataUrl": sanitize_avatar_to_data_url(user.get("avatarUrl")),
-            "followers": followers,
+    avatar_data, badges = _fetch_optional_enrichment(
+        user["login"], user.get("avatarUrl"), deadline=deadline
+    )
+
+    return (
+        {
+            "user": {
+                "login": user["login"],
+                "name": user.get("name") or "",
+                "avatarDataUrl": avatar_data,
+                "followers": followers,
+            },
+            "year": year,
+            "contributions": {
+                "total": total_contributions,
+                "commits": commits,
+                "privateContributions": private_contributions,
+                "prs": prs,
+                "issues": issues,
+                "reviews": reviews,
+                "newRepos": new_repos,
+                "prevYearTotal": prev_total,
+                "yoyRatio": yoy_ratio,
+            },
+            "calendar": cal_summary,
+            "achievements": {
+                "totalStars": total_stars,
+                "totalForks": total_forks,
+                "topRepoStars": top_repo_stars,
+                "rankGrade": rank_grade,
+                "topPercent": top_percent,
+                "badges": badges,
+            },
+            "source": "graphql",
         },
-        "year": year,
-        "contributions": {
-            "total": total_contributions,
-            "commits": commits,
-            "privateContributions": private_contributions,
-            "prs": prs,
-            "issues": issues,
-            "reviews": reviews,
-            "newRepos": new_repos,
-            "prevYearTotal": prev_total,
-            "yoyRatio": yoy_ratio,
-        },
-        "calendar": cal_summary,
-        "achievements": {
-            "totalStars": total_stars,
-            "totalForks": total_forks,
-            "topRepoStars": top_repo_stars,
-            "rankGrade": rank_grade,
-            "topPercent": top_percent,
-            "badges": fetch_official_achievements(user["login"]),
-        },
-        "source": "graphql",
-    }
+        CACHE_TTL_SUCCESS,
+    )
+
+
+def _build_empty_year_weeks(year: int) -> list[dict[str, Any]]:
+    start = date(year, 1, 1)
+    end = date(year, 12, 31)
+    weeks_out: list[dict[str, Any]] = []
+    cur_week: list[dict[str, Any]] = []
+    cur = start
+    while cur <= end:
+        gh_wd = (cur.weekday() + 1) % 7
+        if gh_wd == 0 and cur_week:
+            weeks_out.append({"contributionDays": cur_week})
+            cur_week = []
+        cur_week.append(
+            {"date": cur.isoformat(), "contributionCount": 0, "weekday": gh_wd}
+        )
+        cur = date.fromordinal(cur.toordinal() + 1)
+    if cur_week:
+        weeks_out.append({"contributionDays": cur_week})
+    return weeks_out
 
 
 def _parse_contributions_html_calendar(
@@ -598,9 +805,8 @@ def _parse_contributions_html_calendar(
 ) -> list[dict[str, Any]]:
     """Parse GitHub public contributions HTML fragment into weekly contributionDays."""
     day_counts: dict[str, int] = {}
-    # Match tooltip/cell pairs: <td ... data-date="YYYY-MM-DD" ... id="contribution-day-component-X-Y">
     cell_id_to_date: dict[str, str] = {}
-    for m in re.finditer(r"<td\b[^>]*data-date=\"(\d{4}-\d{2}-\d{2})\"[^>]*>", html):
+    for m in re.finditer(r'<td\b[^>]*data-date="(\d{4}-\d{2}-\d{2})"[^>]*>', html):
         tag = m.group(0)
         d_str = m.group(1)
         if not d_str.startswith(f"{year}-"):
@@ -626,14 +832,13 @@ def _parse_contributions_html_calendar(
     if not day_counts:
         return []
 
-    # Build contiguous Sunday-aligned weeks across the entire year
     start = date(year, 1, 1)
     end = date(year, 12, 31)
     weeks_out: list[dict[str, Any]] = []
     cur_week: list[dict[str, Any]] = []
     cur = start
     while cur <= end:
-        gh_weekday = (cur.weekday() + 1) % 7  # Sun=0..Sat=6
+        gh_weekday = (cur.weekday() + 1) % 7
         if gh_weekday == 0 and cur_week:
             weeks_out.append({"contributionDays": cur_week})
             cur_week = []
@@ -651,19 +856,21 @@ def _parse_contributions_html_calendar(
     return weeks_out
 
 
-def _fetch_via_public_rest(username: str, year: int) -> dict[str, Any]:
+def _fetch_via_public_rest(
+    username: str, year: int, *, deadline: float
+) -> tuple[dict[str, Any], int]:
     """Tokenless fallback using GitHub public REST API + best-effort calendar HTML."""
     headers = {"Accept": "application/vnd.github+json"}
     u_status, u_bytes, _ = _http_request(
         f"{GITHUB_REST_ORIGIN}/users/{urlparse.quote(username)}",
         headers=headers,
-        timeout=8.0,
+        timeout=_remaining_timeout(deadline, 6.0),
     )
     if u_status == 404:
         raise GitWrappedError(
             "user_not_found", f"未找到 GitHub 用户 @{username}。", status=404
         )
-    if u_status in {403, 429}:
+    if u_status in {401, 403, 429}:
         raise GitWrappedError(
             "upstream_rate_limited",
             "GitHub 公开接口请求频率受限，请稍后再试。",
@@ -674,17 +881,32 @@ def _fetch_via_public_rest(username: str, year: int) -> dict[str, Any]:
             "upstream_error", "拉取 GitHub 用户信息失败，请稍后重试。", status=502
         )
 
-    user_json = json.loads(u_bytes.decode("utf-8"))
+    user_json = _decode_json(u_bytes)
+    if not isinstance(user_json, dict):
+        raise GitWrappedError("upstream_error", "GitHub 用户响应格式异常。", status=502)
+
     login = str(user_json.get("login") or username)
     followers = int(user_json.get("followers") or 0)
 
-    # Public owned repos for stars/forks
     r_status, r_bytes, _ = _http_request(
         f"{GITHUB_REST_ORIGIN}/users/{urlparse.quote(login)}/repos?type=owner&per_page=100&sort=updated",
         headers=headers,
-        timeout=8.0,
+        timeout=_remaining_timeout(deadline, 6.0),
     )
-    repos = json.loads(r_bytes.decode("utf-8")) if r_status == 200 else []
+    if r_status in {401, 403, 429}:
+        raise GitWrappedError(
+            "upstream_rate_limited",
+            "GitHub 公开接口请求频率受限，请稍后再试。",
+            status=503,
+        )
+    if r_status != 200:
+        raise GitWrappedError(
+            "upstream_error", "拉取 GitHub 公开仓库失败，请稍后重试。", status=502
+        )
+    repos = _decode_json(r_bytes)
+    if not isinstance(repos, list):
+        raise GitWrappedError("upstream_error", "GitHub 仓库响应格式异常。", status=502)
+
     orig_repos = [r for r in repos if isinstance(r, dict) and not r.get("fork")]
     total_stars = sum(int(r.get("stargazers_count") or 0) for r in orig_repos)
     total_forks = sum(int(r.get("forks_count") or 0) for r in orig_repos)
@@ -695,7 +917,6 @@ def _fetch_via_public_rest(username: str, year: int) -> dict[str, Any]:
         1 for r in orig_repos if str(r.get("created_at") or "").startswith(f"{year}-")
     )
 
-    # Search API counts for year PRs & Issues
     def _search_count(kind: str) -> int:
         q = urlparse.quote(
             f"author:{login} type:{kind} created:{year}-01-01..{year}-12-31"
@@ -703,21 +924,32 @@ def _fetch_via_public_rest(username: str, year: int) -> dict[str, Any]:
         s_status, s_bytes, _ = _http_request(
             f"{GITHUB_REST_ORIGIN}/search/issues?q={q}&per_page=1",
             headers=headers,
-            timeout=6.0,
+            timeout=_remaining_timeout(deadline, 5.0),
         )
-        if s_status == 200:
-            return int(json.loads(s_bytes.decode("utf-8")).get("total_count") or 0)
-        return 0
+        if s_status in {401, 403, 429}:
+            raise GitWrappedError(
+                "upstream_rate_limited",
+                "GitHub 搜索接口请求频率受限，请稍后再试。",
+                status=503,
+            )
+        if s_status != 200:
+            raise GitWrappedError(
+                "upstream_error", "拉取 GitHub PR/Issue 统计失败，请稍后重试。", status=502
+            )
+        s_data = _decode_json(s_bytes)
+        if not isinstance(s_data, dict):
+            raise GitWrappedError("upstream_error", "GitHub 搜索响应格式异常。", status=502)
+        return int(s_data.get("total_count") or 0)
 
     prs = _search_count("pr")
     issues = _search_count("issue")
 
-    # Best-effort public contributions calendar
     weeks: list[dict[str, Any]] = []
+    calendar_degraded = False
     try:
         c_status, c_bytes, _ = _http_request(
             f"https://github.com/users/{urlparse.quote(login)}/contributions?from={year}-01-01&to={year}-12-31",
-            timeout=4.0,
+            timeout=_remaining_timeout(deadline, 3.0),
         )
         if c_status == 200:
             weeks = _parse_contributions_html_calendar(
@@ -727,23 +959,8 @@ def _fetch_via_public_rest(username: str, year: int) -> dict[str, Any]:
         weeks = []
 
     if not weeks:
-        # Construct empty 365-day calendar grid so poster renders cleanly without crashing
-        weeks = _parse_contributions_html_calendar("", year)
-        start = date(year, 1, 1)
-        end = date(year, 12, 31)
-        cur_week: list[dict[str, Any]] = []
-        cur = start
-        while cur <= end:
-            gh_wd = (cur.weekday() + 1) % 7
-            if gh_wd == 0 and cur_week:
-                weeks.append({"contributionDays": cur_week})
-                cur_week = []
-            cur_week.append(
-                {"date": cur.isoformat(), "contributionCount": 0, "weekday": gh_wd}
-            )
-            cur = date.fromordinal(cur.toordinal() + 1)
-        if cur_week:
-            weeks.append({"contributionDays": cur_week})
+        calendar_degraded = True
+        weeks = _build_empty_year_weeks(year)
 
     cal_summary = _summarize_calendar(weeks, year)
     total_contributions = max(cal_summary["calendarTotal"], prs + issues)
@@ -759,42 +976,48 @@ def _fetch_via_public_rest(username: str, year: int) -> dict[str, Any]:
         followers=followers,
     )
 
-    return {
-        "user": {
-            "login": login,
-            "name": user_json.get("name") or "",
-            "avatarDataUrl": sanitize_avatar_to_data_url(
-                user_json.get("avatar_url")
-            ),
-            "followers": followers,
+    avatar_data, badges = _fetch_optional_enrichment(
+        login, user_json.get("avatar_url"), deadline=deadline
+    )
+
+    ttl = CACHE_TTL_DEGRADED if calendar_degraded else CACHE_TTL_SUCCESS
+    return (
+        {
+            "user": {
+                "login": login,
+                "name": user_json.get("name") or "",
+                "avatarDataUrl": avatar_data,
+                "followers": followers,
+            },
+            "year": year,
+            "contributions": {
+                "total": total_contributions,
+                "commits": commits,
+                "privateContributions": 0,
+                "prs": prs,
+                "issues": issues,
+                "reviews": 0,
+                "newRepos": new_repos,
+                "prevYearTotal": 0,
+                "yoyRatio": None,
+            },
+            "calendar": cal_summary,
+            "achievements": {
+                "totalStars": total_stars,
+                "totalForks": total_forks,
+                "topRepoStars": top_repo_stars,
+                "rankGrade": rank_grade,
+                "topPercent": top_percent,
+                "badges": badges,
+            },
+            "source": "public_rest",
         },
-        "year": year,
-        "contributions": {
-            "total": total_contributions,
-            "commits": commits,
-            "privateContributions": 0,
-            "prs": prs,
-            "issues": issues,
-            "reviews": 0,
-            "newRepos": new_repos,
-            "prevYearTotal": 0,
-            "yoyRatio": None,
-        },
-        "calendar": cal_summary,
-        "achievements": {
-            "totalStars": total_stars,
-            "totalForks": total_forks,
-            "topRepoStars": top_repo_stars,
-            "rankGrade": rank_grade,
-            "topPercent": top_percent,
-            "badges": fetch_official_achievements(login),
-        },
-        "source": "public_rest",
-    }
+        ttl,
+    )
 
 
 def get_git_wrapped_summary(username: str, year: int) -> dict[str, Any]:
-    """Fetch and cache a user's annual GitHub summary payload."""
+    """Fetch and cache a user's annual GitHub summary payload under wall-clock budget."""
     cache_key = f"git_wrapped:{CACHE_VERSION}:{username.lower()}:{year}"
     cached = cache.get(cache_key)
     if cached is not None:
@@ -806,17 +1029,18 @@ def get_git_wrapped_summary(username: str, year: int) -> dict[str, Any]:
             )
         return cached
 
+    deadline = time.monotonic() + TOTAL_UPSTREAM_BUDGET_SEC
     token = (getattr(settings, "GITHUB_TOKEN", "") or "").strip()
     try:
-        data = (
-            _fetch_via_graphql(username, year, token)
+        data, ttl = (
+            _fetch_via_graphql(username, year, token, deadline=deadline)
             if token
-            else _fetch_via_public_rest(username, year)
+            else _fetch_via_public_rest(username, year, deadline=deadline)
         )
     except GitWrappedError as exc:
         if exc.status == 404:
             cache.set(cache_key, {"_not_found": True}, CACHE_TTL_NOT_FOUND)
         raise
 
-    cache.set(cache_key, data, CACHE_TTL_SUCCESS)
+    cache.set(cache_key, data, ttl)
     return data

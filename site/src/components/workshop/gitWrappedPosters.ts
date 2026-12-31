@@ -237,6 +237,18 @@ function heroNumberFontSize(formatted: string, base: number): number {
   return base;
 }
 
+function headerHandleFontSize(textLength: number, base: number): number {
+  if (textLength > 26) return Math.round(base * 0.68);
+  if (textLength > 18) return Math.round(base * 0.8);
+  return base;
+}
+
+function swissHandleFontSize(upperHandleLength: number): number {
+  if (upperHandleLength <= 10) return 46;
+  if (upperHandleLength <= 14) return 36;
+  return 26;
+}
+
 function starPath(x: number, y: number, size: number, fill: string): string {
   const scale = size / 24;
   return `<g transform="translate(${x.toFixed(1)},${y.toFixed(1)}) scale(${scale.toFixed(3)})"><path d="M12 2.2l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.09l-5.84 3.07 1.11-6.5-4.72-4.6 6.53-.95L12 2.2z" fill="${fill}"/></g>`;
@@ -298,7 +310,7 @@ function buildShoreSvg(data: GitWrappedSummary): string {
   <!-- Masthead -->
   ${renderAvatarSvg(data, 120, 122, 36, "av-shore", "#8A4808", "#EDE1CB", "#8A4808")}
   <text x="174" y="106" font-family="${MONO_FONT}" font-size="12.5" font-weight="600" letter-spacing="2.4" fill="#8A4808">GITHUB ANNUAL CHRONICLE · ${data.year}</text>
-  <text x="174" y="144" font-family="${SERIF_FONT}" font-size="36" font-weight="700" fill="#1B2A32">${escapeXml(handle)}${displayName ? `  <tspan font-family="${SANS_FONT}" font-size="17" font-weight="500" fill="#405662">${escapeXml(displayName)}</tspan>` : ""}</text>
+  <text x="174" y="144" font-family="${SERIF_FONT}" font-size="${headerHandleFontSize(handle.length + displayName.length, 36)}" font-weight="700" fill="#1B2A32">${escapeXml(handle)}${displayName ? `  <tspan font-family="${SANS_FONT}" font-size="17" font-weight="500" fill="#405662">${escapeXml(displayName)}</tspan>` : ""}</text>
 
   <!-- Attendance Stamp -->
   <g transform="translate(932, 122) rotate(-8)">
@@ -486,7 +498,7 @@ function buildMidnightSvg(data: GitWrappedSummary): string {
   <circle cx="96" cy="96" r="41" fill="none" stroke="url(#avatarRingGrad)" stroke-width="3.5" />
   ${renderAvatarSvg(data, 96, 96, 37, "av-mid", "#0B1226", "#1C2F57", "#ECC878")}
   <text x="156" y="80" font-family="${MONO_FONT}" font-size="12.5" letter-spacing="2.4" fill="#ECC878">GITHUB YEAR IN CODE · MIDNIGHT</text>
-  <text x="156" y="118" font-family="${SANS_FONT}" font-size="32" font-weight="700" fill="#F5F8FF">${escapeXml(handle)}${displayName ? `  <tspan font-size="17" font-weight="400" fill="#C2D2EA">${escapeXml(displayName)}</tspan>` : ""}</text>
+  <text x="156" y="118" font-family="${SANS_FONT}" font-size="${headerHandleFontSize(handle.length + displayName.length, 32)}" font-weight="700" fill="#F5F8FF">${escapeXml(handle)}${displayName ? `  <tspan font-size="17" font-weight="400" fill="#C2D2EA">${escapeXml(displayName)}</tspan>` : ""}</text>
 
   <text x="1026" y="106" text-anchor="end" font-family="${SERIF_FONT}" font-size="62" font-weight="700" fill="#ECC878">${data.year}</text>
   <text x="1026" y="130" text-anchor="end" font-family="${MONO_FONT}" font-size="12" letter-spacing="2" fill="#57E3CF">${data.calendar.activeDays} / ${data.calendar.totalDays || 365} DAYS ACTIVE</text>
@@ -618,13 +630,14 @@ function buildSwissSvg(data: GitWrappedSummary): string {
     bx += w * 2.1 + 1.6;
   });
 
+  const swissFontSize = swissHandleFontSize(upperHandle.length);
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${POSTER_WIDTH} ${POSTER_HEIGHT}" width="${POSTER_WIDTH}" height="${POSTER_HEIGHT}">
   <rect width="1080" height="1440" fill="#F4F3EE" />
 
   <!-- Top Band -->
   <line x1="48" y1="48" x2="1032" y2="48" stroke="#111315" stroke-width="7" />
   ${renderAvatarSvg(data, 84, 104, 34, "av-swiss", "#111315", "#111315", "#00E676", true)}
-  <text x="138" y="106" font-family="${SANS_FONT}" font-size="46" font-weight="900" letter-spacing="-1.5" fill="#111315">${data.year}<tspan fill="#00A859">//</tspan>${escapeXml(upperHandle)}</text>
+  <text x="138" y="106" font-family="${SANS_FONT}" font-size="${swissFontSize}" font-weight="900" letter-spacing="${swissFontSize >= 36 ? "-1.5" : "-1"}" fill="#111315">${data.year}<tspan fill="#00A859">//</tspan>${escapeXml(upperHandle)}</text>
   <text x="138" y="134" font-family="${MONO_FONT}" font-size="13.5" letter-spacing="1" fill="#4A4E54">${escapeXml(subName)}</text>
   ${barcode}
   <text x="1032" y="138" text-anchor="end" font-family="${MONO_FONT}" font-size="11.5" letter-spacing="1.6" fill="#4A4E54">${data.calendar.activeDays}D · ${data.contributions.total} · RANK-${escapeXml(data.achievements.rankGrade)}</text>
@@ -739,26 +752,26 @@ function buildForest3DSvg(data: GitWrappedSummary): string {
   const { maxDayCount } = computeThresholds(data);
   const denom = Math.max(1, maxDayCount);
 
-  // Isometric 3D projection inside stage (x: 52..1028, y: 292..940)
-  const cw = 12.6;
-  const cy = 6.1;
-  const rw = -13.0;
-  const ry = 8.2;
-  const originX = 232;
-  const originY = 552;
+  // Isometric 3D projection strictly bounded inside stage (x: 52..1028, y: 306..938)
+  const cw = 12.2;
+  const cy = 5.6;
+  const rw = -12.6;
+  const ry = 7.6;
+  const originX = 236;
+  const originY = 550;
   const project = (c: number, r: number, z: number): [number, number] => [
     originX + c * cw + r * rw,
     originY + c * cy + r * ry - z,
   ];
   const calcH = (cnt: number): number =>
-    cnt <= 0 ? 4 : 10 + Math.pow(cnt / denom, 0.72) * 285;
+    cnt <= 0 ? 4 : 8 + Math.pow(cnt / denom, 0.72) * 205;
   const pt = (p: [number, number]) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`;
 
   const p0 = project(-0.6, -0.6, 0);
   const p1 = project(53.4, -0.6, 0);
   const p2 = project(53.4, 7.4, 0);
   const p3 = project(-0.6, 7.4, 0);
-  const pd = 24;
+  const pd = 20;
   const b1: [number, number] = [p1[0], p1[1] + pd];
   const b2: [number, number] = [p2[0], p2[1] + pd];
   const b3: [number, number] = [p3[0], p3[1] + pd];
@@ -834,21 +847,43 @@ function buildForest3DSvg(data: GitWrappedSummary): string {
 
   if (peakTop) {
     const [px, py] = peakTop;
-    const clampedX = Math.max(170, Math.min(890, px));
-    const labelY = Math.max(336, py - 76);
+    const boxW = 212;
+    const boxH = 36;
     const shortDate = data.calendar.peakDay.date.slice(5).replace("-", ".");
-    skyParts.push(
-      `<line x1="${px.toFixed(1)}" y1="${(py - 4).toFixed(1)}" x2="${px.toFixed(1)}" y2="${(labelY + 36).toFixed(1)}" stroke="#E8C56A" stroke-width="1.6" stroke-dasharray="3 3" />`,
-      `<circle cx="${px.toFixed(1)}" cy="${(py - 2).toFixed(1)}" r="4.5" fill="#FFF2C2" stroke="#E8C56A" stroke-width="2" />`,
-      `<rect x="${(clampedX - 106).toFixed(1)}" y="${labelY.toFixed(1)}" width="212" height="36" rx="8" fill="#07120C" fill-opacity="0.90" stroke="#E8C56A" stroke-width="1.3" />`,
-      `<text x="${clampedX.toFixed(1)}" y="${(labelY + 23).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="12.5" font-weight="700" fill="#F0D488">PEAK · ${escapeXml(shortDate)} · ${fmt(data.calendar.peakDay.count)}</text>`,
-    );
+    const labelText = `PEAK · ${shortDate} · ${fmt(data.calendar.peakDay.count)}`;
+
+    if (py - 76 >= 320) {
+      const rectX = Math.max(70, Math.min(796, px - boxW / 2));
+      const labelY = py - 76;
+      const anchorX = Math.max(rectX + 16, Math.min(rectX + boxW - 16, px));
+      skyParts.push(
+        `<line x1="${px.toFixed(1)}" y1="${(py - 4).toFixed(1)}" x2="${anchorX.toFixed(1)}" y2="${(labelY + boxH).toFixed(1)}" stroke="#E8C56A" stroke-width="1.6" stroke-dasharray="3 3" />`,
+        `<circle cx="${px.toFixed(1)}" cy="${(py - 2).toFixed(1)}" r="4.5" fill="#FFF2C2" stroke="#E8C56A" stroke-width="2" />`,
+        `<rect x="${rectX.toFixed(1)}" y="${labelY.toFixed(1)}" width="${boxW}" height="${boxH}" rx="8" fill="#07120C" fill-opacity="0.90" stroke="#E8C56A" stroke-width="1.3" />`,
+        `<text x="${(rectX + boxW / 2).toFixed(1)}" y="${(labelY + 23).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="12.5" font-weight="700" fill="#F0D488">${escapeXml(labelText)}</text>`,
+      );
+    } else {
+      // Early-year peak near top of stage: route callout laterally beside the column
+      const toRight = px < 540;
+      const rectX = toRight
+        ? Math.min(796, px + 36)
+        : Math.max(70, px - 36 - boxW);
+      const labelY = Math.max(324, Math.min(880, py - boxH / 2));
+      const lineEndX = toRight ? rectX : rectX + boxW;
+      const lineEndY = labelY + boxH / 2;
+      skyParts.push(
+        `<line x1="${(px + (toRight ? 4 : -4)).toFixed(1)}" y1="${py.toFixed(1)}" x2="${lineEndX.toFixed(1)}" y2="${lineEndY.toFixed(1)}" stroke="#E8C56A" stroke-width="1.6" stroke-dasharray="3 3" />`,
+        `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="4.5" fill="#FFF2C2" stroke="#E8C56A" stroke-width="2" />`,
+        `<rect x="${rectX.toFixed(1)}" y="${labelY.toFixed(1)}" width="${boxW}" height="${boxH}" rx="8" fill="#07120C" fill-opacity="0.90" stroke="#E8C56A" stroke-width="1.3" />`,
+        `<text x="${(rectX + boxW / 2).toFixed(1)}" y="${(labelY + 23).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="12.5" font-weight="700" fill="#F0D488">${escapeXml(labelText)}</text>`,
+      );
+    }
   }
 
-  const eng = project(24, 7.6, -14);
+  const eng = project(24, 7.6, -12);
   const engLabel = `@${truncateText(data.user.login.toUpperCase(), 16)} · ${data.year} SKYLINE`;
   skyParts.push(
-    `<text x="${eng[0].toFixed(1)}" y="${eng[1].toFixed(1)}" transform="rotate(25.8 ${eng[0].toFixed(1)} ${eng[1].toFixed(1)})" font-family="${MONO_FONT}" font-size="12.5" letter-spacing="3.5" fill="#E8C56A" opacity="0.88">${escapeXml(engLabel)}</text>`,
+    `<text x="${eng[0].toFixed(1)}" y="${eng[1].toFixed(1)}" transform="rotate(24.7 ${eng[0].toFixed(1)} ${eng[1].toFixed(1)})" font-family="${MONO_FONT}" font-size="12.5" letter-spacing="3.5" fill="#E8C56A" opacity="0.88">${escapeXml(engLabel)}</text>`,
   );
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${POSTER_WIDTH} ${POSTER_HEIGHT}" width="${POSTER_WIDTH}" height="${POSTER_HEIGHT}">
@@ -874,6 +909,9 @@ function buildForest3DSvg(data: GitWrappedSummary): string {
     <pattern id="forGrid" width="48" height="48" patternUnits="userSpaceOnUse">
       <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#B0CCB2" stroke-opacity="0.05" stroke-width="1" />
     </pattern>
+    <clipPath id="forestStageClip">
+      <rect x="53" y="307" width="974" height="630" rx="21" />
+    </clipPath>
   </defs>
 
   <rect width="1080" height="1440" fill="url(#forBg)" />
@@ -884,7 +922,7 @@ function buildForest3DSvg(data: GitWrappedSummary): string {
   <!-- Top Header -->
   ${renderAvatarSvg(data, 88, 88, 34, "av-for", "#E8C56A", "#0E2418", "#8FE06A")}
   <text x="140" y="74" font-family="${MONO_FONT}" font-size="12" letter-spacing="2.4" fill="#8FE06A">3D CONTRIBUTION SKYLINE · FOREST</text>
-  <text x="140" y="110" font-family="${SANS_FONT}" font-size="30" font-weight="700" fill="#EEF7EF">${escapeXml(handle)}${displayName ? `  <tspan font-size="16" font-weight="400" fill="#B3CCB8">${escapeXml(displayName)}</tspan>` : ""}</text>
+  <text x="140" y="110" font-family="${SANS_FONT}" font-size="${headerHandleFontSize(handle.length + displayName.length, 30)}" font-weight="700" fill="#EEF7EF">${escapeXml(handle)}${displayName ? `  <tspan font-size="16" font-weight="400" fill="#B3CCB8">${escapeXml(displayName)}</tspan>` : ""}</text>
 
   <text x="1028" y="96" text-anchor="end" font-family="${SERIF_FONT}" font-size="56" font-weight="700" fill="#E8C56A">${data.year}</text>
   <text x="1028" y="120" text-anchor="end" font-family="${MONO_FONT}" font-size="12" letter-spacing="1.8" fill="#6FD6B0">${data.calendar.activeDays} / ${data.calendar.totalDays || 365} ${fullYear ? "FULL ATTENDANCE" : "DAYS ACTIVE"}</text>
@@ -903,7 +941,7 @@ function buildForest3DSvg(data: GitWrappedSummary): string {
   <!-- 3D Skyline Stage -->
   <rect x="52" y="306" width="976" height="632" rx="22" fill="#07120C" fill-opacity="0.54" stroke="#E6F0D7" stroke-opacity="0.18" stroke-width="1.2" />
   <text x="1002" y="340" text-anchor="end" font-family="${MONO_FONT}" font-size="12" letter-spacing="1.4" fill="#96B49E">53 WEEKS × 7 DAYS · <tspan fill="#E8C56A" font-weight="700">3D HEATMAP SKYLINE</tspan></text>
-  ${skyParts.join("")}
+  <g clip-path="url(#forestStageClip)">${skyParts.join("")}</g>
 
   <!-- Contributions 3-col -->
   <rect x="52" y="964" width="314" height="148" rx="16" fill="#0A1A11" fill-opacity="0.76" stroke="#E6F0D7" stroke-opacity="0.16" />

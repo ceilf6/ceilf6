@@ -133,4 +133,80 @@ describe("gitWrappedPosters", () => {
       expect(p.svg).not.toContain("NaN");
     }
   });
+
+  it("森林 3D 天际线在 54 周满格且年初极早峰值（wi=0, weekday=0）时严守舞台边界且浮标不压柱体", () => {
+    const weeks = Array.from({ length: 54 }, (_, wi) =>
+      Array.from({ length: 7 }, (__, wd) => ({
+        date: wi === 0 && wd === 0 ? "2026-01-01" : `2026-02-${String((wi + wd) % 28 + 1).padStart(2, "0")}`,
+        count: wi === 0 && wd === 0 ? 1500 : 12,
+        weekday: wd,
+      })),
+    );
+    const earlyPeak = sampleSummary({
+      calendar: {
+        weeks,
+        calendarTotal: 5900,
+        totalDays: 365,
+        activeDays: 365,
+        longestStreak: 365,
+        continuousStreak: 365,
+        peakDay: { date: "2026-01-01", count: 1500 },
+        bestMonth: 1,
+        bestMonthCount: 1500,
+      },
+    });
+    const forest = buildAllPosters(earlyPeak).find((p) => p.id === "forest3d")!;
+    expect(forest.svg).toContain('clip-path="url(#forestStageClip)"');
+
+    // 提取舞台 <g clip-path="url(#forestStageClip)"> 内部全部多边形顶点，校验均在 y ∈ [306, 938] 且 x ∈ [52, 1028]
+    const stageMatch = forest.svg.match(
+      /<g clip-path="url\(#forestStageClip\)">([\s\S]*?)<\/g>/,
+    );
+    expect(stageMatch).not.toBeNull();
+    const stageContent = stageMatch![1];
+
+    const polyMatches = [...stageContent.matchAll(/points="([^"]+)"/g)];
+    expect(polyMatches.length).toBeGreaterThan(100);
+    for (const pm of polyMatches) {
+      for (const pair of pm[1].trim().split(/\s+/)) {
+        const [xStr, yStr] = pair.split(",");
+        const x = Number(xStr);
+        const y = Number(yStr);
+        expect(x).toBeGreaterThanOrEqual(52);
+        expect(x).toBeLessThanOrEqual(1028);
+        expect(y).toBeGreaterThanOrEqual(307);
+        expect(y).toBeLessThanOrEqual(937);
+      }
+    }
+
+    // 年初峰值浮标应走侧向引出（框在柱顶右侧、竖直方向落在舞台内且不向下压柱体）
+    const circleM = stageContent.match(/<circle cx="([0-9.]+)" cy="([0-9.]+)"/);
+    const calloutRectM = stageContent.match(
+      /<rect x="([0-9.]+)" y="([0-9.]+)" width="212" height="36"/,
+    );
+    expect(circleM).not.toBeNull();
+    expect(calloutRectM).not.toBeNull();
+    const px = Number(circleM![1]);
+    const py = Number(circleM![2]);
+    const rx = Number(calloutRectM![1]);
+    const ry = Number(calloutRectM![2]);
+    expect(py).toBeGreaterThanOrEqual(330);
+    expect(ry).toBeGreaterThanOrEqual(320);
+    expect(rx).toBeGreaterThan(px);
+  });
+
+  it("瑞士极简海报在 18 字符上限用户名下自动缩减顶栏字号，不与右侧条形码碰撞", () => {
+    const longHandle = sampleSummary({
+      user: {
+        login: "WWWWWWWWWWWWWWWWWW",
+        name: "长用户名测试",
+        avatarDataUrl: null,
+        followers: 42,
+      },
+    });
+    const swiss = buildAllPosters(longHandle).find((p) => p.id === "swiss")!;
+    expect(swiss.svg).toContain('x="138" y="106" font-family=');
+    expect(swiss.svg).toContain('font-size="26"');
+    expect(swiss.svg).not.toContain('x="138" y="106" font-family="\'PingFang SC\', \'Noto Sans SC\', \'Hiragino Sans GB\', sans-serif" font-size="46"');
+  });
 });
