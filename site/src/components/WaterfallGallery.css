@@ -150,6 +150,42 @@
   filter: saturate(1.08) contrast(1.04) brightness(1.04);
 }
 
+/* 光影图册带日期卡片：图片与底部极简日期条分离，不遮挡照片四角 */
+.gallery .card.has-meta {
+  display: flex;
+  flex-direction: column;
+  align-self: start;
+}
+
+.gallery .card-media {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+}
+
+.gallery .card.has-meta .card-media img {
+  border-radius: 0;
+}
+
+.gallery .card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  padding: 9px 14px;
+  border-top: 1px solid var(--panel-border);
+  background: var(--panel-bg);
+}
+
+.gallery .card-date {
+  font-family: "Azeret Mono", monospace;
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: 0.12em;
+  color: var(--text-soft);
+}
+
 @media (max-width: 900px) {
   .gallery {
     padding: 28px 40px 0;
@@ -185,4 +221,8 @@
 .ripple-overlay.is-on {
   opacity: 1;
   translate: 0 -6px;
+}
+
+.ripple-overlay.is-media-top {
+  border-radius: 13px 13px 0 0;
 }

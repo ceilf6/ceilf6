@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
-import { awards, type GalleryImage } from "../data/awards";
+import { awards, formatGalleryDate, type GalleryImage } from "../data/awards";
 import { RippleOverlay } from "../fx/RippleOverlay";
 import "./WaterfallGallery.css";
 
@@ -32,9 +32,14 @@ function GalleryCard({
   itemLabel: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const mediaRef = useRef<HTMLDivElement>(null);
+  const metaRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<LoadState>("loading");
   const navigate = useNavigate();
   const openViewer = () => navigate(`${viewerPath}?img=${index}`, { state: { from } });
+
+  const formattedDate = formatGalleryDate(item.date);
+  const hasMeta = formattedDate.length > 0;
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -42,30 +47,24 @@ function GalleryCard({
     const apply = () => {
       const ratio =
         (item.thumbHeight || item.height) / (item.thumbWidth || item.width);
-      el.style.gridRowEnd = `span ${Math.ceil(el.offsetWidth * ratio + ROW_GAP)}`;
+      if (hasMeta) {
+        const mediaWidth = mediaRef.current?.offsetWidth || el.clientWidth || el.offsetWidth;
+        const metaHeight = metaRef.current?.offsetHeight ?? 0;
+        const borderY = Math.max(0, el.offsetHeight - el.clientHeight);
+        el.style.gridRowEnd = `span ${Math.ceil(mediaWidth * ratio + metaHeight + borderY + ROW_GAP)}`;
+      } else {
+        el.style.gridRowEnd = `span ${Math.ceil(el.offsetWidth * ratio + ROW_GAP)}`;
+      }
     };
     apply();
     const ro = new ResizeObserver(apply);
     ro.observe(el);
+    if (metaRef.current) ro.observe(metaRef.current);
     return () => ro.disconnect();
-  }, [item]);
+  }, [hasMeta, item]);
 
-  return (
-    <div
-      ref={ref}
-      className={`card is-${state}`}
-      role="button"
-      tabIndex={0}
-      aria-label={`查看${itemLabel}：${item.alt}`}
-      style={{ aspectRatio: `${item.thumbWidth} / ${item.thumbHeight}` }}
-      onClick={openViewer}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          openViewer();
-        }
-      }}
-    >
+  const mediaNodes = (
+    <>
       <div className="card-loader" aria-hidden="true">
         {state === "error" ? "加载失败" : state === "loading" ? "加载中" : null}
       </div>
@@ -79,6 +78,51 @@ function GalleryCard({
         onLoad={() => setState("loaded")}
         onError={() => setState("error")}
       />
+    </>
+  );
+
+  return (
+    <div
+      ref={ref}
+      className={`card is-${state}${hasMeta ? " has-meta" : ""}`}
+      role="button"
+      tabIndex={0}
+      aria-label={
+        hasMeta
+          ? `查看${itemLabel}：${item.alt}（${formattedDate}）`
+          : `查看${itemLabel}：${item.alt}`
+      }
+      style={
+        hasMeta
+          ? undefined
+          : { aspectRatio: `${item.thumbWidth} / ${item.thumbHeight}` }
+      }
+      onClick={openViewer}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openViewer();
+        }
+      }}
+    >
+      {hasMeta ? (
+        <>
+          <div
+            ref={mediaRef}
+            className="card-media"
+            style={{ aspectRatio: `${item.thumbWidth} / ${item.thumbHeight}` }}
+          >
+            {mediaNodes}
+          </div>
+          <div ref={metaRef} className="card-meta">
+            <time className="card-date" dateTime={item.date?.trim()}>
+              {formattedDate}
+            </time>
+          </div>
+        </>
+      ) : (
+        mediaNodes
+      )}
     </div>
   );
 }

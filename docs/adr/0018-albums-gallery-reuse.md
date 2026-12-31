@@ -19,9 +19,9 @@
 
 1. **顶栏与路由规范**：在 `SiteHeader` 的「证书画廊」右侧新增一级 Tab「光影图册」（移动端简称 `图册`，路由 `/albums`）；沉浸式看图二级路径挂于栏目路径下（`/albums/viewer?img=N`），符合全站 URL 层级规范。
 2. **组件零复制复用**：
-   - 将 `Award` 抽离为通用 `GalleryImage` 类型，`awards.ts` 与 `albums.ts` 共用同一结构；
-   - `WaterfallGallery` 支持传入 `items`、`viewerPath`、`itemLabel`（缺省仍保持 `awards` 行为不变）；
-   - `Viewer` 支持 `collection?: "awards" | "albums"` 切换数据源、标题、来源白名单（`/albums`）与加载文案，并在单图集仅 1 张图时隐藏左右切图按钮与切图热键避免无效重载；
+   - 将 `Award` 抽离为通用 `GalleryImage` 类型（支持可选 `date?: string` ISO 日期与 `formatGalleryDate` 点分格式化），`awards.ts` 与 `albums.ts` 共用同一结构；
+   - `WaterfallGallery` 支持传入 `items`、`viewerPath`、`itemLabel`（缺省仍保持 `awards` 行为不变）；当图片包含 `date` 时，卡片在照片下方渲染极简独立日期图注条（仅展示 `YYYY.MM.DD`，不遮挡画面四角，并由 `ResizeObserver` 同步计入瀑布流 `gridRowEnd`；`RippleOverlay` 波纹覆盖层自动限定在 `.card-media` 图片区不覆盖日期条）；
+   - `Viewer` 支持 `collection?: "awards" | "albums"` 切换数据源、标题、来源白名单（`/albums`）与加载文案，在单图集仅 1 张图时隐藏左右切图按钮与切图热键避免无效重载，且当图片包含 `date` 时于看图器左下角与右下角「查看原件」对称展示日期；
    - `Albums.tsx` 直接复用 `Awards.css` 的 `.awards-page` / `.awards-title` 壳层类，不额外复制样式表。
 3. **路由与埋点一致**：在 `routePaths.ts` 将 `/albums/viewer` 纳入 `isViewerPath`（隐藏顶栏与主题装饰），并将 `/albums`、`/albums/viewer` 同步登记到前端 `site/src/analytics/track.ts` 与后端 `site/server/analytics/paths.py` 静态白名单。
 
