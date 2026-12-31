@@ -62,6 +62,7 @@ export function RippleOverlay({ containerRef }: { containerRef: RefObject<HTMLDi
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     let raf = 0;
     let active: HTMLElement | null = null;
+    let activeTarget: HTMLElement | null = null;
     const mouse = { x: 0.5, y: 0.5 };
     const drawFrame = (now: number) => {
       gl.viewport(0, 0, cv.width, cv.height);
@@ -76,13 +77,16 @@ export function RippleOverlay({ containerRef }: { containerRef: RefObject<HTMLDi
     };
     const leave = () => {
       active = null;
-      cv.classList.remove("is-on");
+      activeTarget = null;
+      cv.classList.remove("is-on", "is-media-top");
       cancelAnimationFrame(raf);
     };
     const enter = (card: HTMLElement) => {
       const img = card.querySelector("img");
       if (!img || !img.complete || img.naturalWidth === 0) return;
-      const cr = card.getBoundingClientRect();
+      // 带底部信息条的卡片（如光影图册）仅覆盖 .card-media 图片区，避免拉伸并遮挡下方日期条
+      const target = (card.querySelector(".card-media") as HTMLElement | null) ?? card;
+      const cr = target.getBoundingClientRect();
       const hr = host.getBoundingClientRect();
       cv.style.left = `${cr.left - hr.left}px`;
       cv.style.top = `${cr.top - hr.top}px`;
@@ -98,8 +102,10 @@ export function RippleOverlay({ containerRef }: { containerRef: RefObject<HTMLDi
         leave();
         return;
       }
+      cv.classList.toggle("is-media-top", target !== card);
       cv.classList.add("is-on");
       active = card;
+      activeTarget = target;
       cancelAnimationFrame(raf);
       // resize canvas 已把像素清空:先同步画一帧再排 rAF,消掉激活瞬间的 1 帧空白
       drawFrame(performance.now());
@@ -113,10 +119,11 @@ export function RippleOverlay({ containerRef }: { containerRef: RefObject<HTMLDi
       if (!(e.relatedTarget as HTMLElement | null)?.closest?.(".card")) leave();
     };
     const onMove = (e: MouseEvent) => {
-      if (!active) return;
-      const r = active.getBoundingClientRect();
-      mouse.x = (e.clientX - r.left) / r.width;
-      mouse.y = (e.clientY - r.top) / r.height;
+      if (!activeTarget) return;
+      const r = activeTarget.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return;
+      mouse.x = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      mouse.y = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
     };
     // 悬停中改窗口尺寸是罕见路径:失活即无错位,下次 mouseover 会重新定位
     const onResize = () => leave();

@@ -127,6 +127,88 @@ describe("WaterfallGallery", () => {
     fireEvent.keyDown(card, { key: " " });
     expect(screen.getByTestId("viewer-probe")).toHaveAttribute("data-from", "/awards");
   });
+
+  it("不带 date 的证书画廊卡片保持无底部信息条；带 date 的图册卡片在图片下方渲染极简日期且波纹仅覆盖图片区", () => {
+    const { container: awardsContainer, unmount } = setup();
+    expect(awardsContainer.querySelector(".card.has-meta")).toBeNull();
+    expect(awardsContainer.querySelector(".card-meta")).toBeNull();
+    unmount();
+
+    vi.mocked(initQuadProgram).mockReturnValue(progStub());
+    vi.mocked(useFxQuality).mockReturnValue("full");
+    const datedItems = [
+      {
+        src: "/album-media/imgs/sample.png",
+        thumb: "/album-media/imgs/thumbs/sample.png",
+        display: "/album-media/imgs/display/sample.png",
+        alt: "测试留影",
+        date: "2026-12-31",
+        width: 1200,
+        height: 1600,
+        thumbWidth: 600,
+        thumbHeight: 800,
+      },
+    ];
+    const { container } = render(
+      <MemoryRouter initialEntries={["/albums"]}>
+        <Routes>
+          <Route
+            path="/albums"
+            element={
+              <WaterfallGallery
+                items={datedItems}
+                viewerPath="/albums/viewer"
+                itemLabel="图片"
+              />
+            }
+          />
+          <Route path="/albums/viewer" element={<ViewerProbe />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const card = screen.getByLabelText("查看图片：测试留影（2026.12.31）");
+    expect(card).toHaveClass("has-meta");
+    const media = card.querySelector(".card-media") as HTMLElement;
+    const meta = card.querySelector(".card-meta") as HTMLElement;
+    expect(media).not.toBeNull();
+    expect(meta).not.toBeNull();
+    expect(meta.textContent).toBe("2026.12.31");
+
+    // 模拟已加载图片悬停：波纹画布仅覆盖 .card-media 区域并挂上 is-media-top，不遮挡底部日期条
+    const img = media.querySelector("img") as HTMLImageElement;
+    Object.defineProperty(img, "complete", { value: true });
+    Object.defineProperty(img, "naturalWidth", { value: 600 });
+    vi.spyOn(media, "getBoundingClientRect").mockReturnValue({
+      left: 10,
+      top: 20,
+      width: 300,
+      height: 400,
+      right: 310,
+      bottom: 420,
+      x: 10,
+      y: 20,
+      toJSON: () => ({}),
+    });
+    const host = container.querySelector(".gallery") as HTMLElement;
+    vi.spyOn(host, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 1000,
+      height: 800,
+      right: 1000,
+      bottom: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.mouseOver(img);
+    const overlay = container.querySelector(".ripple-overlay") as HTMLCanvasElement;
+    expect(overlay).toHaveClass("is-on");
+    expect(overlay).toHaveClass("is-media-top");
+    expect(overlay.style.height).toBe("400px");
+  });
 });
 
 describe("乙·波纹覆盖层", () => {

@@ -205,12 +205,26 @@ describe("Viewer", () => {
     const link = screen.getByText("查看原件").closest("a");
     expect(link).toHaveAttribute("href", albums[0].src);
 
+    // 带日期的光影图册照片在看图器左下角展示格式化日期，且点击日期不误关看图器
+    const dateEl = screen.getByText("2026.12.31");
+    expect(dateEl.tagName).toBe("TIME");
+    expect(dateEl).toHaveAttribute("datetime", albums[0].date);
+    fireEvent.click(dateEl);
+    expect(screen.getByTestId("page-viewer")).toBeInTheDocument();
+
     // 单图下按左右键不应重进 loading 态
     fireEvent.keyDown(document, { key: "ArrowRight" });
     expect(screen.getByText("查看原件")).toBeInTheDocument();
 
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.getByTestId("albums-probe")).toBeInTheDocument();
+  });
+
+  it("证书画廊不带 date 字段时看图器不渲染左下角日期标签", () => {
+    const { container } = at("?img=0");
+    fireEvent.load(screen.getByAltText(awards[0].alt));
+    expect(screen.getByText("查看原件")).toBeInTheDocument();
+    expect(container.querySelector(".viewer-date")).toBeNull();
   });
 });
 

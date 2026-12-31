@@ -20,6 +20,12 @@ describe("albums manifest", () => {
       expect(item.thumb).toMatch(/^\/album-media\/imgs\/thumbs\/[^/]+\.(png|jpe?g|webp)$/i);
       expect(item.display).toMatch(/^\/album-media\/imgs\/display\/[^/]+\.(png|jpe?g|webp)$/i);
       expect(item.alt).toBeTruthy();
+      expect(item.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      const [y, m, d] = item.date!.split("-").map(Number);
+      const utc = new Date(Date.UTC(y, m - 1, d));
+      expect(utc.getUTCFullYear()).toBe(y);
+      expect(utc.getUTCMonth() + 1).toBe(m);
+      expect(utc.getUTCDate()).toBe(d);
       for (const n of [item.width, item.height, item.thumbWidth, item.thumbHeight]) {
         expect(n).toBeGreaterThan(0);
       }

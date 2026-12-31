@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
 import { albums } from "../data/albums";
-import { awards, type GalleryImage } from "../data/awards";
+import { awards, formatGalleryDate, type GalleryImage } from "../data/awards";
 import { PageTransition } from "../components/PageTransition";
 import { resumeFxProbe, suspendFxProbe } from "../fx/quality";
 import "./Viewer.css";
@@ -132,6 +132,7 @@ export default function Viewer({
 
   const showError = !item || imgState === "error";
   const showLoading = item !== null && imgState === "loading";
+  const formattedDate = formatGalleryDate(item?.date);
 
   return (
     <PageTransition testId="page-viewer">
@@ -188,6 +189,15 @@ export default function Viewer({
           {showLoading && <div className="loading">{config.loadingText}</div>}
           {showError && <div className="error">图片未找到</div>}
         </div>
+        {item && imgState === "loaded" && formattedDate && (
+          <time
+            className="viewer-date"
+            dateTime={item.date?.trim()}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {formattedDate}
+          </time>
+        )}
         {item && imgState === "loaded" && (
           <a
             className="original-link"
