@@ -30,10 +30,10 @@ const WORKSHOP_ITEMS: readonly WorkshopItem[] = [
     id: "git-wrapped",
     tag: "GITHUB · RECAP",
     title: "GitHub 年度总结",
-    subtitle: "输入 GitHub ID，生成 4 张不同风格的年度总结图片",
+    subtitle: "输入 GitHub ID，生成年度总结海报",
     description:
       "汇总全年贡献热力图、Commits / PRs / Issues 贡献量以及 Stars、排名与成就徽章，支持在线查看大图并下载任意一张高清 PNG。",
-    highlights: ["全年热力图", "4 套视觉风格", "高清 PNG 导出"],
+    highlights: ["全年热力图", "多套视觉风格", "高清 PNG 导出"],
     to: "/workshop/git-wrapped",
     actionLabel: "进入工具",
   },

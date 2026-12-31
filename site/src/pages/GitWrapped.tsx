@@ -212,7 +212,7 @@ export default function GitWrapped() {
             className="gitwrapped-submit-btn"
             disabled={loading}
           >
-            {loading ? "生成中…" : "生成 4 张图片"}
+            {loading ? "生成中…" : "生成"}
           </button>
         </form>
 
@@ -251,7 +251,7 @@ export default function GitWrapped() {
       {posters.length > 0 && summary && (
         <section
           className="gitwrapped-results"
-          aria-label="生成的 4 张年度总结图片"
+          aria-label="生成的年度总结图片"
           data-testid="gitwrapped-results"
         >
           <div className="gitwrapped-results-head">

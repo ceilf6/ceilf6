@@ -89,14 +89,14 @@ describe("GitWrapped 页面", () => {
     ).toHaveClass("workshop-subpage-back-link");
     expect(document.body.textContent).not.toContain("朋友圈");
 
-    fireEvent.click(screen.getByRole("button", { name: "生成 4 张图片" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成" }));
     expect(screen.getByText("请输入 GitHub ID。")).toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
 
     fireEvent.change(screen.getByLabelText("GitHub ID"), {
       target: { value: "bad--id" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "生成 4 张图片" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成" }));
     expect(screen.getByText(/仅支持 1-39 位/)).toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
   });
@@ -123,7 +123,7 @@ describe("GitWrapped 页面", () => {
     fireEvent.change(screen.getByLabelText("GitHub ID"), {
       target: { value: "@ceilf6" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "生成 4 张图片" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成" }));
 
     await waitFor(() => {
       expect(screen.getByTestId("gitwrapped-results")).toBeInTheDocument();
@@ -177,14 +177,14 @@ describe("GitWrapped 页面", () => {
     fireEvent.change(screen.getByLabelText("GitHub ID"), {
       target: { value: "ceilf6" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "生成 4 张图片" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成" }));
     expect(await screen.findByTestId("gitwrapped-results")).toBeInTheDocument();
 
     // 再查一个不存在的用户 B：应立刻清理旧海报并仅展示内联错误横幅（无 Toast 重复播报）
     fireEvent.change(screen.getByLabelText("GitHub ID"), {
       target: { value: "ghostx" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "生成 4 张图片" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成" }));
 
     const errBanner = await screen.findByTestId("gitwrapped-error-banner");
     expect(errBanner).toHaveAttribute("role", "alert");
@@ -208,7 +208,7 @@ describe("GitWrapped 页面", () => {
     fireEvent.change(screen.getByLabelText("GitHub ID"), {
       target: { value: "ceilf6" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "生成 4 张图片" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成" }));
 
     const warnBanner = await screen.findByTestId("gitwrapped-maintenance-banner");
     expect(warnBanner).toHaveAttribute("role", "status");
