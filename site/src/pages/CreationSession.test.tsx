@@ -1636,6 +1636,7 @@ describe("CreationSession 实时研究会话终端页", () => {
       hasMoreHistory: true,
       windowStartStepIndex: 15,
       isResearcherStepFn: (s) => resolveCollapsiblePeerRole(s, "agy") !== null,
+      nowMs: Date.parse("2026-12-30T08:00:40Z"),
     });
 
     expect(visible.map((i) => i.inputId)).toEqual([
@@ -1644,6 +1645,91 @@ describe("CreationSession 实时研究会话终端页", () => {
       "cinp_exact_researcher_ignored",
       "cinp_text_2",
       "cinp_failed",
+    ]);
+
+    // 超过 120s 宽限期且同步流已推进越过锚点后：
+    // - Pass 1 精确项锁定步骤 25、Pass 2 旧无下标项优先消费步骤 20（防止新无下标同文项偷绑旧步骤）；
+    // - Pass 3 仅对仍未命中的超时 completed（含空会话 baseStepIndex === -1）执行兜底收敛；
+    // - running 与 failed 卡片不受影响。
+    const staleConverged = selectVisibleQueueInputs({
+      inputs: [
+        makeInput({
+          inputId: "cinp_old_exact_locks_25",
+          status: "completed",
+          content: "另一条指令",
+          dispatchedStepIndex: 25,
+          baseStepIndex: 22,
+          finishedAt: "2026-12-30T08:00:10Z",
+        }),
+        makeInput({
+          inputId: "cinp_fresh_dup_after_old_exact",
+          status: "completed",
+          content: "另一条指令",
+          dispatchedStepIndex: null,
+          baseStepIndex: 22,
+          finishedAt: "2026-12-30T08:02:50Z",
+        }),
+        makeInput({
+          inputId: "cinp_old_null_locks_20",
+          status: "completed",
+          content: "继续跑下一轮实验",
+          dispatchedStepIndex: null,
+          baseStepIndex: 15,
+          finishedAt: "2026-12-30T08:00:10Z",
+        }),
+        makeInput({
+          inputId: "cinp_fresh_null_no_steal_20",
+          status: "completed",
+          content: "继续跑下一轮实验",
+          dispatchedStepIndex: null,
+          baseStepIndex: 15,
+          finishedAt: "2026-12-30T08:02:50Z",
+        }),
+        makeInput({
+          inputId: "cinp_empty_session_stale",
+          status: "completed",
+          content: "空会话被覆盖首条",
+          dispatchedStepIndex: null,
+          baseStepIndex: -1,
+          finishedAt: "2026-12-30T08:00:10Z",
+        }),
+        makeInput({
+          inputId: "cinp_overwritten_stale",
+          status: "completed",
+          content: "被覆写的旧消息",
+          dispatchedStepIndex: 21,
+          baseStepIndex: 15,
+          finishedAt: "2026-12-30T08:00:10Z",
+        }),
+        makeInput({
+          inputId: "cinp_still_running",
+          status: "running",
+          content: "进行中的任务",
+          dispatchedStepIndex: 99,
+          baseStepIndex: 15,
+          finishedAt: null,
+        }),
+        makeInput({
+          inputId: "cinp_still_failed",
+          status: "failed",
+          content: "失败项保留",
+          finishedAt: "2026-12-30T08:00:10Z",
+        }),
+      ],
+      stepsByIndex: new Map<number, SyncedStep>([
+        ...stepsByIndex.entries(),
+        [26, makeStep(26, 26, "后续推进步骤", { kind: "assistant" })],
+      ]),
+      hasMoreHistory: false,
+      windowStartStepIndex: 20,
+      isResearcherStepFn: (s) => resolveCollapsiblePeerRole(s, "agy") !== null,
+      nowMs: Date.parse("2026-12-30T08:03:00Z"),
+    });
+    expect(staleConverged.map((i) => i.inputId)).toEqual([
+      "cinp_fresh_dup_after_old_exact",
+      "cinp_fresh_null_no_steal_20",
+      "cinp_still_running",
+      "cinp_still_failed",
     ]);
   });
 

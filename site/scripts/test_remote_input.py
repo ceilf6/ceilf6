@@ -37,9 +37,18 @@ class FakeInputTransport:
         return sync.HttpSyncResponse(status=200, body={"ok": True})
 
 
-def _make_fake_agy_script(directory: Path, body: str) -> Path:
+def _make_fake_agy_script(directory: Path, body: str, *, handle_conv_list: bool = True) -> Path:
+    preamble = (
+        "import sys as _sys\n"
+        "if _sys.argv[1:3] == ['conversations', 'list']:\n"
+        "    print('Saved conversations:')\n"
+        "    print('ID STEPS MODIFIED STATUS TITLE')\n"
+        "    _sys.exit(0)\n"
+        if handle_conv_list
+        else ""
+    )
     script = directory / "fake-agy"
-    script.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+    script.write_text("#!/usr/bin/env python3\n" + preamble + body, encoding="utf-8")
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return script
 
@@ -609,7 +618,11 @@ print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS'}}}}), flus
                             "source_tool": "agy",
                             "source_session_id": self.conv_id,
                             "workspace_path": str(self.workspace),
-                            "remote_input": {"enabled": True, "poll_interval_sec": 0.2},
+                            "remote_input": {
+                                "enabled": True,
+                                "poll_interval_sec": 0.2,
+                                "agy_bin": str(fake_agy),
+                            },
                         },
                         "https://www.wangjinghong.com",
                         "csync_dummy",
@@ -859,6 +872,933 @@ time.sleep(20)
         self.assertEqual(sig_log.read_text(encoding="utf-8"), "TERM")
         # Must NOT block for the 5.0s self-wait timeout!
         self.assertLess(elapsed, 3.0)
+
+    def test_headless_active_split_brain_guard_and_cli_parser(self) -> None:
+        # 1) Unknown delivery_mode fails closed
+        bad_cfg = ri.RemoteInputConfig.from_raw({"enabled": True, "delivery_mode": "unknown_xyz"})
+        self.assertFalse(bad_cfg.enabled)
+
+        # 2) Fake `agy conversations list --limit 0` parser check
+        fake_cli = _make_fake_agy_script(
+            self.root,
+            f"""
+import sys
+if sys.argv[1:4] == ['conversations', 'list', '--limit']:
+    print('Saved conversations:')
+    print('ID                                    STEPS   MODIFIED          STATUS   TITLE')
+    print('{self.conv_id}  120  2026-12-31 12:00  active   Live Hub Session')
+    print('99999999-9999-4999-8999-999999999999  10   2026-12-31 11:00  idle     Idle Session')
+    sys.exit(0)
+sys.exit(99)
+""",
+            handle_conv_list=False,
+        )
+        self.assertIs(ri.check_conversation_active_via_cli(str(fake_cli), self.conv_id), True)
+        self.assertIs(
+            ri.check_conversation_active_via_cli(str(fake_cli), "99999999-9999-4999-8999-999999999999"),
+            False,
+        )
+        self.assertIs(
+            ri.check_conversation_active_via_cli(str(fake_cli), "88888888-8888-4888-8888-888888888888"),
+            False,
+        )
+
+        self._write_transcript([{"step_index": 0, "type": "USER_INPUT", "status": "DONE"}], mtime_offset_sec=-30.0)
+        session_cfg = {
+            "slug": "split-brain-guard",
+            "source_tool": "agy",
+            "source_session_id": self.conv_id,
+            "workspace_path": str(self.workspace),
+        }
+
+        # 3) Layer-0 busy detection catches active conversation in headless mode
+        rcfg_hl = ri.RemoteInputConfig.from_raw({"enabled": True, "delivery_mode": "headless", "agy_bin": str(fake_cli)})
+        busy, reason, _ = ri.is_session_busy(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_hl,
+            cli_root=self.cli_root,
+            ps_provider=lambda: [],
+        )
+        self.assertTrue(busy)
+        self.assertEqual(reason, "conversation_active_externally")
+
+        # 4) Pre-barrier uncached re-check blocks spawn if session flipped idle -> active after claim
+        active_calls = {"n": 0}
+        popen_called = {"n": 0}
+
+        def _flipping_active(_bin: str, _cid: str) -> bool:
+            active_calls["n"] += 1
+            return active_calls["n"] >= 2
+
+        def _forbid_popen(*args: Any, **kwargs: Any) -> Any:
+            popen_called["n"] += 1
+            raise AssertionError("Popen must never run when conversation became active")
+
+        tr = FakeInputTransport()
+        tr.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_aaaaaaaaaaaaaaaaaaaaaaaa",
+                        "claimToken": "tok_aaaaaaaaaaaaaaaa",
+                        "content": "do not split brain",
+                    },
+                },
+            )
+        )
+        executor = ri.RemoteInputTurnExecutor(
+            state_dir=self.state_dir,
+            cli_root=self.cli_root,
+            ps_provider=lambda: [],
+            active_session_checker=_flipping_active,
+            popen_factory=_forbid_popen,
+        )
+        res = executor.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_hl,
+            transport=tr,
+            shutdown_event=threading.Event(),
+        )
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["reason"], "session_active_externally")
+        self.assertEqual(popen_called["n"], 0)
+        self.assertEqual(tr.heartbeats[-1]["status"], "failed")
+        self.assertEqual(tr.heartbeats[-1]["errorCode"], "session_active_externally")
+
+    def test_bridge_waiter_lifecycle_lock_env_binding_and_stale_job_discard(self) -> None:
+        import io
+        from unittest import mock
+
+        slug = "bridge-unit"
+        cfg_path = self.root / "config.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "sessions": [
+                        {
+                            "slug": slug,
+                            "source_tool": "agy",
+                            "source_session_id": self.conv_id,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1) Refuses missing or mismatched ANTIGRAVITY_CONVERSATION_ID
+        err_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "wrong-id"}, clear=False):
+            rc = ri.run_bridge_waiter(
+                slug=slug,
+                config_path=cfg_path,
+                state_dir=self.state_dir,
+                stderr_stream=err_buf,
+                max_wait_sec=0.2,
+            )
+        self.assertEqual(rc, 3)
+        self.assertIn("Refusing to start bridge-wait", err_buf.getvalue())
+
+        # 2) Live waiter holds exclusive flock, writes 0600 heartbeat, rejects duplicate, discards stale job, picks fresh job
+        bdir = ri.bridge_session_dir(self.state_dir, slug, "agy", self.conv_id)
+        (bdir / "inbox").mkdir(parents=True, exist_ok=True, mode=0o700)
+        stale_job = bdir / "inbox" / "cinp_000000000000000000000001.json"
+        ri._atomic_write_json_0600(
+            stale_job,
+            {
+                "inputId": "cinp_000000000000000000000001",
+                "token": "0123456789abcdef",
+                "slug": slug,
+                "conversationId": self.conv_id,
+                "content": "stale orphaned message",
+                "createdAt": time.time() - 3600.0,
+            },
+        )
+
+        out_buf = io.StringIO()
+        waiter_rc: dict[str, int] = {}
+
+        def _run_waiter() -> None:
+            waiter_rc["rc"] = ri.run_bridge_waiter(
+                slug=slug,
+                config_path=cfg_path,
+                state_dir=self.state_dir,
+                heartbeat_interval_sec=0.5,
+                poll_interval_sec=0.05,
+                stdout_stream=out_buf,
+                max_wait_sec=5.0,
+            )
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": self.conv_id}, clear=False):
+            t = threading.Thread(target=_run_waiter, daemon=True)
+            t.start()
+            # Wait for waiter.json heartbeat
+            ready = False
+            for _ in range(40):
+                ready, _r, _m = ri.check_bridge_waiter_ready(bdir, slug=slug, conv_id=self.conv_id)
+                if ready:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(ready)
+            self.assertEqual((bdir / "waiter.json").stat().st_mode & 0o777, 0o600)
+            # Stale job must have been discarded without exiting the waiter
+            self.assertFalse(stale_job.exists())
+            self.assertTrue(t.is_alive())
+
+            # Duplicate waiter exits 0 immediately with WJH_BRIDGE_ALREADY_ARMED
+            dup_out = io.StringIO()
+            dup_rc = ri.run_bridge_waiter(
+                slug=slug,
+                config_path=cfg_path,
+                state_dir=self.state_dir,
+                stdout_stream=dup_out,
+                max_wait_sec=1.0,
+            )
+            self.assertEqual(dup_rc, 0)
+            self.assertIn("[WJH_BRIDGE_ALREADY_ARMED]", dup_out.getvalue())
+
+            # Drop fresh valid job -> waiter picks up, prints verified envelope + rearm instruction, exits 0
+            fresh_tok = "fedcba9876543210"
+            ri._atomic_write_json_0600(
+                bdir / "inbox" / "cinp_bbbbbbbbbbbbbbbbbbbbbbbb.json",
+                {
+                    "inputId": "cinp_bbbbbbbbbbbbbbbbbbbbbbbb",
+                    "token": fresh_tok,
+                    "slug": slug,
+                    "conversationId": self.conv_id,
+                    "content": "桥接唤醒测试指令",
+                    "createdAt": time.time(),
+                },
+            )
+            t.join(timeout=3.0)
+
+        self.assertFalse(t.is_alive())
+        self.assertEqual(waiter_rc.get("rc"), 0)
+        printed = out_buf.getvalue()
+        self.assertIn('<<<WJH_WEB_INPUT id="cinp_bbbbbbbbbbbbbbbbbbbbbbbb" token="fedcba9876543210">>>', printed)
+        self.assertIn("桥接唤醒测试指令", printed)
+        self.assertIn('<<<END_WJH_WEB_INPUT id="cinp_bbbbbbbbbbbbbbbbbbbbbbbb" token="fedcba9876543210">>>', printed)
+        self.assertIn("bridge-wait", printed)
+        self.assertIn("IsDaemon=false", printed)
+        self.assertFalse((bdir / "waiter.json").exists())
+        ready_after, _reason_after, _ = ri.check_bridge_waiter_ready(bdir, slug=slug, conv_id=self.conv_id)
+        self.assertFalse(ready_after)
+
+    def test_bridge_end_to_end_delivery_promotion_and_timeouts(self) -> None:
+        import io
+        from unittest import mock
+
+        slug = "bridge-e2e"
+        paired_dir = self.root / "paired" / slug
+        paired_dir.mkdir(parents=True, exist_ok=True)
+        (paired_dir / "slots.json").write_text(
+            json.dumps(
+                {
+                    "slug": slug,
+                    "source": f"agy:{self.conv_id}",
+                    "base": 0,
+                    "high": 2,
+                    "slots": [["r1", 0], ["r2", 1]],
+                }
+            ),
+            encoding="utf-8",
+        )
+        tf = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "init"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "ok"},
+            ],
+            mtime_offset_sec=-30.0,
+        )
+        session_cfg = {
+            "slug": slug,
+            "source_tool": "agy",
+            "source_session_id": self.conv_id,
+            "transcript_path": str(paired_dir),
+            "sources": [{"tool": "codex", "id": "res-1"}],
+        }
+        cfg_path = self.root / "bridge-config.json"
+        cfg_path.write_text(json.dumps({"sessions": [session_cfg]}), encoding="utf-8")
+
+        rcfg = ri.RemoteInputConfig.from_raw(
+            {
+                "enabled": True,
+                "delivery_mode": "bridge",
+                "quiet_grace_sec": 0.1,
+                "bridge_pickup_timeout_sec": 1.0,
+                "bridge_inject_timeout_sec": 2.0,
+                "slot_poll_timeout_sec": 2.0,
+                "heartbeat_interval_sec": 5.0,
+            }
+        )
+
+        # In bridge mode, an idle bound TUI `agy --conversation=<id>` process MUST NOT trigger ps_bound_process
+        busy_tui, reason_tui, _ = ri.is_session_busy(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg,
+            cli_root=self.cli_root,
+            ps_provider=lambda: [(99999, 1, "S+", "01:00", f"agy --conversation={self.conv_id}")],
+        )
+        self.assertFalse(busy_tui)
+        self.assertEqual(reason_tui, "idle")
+
+        def _forbid_popen(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("bridge mode must NEVER spawn agy subprocesses")
+
+        executor = ri.RemoteInputTurnExecutor(
+            state_dir=self.state_dir,
+            cli_root=self.cli_root,
+            ps_provider=lambda: [(99999, 1, "S+", "01:00", f"agy --conversation={self.conv_id}")],
+            popen_factory=_forbid_popen,
+        )
+
+        # 1) Waiter not mounted -> returns bridge_not_ready and makes ZERO claim requests (ECS flips offline)
+        tr_off = FakeInputTransport()
+        res_off = executor.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg,
+            transport=tr_off,
+            shutdown_event=threading.Event(),
+        )
+        self.assertEqual(res_off["status"], "bridge_not_ready")
+        self.assertEqual(tr_off.claims, [])
+
+        # 2) Full bridge roundtrip: real waiter picks up -> simulated agy --hub writes CRLF SYSTEM_MESSAGE + reply -> slots.json updates -> completed
+        out_buf = io.StringIO()
+        bdir = ri.bridge_session_dir(self.state_dir, slug, "agy", self.conv_id)
+
+        def _waiter_and_hub_sim() -> None:
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": self.conv_id}, clear=False):
+                ri.run_bridge_waiter(
+                    slug=slug,
+                    config_path=cfg_path,
+                    state_dir=self.state_dir,
+                    heartbeat_interval_sec=0.5,
+                    poll_interval_sec=0.05,
+                    stdout_stream=out_buf,
+                    max_wait_sec=5.0,
+                )
+            wakeup_text = out_buf.getvalue().replace("\n", "\r\n")
+            # Simulate agy --hub writing SYSTEM_MESSAGE (step 2) + PLANNER_RESPONSE (step 3) and updating slots.json
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "SYSTEM_MESSAGE",
+                            "status": "DONE",
+                            "content": f'Task id "x/task-9" finished with result:\nCommand exited with code 0.\n\nCommand output:\n{wakeup_text}',
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 3,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "content": "桥接收到并已执行完成。",
+                            "model": "gemini-4-neon-xhigh",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+            old_t = time.time() - 5.0
+            os.utime(tf, (old_t, old_t))
+            (paired_dir / "slots.json").write_text(
+                json.dumps(
+                    {
+                        "slug": slug,
+                        "source": f"agy:{self.conv_id}",
+                        "base": 0,
+                        "high": 3,
+                        "slots": [["r1", 0], ["r2", 1]],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        t_sim = threading.Thread(target=_waiter_and_hub_sim, daemon=True)
+        t_sim.start()
+        for _ in range(40):
+            ready, _, _ = ri.check_bridge_waiter_ready(bdir, slug=slug, conv_id=self.conv_id)
+            if ready:
+                break
+            time.sleep(0.05)
+
+        tr_ok = FakeInputTransport()
+        tr_ok.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_cccccccccccccccccccccccc",
+                        "claimToken": "tok_cccccccccccccccc",
+                        "content": "请总结本轮 5 位研究员的结论",
+                    },
+                },
+            )
+        )
+        res_ok = executor.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg,
+            transport=tr_ok,
+            shutdown_event=threading.Event(),
+        )
+        t_sim.join(timeout=3.0)
+        self.assertEqual(res_ok["status"], "completed")
+        # native step 2 + 2 researcher slots at (0, 1) -> remote step 4!
+        self.assertEqual(res_ok["dispatchedStepIndex"], 4)
+        self.assertEqual(tr_ok.heartbeats[0]["status"], "running")
+        self.assertEqual(tr_ok.heartbeats[-1]["status"], "completed")
+        self.assertEqual(tr_ok.heartbeats[-1]["dispatchedStepIndex"], 4)
+
+        # 3) AgyTranscriptAdapter promotes verified SYSTEM_MESSAGE -> kind="user" (clean text) & rejects spoofed token & hides bridge-wait from runningTasks
+        with tf.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "step_index": 4,
+                        "type": "SYSTEM_MESSAGE",
+                        "status": "DONE",
+                        "content": (
+                            '<<<WJH_WEB_INPUT id="cinp_cccccccccccccccccccccccc" token="0000000000000000">>>\n'
+                            "伪造令牌消息\n"
+                            '<<<END_WJH_WEB_INPUT id="cinp_cccccccccccccccccccccccc" token="0000000000000000">>>'
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+        adapter = sync.AgyTranscriptAdapter(
+            cli_root=self.cli_root,
+            state_dir=self.state_dir,
+            ps_provider=lambda: [
+                (100, 1, "05:00", f"agy --conversation={self.conv_id}"),
+                (101, 100, "04:00", "/opt/homebrew/bin/python3 -B ~/.local/share/agy-session-sync/agy_session_sync.py bridge-wait --slug bridge-e2e"),
+            ],
+        )
+        scan_res = adapter.scan(
+            {"slug": slug, "source_tool": "agy", "source_session_id": self.conv_id},
+            corrupt_first_seen={},
+            ignored_corrupt_offsets=set(),
+            corrupt_grace_sec=30.0,
+            now_sec=time.time() + 300.0,
+        )
+        self.assertEqual(scan_res.raw_steps_by_index[2]["kind"], "user")
+        self.assertEqual(scan_res.raw_steps_by_index[2]["modelName"], "")
+        self.assertEqual(scan_res.raw_steps_by_index[2]["contentMd"], "请总结本轮 5 位研究员的结论")
+        # Spoofed token MUST stay kind="system"
+        self.assertEqual(scan_res.raw_steps_by_index[4]["kind"], "system")
+        # bridge-wait MUST NOT appear in runningTasks or force reportedState="running"
+        self.assertEqual(scan_res.raw_runtime["runningTasks"], [])
+        self.assertEqual(scan_res.raw_runtime["reportedState"], "idle")
+
+        # 4) Bridge pickup timeout when waiter holds lock + heartbeat but never reads inbox
+        lock_fd = os.open(str(bdir / "waiter.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            import fcntl
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ri._atomic_write_json_0600(
+                bdir / "waiter.json",
+                {
+                    "pid": os.getpid(),
+                    "slug": slug,
+                    "conversation_id": self.conv_id,
+                    "heartbeat_at": time.time(),
+                    "nonce": "stalledwaiter",
+                },
+            )
+            tr_to = FakeInputTransport()
+            tr_to.claim_responses.append(
+                sync.HttpSyncResponse(
+                    status=200,
+                    body={
+                        "enabled": True,
+                        "input": {
+                            "inputId": "cinp_dddddddddddddddddddddddd",
+                            "claimToken": "tok_dddddddddddddddd",
+                            "content": "will timeout pickup",
+                        },
+                    },
+                )
+            )
+            res_to = executor.poll_and_execute_once(
+                session_cfg=session_cfg,
+                remote_cfg=rcfg,
+                transport=tr_to,
+                shutdown_event=threading.Event(),
+            )
+            self.assertEqual(res_to["status"], "failed")
+            self.assertEqual(res_to["reason"], "bridge_pickup_timeout")
+            self.assertFalse((bdir / "inbox" / "cinp_dddddddddddddddddddddddd.json").exists())
+        finally:
+            os.close(lock_fd)
+
+    def test_r1_cr_bridge_turn_boundary_early_rearm_cache_invalidation_and_headless_fail_closed(self) -> None:
+        import io
+        from unittest import mock
+
+        # 1) Headless ANSI stripping, unparseable conv line -> None (Fail-Closed), Layer-0 & pre-barrier Fail-Closed
+        fake_ansi_cli = _make_fake_agy_script(
+            self.root,
+            f"""
+import sys
+if sys.argv[1:3] == ['conversations', 'list']:
+    print('Saved conversations:')
+    print('ID                                    STEPS   MODIFIED          STATUS   TITLE')
+    print('\\x1b[32m{self.conv_id}  12  2026-12-31 12:00:05  active   Colored\\x1b[0m')
+    print('77777777-7777-4777-8777-777777777777  WEIRD_NEW_FORMAT_WITHOUT_STATUS')
+    sys.exit(0)
+sys.exit(1)
+""",
+            handle_conv_list=False,
+        )
+        self.assertIs(ri.check_conversation_active_via_cli(str(fake_ansi_cli), self.conv_id), True)
+        self.assertIsNone(
+            ri.check_conversation_active_via_cli(str(fake_ansi_cli), "77777777-7777-4777-8777-777777777777")
+        )
+
+        self._write_transcript(
+            [{"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "ok"}],
+            mtime_offset_sec=-30.0,
+        )
+        session_cfg = {
+            "slug": "r1-cr-guard",
+            "source_tool": "agy",
+            "source_session_id": self.conv_id,
+            "workspace_path": str(self.workspace),
+        }
+        rcfg_hl = ri.RemoteInputConfig.from_raw(
+            {"enabled": True, "delivery_mode": "headless", "agy_bin": str(fake_ansi_cli)}
+        )
+        busy_none, reason_none, _ = ri.is_session_busy(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_hl,
+            cli_root=self.cli_root,
+            ps_provider=lambda: [],
+            active_session_checker=lambda _b, _c: None,
+        )
+        self.assertTrue(busy_none)
+        self.assertEqual(reason_none, "active_check_unavailable")
+
+        # Pre-barrier flips False -> None => Fail-Closed `active_check_failed` without calling Popen
+        probe_calls = {"n": 0}
+        def _flip_to_none(_b: str, _c: str) -> bool | None:
+            probe_calls["n"] += 1
+            return False if probe_calls["n"] == 1 else None
+
+        tr_fc = FakeInputTransport()
+        tr_fc.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_eeeeeeeeeeeeeeeeeeeeeeee",
+                        "claimToken": "tok_eeeeeeeeeeeeeeee",
+                        "content": "must fail closed on None",
+                    },
+                },
+            )
+        )
+        exec_fc = ri.RemoteInputTurnExecutor(
+            state_dir=self.state_dir,
+            cli_root=self.cli_root,
+            ps_provider=lambda: [],
+            active_session_checker=_flip_to_none,
+            popen_factory=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Popen forbidden")),
+        )
+        res_fc = exec_fc.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_hl,
+            transport=tr_fc,
+            shutdown_event=threading.Event(),
+        )
+        self.assertEqual(res_fc["status"], "failed")
+        self.assertEqual(res_fc["reason"], "active_check_failed")
+
+        # 2) Bridge turn-boundary detection: early re-arm (PLANNER_RESPONSE w/ tool_calls + GENERIC bg receipt)
+        # MUST NOT prematurely settle after quiet_grace_sec; only final PLANNER_RESPONSE (no tool_calls) settles!
+        slug_b = "bridge-r1-boundary"
+        tf = self._write_transcript(
+            [{"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "ready"}],
+            mtime_offset_sec=-30.0,
+        )
+        b_session_cfg = {
+            "slug": slug_b,
+            "source_tool": "agy",
+            "source_session_id": self.conv_id,
+        }
+        b_cfg_path = self.root / "b-r1-cfg.json"
+        b_cfg_path.write_text(json.dumps({"sessions": [b_session_cfg]}), encoding="utf-8")
+        rcfg_b = ri.RemoteInputConfig.from_raw(
+            {
+                "enabled": True,
+                "delivery_mode": "bridge",
+                "quiet_grace_sec": 0.1,
+                "bridge_pickup_timeout_sec": 2.0,
+                "bridge_inject_timeout_sec": 3.0,
+            }
+        )
+        bdir = ri.bridge_session_dir(self.state_dir, slug_b, "agy", self.conv_id)
+        out_buf = io.StringIO()
+        final_step_written = threading.Event()
+        stage_observed: dict[str, bool] = {"mid_turn_busy": False}
+
+        def _early_rearm_sim() -> None:
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": self.conv_id}, clear=False):
+                ri.run_bridge_waiter(
+                    slug=slug_b,
+                    config_path=b_cfg_path,
+                    state_dir=self.state_dir,
+                    heartbeat_interval_sec=0.5,
+                    poll_interval_sec=0.05,
+                    stdout_stream=out_buf,
+                    max_wait_sec=5.0,
+                )
+            wakeup = out_buf.getvalue()
+            # Write SYSTEM_MESSAGE (step 1) + early re-arm tool call (step 2) + GENERIC bg receipt (step 3)
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 1, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": wakeup}) + "\n")
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "content": "",
+                            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 agy_session_sync.py bridge-wait"}}],
+                        }
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 3,
+                            "type": "GENERIC",
+                            "status": "RUNNING",
+                            "content": "Tool is running as a background task with task id: conv/task-7",
+                        }
+                    )
+                    + "\n"
+                )
+            old_t = time.time() - 5.0
+            os.utime(tf, (old_t, old_t))
+            # Mid-turn check: even after > quiet_grace_sec silence, bridge busy check MUST see turn_in_progress!
+            busy_mid, reason_mid, snap_mid = ri.is_session_busy(
+                session_cfg=b_session_cfg,
+                remote_cfg=rcfg_b,
+                cli_root=self.cli_root,
+                ps_provider=lambda: [],
+            )
+            stage_observed["mid_turn_busy"] = busy_mid and reason_mid == "turn_in_progress" and not ri.is_settled_turn_boundary(snap_mid)
+            # Pause 0.8s (> quiet_grace_sec) simulating slow model thinking before emitting final reply (step 4)
+            time.sleep(0.8)
+            final_step_written.set()
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 4,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "content": "最终回复完成。",
+                        }
+                    )
+                    + "\n"
+                )
+            old_t2 = time.time() - 5.0
+            os.utime(tf, (old_t2, old_t2))
+
+        t_early = threading.Thread(target=_early_rearm_sim, daemon=True)
+        t_early.start()
+        for _ in range(40):
+            rdy, _, _ = ri.check_bridge_waiter_ready(bdir, slug=slug_b, conv_id=self.conv_id)
+            if rdy:
+                break
+            time.sleep(0.05)
+
+        tr_b = FakeInputTransport()
+        tr_b.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_ffffffffffffffffffffffff",
+                        "claimToken": "tok_ffffffffffffffff",
+                        "content": "测试回合边界防提前收敛",
+                    },
+                },
+            )
+        )
+        exec_b = ri.RemoteInputTurnExecutor(state_dir=self.state_dir, cli_root=self.cli_root, ps_provider=lambda: [])
+        res_b = exec_b.poll_and_execute_once(
+            session_cfg=b_session_cfg,
+            remote_cfg=rcfg_b,
+            transport=tr_b,
+            shutdown_event=threading.Event(),
+        )
+        t_early.join(timeout=3.0)
+        self.assertTrue(stage_observed["mid_turn_busy"])
+        self.assertTrue(final_step_written.is_set(), "Stage 3 settled prematurely before final PLANNER_RESPONSE!")
+        self.assertEqual(res_b["status"], "completed")
+        self.assertEqual(res_b["dispatchedStepIndex"], 1)
+
+        # 3) Bridge token cache invalidation + _rawDigest change + corrupt tokens.json cache preservation + MultiSourceAdapter fallback state_dir
+        adapter = sync.AgyTranscriptAdapter(cli_root=self.cli_root, state_dir=self.state_dir, ps_provider=lambda: [])
+        # Temporarily move tokens.json aside to scan unpromoted first
+        tok_path = bdir / "tokens.json"
+        saved_tok_bytes = tok_path.read_bytes()
+        tok_path.unlink()
+        s_unpromoted = adapter.scan(
+            b_session_cfg,
+            corrupt_first_seen={},
+            ignored_corrupt_offsets=set(),
+            corrupt_grace_sec=30.0,
+            now_sec=time.time(),
+        )
+        self.assertEqual(s_unpromoted.raw_steps_by_index[1]["kind"], "system")
+        unpromoted_digest = s_unpromoted.raw_steps_by_index[1]["_rawDigest"]
+
+        # Restore tokens.json -> bridge_tokens_ver changes -> forces re-parse -> promotes to user & changes _rawDigest!
+        tok_path.write_bytes(saved_tok_bytes)
+        s_promoted = adapter.scan(
+            b_session_cfg,
+            corrupt_first_seen={},
+            ignored_corrupt_offsets=set(),
+            corrupt_grace_sec=30.0,
+            now_sec=time.time(),
+        )
+        self.assertEqual(s_promoted.raw_steps_by_index[1]["kind"], "user")
+        self.assertEqual(s_promoted.raw_steps_by_index[1]["contentMd"], "测试回合边界防提前收敛")
+        self.assertNotEqual(s_promoted.raw_steps_by_index[1]["_rawDigest"], unpromoted_digest)
+
+        # Transient corrupt tokens.json preserves previously cached tokens instead of demoting historical bubbles!
+        tok_path.write_text("{corrupt", encoding="utf-8")
+        s_preserved = adapter.scan(
+            b_session_cfg,
+            corrupt_first_seen={},
+            ignored_corrupt_offsets=set(),
+            corrupt_grace_sec=30.0,
+            now_sec=time.time(),
+        )
+        self.assertEqual(s_preserved.raw_steps_by_index[1]["kind"], "user")
+
+    def test_r2_cr_historical_orphan_running_step_tui_nondeadlock_stage2_timeout_and_300s_grace(self) -> None:
+        import io
+        from unittest import mock
+
+        # 1) Historical orphan RUNNING step (step 1) superseded by newer settled PLANNER_RESPONSE (step 2):
+        #    - has_open_running_step MUST be False
+        #    - is_settled_turn_boundary MUST be True
+        #    - TUI bridge mode MUST NOT deadlock
+        #    - Bridge Stage 3 MUST settle cleanly right after new PLANNER_RESPONSE (step 4), NOT hang 3600s!
+        slug = "bridge-r2-orphan"
+        tf = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "old"},
+                {"step_index": 1, "type": "GENERIC", "status": "RUNNING", "content": "orphaned crash step"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "later turn settled"},
+            ],
+            mtime_offset_sec=-30.0,
+        )
+        session_cfg = {
+            "slug": slug,
+            "source_tool": "agy",
+            "source_session_id": self.conv_id,
+        }
+        cfg_path = self.root / "r2-orphan-cfg.json"
+        cfg_path.write_text(json.dumps({"sessions": [session_cfg]}), encoding="utf-8")
+        rcfg = ri.RemoteInputConfig.from_raw(
+            {
+                "enabled": True,
+                "delivery_mode": "bridge",
+                "quiet_grace_sec": 0.1,
+                "orphan_running_grace_sec": 300.0,
+                "bridge_pickup_timeout_sec": 2.0,
+                "bridge_inject_timeout_sec": 2.0,
+            }
+        )
+        tui_ps = [(77777, 1, "S+", "10:00", f"agy --conversation={self.conv_id}")]
+        busy_hist, reason_hist, snap_hist = ri.is_session_busy(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg,
+            cli_root=self.cli_root,
+            ps_provider=lambda: tui_ps,
+        )
+        self.assertFalse(busy_hist, reason_hist)
+        self.assertFalse(snap_hist.has_open_running_step)
+        self.assertTrue(ri.is_settled_turn_boundary(snap_hist))
+
+        # Even if an UN-superseded orphan RUNNING step is > 300s old in TUI bridge mode, it MUST NOT deadlock forever!
+        self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "old"},
+                {"step_index": 1, "type": "GENERIC", "status": "RUNNING", "content": "unclosed old step"},
+            ],
+            mtime_offset_sec=-400.0,
+        )
+        busy_exp, reason_exp, _ = ri.is_session_busy(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg,
+            cli_root=self.cli_root,
+            ps_provider=lambda: tui_ps,
+        )
+        self.assertFalse(busy_exp, reason_exp)
+
+        # 2) Stage 2 bridge_inject_timeout MUST still fire on an expired (>300s) unclosed RUNNING step when host never injects!
+        bdir = ri.bridge_session_dir(self.state_dir, slug, "agy", self.conv_id)
+        out_s2 = io.StringIO()
+        def _pickup_without_inject() -> None:
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": self.conv_id}, clear=False):
+                ri.run_bridge_waiter(
+                    slug=slug,
+                    config_path=cfg_path,
+                    state_dir=self.state_dir,
+                    heartbeat_interval_sec=0.5,
+                    poll_interval_sec=0.05,
+                    stdout_stream=out_s2,
+                    max_wait_sec=5.0,
+                )
+        t_s2 = threading.Thread(target=_pickup_without_inject, daemon=True)
+        t_s2.start()
+        for _ in range(40):
+            if ri.check_bridge_waiter_ready(bdir, slug=slug, conv_id=self.conv_id)[0]:
+                break
+            time.sleep(0.05)
+
+        tr_s2 = FakeInputTransport()
+        tr_s2.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_121212121212121212121212",
+                        "claimToken": "tok_1212121212121212",
+                        "content": "host never ingests with expired orphan",
+                    },
+                },
+            )
+        )
+        exec_s2 = ri.RemoteInputTurnExecutor(
+            state_dir=self.state_dir, cli_root=self.cli_root, ps_provider=lambda: tui_ps
+        )
+        t0 = time.monotonic()
+        res_s2 = exec_s2.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg,
+            transport=tr_s2,
+            shutdown_event=threading.Event(),
+        )
+        t_s2.join(timeout=3.0)
+        self.assertEqual(res_s2["status"], "failed")
+        self.assertEqual(res_s2["reason"], "bridge_inject_timeout")
+        self.assertLess(time.monotonic() - t0, 6.0)
+
+        # 3) Stage 3 with historical orphan + simulated >45s (<300s) long thinking before final PLANNER_RESPONSE:
+        #    MUST NOT fire premature 45s silent_fallback; settles ONLY when final PLANNER_RESPONSE arrives!
+        tf = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "old"},
+                {"step_index": 1, "type": "GENERIC", "status": "RUNNING", "content": "historical orphan"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "settled"},
+            ],
+            mtime_offset_sec=-30.0,
+        )
+        fake_clock = {"mono": 1000.0, "wall": 2_000_000.0}
+        final_reply_emitted = {"done": False}
+        wait_ticks = {"n": 0}
+        out_s3 = io.StringIO()
+
+        def _hub_long_think_waiter() -> None:
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": self.conv_id}, clear=False):
+                ri.run_bridge_waiter(
+                    slug=slug,
+                    config_path=cfg_path,
+                    state_dir=self.state_dir,
+                    heartbeat_interval_sec=0.5,
+                    poll_interval_sec=0.05,
+                    now_fn=lambda: fake_clock["wall"],
+                    stdout_stream=out_s3,
+                    max_wait_sec=5.0,
+                )
+            wakeup = out_s3.getvalue()
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 3, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": wakeup}) + "\n")
+            os.utime(tf, (fake_clock["wall"] - 1.0, fake_clock["wall"] - 1.0))
+
+        t_s3 = threading.Thread(target=_hub_long_think_waiter, daemon=True)
+        t_s3.start()
+        for _ in range(40):
+            if ri.check_bridge_waiter_ready(bdir, slug=slug, conv_id=self.conv_id, now_sec=fake_clock["wall"])[0]:
+                break
+            time.sleep(0.05)
+
+        def _fake_sleep(sec: float) -> None:
+            # Wait briefly on real wall clock for waiter thread during Stage 1/2, then jump simulated clock past 60s in Stage 3!
+            if not out_s3.getvalue():
+                time.sleep(0.05)
+                return
+            wait_ticks["n"] += 1
+            if wait_ticks["n"] == 1:
+                # Jump 90 seconds (> old 45s fallback, < 300s orphan_running_grace_sec) while model is still thinking!
+                fake_clock["mono"] += 90.0
+                fake_clock["wall"] += 90.0
+            elif wait_ticks["n"] >= 2 and not final_reply_emitted["done"]:
+                # Confirm Stage 3 did NOT exit at 90s; now emit final PLANNER_RESPONSE (step 4)
+                final_reply_emitted["done"] = True
+                with tf.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "90秒深度思考后完成"}) + "\n")
+                os.utime(tf, (fake_clock["wall"] - 5.0, fake_clock["wall"] - 5.0))
+                fake_clock["mono"] += 5.0
+                fake_clock["wall"] += 5.0
+            else:
+                fake_clock["mono"] += sec
+                fake_clock["wall"] += sec
+
+        tr_s3 = FakeInputTransport()
+        tr_s3.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_343434343434343434343434",
+                        "claimToken": "tok_3434343434343434",
+                        "content": "深度思考90秒测试",
+                    },
+                },
+            )
+        )
+        exec_s3 = ri.RemoteInputTurnExecutor(
+            state_dir=self.state_dir,
+            cli_root=self.cli_root,
+            ps_provider=lambda: tui_ps,
+            now_fn=lambda: fake_clock["wall"],
+            monotonic_fn=lambda: fake_clock["mono"],
+            sleep_fn=_fake_sleep,
+        )
+        res_s3 = exec_s3.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg,
+            transport=tr_s3,
+            shutdown_event=threading.Event(),
+        )
+        t_s3.join(timeout=3.0)
+        self.assertTrue(final_reply_emitted["done"], "Stage 3 exited prematurely at 90s before final PLANNER_RESPONSE!")
+        self.assertEqual(res_s3["status"], "completed")
+        self.assertEqual(res_s3["dispatchedStepIndex"], 3)
 
 
 if __name__ == "__main__":

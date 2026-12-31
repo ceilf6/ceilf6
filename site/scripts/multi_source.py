@@ -433,6 +433,7 @@ def merge(book, native, attached):
 class MultiSourceAdapter(sync.AgyTranscriptAdapter):
     def __init__(self, cfg, state_dir):
         super().__init__()
+        self.state_dir = Path(state_dir)
         # The directory is deliberately unreadable as a transcript, so a sync script
         # without this module skips the page instead of overwriting merged rows.
         self.ledger = Path(cfg['transcript_path'])/'slots.json'

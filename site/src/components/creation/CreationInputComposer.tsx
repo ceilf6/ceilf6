@@ -15,6 +15,7 @@ import type {
 import "./CreationInputComposer.css";
 
 export const MAX_REMOTE_INPUT_BYTES = 10_000;
+export const COMPLETED_STALE_CONVERGE_MS = 120_000;
 
 const DRAFT_STORAGE_PREFIX = "wjh_creation_input_draft_v1:";
 const LEADING_WS_AND_CF_RE = /^[\s\p{Cf}]+/u;
@@ -83,12 +84,14 @@ export interface ReconcileQueueInputsOptions {
   readonly hasMoreHistory: boolean;
   readonly windowStartStepIndex: number | null;
   readonly isResearcherStepFn: (step: SyncedStep) => boolean;
+  readonly nowMs?: number;
 }
 
 /**
- * 1-to-1 队列卡片去重与历史窗口外收敛（web-input-design.md §6.3）：
+ * 1-to-1 队列卡片去重与历史窗口外收敛（web-input-design.md §6.3 + ADR-0017）：
  * - 隐藏 `cancelled` 终态卡片；
  * - 若 `completed` 已滑出当前加载的历史窗口（`hasMoreHistory && windowStartStepIndex !== null`），直接收敛不重复展示；
+ * - 若 `completed` 终态距今已超过同步宽限期（2 分钟）且同步流最新步号已推进越过其锚点下标，自动收敛避免异常或被覆盖步骤导致卡片永久卡死；
  * - `running`/`completed` 若携带 `dispatchedStepIndex !== null`，仅精确绑定该 `stepIndex`（须 `kind === "user" && !isResearcher`），不回退正文匹配；
  * - `running`/`completed` 若 `dispatchedStepIndex === null`，按提交顺序对 `stepIndex > baseStepIndex` 的主会话用户步骤做 1-to-1 归一化正文唯一消费绑定。
  */
@@ -98,33 +101,27 @@ export function selectVisibleQueueInputs({
   hasMoreHistory,
   windowStartStepIndex,
   isResearcherStepFn,
+  nowMs = Date.now(),
 }: ReconcileQueueInputsOptions): SessionInputItem[] {
   const consumedStepIndices = new Set<number>();
   const matchedInputIds = new Set<string>();
+
+  let maxLoadedStepIndex: number | null = null;
+  for (const idx of stepsByIndex.keys()) {
+    if (maxLoadedStepIndex === null || idx > maxLoadedStepIndex) {
+      maxLoadedStepIndex = idx;
+    }
+  }
 
   const candidateUserSteps = [...stepsByIndex.values()]
     .filter((step) => step.kind === "user" && !isResearcherStepFn(step))
     .sort((a, b) => a.stepIndex - b.stepIndex);
 
-  // 第一遍：先处理窗口外已收敛的 completed 与带精确 dispatchedStepIndex 的 running/completed，锁定其 stepIndex 防止被无下标项二次消费
+  // 第一遍：先锁定精确 dispatchedStepIndex 命中与历史窗口外已收敛的 completed，防止被无下标项二次消费
   for (const item of inputs) {
     if (item.status === "cancelled") {
       matchedInputIds.add(item.inputId);
       continue;
-    }
-    if (
-      item.status === "completed" &&
-      hasMoreHistory &&
-      windowStartStepIndex !== null
-    ) {
-      const anchorIndex =
-        item.dispatchedStepIndex !== null
-          ? item.dispatchedStepIndex
-          : item.baseStepIndex;
-      if (anchorIndex < windowStartStepIndex) {
-        matchedInputIds.add(item.inputId);
-        continue;
-      }
     }
     if (
       (item.status === "running" || item.status === "completed") &&
@@ -138,11 +135,26 @@ export function selectVisibleQueueInputs({
       ) {
         consumedStepIndices.add(exactStep.stepIndex);
         matchedInputIds.add(item.inputId);
+        continue;
+      }
+    }
+    if (item.status === "completed") {
+      const anchorIndex =
+        item.dispatchedStepIndex !== null
+          ? item.dispatchedStepIndex
+          : item.baseStepIndex;
+      if (
+        hasMoreHistory &&
+        windowStartStepIndex !== null &&
+        anchorIndex < windowStartStepIndex
+      ) {
+        matchedInputIds.add(item.inputId);
+        continue;
       }
     }
   }
 
-  // 第二遍：仅对 dispatchedStepIndex === null 的 running/completed 按提交顺序做 1-to-1 归一化正文唯一消费绑定
+  // 第二遍：对 dispatchedStepIndex === null 的 running/completed 按提交顺序做 1-to-1 归一化正文唯一消费绑定
   for (const item of inputs) {
     if (matchedInputIds.has(item.inputId)) continue;
     if (
@@ -161,6 +173,26 @@ export function selectVisibleQueueInputs({
     );
     if (matchedStep !== undefined) {
       consumedStepIndices.add(matchedStep.stepIndex);
+      matchedInputIds.add(item.inputId);
+    }
+  }
+
+  // 第三遍：仅对仍未命中任何已加载步骤的超时陈旧 completed 执行兜底收敛（含空会话 baseStepIndex === -1）
+  for (const item of inputs) {
+    if (matchedInputIds.has(item.inputId)) continue;
+    if (item.status !== "completed" || !item.finishedAt || maxLoadedStepIndex === null) {
+      continue;
+    }
+    const anchorIndex =
+      item.dispatchedStepIndex !== null
+        ? item.dispatchedStepIndex
+        : item.baseStepIndex;
+    if (anchorIndex >= maxLoadedStepIndex) continue;
+    const finishedMs = Date.parse(item.finishedAt);
+    if (
+      Number.isFinite(finishedMs) &&
+      nowMs - finishedMs >= COMPLETED_STALE_CONVERGE_MS
+    ) {
       matchedInputIds.add(item.inputId);
     }
   }
@@ -328,7 +360,7 @@ export function CreationInputComposer({
     if (!inputDaemonReady) {
       return {
         tone: "warn" as const,
-        label: "本机投递守护进程离线 · 发送后将在服务端排队保留（最长 10 分钟）",
+        label: "本机接收通道离线或桥接未挂载 · 发送后将在服务端排队保留（最长 10 分钟）",
       };
     }
     if (inputDaemonBusy) {
