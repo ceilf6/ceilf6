@@ -83,6 +83,11 @@ test("startCreationDistServer 对 .m4a 返回 audio/mp4 与 HTTP 206 Range 切�
       );
       assert.equal(ytCommentsRes.status, 200);
 
+      const lrCommentsRes = await fetch(
+        `${srv.origin}/api/notes/creation-a-little-room-for-you/comments/`,
+      );
+      assert.equal(lrCommentsRes.status, 200);
+
       const rangeRes = await fetch(`${srv.origin}/sample.v1.m4a`, {
         headers: { Range: "bytes=4-11" },
       });
@@ -173,11 +178,38 @@ test("assertAudioLazyLoadProbe 放行合法冷启动零预取+点击触发报告
       ],
       errorToastCount: 0,
     },
+    littleRoomWork: {
+      pathname: "/creation/a-little-room-for-you",
+      heroPlayerMounted: true,
+      stageCount: 1,
+      lyricsCount: 50,
+      commentsReady: true,
+      commentApiPaths: ["/api/notes/creation-a-little-room-for-you/comments/"],
+      consoleErrors: [],
+      pageErrors: [],
+      m4aRequestsBeforeClick: [],
+      m4aRequestsAfterClick: [
+        {
+          url: "http://127.0.0.1:9999/creation-media/a-little-room-for-you/stage-01-lovers-rock-dub.v1.m4a",
+          status: 206,
+          mimeType: "audio/mp4",
+        },
+      ],
+      errorToastCount: 0,
+    },
   };
 
   assert.doesNotThrow(() => assertAudioLazyLoadProbe(validReport));
 
-  // 反例 0：缺少 goldenMilesWork / yutieWork 或评论 slug 串页必须失败
+  // 反例 0：缺少 goldenMilesWork / yutieWork / littleRoomWork 或评论 slug 串页必须失败
+  assert.throws(
+    () =>
+      assertAudioLazyLoadProbe({
+        ...validReport,
+        littleRoomWork: undefined,
+      }),
+    /a-little-room-for-you/,
+  );
   assert.throws(
     () =>
       assertAudioLazyLoadProbe({

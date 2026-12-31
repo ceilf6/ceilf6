@@ -91,6 +91,13 @@ describe("creationWorks 研究创作作品真值源与静态目录防冲突守�
     expect(yutie?.stages).toHaveLength(2);
     expect(yutie?.finalStage.id).toBe("stage-02");
     expect(yutie?.lyrics).toHaveLength(35);
+
+    const littleRoom = getCreationWorkDetailBySlug("a-little-room-for-you");
+    expect(littleRoom?.createdAt).toBe("2026-12-31");
+    expect(littleRoom?.lyricLang).toBe("en");
+    expect(littleRoom?.stages).toHaveLength(1);
+    expect(littleRoom?.finalStage.id).toBe("stage-01");
+    expect(littleRoom?.lyrics).toHaveLength(50);
   });
 
   it("site/public 下严禁建立与 SPA 路由同名的目录（防 Nginx try_files $uri/ 301/403），且全部作品媒体文件真实存在非空", () => {

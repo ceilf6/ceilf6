@@ -1,0 +1,283 @@
+{
+  "slug": "a-little-room-for-you",
+  "lyricLang": "en",
+  "tag": "MUSIC · SINGLE",
+  "createdAt": "2026-12-31",
+  "title": "A Little Room for You",
+  "summary": "由随机灵感切片长出的雷鬼灵魂乐：门边叫作「雨」的伞、被分成三份的半颗芒果，与为你留好的一角空位。",
+  "coverSrc": "/creation-media/a-little-room-for-you/cover.v1.webp",
+  "coverAlt": "1970 年代独立黑胶复古版画风专辑封面：雨后暖阳斜照的半开木门与木阶，深青色木柄雨伞静倚门框，叠整齐的旧红毛衣放在楼梯口，窗台瓷盘盛着半颗切开的金黄芒果，身旁空藤椅沐浴在格子光影中",
+  "neteaseUrl": "https://music.163.com/song?id=3680239830",
+  "finalStageId": "stage-01",
+  "highlights": [
+    "随机灵感切片直出",
+    "雷鬼灵魂乐 · Roots Dub",
+    "反拍切音与弹簧混响",
+    "双语同步歌词"
+  ],
+  "stages": [
+    {
+      "id": "stage-01",
+      "stepLabel": "STAGE 01",
+      "title": "A Little Room for You（定稿 · 雷鬼灵魂乐单曲版）",
+      "meta": "英语 · 雷鬼灵魂乐（Lovers Rock / Roots Dub）· 04:02",
+      "verdict": "随机盲盒高光 · 一锤定音",
+      "story": "最初只是在「随机灵感」工具里抽到的一条英文脑洞切片（关于单恋的俏皮雷鬼 Dub），却在十二月下旬攒下的十余组随机实验里脱颖而出。全曲以反拍切音电吉他（Skank Guitar）、湿润弹簧混响、清脆军鼓敲边与弹跳贝斯搭出松弛摇摆的口袋感，气泡风琴在句尾轻巧应答；歌词避开苦情套话，全用生活切片讲清克制的偏爱——替你留靠窗座位、记下绿植来历、给忘在门边的雨伞起名叫「雨」、带去半颗芒果被你分成三份，以及放大晚餐照片时撞见的第二把叉子。副歌借英文双关把自嘲写得轻盈体面（“I keep a little room for you / You keep a little room instead”——为你留出一角空位，你却礼貌地留出一点距离）。实测原生无损母带综合响度 -15.7 LUFS、动态范围 4.4 LU、真峰值 -4.0 dBTP，尾奏和弦于 04:00 落地后自然衰减至数字静音，无需再做二次重抽或压限，直接作为单曲定稿上架网易云音乐。",
+      "audioSrc": "/creation-media/a-little-room-for-you/stage-01-lovers-rock-dub.v1.m4a",
+      "durationSec": 242,
+      "isFinal": true
+    }
+  ],
+  "lyrics": [
+    {
+      "timeSec": 13.98,
+      "en": "You left your umbrella here again",
+      "zh": "你又把雨伞落在了这里"
+    },
+    {
+      "timeSec": 21.12,
+      "en": "I gave it a name, I call it Rain",
+      "zh": "我给它起了个名字，叫作「雨」"
+    },
+    {
+      "timeSec": 29.05,
+      "en": "I save you the seat beside the window",
+      "zh": "我替你留好靠窗的座位"
+    },
+    {
+      "timeSec": 32.55,
+      "en": "You take the one beside your friend",
+      "zh": "你却坐去了朋友身旁"
+    },
+    {
+      "timeSec": 36.55,
+      "en": "I learn the stories of your houseplants",
+      "zh": "我记下你每盆绿植的来历"
+    },
+    {
+      "timeSec": 39.66,
+      "en": "You ask me how the weekend went",
+      "zh": "你只随口问我周末过得怎样"
+    },
+    {
+      "timeSec": 43.6,
+      "en": "I bring you half a mango",
+      "zh": "我带给你半颗芒果"
+    },
+    {
+      "timeSec": 45.82,
+      "en": "You say, \"That's nice,\" and split it three ways",
+      "zh": "你说「真好」，转手分成了三份"
+    },
+    {
+      "timeSec": 50.23,
+      "en": "I practice being casual",
+      "zh": "我反复练习着不动声色"
+    },
+    {
+      "timeSec": 53.31,
+      "en": "Then think about it all day",
+      "zh": "却为此琢磨了一整天"
+    },
+    {
+      "timeSec": 56.65,
+      "en": "I'm your maybe, you're my almost",
+      "zh": "我是你的「也许」，你是我的「差一点」"
+    },
+    {
+      "timeSec": 60.04,
+      "en": "I'm the note you never read",
+      "zh": "我是你从未拆开的那张便签"
+    },
+    {
+      "timeSec": 63.98,
+      "en": "I keep a little room for you",
+      "zh": "我在心里为你留出一角空位"
+    },
+    {
+      "timeSec": 67.41,
+      "en": "You keep a little room instead",
+      "zh": "你却转身和我留出一点距离"
+    },
+    {
+      "timeSec": 70.09,
+      "en": "Oh, I'm laughing at my own heart",
+      "zh": "呵，我都在笑自己这颗心"
+    },
+    {
+      "timeSec": 74.08,
+      "en": "It keeps turning up for two",
+      "zh": "总是一厢情愿备好双人份"
+    },
+    {
+      "timeSec": 77.8,
+      "en": "I'm in love enough for both of us",
+      "zh": "我一个人，爱出了两个人的分量"
+    },
+    {
+      "timeSec": 82.0,
+      "en": "That's a lot of love to do",
+      "zh": "这份喜欢，可真够忙的"
+    },
+    {
+      "timeSec": 99.16,
+      "en": "You send me pictures of your dinner",
+      "zh": "你发来晚餐的照片给我看"
+    },
+    {
+      "timeSec": 102.71,
+      "en": "I zoom in like a careful fool",
+      "zh": "我像个细心的傻瓜放大端详"
+    },
+    {
+      "timeSec": 106.25,
+      "en": "There's a second fork across the table",
+      "zh": "餐桌对面摆着第二把叉子"
+    },
+    {
+      "timeSec": 109.35,
+      "en": "I say, \"Looks good,\" and play it cool",
+      "zh": "我回了句「看起来真香」，装作云淡风轻"
+    },
+    {
+      "timeSec": 113.7,
+      "en": "You borrow my old red sweater",
+      "zh": "你借走了我的旧红毛衣"
+    },
+    {
+      "timeSec": 116.81,
+      "en": "Then leave it folded by the stairs",
+      "zh": "后来叠得整整齐齐放在楼梯口"
+    },
+    {
+      "timeSec": 120.36,
+      "en": "I wear the silly grin you gave me",
+      "zh": "我挂着你给的那抹傻笑"
+    },
+    {
+      "timeSec": 123.87,
+      "en": "Like it means you'll meet me there",
+      "zh": "仿佛那就是你赴约的暗号"
+    },
+    {
+      "timeSec": 127.16,
+      "en": "I'm your maybe, you're my almost",
+      "zh": "我是你的「也许」，你是我的「差一点」"
+    },
+    {
+      "timeSec": 130.59,
+      "en": "I'm the note you never read",
+      "zh": "我是你从未拆开的那张便签"
+    },
+    {
+      "timeSec": 134.69,
+      "en": "I keep a little room for you",
+      "zh": "我在心里为你留出一角空位"
+    },
+    {
+      "timeSec": 138.02,
+      "en": "You keep a little room instead",
+      "zh": "你却转身和我留出一点距离"
+    },
+    {
+      "timeSec": 140.64,
+      "en": "Oh, I'm laughing at my own heart",
+      "zh": "呵，我都在笑自己这颗心"
+    },
+    {
+      "timeSec": 144.64,
+      "en": "It keeps turning up for two",
+      "zh": "总是一厢情愿备好双人份"
+    },
+    {
+      "timeSec": 148.38,
+      "en": "I'm in love enough for both of us",
+      "zh": "我一个人，爱出了两个人的分量"
+    },
+    {
+      "timeSec": 152.57,
+      "en": "That's a lot of love to do",
+      "zh": "这份喜欢，可真够忙的"
+    },
+    {
+      "timeSec": 157.15,
+      "en": "Maybe one day I'll say it plainly",
+      "zh": "也许有天我会直白地说出口"
+    },
+    {
+      "timeSec": 164.19,
+      "en": "Maybe you'll say, \"I had no clue\"",
+      "zh": "也许你会说「我真的一无所知」"
+    },
+    {
+      "timeSec": 171.6,
+      "en": "Maybe I'll just keep being your friend",
+      "zh": "也许我就继续安分做你的朋友"
+    },
+    {
+      "timeSec": 176.8,
+      "en": "And let the mango split in two",
+      "zh": "让这颗芒果，只一分为二就好"
+    },
+    {
+      "timeSec": 183.69,
+      "en": "I'm your maybe, you're my almost",
+      "zh": "我是你的「也许」，你是我的「差一点」"
+    },
+    {
+      "timeSec": 187.04,
+      "en": "I'm the note you never read",
+      "zh": "我是你从未拆开的那张便签"
+    },
+    {
+      "timeSec": 191.13,
+      "en": "I keep a little room for you",
+      "zh": "我在心里为你留出一角空位"
+    },
+    {
+      "timeSec": 194.48,
+      "en": "You keep a little room instead",
+      "zh": "你却转身和我留出一点距离"
+    },
+    {
+      "timeSec": 197.12,
+      "en": "Oh, I'm laughing at my own heart",
+      "zh": "呵，我都在笑自己这颗心"
+    },
+    {
+      "timeSec": 201.13,
+      "en": "It keeps turning up for two",
+      "zh": "总是一厢情愿备好双人份"
+    },
+    {
+      "timeSec": 204.85,
+      "en": "I'm in love enough for both of us",
+      "zh": "我一个人，爱出了两个人的分量"
+    },
+    {
+      "timeSec": 209.04,
+      "en": "That's a lot of love to do",
+      "zh": "这份喜欢，可真够忙的"
+    },
+    {
+      "timeSec": 213.88,
+      "en": "Your umbrella's still here by the doorway",
+      "zh": "你的伞还静静立在门口"
+    },
+    {
+      "timeSec": 219.6,
+      "en": "Rain says nothing, neither do you",
+      "zh": "「雨」一言不发，你也是"
+    },
+    {
+      "timeSec": 226.23,
+      "en": "I'll bring it over when I see you",
+      "zh": "下次见你时我顺手带给你"
+    },
+    {
+      "timeSec": 232.86,
+      "en": "And pretend that's all I came to do",
+      "zh": "假装我此行，只是为了还伞"
+    }
+  ]
+}
