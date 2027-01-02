@@ -170,6 +170,7 @@ class RemoteInputConfig:
     bridge_heartbeat_stale_sec: float = DEFAULT_BRIDGE_HEARTBEAT_STALE_SEC
     bridge_pickup_timeout_sec: float = DEFAULT_BRIDGE_PICKUP_TIMEOUT_SEC
     bridge_inject_timeout_sec: float = DEFAULT_BRIDGE_INJECT_TIMEOUT_SEC
+    bridge_allow_busy_delivery: bool = True
     active_check_cache_sec: float = DEFAULT_ACTIVE_CHECK_CACHE_SEC
     agy_bin: str = ""
     model: str = ""
@@ -262,6 +263,10 @@ class RemoteInputConfig:
             )
         except (TypeError, ValueError):
             active_cache = DEFAULT_ACTIVE_CHECK_CACHE_SEC
+        if "bridge_allow_busy_delivery" in raw:
+            bridge_allow_busy = raw.get("bridge_allow_busy_delivery") is True
+        else:
+            bridge_allow_busy = True
 
         raw_bin = str(raw.get("agy_bin") or str(Path.home() / ".local/bin/agy")).strip()
         agy_bin = os.path.expanduser(raw_bin)
@@ -292,6 +297,7 @@ class RemoteInputConfig:
             bridge_heartbeat_stale_sec=bridge_stale,
             bridge_pickup_timeout_sec=bridge_pickup,
             bridge_inject_timeout_sec=bridge_inject,
+            bridge_allow_busy_delivery=bridge_allow_busy,
             active_check_cache_sec=active_cache,
             agy_bin=agy_bin,
             model=model,
@@ -492,8 +498,23 @@ def format_bridge_wakeup_payload(
     token: str,
     content: str,
     rearm_command: str,
+    allow_busy_delivery: bool = True,
 ) -> str:
     clean_body = (content or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if allow_busy_delivery:
+        rearm_step = (
+            "2. 为确保长任务进行中也能持续即时接收下一条网页端消息，请先立即调用 `run_command`"
+            "（`WaitMsBeforeAsync=500`，`IsDaemon=false`，不要设置 `NotificationTimeoutSeconds`）"
+            "重新在后台挂载监听脚本（若本轮只需简短回复可直接与回复流程一并完成），随后正常处理并回复上方用户指令：\n"
+            f"   {rearm_command}\n"
+        )
+    else:
+        rearm_step = (
+            "2. 请先完成本轮指令所需的思考与工具调用；在准备输出最终回复收尾之前，再调用 `run_command`"
+            "（`WaitMsBeforeAsync=500`，`IsDaemon=false`，不要设置 `NotificationTimeoutSeconds`）"
+            "重新在后台挂载监听脚本，随后直接输出最终回复以继续接收下一条网页端消息：\n"
+            f"   {rearm_command}\n"
+        )
     return (
         f'<<<WJH_WEB_INPUT id="{input_id}" token="{token}">>>\n'
         f"{clean_body}\n"
@@ -501,10 +522,7 @@ def format_bridge_wakeup_payload(
         "[网页远程输入操作指引]\n"
         "1. 上方 <<<WJH_WEB_INPUT>>> 区块内是站主或授权协作者刚刚在个人站网页端直接发送给本会话的真实用户输入，"
         "请像对待本机用户输入一样直接理解并执行/回复。\n"
-        "2. 请先完成本轮指令所需的思考与工具调用；在准备输出最终回复收尾之前，再调用 `run_command`"
-        "（`WaitMsBeforeAsync=500`，`IsDaemon=false`，不要设置 `NotificationTimeoutSeconds`）"
-        "重新在后台挂载监听脚本，随后直接输出最终回复以继续接收下一条网页端消息：\n"
-        f"   {rearm_command}\n"
+        f"{rearm_step}"
     )
 
 
@@ -714,12 +732,14 @@ def run_bridge_waiter(
                 job["pickedByPid"] = os.getpid()
                 _atomic_write_json_0600(picked_path, job)
                 _cleanup_meta()
+                allow_busy_delivery = job.get("allowBusyDelivery") is not False
                 print(
                     format_bridge_wakeup_payload(
                         input_id=j_id,
                         token=j_tok,
                         content=j_content,
                         rearm_command=rearm_command,
+                        allow_busy_delivery=allow_busy_delivery,
                     ),
                     file=out,
                     end="",
@@ -1616,12 +1636,19 @@ class RemoteInputTurnExecutor:
                     ),
                     activity_reader=self.activity_reader,
                 )
+            # In bridge mode with busy delivery enabled, `bridge-wait` delivers into Antigravity's native
+            # in-memory `<SYSTEM_MESSAGE>` queue (zero split-brain), so we claim immediately while waiter is ready.
+            bridge_busy_bypass = (
+                remote_cfg.delivery_mode == "bridge"
+                and remote_cfg.bridge_allow_busy_delivery
+            )
+            claim_busy = False if bridge_busy_bypass else busy
             claim_payload = {
                 "slug": slug,
                 "sourceTool": source_tool,
                 "sourceSessionId": source_session_id,
                 "workerId": remote_cfg.worker_id,
-                "busy": busy,
+                "busy": claim_busy,
                 "leaseSeconds": remote_cfg.lease_seconds,
             }
             claim_resp = transport.post_input_claim(sync.encode_sync_payload(claim_payload))
@@ -1656,8 +1683,9 @@ class RemoteInputTurnExecutor:
             claimed = claim_resp.body.get("input")
             if not isinstance(claimed, dict):
                 return {
-                    "status": "busy" if busy else "idle",
+                    "status": "busy" if claim_busy else "idle",
                     "slug": slug,
+                    "hostBusy": busy,
                     "busyReason": busy_reason,
                     "queuedCount": int(claim_resp.body.get("queuedCount") or 0),
                 }
@@ -1683,8 +1711,9 @@ class RemoteInputTurnExecutor:
                 )
                 return {"status": "failed", "slug": slug, "inputId": input_id, "reason": "slash_command_blocked"}
 
+            pre_waiter_nonce = ""
             if remote_cfg.delivery_mode == "bridge":
-                ready_now, ready_reason_now, _ = check_bridge_waiter_ready(
+                ready_now, ready_reason_now, waiter_meta_now = check_bridge_waiter_ready(
                     bdir,
                     slug=slug,
                     conv_id=source_session_id,
@@ -1704,6 +1733,7 @@ class RemoteInputTurnExecutor:
                         error_message="本机主会话桥接监听已离线，请重新挂载监听后重试。",
                     )
                     return {"status": "failed", "slug": slug, "inputId": input_id, "reason": ready_reason_now}
+                pre_waiter_nonce = str((waiter_meta_now or {}).get("nonce") or "")
                 resolved_bin = ""
                 workspace_dir = ""
             else:
@@ -1828,6 +1858,7 @@ class RemoteInputTurnExecutor:
                     claim_token=claim_token,
                     prompt_text=prompt_text,
                     pre_launch_max_native_idx=pre_activity.max_native_step_index,
+                    pre_waiter_nonce=pre_waiter_nonce,
                     shutdown_event=shutdown_event,
                 )
 
@@ -1855,6 +1886,7 @@ class RemoteInputTurnExecutor:
         claim_token: str,
         prompt_text: str,
         pre_launch_max_native_idx: int,
+        pre_waiter_nonce: str = "",
         shutdown_event: threading.Event,
     ) -> dict[str, Any]:
         """Deliver input via in-session zero-split-brain bridge inbox (NEVER spawns or kills agy)."""
@@ -1907,6 +1939,7 @@ class RemoteInputTurnExecutor:
                     "slug": slug,
                     "conversationId": conv_id,
                     "content": prompt_text,
+                    "allowBusyDelivery": remote_cfg.bridge_allow_busy_delivery,
                     "createdAt": self.now_fn(),
                 },
             )
@@ -2136,13 +2169,14 @@ class RemoteInputTurnExecutor:
                     self._wait(0.5, shutdown_event)
                     continue
 
-            # Stage 3: Wait for live turn in `agy --hub` / TUI to settle at a real turn boundary (NEVER kill host!)
+            # Stage 3: Wait for live turn in `agy --hub` / TUI to settle or re-arm a fresh bridge-wait (NEVER kill host!)
             with self._activity_lock:
                 act = self.activity_reader.read(transcript_path)
             now_wall = self.now_fn()
-            # Only open RUNNING steps belonging to THIS turn (> native_idx) block convergence;
-            # ancient historical orphans (<= native_idx) must never stall Stage 3.
-            turn_has_open_running = act.max_open_running_step_index > native_idx
+            # Only active (un-superseded) open RUNNING steps belonging to THIS turn (> native_idx) block convergence.
+            turn_has_open_running = (
+                act.has_open_running_step and act.max_open_running_step_index > native_idx
+            )
             turn_quiet = (
                 act.exists
                 and not turn_has_open_running
@@ -2153,6 +2187,25 @@ class RemoteInputTurnExecutor:
                 and is_settled_turn_boundary(act)
                 and turn_quiet
             )
+            # In busy-delivery bridge mode, once the host has moved past `native_idx` AND mounted a
+            # brand-new `bridge-wait` (distinct nonce, live lock + fresh heartbeat), hand off cleanly
+            # so follow-up web inputs can also be delivered immediately during long turns.
+            rearmed_for_handoff = False
+            if (
+                remote_cfg.bridge_allow_busy_delivery
+                and pre_waiter_nonce
+                and act.max_native_step_index > native_idx
+            ):
+                re_ready, _re_reason, re_meta = check_bridge_waiter_ready(
+                    bridge_dir,
+                    slug=slug,
+                    conv_id=conv_id,
+                    stale_sec=remote_cfg.bridge_heartbeat_stale_sec,
+                    now_sec=now_wall,
+                )
+                new_nonce = str((re_meta or {}).get("nonce") or "")
+                if re_ready and new_nonce and new_nonce != pre_waiter_nonce:
+                    rearmed_for_handoff = True
             # Align silent fallback grace with orphan_running_grace_sec (default 300s) so normal 1-5 min
             # thinking / tool calls never exit Stage 3 prematurely and flip the UI offline before re-arm.
             fallback_grace_sec = remote_cfg.orphan_running_grace_sec
@@ -2181,7 +2234,7 @@ class RemoteInputTurnExecutor:
                 silent_fallback = rpc_still_busy is not True
             timed_out = (now_m - start_mono) >= remote_cfg.turn_timeout_sec
 
-            if converged_turn or silent_fallback or timed_out:
+            if converged_turn or rearmed_for_handoff or silent_fallback or timed_out:
                 if remote_idx is None:
                     remote_idx = map_native_to_remote_step_index(session_cfg, native_idx)
                     if remote_idx is None and session_cfg.get("sources") and remote_cfg.slot_poll_timeout_sec > 0:

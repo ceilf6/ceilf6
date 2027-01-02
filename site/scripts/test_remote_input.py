@@ -1800,6 +1800,240 @@ sys.exit(1)
         self.assertEqual(res_s3["status"], "completed")
         self.assertEqual(res_s3["dispatchedStepIndex"], 3)
 
+    def test_bridge_busy_time_direct_delivery_early_rearm_handoff_and_opt_out(self) -> None:
+        import io
+        from unittest import mock
+
+        # 1) Strict boolean parsing for bridge_allow_busy_delivery (default True; non-bool fails closed to False)
+        self.assertTrue(ri.RemoteInputConfig.from_raw({"enabled": True, "delivery_mode": "bridge"}).bridge_allow_busy_delivery)
+        self.assertTrue(
+            ri.RemoteInputConfig.from_raw(
+                {"enabled": True, "delivery_mode": "bridge", "bridge_allow_busy_delivery": True}
+            ).bridge_allow_busy_delivery
+        )
+        for bad_val in (False, "true", "1", 1, None, []):
+            self.assertFalse(
+                ri.RemoteInputConfig.from_raw(
+                    {"enabled": True, "delivery_mode": "bridge", "bridge_allow_busy_delivery": bad_val}
+                ).bridge_allow_busy_delivery,
+                repr(bad_val),
+            )
+
+        slug = "bridge-busy-direct"
+        # Host is actively mid-turn (recent write + unclosed GENERIC RUNNING tool step)
+        tf = self._write_transcript(
+            [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "start long loop"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest"}}]},
+                {"step_index": 2, "type": "GENERIC", "status": "RUNNING", "content": "running long suite"},
+            ],
+            mtime_offset_sec=-0.2,
+        )
+        session_cfg = {
+            "slug": slug,
+            "source_tool": "agy",
+            "source_session_id": self.conv_id,
+        }
+        cfg_path = self.root / "bridge-busy-cfg.json"
+        cfg_path.write_text(json.dumps({"sessions": [session_cfg]}), encoding="utf-8")
+        bdir = ri.bridge_session_dir(self.state_dir, slug, "agy", self.conv_id)
+
+        rcfg_busy = ri.RemoteInputConfig.from_raw(
+            {
+                "enabled": True,
+                "delivery_mode": "bridge",
+                "quiet_grace_sec": 3.0,
+                "bridge_pickup_timeout_sec": 2.0,
+                "bridge_inject_timeout_sec": 3.0,
+                "bridge_allow_busy_delivery": True,
+            }
+        )
+        rcfg_serial = ri.RemoteInputConfig.from_raw(
+            {
+                "enabled": True,
+                "delivery_mode": "bridge",
+                "quiet_grace_sec": 0.1,
+                "bridge_pickup_timeout_sec": 2.0,
+                "bridge_inject_timeout_sec": 3.0,
+                "bridge_allow_busy_delivery": False,
+            }
+        )
+
+        # Sanity: host IS genuinely busy right now
+        host_busy, host_reason, _ = ri.is_session_busy(
+            session_cfg=session_cfg, remote_cfg=rcfg_busy, cli_root=self.cli_root, ps_provider=lambda: []
+        )
+        self.assertTrue(host_busy)
+        self.assertEqual(host_reason, "transcript_recent_write")
+
+        # 2) Busy-time direct delivery: waiter #1 online -> claims with busy=False -> delivers mid-turn ->
+        #    host mounts fresh waiter #2 while STILL running tools -> Stage 3 hands off immediately!
+        out_w1 = io.StringIO()
+        out_w2 = io.StringIO()
+        stop_w2_job = threading.Event()
+
+        def _busy_turn_sim() -> None:
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": self.conv_id}, clear=False):
+                ri.run_bridge_waiter(
+                    slug=slug,
+                    config_path=cfg_path,
+                    state_dir=self.state_dir,
+                    heartbeat_interval_sec=0.5,
+                    poll_interval_sec=0.05,
+                    stdout_stream=out_w1,
+                    max_wait_sec=5.0,
+                )
+            wakeup1 = out_w1.getvalue()
+            # Host finishes step 2, injects SYSTEM_MESSAGE step 3, immediately re-arms waiter #2, and keeps running tools!
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "suite done"}) + "\n")
+                fh.write(json.dumps({"step_index": 3, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": wakeup1}) + "\n")
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 4,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "content": "",
+                            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "agy_session_sync.py bridge-wait"}}],
+                        }
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 5,
+                            "type": "GENERIC",
+                            "status": "RUNNING",
+                            "content": "continuing 15-minute research task",
+                        }
+                    )
+                    + "\n"
+                )
+            # Start fresh waiter #2 while host is STILL busy at step 5!
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": self.conv_id}, clear=False):
+                ri.run_bridge_waiter(
+                    slug=slug,
+                    config_path=cfg_path,
+                    state_dir=self.state_dir,
+                    heartbeat_interval_sec=0.5,
+                    poll_interval_sec=0.05,
+                    stdout_stream=out_w2,
+                    max_wait_sec=2.5,
+                )
+            stop_w2_job.set()
+
+        t_sim = threading.Thread(target=_busy_turn_sim, daemon=True)
+        t_sim.start()
+        for _ in range(40):
+            if ri.check_bridge_waiter_ready(bdir, slug=slug, conv_id=self.conv_id)[0]:
+                break
+            time.sleep(0.05)
+
+        tr_busy = FakeInputTransport()
+        tr_busy.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_565656565656565656565656",
+                        "claimToken": "tok_5656565656565656",
+                        "content": "忙时直接插话测试",
+                    },
+                },
+            )
+        )
+        executor = ri.RemoteInputTurnExecutor(state_dir=self.state_dir, cli_root=self.cli_root, ps_provider=lambda: [])
+        t0 = time.monotonic()
+        res_busy = executor.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_busy,
+            transport=tr_busy,
+            shutdown_event=threading.Event(),
+        )
+        elapsed_busy = time.monotonic() - t0
+        self.assertEqual(res_busy["status"], "completed")
+        self.assertEqual(res_busy["dispatchedStepIndex"], 3)
+        # Claim MUST have sent busy=False so ECS delivered immediately despite host mid-turn
+        self.assertIs(tr_busy.claims[0]["busy"], False)
+        # Stage 3 handed off right after waiter #2 mounted (NOT blocked by step 5 running tool!)
+        self.assertLess(elapsed_busy, 4.0)
+        self.assertIn("请先立即调用 `run_command`", out_w1.getvalue())
+
+        # 3) Opt-out (`bridge_allow_busy_delivery=False`) still reports busy=True on claim while host is busy!
+        tr_opt_out = FakeInputTransport()
+        res_opt_out = executor.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_serial,
+            transport=tr_opt_out,
+            shutdown_event=threading.Event(),
+        )
+        self.assertEqual(res_opt_out["status"], "busy")
+        self.assertIs(tr_opt_out.claims[0]["busy"], True)
+        t_sim.join(timeout=4.0)
+
+        # 4) Same-turn superseded orphan RUNNING step (r03-seat02-R1) MUST settle immediately on final PLANNER_RESPONSE!
+        tf = self._write_transcript(
+            [{"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "ready"}],
+            mtime_offset_sec=-30.0,
+        )
+        out_r3 = io.StringIO()
+        def _same_turn_orphan_sim() -> None:
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": self.conv_id}, clear=False):
+                ri.run_bridge_waiter(
+                    slug=slug,
+                    config_path=cfg_path,
+                    state_dir=self.state_dir,
+                    heartbeat_interval_sec=0.5,
+                    poll_interval_sec=0.05,
+                    stdout_stream=out_r3,
+                    max_wait_sec=5.0,
+                )
+            wakeup_r3 = out_r3.getvalue()
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 1, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": wakeup_r3}) + "\n")
+                # Unclosed RUNNING step 2 inside THIS turn, later superseded by settled PLANNER_RESPONSE step 3!
+                fh.write(json.dumps({"step_index": 2, "type": "GENERIC", "status": "RUNNING", "content": "aborted tool"}) + "\n")
+                fh.write(json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "done"}) + "\n")
+            old_t = time.time() - 5.0
+            os.utime(tf, (old_t, old_t))
+
+        t_r3 = threading.Thread(target=_same_turn_orphan_sim, daemon=True)
+        t_r3.start()
+        for _ in range(40):
+            if ri.check_bridge_waiter_ready(bdir, slug=slug, conv_id=self.conv_id)[0]:
+                break
+            time.sleep(0.05)
+
+        tr_r3 = FakeInputTransport()
+        tr_r3.claim_responses.append(
+            sync.HttpSyncResponse(
+                status=200,
+                body={
+                    "enabled": True,
+                    "input": {
+                        "inputId": "cinp_787878787878787878787878",
+                        "claimToken": "tok_7878787878787878",
+                        "content": "同回合孤立步覆盖测试",
+                    },
+                },
+            )
+        )
+        t0_r3 = time.monotonic()
+        res_r3 = executor.poll_and_execute_once(
+            session_cfg=session_cfg,
+            remote_cfg=rcfg_serial,
+            transport=tr_r3,
+            shutdown_event=threading.Event(),
+        )
+        t_r3.join(timeout=3.0)
+        self.assertEqual(res_r3["status"], "completed")
+        self.assertEqual(res_r3["dispatchedStepIndex"], 1)
+        self.assertLess(time.monotonic() - t0_r3, 4.0)
+        self.assertIn("在准备输出最终回复收尾之前", out_r3.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

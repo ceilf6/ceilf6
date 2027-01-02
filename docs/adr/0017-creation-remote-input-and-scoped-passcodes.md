@@ -74,3 +74,10 @@
    - 在 `is_session_busy` 第 0 层与启动屏障前无缓存复验中调用官方只读命令 `agy conversations list --limit 0`；一旦目标会话状态为 `active`，立即拒绝启动无头 `agy -p` 子进程，彻底杜绝双写脑裂。
 3. **前端陈旧 `completed` 卡片自动收敛**：
    - `selectVisibleQueueInputs` 新增 120 秒同步宽限期收敛：当 `completed` 终态距 `finishedAt` 已超过 120 秒且页面流已推进越过其锚点下标（`anchorIndex < maxLoadedStepIndex`），自动收敛不再永久挂滞。
+
+## 补充修订（2027-01-02）：`bridge` 模式支持忙时直投（`bridge_allow_busy_delivery`）
+
+- **背景**：长周期科研中枢会话（如 `harness-study`）单轮连续工具调用常持续 15–30 分钟，若 `bridge` 模式沿用 `headless` 模式的「仅空闲态认领」策略，网页端在长回合中发出的消息会持续排队直至触发 10 分钟 TTL 过期，体验不及本机 `localhost:4400` 随时插话。
+- **决策**：`RemoteInputConfig` 新增严格布尔配置项 `bridge_allow_busy_delivery`（默认 `True`，显式配置 `false` 或非法类型则 Fail-Closed 退回空闲串行模式）：
+  - 在 `delivery_mode == "bridge"` 且 `bridge_allow_busy_delivery is True` 时，只要 `bridge-wait` 持有活跃排他锁与新鲜心跳，守护进程认领请求向服务端上报 `busy=False`，将网页输入立即投递进 `agy --hub` 同一内存的原生 `<SYSTEM_MESSAGE>` 回调队列（绝不另起进程、零脑裂），主会话在当前单个工具步完成后即可立即感知；
+  - 唤醒指引提示主会话优先重新挂回 `bridge-wait`；Stage 3 在确认 `native_idx` 已落盘、主会话已推进越过 `native_idx` 且检测到新 `nonce` 的活跃 `bridge-wait` 就绪时，立即映射 `remote_idx` 并收敛本条指令，使长回合中的后续追问同样能够即时投递；未重挂前则继续维持 `running` 心跳与既有收敛/300s 宽限逻辑。
