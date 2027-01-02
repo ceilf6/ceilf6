@@ -1482,6 +1482,9 @@ BG_TASK_START_RE = re.compile(
 BG_TASK_FINISH_RE = re.compile(
     r'(?:Task id "([^"]+)" (?:finished|was killed|terminated|failed)|sender=(\S+/task-\d+)\s+.*?(?:finished|terminated|killed))'
 )
+GENERIC_BRIDGE_OUTPUT_RE = re.compile(
+    r"Command exited with code\s+0\.?\r?\n\r?\nCommand output:\r?\n<<<WJH_WEB_INPUT\s+"
+)
 
 
 def _clean_user_input_content(raw_content: str, media_list: Any) -> str:
@@ -1522,6 +1525,7 @@ class _TranscriptFileCache:
     subagent_spawns: int
     last_cmd_text: str
     bridge_tokens_ver: tuple[int, int, int] = (0, 0, 0)
+    promoted_bridge_steps: dict[str, int] = field(default_factory=dict)
 
 
 class AgyTranscriptAdapter(SessionSourceAdapter):
@@ -1663,6 +1667,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
         subagent_spawns: int,
         last_cmd_text: str,
         bridge_tokens: dict[str, str] | None = None,
+        promoted_bridge_steps: dict[str, int] | None = None,
     ) -> tuple[int, bool, int, str]:
         """Parse complete `\n`-terminated lines from `raw_chunk_bytes` starting at `base_offset`.
 
@@ -1774,12 +1779,26 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 raw_c = str(obj.get("content") or "")
                 if obj.get("error") and not raw_c:
                     raw_c = str(obj.get("error"))
-                if bridge_tokens and "<<<WJH_WEB_INPUT" in raw_c:
+                if (
+                    bridge_tokens
+                    and "<<<WJH_WEB_INPUT" in raw_c
+                    and GENERIC_BRIDGE_OUTPUT_RE.search(raw_c) is not None
+                ):
                     try:
                         from remote_input import extract_verified_bridge_input
-                        promoted_bridge = extract_verified_bridge_input(raw_c, bridge_tokens)
+                        cand_bridge = extract_verified_bridge_input(raw_c, bridge_tokens)
                     except Exception:
-                        promoted_bridge = None
+                        cand_bridge = None
+                    if cand_bridge is not None:
+                        first_idx = (
+                            promoted_bridge_steps.get(cand_bridge[0])
+                            if promoted_bridge_steps is not None
+                            else None
+                        )
+                        if first_idx is None or first_idx == step_idx:
+                            promoted_bridge = cand_bridge
+                            if promoted_bridge_steps is not None:
+                                promoted_bridge_steps[cand_bridge[0]] = step_idx
                 if promoted_bridge is not None:
                     kind = "user"
                     model_name = ""
@@ -1808,9 +1827,19 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 if raw_type == "SYSTEM_MESSAGE" and bridge_tokens and "<<<WJH_WEB_INPUT" in raw_c:
                     try:
                         from remote_input import extract_verified_bridge_input
-                        promoted_bridge = extract_verified_bridge_input(raw_c, bridge_tokens)
+                        cand_bridge = extract_verified_bridge_input(raw_c, bridge_tokens)
                     except Exception:
-                        promoted_bridge = None
+                        cand_bridge = None
+                    if cand_bridge is not None:
+                        first_idx = (
+                            promoted_bridge_steps.get(cand_bridge[0])
+                            if promoted_bridge_steps is not None
+                            else None
+                        )
+                        if first_idx is None or first_idx == step_idx:
+                            promoted_bridge = cand_bridge
+                            if promoted_bridge_steps is not None:
+                                promoted_bridge_steps[cand_bridge[0]] = step_idx
                 if promoted_bridge is not None:
                     kind = "user"
                     model_name = ""
@@ -1891,6 +1920,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
         bg_cmd_candidates: list[str] = []
         subagent_spawns = 0
         last_cmd_text = ""
+        promoted_bridge_steps: dict[str, int] = {}
 
         used_incremental = False
         if (
@@ -1930,6 +1960,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                     bg_cmd_candidates = list(cache.bg_cmd_candidates)
                     subagent_spawns = cache.subagent_spawns
                     last_cmd_text = cache.last_cmd_text
+                    promoted_bridge_steps = dict(cache.promoted_bridge_steps)
                     clean_end, has_pend, subagent_spawns, last_cmd_text = self._ingest_parsed_lines(
                         raw_chunk_bytes=tail_bytes,
                         base_offset=cache.parsed_offset,
@@ -1941,6 +1972,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                         subagent_spawns=subagent_spawns,
                         last_cmd_text=last_cmd_text,
                         bridge_tokens=bridge_tokens,
+                        promoted_bridge_steps=promoted_bridge_steps,
                     )
                     consumed_tail = clean_end - cache.parsed_offset
                     combined_guard = (cache.prefix_tail_guard + tail_bytes[:consumed_tail])[-64:]
@@ -1959,6 +1991,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                         subagent_spawns=subagent_spawns,
                         last_cmd_text=last_cmd_text,
                         bridge_tokens_ver=bridge_tokens_ver,
+                        promoted_bridge_steps=dict(promoted_bridge_steps),
                     )
                     used_incremental = True
 
@@ -1970,6 +2003,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
             except OSError:
                 return result
 
+            promoted_bridge_steps = {}
             clean_end, has_pend, subagent_spawns, last_cmd_text = self._ingest_parsed_lines(
                 raw_chunk_bytes=raw_bytes,
                 base_offset=0,
@@ -1981,6 +2015,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 subagent_spawns=subagent_spawns,
                 last_cmd_text=last_cmd_text,
                 bridge_tokens=bridge_tokens,
+                promoted_bridge_steps=promoted_bridge_steps,
             )
             self._file_caches[cache_key] = _TranscriptFileCache(
                 ino=ino,
@@ -1997,6 +2032,7 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 subagent_spawns=subagent_spawns,
                 last_cmd_text=last_cmd_text,
                 bridge_tokens_ver=bridge_tokens_ver,
+                promoted_bridge_steps=dict(promoted_bridge_steps),
             )
 
         workspace_path = self._resolve_workspace_path(session_cfg)

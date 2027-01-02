@@ -2077,6 +2077,8 @@ class RemoteInputTurnExecutor:
         picked_up = False
         picked_mono = 0.0
         last_host_activity_mono = 0.0
+        liveness_grace_until_mono = 0.0
+        host_busy_observed = claimed_while_host_busy
         last_seen_mtime_s2 = transcript_mtime_before
         last_seen_max_idx_s2 = pre_launch_max_native_idx
         native_idx: int | None = None
@@ -2258,22 +2260,29 @@ class RemoteInputTurnExecutor:
                     )
                     if host_progressed or host_within_grace:
                         last_host_activity_mono = now_m
+                        if remote_cfg.bridge_allow_busy_delivery:
+                            host_busy_observed = True
                     effective_inject_timeout = (
                         max(remote_cfg.bridge_inject_timeout_sec, remote_cfg.bridge_busy_inject_timeout_sec)
-                        if claimed_while_host_busy
+                        if host_busy_observed
                         else remote_cfg.bridge_inject_timeout_sec
                     )
-                    inject_window_elapsed = (now_m - last_host_activity_mono) >= effective_inject_timeout
+                    inject_deadline_mono = max(
+                        last_host_activity_mono + effective_inject_timeout,
+                        liveness_grace_until_mono,
+                    )
+                    inject_window_elapsed = now_m >= inject_deadline_mono
                     if inject_window_elapsed and (now_m - start_mono) < remote_cfg.turn_timeout_sec:
                         # Before failing Stage 2, check live RPC & non-bridge child process liveness
-                        # symmetrically with Stage 3 (covers >5-15 min silent single-step tool calls).
+                        # symmetrically with Stage 3; extend by a bounded probe step instead of another full 900s!
                         if self._query_rpc_busy(remote_cfg, conv_id) is True or _has_active_non_bridge_child_process(
                             conv_id=conv_id,
                             remote_cfg=remote_cfg,
                             activity=host_act,
                             ps_provider=self.ps_provider,
                         ):
-                            last_host_activity_mono = now_m
+                            probe_step = min(effective_inject_timeout, remote_cfg.bridge_inject_timeout_sec)
+                            liveness_grace_until_mono = now_m + probe_step
                             inject_window_elapsed = False
                     if inject_window_elapsed or (now_m - start_mono) >= remote_cfg.turn_timeout_sec:
                         picked_file.unlink(missing_ok=True)
