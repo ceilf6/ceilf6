@@ -61,6 +61,8 @@ DEFAULT_SLOT_POLL_STEP_SEC = 0.5
 DEFAULT_BRIDGE_HEARTBEAT_STALE_SEC = 25.0
 DEFAULT_BRIDGE_PICKUP_TIMEOUT_SEC = 15.0
 DEFAULT_BRIDGE_INJECT_TIMEOUT_SEC = 120.0
+DEFAULT_BRIDGE_BUSY_INJECT_TIMEOUT_SEC = 900.0
+DEFAULT_BRIDGE_MIN_DWELL_SEC = 1.0
 DEFAULT_BRIDGE_MAX_JOB_AGE_SEC = 600.0
 DEFAULT_ACTIVE_CHECK_CACHE_SEC = 5.0
 MAX_BRIDGE_TOKEN_HISTORY = 100_000
@@ -170,6 +172,7 @@ class RemoteInputConfig:
     bridge_heartbeat_stale_sec: float = DEFAULT_BRIDGE_HEARTBEAT_STALE_SEC
     bridge_pickup_timeout_sec: float = DEFAULT_BRIDGE_PICKUP_TIMEOUT_SEC
     bridge_inject_timeout_sec: float = DEFAULT_BRIDGE_INJECT_TIMEOUT_SEC
+    bridge_busy_inject_timeout_sec: float = DEFAULT_BRIDGE_BUSY_INJECT_TIMEOUT_SEC
     bridge_allow_busy_delivery: bool = True
     active_check_cache_sec: float = DEFAULT_ACTIVE_CHECK_CACHE_SEC
     agy_bin: str = ""
@@ -254,6 +257,21 @@ class RemoteInputConfig:
         except (TypeError, ValueError):
             bridge_inject = DEFAULT_BRIDGE_INJECT_TIMEOUT_SEC
         try:
+            bridge_busy_inject = max(
+                bridge_inject,
+                min(
+                    3600.0,
+                    float(
+                        raw.get(
+                            "bridge_busy_inject_timeout_sec",
+                            DEFAULT_BRIDGE_BUSY_INJECT_TIMEOUT_SEC,
+                        )
+                    ),
+                ),
+            )
+        except (TypeError, ValueError):
+            bridge_busy_inject = max(bridge_inject, DEFAULT_BRIDGE_BUSY_INJECT_TIMEOUT_SEC)
+        try:
             active_cache = max(
                 0.0,
                 min(
@@ -297,6 +315,7 @@ class RemoteInputConfig:
             bridge_heartbeat_stale_sec=bridge_stale,
             bridge_pickup_timeout_sec=bridge_pickup,
             bridge_inject_timeout_sec=bridge_inject,
+            bridge_busy_inject_timeout_sec=bridge_busy_inject,
             bridge_allow_busy_delivery=bridge_allow_busy,
             active_check_cache_sec=active_cache,
             agy_bin=agy_bin,
@@ -542,6 +561,7 @@ def run_bridge_waiter(
     stderr_stream: Any = None,
     max_wait_sec: float | None = None,
     max_job_age_sec: float = DEFAULT_BRIDGE_MAX_JOB_AGE_SEC,
+    min_dwell_sec: float = 0.0,
 ) -> int:
     """Block inside an active `agy` session until one inbox job arrives, then print envelope & exit 0."""
     out = stdout_stream if stdout_stream is not None else sys.stdout
@@ -669,8 +689,15 @@ def run_bridge_waiter(
             pass
 
     start_mono = monotonic_fn()
+    dwell_until_mono = start_mono + max(0.0, float(min_dwell_sec))
     next_hb_mono = 0.0
     try:
+        # Hold exclusive lock through the initial `min_dwell_sec` window (e.g. 1.0s > WaitMsBeforeAsync=500ms)
+        # before publishing `waiter.json` / polling `inbox/` so queued messages never cause synchronous exit.
+        while not stop_flag and monotonic_fn() < dwell_until_mono:
+            if max_wait_sec is not None and (monotonic_fn() - start_mono) >= max_wait_sec:
+                return 0
+            sleep_fn(min(0.1, max(0.01, dwell_until_mono - monotonic_fn())))
         while not stop_flag:
             now_m = monotonic_fn()
             if max_wait_sec is not None and (now_m - start_mono) >= max_wait_sec:
@@ -1406,6 +1433,53 @@ def _read_tempfile_tail(fh: Any, max_bytes: int = MAX_STDERR_TAIL_BYTES) -> str:
         return ""
 
 
+def _has_active_non_bridge_child_process(
+    *,
+    conv_id: str,
+    remote_cfg: RemoteInputConfig,
+    activity: TranscriptActivitySnapshot,
+    ps_provider: Callable[[], list[tuple[int, int, str, str, str]]],
+) -> bool:
+    """Return True if a live non-`--hub` host `agy` process has a matching non-`bridge-wait` child command."""
+    snippets = _extract_candidate_snippets(activity.bg_cmd_candidates)
+    if not snippets:
+        return False
+    ps_rows = ps_provider()
+    self_pid = os.getpid()
+    allowed_bins = {"agy"}
+    if remote_cfg.agy_bin:
+        custom_name = Path(remote_cfg.agy_bin).name
+        if custom_name:
+            allowed_bins.add(custom_name)
+    children_by_ppid: dict[int, list[str]] = {}
+    live_agy_rows: list[tuple[int, str]] = []
+    for pid, ppid, stat, _etime, cmd in ps_rows:
+        if pid == self_pid or "Z" in (stat or "").upper():
+            continue
+        children_by_ppid.setdefault(ppid, []).append(cmd)
+        tokens = cmd.split()
+        if not tokens:
+            continue
+        exe_base = tokens[0].rsplit("/", 1)[-1]
+        if exe_base in allowed_bins:
+            live_agy_rows.append((pid, cmd))
+    for pid, cmd in live_agy_rows:
+        tokens = cmd.split()
+        if "--hub" in tokens:
+            continue
+        explicit_ids = EXPLICIT_CONV_ID_RE.findall(cmd)
+        if explicit_ids and conv_id not in explicit_ids:
+            continue
+        for ccmd in children_by_ppid.get(pid, ()):
+            if "bridge-wait" in ccmd:
+                continue
+            normalized_ccmd = ccmd.replace("\\012", "\n")
+            for snip in snippets:
+                if snip in normalized_ccmd:
+                    return True
+    return False
+
+
 def _scan_transcript_for_bridge_step(
     transcript_path: Path | None,
     *,
@@ -1414,7 +1488,7 @@ def _scan_transcript_for_bridge_step(
     min_step_index: int,
     start_offset: int = 0,
 ) -> int | None:
-    """Find native `step_index` of the `SYSTEM_MESSAGE` step containing the verified bridge envelope."""
+    """Find native `step_index` of the `SYSTEM_MESSAGE` (or synchronous `GENERIC`) step holding the verified bridge envelope."""
     if transcript_path is None or not transcript_path.is_file():
         return None
     marker_start = f'<<<WJH_WEB_INPUT id="{input_id}" token="{bridge_token}">>>'
@@ -1434,7 +1508,7 @@ def _scan_transcript_for_bridge_step(
                     obj = json.loads(raw_line.decode("utf-8", errors="replace"))
                 except ValueError:
                     continue
-                if not isinstance(obj, dict) or str(obj.get("type") or "") != "SYSTEM_MESSAGE":
+                if not isinstance(obj, dict) or str(obj.get("type") or "") not in ("SYSTEM_MESSAGE", "GENERIC"):
                     continue
                 raw_idx = obj.get("step_index")
                 if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < min_step_index:
@@ -1497,6 +1571,22 @@ class RemoteInputTurnExecutor:
             res = check_conversation_active_via_cli(normalized_bin, conv_id)
         self._active_cache[key] = (now_m, res)
         return res
+
+    def _query_rpc_busy(self, remote_cfg: RemoteInputConfig, conv_id: str) -> bool | None:
+        if not remote_cfg.hub_url or not conv_id:
+            return None
+        csrf_val = (
+            os.environ.get(remote_cfg.hub_csrf_token_env, "").strip()
+            if remote_cfg.hub_csrf_token_env
+            else ""
+        )
+        if self.rpc_busy_checker is not None:
+            return self.rpc_busy_checker(remote_cfg.hub_url, conv_id, csrf_val)
+        return query_conversation_rpc_busy(
+            hub_url=remote_cfg.hub_url,
+            conv_id=conv_id,
+            csrf_token=csrf_val,
+        )
 
     def _wait(self, seconds: float, shutdown_event: threading.Event) -> None:
         if seconds <= 0:
@@ -1621,28 +1711,38 @@ class RemoteInputTurnExecutor:
                         "reason": ready_reason,
                     }
 
-            with self._activity_lock:
-                busy, busy_reason, pre_activity = is_session_busy(
-                    session_cfg=normalized_cfg,
-                    remote_cfg=remote_cfg,
-                    cli_root=self.cli_root,
-                    now_sec=self.now_fn(),
-                    ps_provider=self.ps_provider,
-                    rpc_busy_checker=self.rpc_busy_checker,
-                    active_session_checker=(
-                        lambda b, cid: self._check_external_active(
-                            b, cid, cache_sec=remote_cfg.active_check_cache_sec
-                        )
-                    ),
-                    activity_reader=self.activity_reader,
-                )
             # In bridge mode with busy delivery enabled, `bridge-wait` delivers into Antigravity's native
-            # in-memory `<SYSTEM_MESSAGE>` queue (zero split-brain), so we claim immediately while waiter is ready.
+            # in-memory `<SYSTEM_MESSAGE>` queue (zero split-brain), so skip per-poll `ps`/RPC overhead
+            # and claim immediately while waiter is ready (only O(1) stat-cached activity read).
             bridge_busy_bypass = (
                 remote_cfg.delivery_mode == "bridge"
                 and remote_cfg.bridge_allow_busy_delivery
             )
-            claim_busy = False if bridge_busy_bypass else busy
+            now_poll = self.now_fn()
+            if bridge_busy_bypass:
+                transcript_path_poll = resolve_primary_transcript_file(normalized_cfg, self.cli_root)
+                with self._activity_lock:
+                    pre_activity = self.activity_reader.read(transcript_path_poll)
+                busy = False
+                busy_reason = "bridge_busy_bypass"
+                claim_busy = False
+            else:
+                with self._activity_lock:
+                    busy, busy_reason, pre_activity = is_session_busy(
+                        session_cfg=normalized_cfg,
+                        remote_cfg=remote_cfg,
+                        cli_root=self.cli_root,
+                        now_sec=now_poll,
+                        ps_provider=self.ps_provider,
+                        rpc_busy_checker=self.rpc_busy_checker,
+                        active_session_checker=(
+                            lambda b, cid: self._check_external_active(
+                                b, cid, cache_sec=remote_cfg.active_check_cache_sec
+                            )
+                        ),
+                        activity_reader=self.activity_reader,
+                    )
+                claim_busy = busy
             claim_payload = {
                 "slug": slug,
                 "sourceTool": source_tool,
@@ -1849,6 +1949,18 @@ class RemoteInputTurnExecutor:
                 }
 
             if remote_cfg.delivery_mode == "bridge":
+                now_pre_dispatch = self.now_fn()
+                pre_host_active = False
+                if bridge_busy_bypass:
+                    pre_host_active = (
+                        pre_activity.exists
+                        and (now_pre_dispatch - pre_activity.file_mtime) < remote_cfg.orphan_running_grace_sec
+                        and (
+                            pre_activity.has_open_running_step
+                            or not is_settled_turn_boundary(pre_activity)
+                            or (now_pre_dispatch - pre_activity.file_mtime) < remote_cfg.quiet_grace_sec
+                        )
+                    ) or (self._query_rpc_busy(remote_cfg, source_session_id) is True)
                 return self._execute_via_bridge(
                     session_cfg=normalized_cfg,
                     remote_cfg=remote_cfg,
@@ -1859,6 +1971,7 @@ class RemoteInputTurnExecutor:
                     prompt_text=prompt_text,
                     pre_launch_max_native_idx=pre_activity.max_native_step_index,
                     pre_waiter_nonce=pre_waiter_nonce,
+                    claimed_while_host_busy=pre_host_active,
                     shutdown_event=shutdown_event,
                 )
 
@@ -1887,6 +2000,7 @@ class RemoteInputTurnExecutor:
         prompt_text: str,
         pre_launch_max_native_idx: int,
         pre_waiter_nonce: str = "",
+        claimed_while_host_busy: bool = False,
         shutdown_event: threading.Event,
     ) -> dict[str, Any]:
         """Deliver input via in-session zero-split-brain bridge inbox (NEVER spawns or kills agy)."""
@@ -2144,10 +2258,24 @@ class RemoteInputTurnExecutor:
                     )
                     if host_progressed or host_within_grace:
                         last_host_activity_mono = now_m
-                    if (
-                        (now_m - last_host_activity_mono) >= remote_cfg.bridge_inject_timeout_sec
-                        or (now_m - start_mono) >= remote_cfg.turn_timeout_sec
-                    ):
+                    effective_inject_timeout = (
+                        max(remote_cfg.bridge_inject_timeout_sec, remote_cfg.bridge_busy_inject_timeout_sec)
+                        if claimed_while_host_busy
+                        else remote_cfg.bridge_inject_timeout_sec
+                    )
+                    inject_window_elapsed = (now_m - last_host_activity_mono) >= effective_inject_timeout
+                    if inject_window_elapsed and (now_m - start_mono) < remote_cfg.turn_timeout_sec:
+                        # Before failing Stage 2, check live RPC & non-bridge child process liveness
+                        # symmetrically with Stage 3 (covers >5-15 min silent single-step tool calls).
+                        if self._query_rpc_busy(remote_cfg, conv_id) is True or _has_active_non_bridge_child_process(
+                            conv_id=conv_id,
+                            remote_cfg=remote_cfg,
+                            activity=host_act,
+                            ps_provider=self.ps_provider,
+                        ):
+                            last_host_activity_mono = now_m
+                            inject_window_elapsed = False
+                    if inject_window_elapsed or (now_m - start_mono) >= remote_cfg.turn_timeout_sec:
                         picked_file.unlink(missing_ok=True)
                         self._report_terminal_with_retries(
                             transport=transport,
@@ -2216,22 +2344,7 @@ class RemoteInputTurnExecutor:
             )
             silent_fallback = False
             if silent_fallback_due:
-                rpc_still_busy: bool | None = None
-                if remote_cfg.hub_url and conv_id:
-                    csrf_val = (
-                        os.environ.get(remote_cfg.hub_csrf_token_env, "").strip()
-                        if remote_cfg.hub_csrf_token_env
-                        else ""
-                    )
-                    if self.rpc_busy_checker is not None:
-                        rpc_still_busy = self.rpc_busy_checker(remote_cfg.hub_url, conv_id, csrf_val)
-                    else:
-                        rpc_still_busy = query_conversation_rpc_busy(
-                            hub_url=remote_cfg.hub_url,
-                            conv_id=conv_id,
-                            csrf_token=csrf_val,
-                        )
-                silent_fallback = rpc_still_busy is not True
+                silent_fallback = self._query_rpc_busy(remote_cfg, conv_id) is not True
             timed_out = (now_m - start_mono) >= remote_cfg.turn_timeout_sec
 
             if converged_turn or rearmed_for_handoff or silent_fallback or timed_out:

@@ -1774,15 +1774,28 @@ class AgyTranscriptAdapter(SessionSourceAdapter):
                 raw_c = str(obj.get("content") or "")
                 if obj.get("error") and not raw_c:
                     raw_c = str(obj.get("error"))
-                content_md = raw_c
-                m_bg = BG_TASK_START_RE.search(raw_c)
-                if m_bg:
-                    if last_cmd_text:
-                        bg_cmd_candidates.append(last_cmd_text)
-                    # Antigravity emits background-launch receipts once as RUNNING and never mutates them;
-                    # actual live background processes are tracked in `runningTasks` via `ps`.
+                if bridge_tokens and "<<<WJH_WEB_INPUT" in raw_c:
+                    try:
+                        from remote_input import extract_verified_bridge_input
+                        promoted_bridge = extract_verified_bridge_input(raw_c, bridge_tokens)
+                    except Exception:
+                        promoted_bridge = None
+                if promoted_bridge is not None:
+                    kind = "user"
+                    model_name = ""
+                    content_md = promoted_bridge[1]
                     if mapped_status == "running":
                         mapped_status = "done"
+                else:
+                    content_md = raw_c
+                    m_bg = BG_TASK_START_RE.search(raw_c)
+                    if m_bg:
+                        if last_cmd_text:
+                            bg_cmd_candidates.append(last_cmd_text)
+                        # Antigravity emits background-launch receipts once as RUNNING and never mutates them;
+                        # actual live background processes are tracked in `runningTasks` via `ps`.
+                        if mapped_status == "running":
+                            mapped_status = "done"
             elif raw_type == "CHECKPOINT":
                 kind = "system"
                 content_md = "[系统上下文检查点已归档]"
@@ -3555,6 +3568,7 @@ def cmd_bridge_wait(args: argparse.Namespace) -> int:
         state_dir=Path(args.state_dir).expanduser(),
         heartbeat_interval_sec=float(args.heartbeat_interval),
         poll_interval_sec=float(args.poll_interval),
+        min_dwell_sec=float(args.min_dwell),
     )
 
 
@@ -3640,6 +3654,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_bw.add_argument("--slug", required=True)
     p_bw.add_argument("--heartbeat-interval", type=float, default=5.0)
     p_bw.add_argument("--poll-interval", type=float, default=0.3)
+    p_bw.add_argument("--min-dwell", type=float, default=1.0)
     p_bw.set_defaults(func=cmd_bridge_wait)
 
     return p

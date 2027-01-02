@@ -79,5 +79,7 @@
 
 - **背景**：长周期科研中枢会话（如 `harness-study`）单轮连续工具调用常持续 15–30 分钟，若 `bridge` 模式沿用 `headless` 模式的「仅空闲态认领」策略，网页端在长回合中发出的消息会持续排队直至触发 10 分钟 TTL 过期，体验不及本机 `localhost:4400` 随时插话。
 - **决策**：`RemoteInputConfig` 新增严格布尔配置项 `bridge_allow_busy_delivery`（默认 `True`，显式配置 `false` 或非法类型则 Fail-Closed 退回空闲串行模式）：
-  - 在 `delivery_mode == "bridge"` 且 `bridge_allow_busy_delivery is True` 时，只要 `bridge-wait` 持有活跃排他锁与新鲜心跳，守护进程认领请求向服务端上报 `busy=False`，将网页输入立即投递进 `agy --hub` 同一内存的原生 `<SYSTEM_MESSAGE>` 回调队列（绝不另起进程、零脑裂），主会话在当前单个工具步完成后即可立即感知；
+  - 在 `delivery_mode == "bridge"` 且 `bridge_allow_busy_delivery is True` 时，只要 `bridge-wait` 持有活跃排他锁与新鲜心跳，守护进程跳过每 2 秒 `ps`/RPC 忙检轮询并向服务端上报 `busy=False`，将网页输入立即投递进 `agy --hub` 同一内存的原生 `<SYSTEM_MESSAGE>` 回调队列（绝不另起进程、零脑裂），主会话在当前单个工具步完成后即可立即感知；
+  - `bridge-wait` 默认持锁静默驻留 `--min-dwell 1.0` 秒（跨过 `WaitMsBeforeAsync=500ms` 确保转入后台）后再宣告就绪，同时 `_scan_transcript_for_bridge_step` 与 `AgyTranscriptAdapter` 在 `GENERIC` 分支亦支持经 `tokens.json` 验签通过的同步返回兜底提权为 `kind="user"`；
+  - Stage 2 在忙时认领场景采用 `bridge_busy_inject_timeout_sec`（默认 900s）并在触发超时前与 Stage 3 对称复核可选 RPC 与非 `bridge-wait` 子进程活跃度，避免超长单步同步工具导致误报 `bridge_inject_timeout`；
   - 唤醒指引提示主会话优先重新挂回 `bridge-wait`；Stage 3 在确认 `native_idx` 已落盘、主会话已推进越过 `native_idx` 且检测到新 `nonce` 的活跃 `bridge-wait` 就绪时，立即映射 `remote_idx` 并收敛本条指令，使长回合中的后续追问同样能够即时投递；未重挂前则继续维持 `running` 心跳与既有收敛/300s 宽限逻辑。
